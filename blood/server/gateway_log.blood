@@ -1,0 +1,463 @@
+/// The gateway log: messages on every platform and in Portal chats, with what came of each.
+namespace nako_server
+
+priv const LOG_PAGE: u64 = 50
+priv const CONTEXT_PAGE: u64 = 40
+
+@derive(sql.Row)
+priv struct PlatformEvent {
+    id: i64, at: f64, kind: str, platform: str, channel: str, message_id: Option<str>, thread_id: Option<str>, user_id: Option<str>,
+    user_name: Option<str>, text: Option<str>, detail: Option<str>, reason: Option<str>, target_id: Option<str>, session_id: Option<str>, backfilled: i64,
+}
+
+@derive(sql.Row)
+priv struct SaidRow { id: i64, session_id: str, role: str, content: Option<str>, timestamp: f64, title: Option<str> }
+
+@derive(sql.Row)
+priv struct NameRow { user_id: str, user_name: str }
+
+@derive(std.Json)
+priv struct LogRow {
+    key: str, platform: str, channel: str, channel_name: Option<str>, message_id: str, user_id: Option<str>, user_name: Option<str>,
+    nako: bool, text: str, at: f64, outcome: Option<str>, reactions: Vec<str>, edited: bool, deleted: bool, session: Option<str>, backfilled: bool,
+}
+
+@derive(std.Json)
+priv struct LogSource { id: str, label: str }
+
+@derive(std.Json)
+priv struct LogPage { rows: Vec<LogRow>, before: Option<f64>, sources: Vec<LogSource> }
+
+@derive(sql.Row)
+priv struct ChannelRow { platform: str, channel: str }
+
+@derive(std.Json)
+priv struct LogChannel { platform: str, channel: str, name: Option<str> }
+
+@derive(sql.Row, std.Json)
+priv struct LogPerson { platform: str, user: str, name: Option<str> }
+
+@derive(sql.Row, std.Json)
+priv struct LogBot { platform: str, user: str }
+
+@derive(std.Json)
+priv struct LogFilters { channels: Vec<LogChannel>, people: Vec<LogPerson>, bots: Vec<LogBot> }
+
+@derive(std.Json)
+priv struct ReplySource { user_name: Option<str>, text: Option<str> }
+
+@derive(std.Json)
+@std.Json(tag: "kind")
+priv enum MessageEvent {
+    @std.Json(rename: "decision") Decision { at: f64, detail: Option<str>, reason: Option<str> },
+    @std.Json(rename: "replied") Replied { at: f64, text: Option<str> },
+    @std.Json(rename: "edited") Edited { at: f64, text: Option<str> },
+    @std.Json(rename: "deleted") Deleted { at: f64 },
+}
+
+@derive(std.Json)
+priv struct LogReaction { emoji: str, user: Option<str>, removed: bool }
+
+@derive(std.Json)
+priv struct LogMessage {
+    platform: str, channel: str, channel_name: Option<str>, message_id: str, user_name: Option<str>, nako: bool, text: str, at: f64,
+    backfilled: bool, session: Option<str>, in_reply_to: Option<ReplySource>, events: Vec<MessageEvent>, reactions: Vec<LogReaction>,
+}
+
+@derive(std.Json)
+priv struct ContextRow { message_id: str, user_name: Option<str>, nako: bool, text: str, at: f64, edited: bool, deleted: bool }
+
+@derive(std.Json)
+priv struct ContextPage { rows: Vec<ContextRow>, older: bool, newer: bool, thread: bool }
+
+priv struct LogFilter { platforms: Vec<str>, channel: str, users: Vec<str>, kind: str, text: str, to_nako: bool, before: f64 }
+
+priv fn events_where(pred: sql.Query, order: str) -> sql.Query {
+    sql"SELECT id, at, kind, platform, channel, message_id, thread_id, user_id, user_name, text, detail, reason, target_id, session_id, backfilled FROM platform_events WHERE profile = 'default' AND (${pred}) ORDER BY ${sql.frag(order)}"
+}
+
+priv fn channel_name(platform: str, channel: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    nako_agent.db.get_kv(channel_name_key(platform, channel))?
+}
+
+priv fn channel_name_key(platform: str, channel: str) -> str { "gateway-channel:default:$platform:$channel" }
+
+/// The bot's own ids: the live connections', and any its logged posts carry.
+priv fn log_bots() -> Vec<LogBot> needs { sql.Db, nako_gateway.ConnectorReach } fails { sql.Error } {
+    let out = sql"SELECT DISTINCT platform, user_id AS user FROM platform_events WHERE profile = 'default' AND kind = 'sent' AND user_id IS NOT NULL".query_as<LogBot>()?
+    for platform in ["slack", "discord"] {
+        let link = nako_gateway.ConnectorReach.connection(platform) ?? continue
+        if link.bot != "" && !out.any({ b => b.platform == platform && b.user == link.bot }) { out.push(LogBot { platform: platform.clone(), user: link.bot.clone() }) }
+    }
+    out
+}
+
+/// The newest name each person went by.
+priv fn user_names(ids: Vec<str>) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    if ids.len() == 0 { return out }
+    for row in sql"SELECT user_id, user_name FROM platform_events WHERE profile = 'default' AND user_id IN ${sql.list(ids)} AND user_name IS NOT NULL ORDER BY id DESC".query_as<NameRow>()? {
+        if !out.contains(row.user_id) { out.insert(row.user_id.clone(), row.user_name.clone()) }
+    }
+    out
+}
+
+/// The chat a message belongs to. Slack and Discord record it on the decision that links a question to its reply.
+priv fn session_for(m: PlatformEvent, related: Vec<PlatformEvent>) -> Option<str> {
+    if some_text(m.session_id) is .Some(id) { return .Some(id) }
+    for r in related {
+        if r.kind != "decision" || some_text(r.session_id) is .None { continue }
+        let linked = if m.kind == "sent" { (r.detail.clone() ?? "") == "replied" && r.message_id == m.message_id } else { r.target_id == m.message_id }
+        if linked { return r.session_id.clone() }
+    }
+    .None
+}
+
+/// What came of a message, in a word, from its decisions in order.
+priv fn outcome_of(decisions: Vec<PlatformEvent>) -> Option<str> {
+    if decisions.len() == 0 { return .None }
+    if decisions.any({ d => (d.detail.clone() ?? "") == "replied" }) { return .Some("Replied") }
+    let last = decisions[decisions.len() - 1].clone()
+    match last.detail.clone() ?? "" {
+        "ignored" => .Some(if (last.reason.clone() ?? "") == "no access" { "No access" } else { "Ignored" }),
+        "notify" => .Some("Notified"),
+        "judge skip" => .Some("Judge skip"),
+        "no reply" => .Some("No reply"),
+        "turn failed" => .Some("Failed"),
+        "turn" | "joined turn" | "judge respond" | "judge undecided" | "judge failed" => .Some("Turn"),
+        "stopped turn" => .Some("Stopped"),
+        _ => .None,
+    }
+}
+
+priv fn reaction_key(r: PlatformEvent) -> str { "${r.user_id.clone() ?? ""}\n${r.detail.clone() ?? ""}" }
+
+/// The emoji on a message now, each once.
+priv fn current_reactions(reactions: Vec<PlatformEvent>) -> Vec<str> {
+    let on: Map<str, str> = Map.new()
+    for r in reactions {
+        if r.kind == "reaction_added" { on.insert(reaction_key(r), r.detail.clone() ?? "") } else { let _ = on.shift_remove(reaction_key(r)) }
+    }
+    let out: Vec<str> = []
+    for emoji in on.values_view() { if !out.contains(emoji) { out.push(emoji.clone()) } }
+    out
+}
+
+priv fn last_text_of(edits: Vec<PlatformEvent>, original: Option<str>) -> str {
+    let newest = if edits.len() == 0 { "" } else { edits[edits.len() - 1].text.clone() ?? "" }
+    if newest != "" { newest } else { original.clone() ?? "" }
+}
+
+priv fn person_clause(value: str) -> sql.Query {
+    if value == "nako" { return sql.frag("kind = 'sent'") }
+    let at = value.find(":") ?? return sql"user_id = $value AND kind = 'message'"
+    let platform = value[..at].clone()
+    let user = value[at + 1..].clone()
+    sql"platform = $platform AND user_id = $user AND kind = 'message'"
+}
+
+/// Blood's SQLite has the glob() function but not the GLOB operator.
+priv const NAMES_NAKO: str = "platform <> 'drive' AND (lower(text) = 'nako' OR glob('nako[^a-z0-9_]*', lower(text)) OR glob('*[^a-z0-9_]nako', lower(text)) OR glob('*[^a-z0-9_]nako[^a-z0-9_]*', lower(text)))"
+
+/// Messages addressed to Nako: a direct message, a mention, or its name.
+priv fn to_nako_clause() -> sql.Query needs { sql.Db, nako_gateway.ConnectorReach } fails { sql.Error } {
+    let any: Vec<sql.Query> = [
+        sql.frag("platform = 'slack' AND channel LIKE 'D%'"),
+        // A Discord message from outside a server carries no guild.
+        sql.frag(r#"platform = 'discord' AND raw NOT LIKE '%"guild_id":"%'"#),
+        sql.frag("detail = 'addressed'"),
+        sql.frag(NAMES_NAKO),
+    ]
+    for b in log_bots()? {
+        let plain = "%<@${b.user}>%"
+        let labelled = "%<@${b.user}|%"
+        let nick = "%<@!${b.user}>%"
+        any.push(sql"platform = ${b.platform} AND (text LIKE $plain OR text LIKE $labelled OR text LIKE $nick)")
+    }
+    sql"kind = 'message' AND (${sql.or_all(any)})"
+}
+
+priv fn platform_rows(f: LogFilter) -> Vec<PlatformEvent> needs { sql.Db, nako_gateway.ConnectorReach } fails { sql.Error } {
+    let all: Vec<sql.Query> = [sql"at < ${f.before}"]
+    if f.platforms.len() > 0 { all.push(sql"platform IN ${sql.list(f.platforms)}") }
+    if f.channel != "" { all.push(sql"channel = ${f.channel}") }
+    all.push(match f.kind { "people" => sql.frag("kind = 'message'"), "nako" => sql.frag("kind = 'sent'"), _ => sql.frag("kind IN ('message', 'sent')") })
+    if f.users.len() > 0 {
+        let people = [person_clause(u) for u in f.users if u != "you"]
+        if people.len() == 0 { return [] }
+        all.push(sql.or_all(people))
+    }
+    if f.kind == "replied" || f.kind == "ignored" {
+        all.push(sql"kind = 'message' AND message_id IN (SELECT d.target_id FROM platform_events d WHERE d.profile = 'default' AND d.kind = 'decision' AND d.detail = ${f.kind})")
+    }
+    if f.to_nako { all.push(to_nako_clause()?) }
+    if f.text != "" {
+        let like = "%${std.text.lower(f.text)}%"
+        all.push(sql"lower(text) LIKE $like")
+    }
+    events_where(sql.and_all(all), "at DESC, id DESC LIMIT 50").query_as<PlatformEvent>()?
+}
+
+/// People's own words and Nako's finished replies in the owner's Portal chats.
+priv fn said(pred: sql.Query, order: str) -> Vec<SaidRow> needs { sql.Db } fails { sql.Error } {
+    // SQLite keeps a cross join's order, so it reads the newest messages first instead of every Portal chat.
+    let mine = nako_agent.db.in_account("default")
+    sql"SELECT m.id AS id, m.session_id AS session_id, m.role AS role, m.content AS content, m.timestamp AS timestamp, s.title AS title FROM messages m CROSS JOIN (SELECT id AS sid, title FROM sessions WHERE source = 'portal' AND ${mine}) s ON s.sid = m.session_id WHERE m.display_kind IS NULL AND ((m.role = 'user' AND (m.sender_type IS NULL OR m.sender_type = 'user')) OR (m.role = 'assistant' AND m.tool_calls IS NULL AND m.content <> '')) AND (${pred}) ORDER BY ${sql.frag(order)}".query_as<SaidRow>()?
+}
+
+priv fn portal_rows(f: LogFilter) -> Vec<SaidRow> needs { sql.Db } fails { sql.Error } {
+    let anyone = f.users.len() == 0
+    let you = (anyone || f.users.contains("you")) && f.kind != "nako"
+    let nako = !f.to_nako && (anyone || f.users.contains("nako")) && f.kind != "people"
+    if (f.platforms.len() > 0 && !f.platforms.contains("portal")) || f.kind == "replied" || f.kind == "ignored" || !(you || nako) { return [] }
+    let all: Vec<sql.Query> = [sql"m.timestamp < ${f.before}"]
+    if !nako { all.push(sql.frag("m.role = 'user'")) }
+    if !you { all.push(sql.frag("m.role = 'assistant'")) }
+    if f.channel != "" { all.push(sql"m.session_id = ${f.channel}") }
+    if f.text != "" {
+        let like = "%${std.text.lower(f.text)}%"
+        all.push(sql"lower(m.content) LIKE $like")
+    }
+    said(sql.and_all(all), "m.timestamp DESC, m.id DESC LIMIT 50")?
+}
+
+priv fn portal_vote(session: str, message: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let vote = sql"SELECT vote FROM reply_votes WHERE platform = 'portal' AND channel = $session AND message_id = $message LIMIT 1".scalar_opt<i64>()? ?? return .None
+    .Some(if vote > 0 { "+1" } else { "-1" })
+}
+
+priv fn speaker(role: str) -> str { if role == "assistant" { "Nako" } else { "You" } }
+
+priv fn read_log(f: LogFilter) -> LogPage needs { sql.Db, nako_gateway.ConnectorReach } fails { sql.Error } {
+    let only_portal = f.platforms.len() > 0 && f.platforms.all({ p => p == "portal" })
+    let logged = if only_portal { [] } else { platform_rows(f)? }
+    let ids = [r.message_id.clone() ?? "" for r in logged if (r.message_id.clone() ?? "") != ""]
+    let related: Vec<PlatformEvent> = []
+    if ids.len() > 0 {
+        let any = sql.list(ids)
+        related = events_where(sql"target_id IN ${any} OR (message_id IN ${any} AND kind IN ('edited', 'deleted', 'decision'))", "id").query_as<PlatformEvent>()?
+    }
+    let rows: Vec<LogRow> = []
+    for r in logged {
+        let nako = r.kind == "sent"
+        let about = [x.clone() for x in related if x.platform == r.platform && x.channel == r.channel && (x.target_id == r.message_id || x.message_id == r.message_id)]
+        // Nako edits its own posts while it streams, so only Drive edits count.
+        let edits = [x.clone() for x in about if (!nako || r.platform == "drive") && x.kind == "edited" && x.message_id == r.message_id]
+        let id = r.message_id.clone() ?? ""
+        rows.push(LogRow {
+            key: "${r.platform}:${r.channel}:$id", platform: r.platform.clone(), channel: r.channel.clone(), channel_name: channel_name(r.platform, r.channel)?,
+            message_id: id, user_id: r.user_id.clone(), user_name: if nako { .Some("Nako") } else { r.user_name.clone() }, nako,
+            text: last_text_of(edits, r.text), at: r.at,
+            outcome: if nako { .None } else { outcome_of([x.clone() for x in about if x.kind == "decision" && x.target_id == r.message_id && x.detail.is_some()]) },
+            reactions: current_reactions([x.clone() for x in about if x.kind.starts_with("reaction_")]), edited: edits.len() > 0,
+            deleted: about.any({ x => x.kind == "deleted" && x.message_id == r.message_id }), session: session_for(r, about), backfilled: r.backfilled == 1,
+        })
+    }
+    for p in portal_rows(f)? {
+        let nako = p.role == "assistant"
+        let vote = portal_vote(p.session_id, "${p.id}")?
+        rows.push(LogRow {
+            key: "portal:${p.session_id}:${p.id}", platform: "portal", channel: p.session_id.clone(), channel_name: p.title.clone(), message_id: "${p.id}",
+            user_id: .Some(if nako { "nako" } else { "you" }), user_name: .Some(speaker(p.role)), nako, text: p.content.clone() ?? "", at: p.timestamp, outcome: .None,
+            reactions: match vote { .Some(v) => [v.clone()], .None => [] }, edited: false, deleted: false, session: .Some(p.session_id.clone()), backfilled: false,
+        })
+    }
+    rows.sort_by { a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } }
+    rows.truncate(LOG_PAGE)
+    LogPage { before: if rows.len() == LOG_PAGE { .Some(rows[rows.len() - 1].at) } else { .None }, rows, sources: [] }
+}
+
+priv fn log_filters() -> LogFilters needs { sql.Db, nako_gateway.ConnectorReach } fails { sql.Error } {
+    let channels: Vec<LogChannel> = []
+    for c in sql"SELECT platform, channel FROM platform_events WHERE profile = 'default' AND kind IN ('message', 'sent') GROUP BY platform, channel".query_as<ChannelRow>()? {
+        channels.push(LogChannel { platform: c.platform.clone(), channel: c.channel.clone(), name: channel_name(c.platform, c.channel)? })
+    }
+    let people = sql"SELECT platform, user_id AS user, max(user_name) AS name FROM platform_events WHERE profile = 'default' AND kind = 'message' AND user_id IS NOT NULL GROUP BY platform, user_id".query_as<LogPerson>()?
+    LogFilters { channels, people, bots: log_bots()? }
+}
+
+priv fn portal_message(session: str, message: str) -> Option<LogMessage> needs { sql.Db } fails { sql.Error } {
+    let id = whole(message) ?? return .None
+    let mine = nako_agent.db.in_account("default")
+    let row = sql"SELECT m.id AS id, m.session_id AS session_id, m.role AS role, m.content AS content, m.timestamp AS timestamp, s.title AS title FROM messages m JOIN (SELECT id AS sid, title FROM sessions WHERE source = 'portal' AND ${mine}) s ON s.sid = m.session_id WHERE m.session_id = $session AND m.id = $id".query_opt<SaidRow>()? ?? return .None
+    let reactions: Vec<LogReaction> = match portal_vote(session, message)? { .Some(emoji) => [LogReaction { emoji: emoji.clone(), user: .Some("You"), removed: false }], .None => [] }
+    .Some(LogMessage {
+        platform: "portal", channel: session.clone(), channel_name: row.title.clone(), message_id: message.clone(), user_name: .Some(speaker(row.role)),
+        nako: row.role == "assistant", text: row.content.clone() ?? "", at: row.timestamp, backfilled: false, session: .Some(session.clone()), in_reply_to: .None, events: [], reactions,
+    })
+}
+
+priv fn event_time(e: MessageEvent) -> f64 {
+    match e { .Decision { at, .. } => at, .Replied { at, .. } => at, .Edited { at, .. } => at, .Deleted { at } => at }
+}
+
+priv fn name_in(r: PlatformEvent, names: Map<str, str>) -> Option<str> {
+    if r.user_name.is_some() { r.user_name.clone() } else { names.lookup(r.user_id.clone() ?? "") }
+}
+
+priv fn log_message(platform: str, channel: str, message: str) -> Option<LogMessage> needs { sql.Db } fails { sql.Error } {
+    if platform == "portal" { return portal_message(channel, message)? }
+    let here = sql"platform = $platform AND channel = $channel"
+    let rows = events_where(sql"${here} AND (message_id = $message OR target_id = $message)", "at, id LIMIT 500").query_as<PlatformEvent>()?
+    let this: Option<str> = .Some(message.clone())
+    let at = rows.find_index({ r => (r.kind == "message" || r.kind == "sent") && r.message_id == this }) ?? return .None
+    let anchor = rows[at].clone()
+    let nako = anchor.kind == "sent"
+    let links = [r.clone() for r in rows if r.kind == "decision" && (r.detail.clone() ?? "") == "replied"]
+    let reply_ids = [r.message_id.clone() ?? "" for r in links if r.target_id == this && (r.message_id.clone() ?? "") != ""]
+    let replies: Vec<PlatformEvent> = []
+    if reply_ids.len() > 0 { replies = events_where(sql"${here} AND kind = 'sent' AND message_id IN ${sql.list(reply_ids)}", "id").query_as<PlatformEvent>()? }
+    // For Nako's own post, the message it answered.
+    let source: Option<ReplySource> = .None
+    let answer = links.find_index({ r => r.message_id == this })
+    if answer is .Some(i) && some_text(links[i].target_id) is .Some(asked) {
+        let found = events_where(sql"${here} AND kind = 'message' AND message_id = $asked", "id LIMIT 1").query_as<PlatformEvent>()?
+        if found.len() > 0 { source = .Some(ReplySource { user_name: found[0].user_name.clone(), text: found[0].text.clone() }) }
+    }
+    let names = user_names([r.user_id.clone() ?? "" for r in rows if (r.user_id.clone() ?? "") != ""])?
+    let events: Vec<MessageEvent> = []
+    for r in rows { if r.kind == "decision" && r.target_id == this && (r.detail.clone() ?? "") != "replied" { events.push(.Decision { at: r.at, detail: r.detail.clone(), reason: r.reason.clone() }) } }
+    for r in replies { events.push(.Replied { at: r.at, text: r.text.clone() }) }
+    for r in rows { if r.kind == "edited" && r.message_id == this && (!nako || platform == "drive") { events.push(.Edited { at: r.at, text: r.text.clone() }) } }
+    for r in rows { if r.kind == "deleted" && r.message_id == this { events.push(.Deleted { at: r.at }) } }
+    events.sort_by { a, b => if event_time(a) < event_time(b) { .Less } else if event_time(a) > event_time(b) { .Greater } else { .Equal } }
+    let seen: Map<str, LogReaction> = Map.new()
+    for r in rows {
+        if !r.kind.starts_with("reaction_") || r.target_id != this { continue }
+        let who = name_in(r, names)
+        seen.insert(reaction_key(r), LogReaction { emoji: r.detail.clone() ?? "", user: if who.is_some() { who } else { r.user_id.clone() }, removed: r.kind == "reaction_removed" })
+    }
+    let session = session_for(anchor, rows)
+    if session is .None { for r in replies { if session is .None { session = some_text(r.session_id) } } }
+    .Some(LogMessage {
+        platform: platform.clone(), channel: channel.clone(), channel_name: channel_name(platform, channel)?, message_id: message.clone(),
+        user_name: if nako { .Some("Nako") } else { name_in(anchor, names) }, nako, text: anchor.text.clone() ?? "", at: anchor.at, backfilled: anchor.backfilled == 1,
+        session, in_reply_to: source, events, reactions: [r.clone() for r in seen.values_view()],
+    })
+}
+
+priv fn said_context(p: SaidRow) -> ContextRow {
+    ContextRow { message_id: "${p.id}", user_name: .Some(speaker(p.role)), nako: p.role == "assistant", text: p.content.clone() ?? "", at: p.timestamp, edited: false, deleted: false }
+}
+
+priv fn portal_context(session: str, message: str, dir: str) -> Option<ContextPage> needs { sql.Db } fails { sql.Error } {
+    let id = whole(message) ?? return .None
+    let anchor = said(sql"m.session_id = $session AND m.id = $id", "m.id")?
+    if anchor.len() == 0 { return .None }
+    let keep = if dir == "around" { CONTEXT_PAGE / 2 } else { CONTEXT_PAGE }
+    let before = if dir == "newer" { [] } else { said(sql"m.session_id = $session AND m.id < $id", "m.id DESC LIMIT ${keep + 1}")? }
+    let after = if dir == "older" { [] } else { said(sql"m.session_id = $session AND m.id > $id", "m.id LIMIT ${keep + 1}")? }
+    let older = before.len() > keep
+    let newer = after.len() > keep
+    before.truncate(keep)
+    after.truncate(keep)
+    let rows: Vec<ContextRow> = []
+    for i in 0..before.len() { rows.push(said_context(before[before.len() - 1 - i])) }
+    if dir == "around" { rows.push(said_context(anchor[0])) }
+    for p in after { rows.push(said_context(p)) }
+    .Some(ContextPage { rows, older, newer, thread: false })
+}
+
+/// The conversation around a message. A Slack thread reply's is its thread, a GitHub row's is its PR, and a Discord channel is one conversation.
+priv fn log_context(platform: str, channel: str, message: str, dir: str) -> Option<ContextPage> needs { sql.Db } fails { sql.Error } {
+    if platform == "portal" { return portal_context(channel, message, dir)? }
+    let here = sql"platform = $platform AND channel = $channel"
+    let found = events_where(sql"${here} AND message_id = $message AND kind IN ('message', 'sent')", "id LIMIT 1").query_as<PlatformEvent>()?
+    if found.len() == 0 { return .None }
+    let anchor = found[0].clone()
+    let thread = if platform != "drive" && anchor.thread_id == anchor.message_id { Option<str>.None } else { anchor.thread_id.clone() }
+    let scope: Vec<sql.Query> = [here.clone(), sql.frag("kind IN ('message', 'sent')")]
+    if platform == "slack" || platform == "github" || platform == "drive" {
+        scope.push(match some_text(thread) {
+            .Some(id) => sql"thread_id = $id OR message_id = $id",
+            .None => sql.frag("thread_id IS NULL OR thread_id = message_id"),
+        })
+    }
+    let all = sql.and_all(scope)
+    let keep = if dir == "around" { CONTEXT_PAGE / 2 } else { CONTEXT_PAGE }
+    let before = if dir == "newer" { [] } else { events_where(sql"${all} AND (at < ${anchor.at} OR (at = ${anchor.at} AND id < ${anchor.id}))", "at DESC, id DESC LIMIT ${keep + 1}").query_as<PlatformEvent>()? }
+    let after = if dir == "older" { [] } else { events_where(sql"${all} AND (at > ${anchor.at} OR (at = ${anchor.at} AND id > ${anchor.id}))", "at, id LIMIT ${keep + 1}").query_as<PlatformEvent>()? }
+    let older = before.len() > keep
+    let newer = after.len() > keep
+    before.truncate(keep)
+    after.truncate(keep)
+    let picked: Vec<PlatformEvent> = []
+    for i in 0..before.len() { picked.push(before[before.len() - 1 - i].clone()) }
+    if dir == "around" { picked.push(anchor) }
+    for r in after { picked.push(r.clone()) }
+    // A backfill can log a message a second time.
+    let ids: Vec<str> = []
+    let shown: Vec<PlatformEvent> = []
+    for r in picked {
+        let id = r.message_id.clone() ?? ""
+        if id == "" || ids.contains(id) { continue }
+        ids.push(id)
+        shown.push(r.clone())
+    }
+    let changes: Vec<PlatformEvent> = []
+    if ids.len() > 0 { changes = events_where(sql"${here} AND kind IN ('edited', 'deleted') AND message_id IN ${sql.list(ids)}", "id").query_as<PlatformEvent>()? }
+    let names = user_names([r.user_id.clone() ?? "" for r in shown if r.user_name is .None && (r.user_id.clone() ?? "") != ""])?
+    let rows: Vec<ContextRow> = []
+    for r in shown {
+        let nako = r.kind == "sent"
+        let edits = [c.clone() for c in changes if (!nako || platform == "drive") && c.kind == "edited" && c.message_id == r.message_id]
+        let who = name_in(r, names)
+        rows.push(ContextRow {
+            message_id: r.message_id.clone() ?? "", user_name: if nako { .Some("Nako") } else if who.is_some() { who } else { r.user_id.clone() }, nako,
+            text: last_text_of(edits, r.text), at: r.at, edited: edits.len() > 0, deleted: changes.any({ c => c.kind == "deleted" && c.message_id == r.message_id }),
+        })
+    }
+    .Some(ContextPage { rows, older, newer, thread: thread.is_some() })
+}
+
+// Requests
+
+/// Every value given for `key`, without empty ones.
+priv fn log_values(req: http.Request, key: str) -> Vec<str> fails { Refused } {
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while (try std.url.next_param(query, mut at)).ok() is .Some(p) {
+        if p.key != key || p.value == "" { continue }
+        if nako_agent.text.units(p.value) > 200 || out.len() == 100 { fail refuse("Invalid gateway log request") }
+        out.push(p.value.clone())
+    }
+    out
+}
+
+priv fn first_of(values: Vec<str>) -> str { if values.len() == 0 { "" } else { values[0].clone() } }
+
+priv fn is_platform(s: str) -> bool {
+    if s.len() == 0 || s.len() > 20 { return false }
+    for i in 0..s.len() { if s.byte(i) < 'a' || s.byte(i) > 'z' { return false } }
+    true
+}
+
+pub fn answer_log(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, Gateway, nako_gateway.ConnectorReach } fails { sql.Error, Refused } {
+    if !Gateway.online() { fail offline() }
+    if route is .Log {
+        let f = LogFilter {
+            platforms: log_values(req, "platform")?, channel: first_of(log_values(req, "channel")?), users: log_values(req, "user")?,
+            kind: first_of(log_values(req, "kind")?), text: first_of(log_values(req, "text")?), to_nako: query_value(req, "to") == .Some("nako"),
+            before: time_cursor(req, "Invalid gateway log request")? ?? 1.0e300,
+        }
+        let page = read_log(f)?
+        // By label, as the app shows them.
+        if nako_gateway.ConnectorReach.runs("discord") { page.sources.push(LogSource { id: "discord", label: "Discord" }) }
+        if realm.with_mutex({ mut r => r.review.wanted.is_some() }) { page.sources.push(LogSource { id: "github", label: "GitHub" }) }
+        if realm.with_mutex({ mut r => r.watch.live.is_some() }) { page.sources.push(LogSource { id: "drive", label: "Google Drive" }) }
+        if nako_gateway.ConnectorReach.runs("slack") { page.sources.push(LogSource { id: "slack", label: "Slack" }) }
+        return json_reply(page)
+    }
+    let platform = query_value(req, "platform") ?? ""
+    let channel = query_value(req, "channel") ?? ""
+    let message = query_value(req, "message") ?? ""
+    let given = query_value(req, "dir") ?? ""
+    let dir = if given == "" { "around" } else { given }
+    let context = route is .LogContext
+    let bad = !is_platform(platform) || channel == "" || nako_agent.text.units(channel) > 200 || message == "" || nako_agent.text.units(message) > 200
+    if bad || (context && dir != "around" && dir != "older" && dir != "newer") { fail refuse(if context { "Invalid context request" } else { "Invalid message request" }) }
+    let missing = Refused { status: 404, message: "No message with that id" }
+    if context { return json_reply(log_context(platform, channel, message, dir)? ?? fail missing) }
+    json_reply(log_message(platform, channel, message)? ?? fail missing)
+}

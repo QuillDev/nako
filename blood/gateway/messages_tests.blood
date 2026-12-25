@@ -1,0 +1,40 @@
+namespace nako_gateway
+
+test "a target names its platform, chat and thread, and a thread that is not a message id is refused" {
+    assert message_target(" slack:C1:17.1 ", "", "")? == MessageTarget { platform: "slack", chat: .Some("C1"), thread: .Some("17.1") }
+    assert message_target("slack:C1", "", "")? == MessageTarget { platform: "slack", chat: .Some("C1") }
+    assert message_target("discord", "", "")? == MessageTarget { platform: "discord" } && message_target("portal:", "", "")? == MessageTarget { platform: "portal" }
+    assert message_target("origin", "slack", "C1:17.1:owner-channel:UOWNER")? == MessageTarget { platform: "slack", chat: .Some("C1"), thread: .Some("17.1") }
+    assert message_target("origin", "discord", "101:owner:99999999999999999")? == MessageTarget { platform: "discord", chat: .Some("101") }
+    assert message_target("origin", "portal", "abc")? == MessageTarget { platform: "portal", chat: .Some("abc") }
+    for bad in ["slack:C1:guest:dm:UMATE", "slack:C1:soon"] { assert (try message_target(bad, "", "")) is .Err(_) }
+    assert (try message_target("origin", "slack", "D1:guest:dm:UMATE")) is .Err(_)
+}
+
+/// The refusal for a target, or the chat it reached.
+priv fn try_post(target: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } { try { post_portal(target, "hello")?.chat } catch { Refused { why } => why, e => fail e } }
+
+test "posts reach only the owner's own open Portal chats" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        let mine = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("mine"), user_id: .Some("owner") })?.id
+        let theirs = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("theirs"), user_id: .Some("member"), account_id: "ann" })?.id
+        let slack = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some("D1:owner:UOWNER"), user_id: .Some("UOWNER") })?.id
+        let _ = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("machine-7"), user_id: .Some("owner") })?
+        assert try_post(mine)? == "mine" && try_post("mine")? == "mine"
+        for bad in [theirs, "theirs", slack, "machine-7", "nowhere"] { assert try_post(bad)?.starts_with("Portal thread not found") }
+        // A refused post opens no chat at that address.
+        assert nako_agent.db.find_by_chat("portal", "nowhere", "default")? is .None && sql"SELECT count(*) FROM sessions".scalar_opt<i64>()? == Option<i64>.Some(4)
+        let parent = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("parent"), user_id: .Some("owner") })?.id
+        assert post_portal(parent, "worker update")?.chat == "parent" && post_portal("parent", "scheduled update")?.session == parent
+        let told: Vec<str> = []
+        for m in nako_agent.db.get_messages(parent, false)? { told.push((m.content ?? "").clone()) }
+        assert told == ["worker update", "scheduled update"] && sql"SELECT count(*) FROM sessions".scalar_opt<i64>()? == Option<i64>.Some(5)
+        assert try_post("inbox")? == "inbox" && try_post("")? == "inbox"
+        let fresh = post_portal("new", "\n Poster proof\nmore")?
+        assert fresh.chat.len() == 16 && (nako_agent.db.get_session(fresh.session)? ?? fail Refused { why: "no chat" }).title == Option<str>.Some("Poster proof")
+        assert sql"SELECT count(*) FROM messages".scalar_opt<i64>()? == Option<i64>.Some(7)
+        let _ = sql"UPDATE sessions SET ended_at = 5, end_reason = 'closed' WHERE id = $mine".exec()?
+        assert try_post(mine)?.starts_with("Portal thread not found") && try_post("mine")?.starts_with("Portal thread not found")
+    }
+}

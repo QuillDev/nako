@@ -1,0 +1,26 @@
+/// Ports systemd holds open for this server, so that a connection made during a restart waits instead of being refused.
+namespace nako_server
+
+/// systemd passes its sockets from this descriptor on.
+priv const FIRST_PASSED: i32 = 3
+
+/// How many sockets were passed to the process `pid`. A child inherits the settings but not the sockets, so the process id must match.
+pub fn passed_sockets(for_pid: str, count: str, pid: u64) -> u64 {
+    if (std.num.parse_u64(for_pid) ?? 0) != pid { return 0 }
+    std.num.parse_u64(count) ?? 0
+}
+
+/// How many sockets systemd passed to this process.
+pub fn held_sockets() -> u64 needs { std.sys.Env, std.sys.Process } { passed_sockets(std.sys.Env.var("LISTEN_PID") ?? "", std.sys.Env.var("LISTEN_FDS") ?? "", std.sys.Process.pid().to_u64()) }
+
+/// Serves on the socket systemd holds for `config.port`, or opens the port itself when there is none.
+pub fn bind_or_take(held: u64, move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..held {
+        let fd = std.os.from_raw(FIRST_PASSED + i.to_i32())
+        if (std.sys.Net.local_port(fd) ?? 0) != config.port { let _ = std.os.into_raw(move fd); continue }
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) { std.sys.Net.close_quiet(move fd); fail err }
+        let addr = http.BoundAddr.Tcp { addr: config.addr, port: config.port }
+        return http.BoundServer.from_listener(move fd, addr, move config)
+    }
+    http.BoundServer.bind(move config)?
+}

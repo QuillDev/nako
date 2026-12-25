@@ -1,0 +1,469 @@
+/// Chat groups: the group menu, moving chats between groups, and the thread list on top of the composer.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct GroupThread {
+    pub id: str,
+    pub title: str,
+    pub status: str,
+    pub activity: str = "",
+    pub summary: str = "",
+    pub last_active: f64 = 0.0,
+    pub pinned: bool = false,
+    pub archived: bool = false,
+    pub background: bool = false,
+    pub is_lead: bool = false,
+}
+
+@derive(std.Json)
+pub struct GroupOverview { pub group: ChatGroup, pub lead_session: Option<str>, pub lead: Option<GroupThread>, pub children: Vec<GroupThread>, pub now: f64 }
+
+@derive(std.Json)
+pub struct IdleThread { pub id: str, pub title: str }
+
+/// What archiving the idle threads would do, or did.
+@derive(std.Json)
+pub struct IdleResult { pub dry_run: bool, pub read_only: bool, pub targets: Vec<IdleThread> }
+
+pub struct GroupDock {
+    pub group: str = "",
+    pub data: Option<GroupOverview> = .None,
+    /// The members' states when the overview was last asked for.
+    pub seen: str = "",
+    pub open: bool = false,
+    /// The thread open in the message box, or empty.
+    pub mini: str = "",
+    pub archived: bool = false,
+    pub idle: Option<IdleResult> = .None,
+    pub busy: bool = false,
+}
+
+/// A thread read for the message box. Its page has no session until it has loaded.
+pub struct MiniThread {
+    pub page: Page = empty_page(),
+    pub error: str = "",
+    /// Where the bottom was at the last look, and whether to stay there.
+    pub bottom: f32 = 0.0,
+    pub follow: bool = true,
+}
+
+priv const MINI_H: f32 = 260.0
+
+pub const GROUP_COLORS: [str; 8] = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"]
+
+pub fn group_of(s: State, session: str) -> Option<ChatGroup> {
+    for c in s.chats { if c.id == session { return c.group.clone() } }
+    .None
+}
+
+pub fn members_of(s: State, group: str) -> Vec<str> {
+    [c.id.clone() for c in s.chats if (c.group is .Some(g) && g.id == group)]
+}
+
+priv fn find_group(s: State, id: str) -> Option<ChatGroup> {
+    for c in s.chats { if c.group is .Some(g) && g.id == id { return .Some(g.clone()) } }
+    .None
+}
+
+/// Asks for the open chat's group again whenever one of its members changes.
+pub fn poll_group(mut s: State) -> Vec<Ask> {
+    let .Some(group) = group_of(s, s.open) else {
+        if s.dock.group.len() > 0 { show_thread(mut s, "", false); s.dock = GroupDock {} }
+        return []
+    }
+    if s.dock.group != group.id {
+        if s.dock.mini.len() > 0 { show_thread(mut s, "", false) }
+        s.dock = GroupDock { group: group.id.clone(), open: s.dock.open }
+    }
+    if !s.linked { return [] }
+    let seen = group.lead_session ?? ""
+    for c in s.chats {
+        if c.group is .Some(g) && g.id == group.id { seen.push(" ${c.id} ${c.status ?? ""} ${c.group_status ?? ""} ${c.title}") }
+    }
+    if seen == s.dock.seen { return [] }
+    s.dock.seen = move seen
+    [Ask.Overview { group: group.id.clone() }]
+}
+
+/// The chat the message box writes to: the thread open in it, or the open chat.
+pub fn answering(s: State) -> str { if s.dock.mini.len() > 0 { s.dock.mini.clone() } else { s.open.clone() } }
+
+pub fn mini_thread(s: State) -> Option<GroupThread> {
+    if s.dock.mini.len() == 0 { return .None }
+    let .Some(data) = s.dock.data else { return .None }
+    for hidden in [false, true] { for t in peers(s, data, hidden) { if t.id == s.dock.mini { return .Some(t.clone()) } } }
+    .None
+}
+
+pub fn mini_page(s: State) -> Page { if s.minis.lookup(s.dock.mini) is .Some(m) { m.page.clone() } else { empty_page() } }
+
+/// Whether the chat the message box writes to has a turn running.
+pub fn box_running(s: State) -> bool {
+    if s.replying.len() > 0 { return false }
+    let .Some(t) = mini_thread(s) else { return s.page.running }
+    t.status == "working" || mini_page(s).running
+}
+
+/// Opens `id` in the message box, or with none goes back to the list or the bar. Each chat keeps its own draft.
+pub fn show_thread(mut s: State, id: str, open: bool) {
+    if s.dock.mini != id {
+        if s.replying.len() == 0 { cancel_dictation(mut s) }
+        keep_draft(mut s)
+        s.dock.mini = id.clone()
+        restore_draft(mut s)
+        s.stale = true
+    }
+    if s.minis.lookup(id) is .Some(m) { s.minis.insert(id.clone(), MiniThread { follow: true, ..m.clone() }) }
+    s.dock.open = open
+}
+
+pub fn read_mini(s: State) -> Ask {
+    let since: Option<i64> = if s.minis.lookup(s.dock.mini) is .Some(m) { m.page.refresh_from } else { .None }
+    Ask.OpenMini { session: s.dock.mini.clone(), since }
+}
+
+/// Keeps the newest 30 messages, and no more than 96 with tool calls.
+priv fn newest(mut page: Page) {
+    let from = page.messages.len()
+    let spoken: u64 = 0
+    while from > 0 && spoken < 30 && page.messages.len() - from < 96 {
+        from -= 1
+        if page.messages[from].role != "tool" { spoken += 1 }
+    }
+    if from > 0 { page.messages = [m.clone() for m in page.messages.slice(from, page.messages.len())] }
+}
+
+pub fn take_mini(mut s: State, move page: Page, since: Option<i64>) {
+    let had = (s.minis.lookup(page.session) ?? MiniThread {}).clone()
+    let id = page.session.clone()
+    let all = joined(had.page, move page, since)
+    newest(mut all)
+    s.minis.insert(id, MiniThread { page: move all, error: "", bottom: had.bottom, follow: had.follow })
+    s.stale = true
+}
+
+/// How wide a line of the thread in the message box may be.
+pub fn mini_room(s: State, w: f32) -> f32 {
+    let pane = w - side_width(s, w) - files_width(s, w)
+    std.num.max(std.num.min(pane - 32.0, 780.0) - 28.0, 120.0)
+}
+
+pub fn threads_id() -> ui.Id { ui.Id.root().child("all").child("root").child("pane").child("dock").child("pill").child("group").child("list").child("threads") }
+pub fn mini_id() -> ui.Id { ui.Id.root().child("all").child("root").child("pane").child("dock").child("pill").child("group").child("body").child("messages") }
+
+/// Keeps the thread at its newest message until the user scrolls up. Returns whether it moved.
+pub fn follow_mini(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let .Some(found) = s.minis.lookup(s.dock.mini) else { return false }
+    let m = found.clone()
+    let id = mini_id()
+    let .Some(range) = scene.scroll_range_for(id.bits) else { if m.follow { scene.hold_end(id) }; return false }
+    let at = scene.scroll_of(id)
+    if at < m.bottom - 2.0 { m.follow = false }
+    if at >= range.most - 2.0 { m.follow = true }
+    let column = id.child("column")
+    if m.follow { scene.hold_end(id) } else { scene.hold_place(id, column, [(column.child(was), column.child(now)) for (was, now) in s.mini_renamed]) }
+    let moved = m.follow && at < range.most
+    m.bottom = range.most
+    s.minis.insert(s.dock.mini.clone(), move m)
+    moved
+}
+
+/// Changes a group in every chat that shows it, ahead of the server.
+pub fn edit_group(mut s: State, id: str, change: |mut ChatGroup| -> ()) {
+    for c in mut s.chats {
+        if c.group is .Some(g) && g.id == id {
+            let next = g.clone()
+            change(mut next)
+            c.group = .Some(next)
+        }
+    }
+}
+
+pub fn leave_group(mut s: State, id: str) {
+    for c in mut s.chats { if c.group is .Some(g) && g.id == id { c.group = .None } }
+}
+
+priv fn thread_ink(status: str) -> u32 {
+    match status { "needs_you" => WARNING, "working" => PRIMARY, "waiting" => INFO, "done" => SUCCESS, _ => FAINT }
+}
+
+/// A thread's dot. Done and idle ones are fainter than their labels.
+priv fn thread_dot(mut v: ui.View<Msg>, key: str, status: str) needs { Theme } {
+    let fill = match status { "done" => laid_on(CARD, shade(SUCCESS), 0.75), "needs_you" | "working" | "waiting" => ink(thread_ink(status)), _ => laid_on(CARD, shade(FAINT), 0.5) }
+    v.rect(key, ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: fill, radius: 3.0 }) })
+}
+
+priv fn thread_label(status: str) -> str {
+    match status { "needs_you" => "Needs you", "working" => "Working", "waiting" => "Waiting", "done" => "Done", _ => "Idle" }
+}
+
+priv fn span_of(secs: f64) -> str {
+    let n = std.num.max(secs, 0.0).to_u64()
+    if n < 60 { "now" } else if n < 3600 { "${n / 60}m" } else if n < 86400 { "${n / 3600}h" } else { "${n / 86400}d" }
+}
+
+/// The other threads of the group, main chat first: shown ones, or archived and background ones.
+priv fn peers(s: State, data: GroupOverview, hidden: bool) -> Vec<GroupThread> {
+    let out: Vec<GroupThread> = []
+    if data.lead is .Some(t) && t.id != s.open && (t.archived || t.background) == hidden { out.push(t.clone()) }
+    for t in data.children { if t.id != s.open && (t.archived || t.background) == hidden { out.push(t.clone()) } }
+    out
+}
+
+priv fn hint_of(threads: Vec<GroupThread>, archived: u64) -> str {
+    if threads.len() == 0 { return if archived > 0 { "$archived archived" } else { "" } }
+    let needs: u64 = 0
+    let working: u64 = 0
+    let waiting: u64 = 0
+    for t in threads { match t.status { "needs_you" => needs += 1, "working" => working += 1, "waiting" => waiting += 1, _ => () } }
+    if needs > 0 && working > 0 { "$needs needs you · $working working" } else if needs > 0 { "$needs needs you" } else if working > 0 { "$working working" } else if waiting > 0 { "$waiting waiting" } else { "" }
+}
+
+/// A small button with no fill, or a light one.
+priv fn small(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg, light: bool = false) needs { Theme } {
+    let bg: Option<ui.Color> = if light { button_ink(TEXT, CARD, enabled) } else { .Some(ui.Color.clear()) }
+    let hover: Option<ui.Color> = if !enabled { .None } else if light { laid_on(CARD, shade(TEXT), 0.88) } else { edge_on(CARD, 0.06) }
+    let look = ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: if light { ink(BG) } else { button_ink(TEXT, CARD, enabled) }, bg, hover_bg: hover }
+    if enabled { v.button_box(key, label, .Hug, .Fixed(24.0), v.style(look), move msg) } else { still_button(mut v, key, label, 24.0, look) }
+}
+
+priv fn row_height(t: GroupThread) -> f32 { if t.activity.trim().len() + t.summary.trim().len() > 0 { 42.0 } else { 40.0 } }
+
+priv fn list_height(s: State, shown: Vec<GroupThread>, hidden: Vec<GroupThread>) -> f32 {
+    let tall: f32 = if shown.len() == 0 { 40.0 } else { 0.0 }
+    for t in shown { tall += row_height(t) }
+    if s.dock.archived && hidden.len() > 0 {
+        tall += 22.0
+        for t in hidden { tall += row_height(t) }
+    }
+    std.num.min(tall, 240.0)
+}
+
+/// How much taller the group makes the composer.
+pub fn dock_height(s: State) -> f32 {
+    if s.replying.len() > 0 { return 0.0 }
+    let .Some(data) = s.dock.data else { return 0.0 }
+    let shown = peers(s, data, false)
+    let hidden = peers(s, data, true)
+    if shown.len() + hidden.len() == 0 { return 0.0 }
+    if mini_thread(s) is .Some(_) { return 33.0 + MINI_H }
+    if !s.dock.open { return 43.0 }
+    43.0 + list_height(s, shown, hidden) + if s.dock.idle is .Some(idle) { idle_height(idle) } else { 0.0 }
+}
+
+priv fn draw_thread_row(s: State, mut v: ui.View<Msg>, t: GroupThread, now: f64) needs { Theme } {
+    let about = (if t.activity.trim().len() > 0 { t.activity } else { t.summary }).trim().replace("\n", " ")
+    let title = if t.title.trim().len() > 0 { t.title.replace("\n", " ") } else { "New chat" }
+    v.row("thread-${t.id}", ui.Box { h: .Fixed(row_height(t)), gap: 6.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 18.0, top: 0.0, right: 9.0, bottom: 0.0 }, hover_bg: edge_on(CARD, 0.05) }) }) { mut v =>
+        v.row("main", ui.Box { h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            v.on_click(.OpenMini(t.id.clone()))
+            v.describe(0, "Preview $title")
+            v.col("mark", ui.Box { w: .Fixed(6.0), h: .Fixed(if about.len() > 0 { 26.0 } else { 12.0 }), pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v => thread_dot(mut v, "dot", t.status) }
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                v.row("top", ui.Box { h: .Fixed(12.0), gap: 8.0, align: .Center }) { mut v =>
+                    line_in(mut v, "title", title, 11.0, SANS_MEDIUM, TEXT)
+                    if t.is_lead { words_in(mut v, "lead", "Main", 11.0, SANS, MUTED) }
+                    words_in(mut v, "status", "${thread_label(t.status)}${if t.last_active > 0.0 && now > 0.0 { " · ${span_of(now - t.last_active)}" } else { "" }}", 11.0, SANS, if t.status == "idle" { MUTED } else { thread_ink(t.status) })
+                }
+                if about.len() > 0 { v.row("under", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v => line_in(mut v, "about", about, 11.0, SANS, MUTED) } }
+            }
+        }
+        v.row("full", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+            v.on_click(.Pick(t.id.clone()))
+            v.describe(0, "Open $title in full view")
+            icon_in(s, mut v, "icon", "arrow_up_right", 14.0, 0.6)
+        }
+    }
+}
+
+/// The open chat's group, fused to the top of the composer.
+pub fn draw_group_dock(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.replying.len() > 0 { return }
+    let .Some(data) = s.dock.data else { return }
+    let shown = peers(s, data, false)
+    let hidden = peers(s, data, true)
+    if shown.len() + hidden.len() == 0 { return }
+    if mini_thread(s) is .Some(t) { draw_mini(s, mut v, t); return }
+    let open = s.dock.open
+    v.col("group", ui.Box {}) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(if open { 43.0 } else { 42.0 }), gap: 8.0, align: .Center, style: v.style(ui.Style { bg: ink(DOCK), pad: ui.Insets { left: 17.0, top: 0.0, right: 10.0, bottom: 0.0 } }) }) { mut v =>
+            v.row("summary", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(.ToggleDock)
+                v.rect("swatch", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: ink(group_ink(data.group.color)), radius: 3.0 }) })
+                words_in(mut v, "name", data.group.name, 11.0, SANS_MEDIUM, TEXT)
+                words_in(mut v, "count", "· ${shown.len()}", 11.0, SANS, MUTED)
+                if shown.len() > 0 {
+                    v.row("dots", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        for i in 0..std.num.min(shown.len(), 6) { thread_dot(mut v, "dot-$i", shown[i].status) }
+                        if shown.len() > 6 { words_in(mut v, "rest", "+${shown.len() - 6}", 11.0, SANS, MUTED) }
+                    }
+                }
+                let hint = hint_of(shown, hidden.len())
+                line_in(mut v, "hint", if hint.len() > 0 { "· $hint" } else { "" }, 11.0, SANS, MUTED)
+            }
+            if open {
+                if (data.lead_session ?? "").len() == 0 { small(mut v, "main", "Set as main", true, .GroupLead { group: data.group.id.clone(), lead: .Some(s.open.clone()) }) }
+                if hidden.len() > 0 { small(mut v, "archived", if s.dock.archived { "Hide archived" } else { "Archived (${hidden.len()})" }, true, .ToggleArchived) }
+                if shown.any({ t => !t.is_lead && !t.pinned && (t.status == "idle" || t.status == "done") }) { small(mut v, "idle", "Archive idle", !s.dock.busy, .ArchiveIdle { dry: true }) }
+            }
+            v.row("arrow", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.ToggleDock)
+                v.describe(0, if open { "Collapse thread list" } else { "Expand thread list" })
+                icon_in(s, mut v, "icon", if open { "chevron_down" } else { "chevron_up" }, 14.0, 0.6)
+            }
+        }
+        if open {
+            let tall = list_height(s, shown, hidden)
+            v.stack("list", ui.Box { h: .Fixed(tall) }) { mut v =>
+                v.scroll("threads", ui.Box { h: .Fixed(tall) }) { mut v =>
+                    if shown.len() == 0 { v.row("none", ui.Box { h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v => words_in(mut v, "text", "No active threads in this group", 11.0, SANS, MUTED) } }
+                    for t in shown { draw_thread_row(s, mut v, t, data.now) }
+                    if s.dock.archived && hidden.len() > 0 {
+                        v.row("hidden", ui.Box { h: .Fixed(22.0), align: .Center, style: v.style(ui.Style { bg: laid_on(CARD, shade(SECOND), 0.45), pad: ui.Insets.xy(11.0, 0.0) }) }) { mut v => words_in(mut v, "text", "Archived & background", 11.0, SANS, MUTED) }
+                        for t in hidden { draw_thread_row(s, mut v, t, data.now) }
+                    }
+                }
+                draw_rule(mut v, "top", 0.0)
+                if s.dock.idle is .None { draw_rule(mut v, "bottom", tall - 1.0) }
+            }
+            if s.dock.idle is .Some(idle) { draw_idle(s, mut v, idle) }
+            return
+        }
+        v.rect("edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: ink(DOCK_EDGE) }) })
+    }
+}
+
+/// A line across a stack, `y` points down.
+priv fn draw_rule(mut v: ui.View<Msg>, key: str, y: f32) needs { Theme } {
+    v.col(key, ui.Box { h: .Fixed(y + 1.0), pad: ui.Insets { left: 0.0, top: y, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) }) }
+}
+
+priv fn idle_height(idle: IdleResult) -> f32 { if idle.targets.len() > 0 { 56.0 } else { 40.0 } }
+
+priv fn draw_idle(s: State, mut v: ui.View<Msg>, idle: IdleResult) needs { Theme } {
+    let n = idle.targets.len()
+    let what = "$n idle ${if n == 1 { "thread" } else { "threads" }}"
+    let tall = idle_height(idle)
+    v.stack("confirm", ui.Box { h: .Fixed(tall) }) { mut v =>
+        v.col("body", ui.Box { h: .Fixed(tall), gap: 4.0, style: v.style(ui.Style { bg: laid_on(CARD, shade(SECOND), 0.65), pad: ui.Insets.xy(11.0, 8.0) }) }) { mut v =>
+            v.row("ask", ui.Box { h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+                line_in(mut v, "text", if idle.read_only { "Preview: would archive $what" } else { "Archive $what?" }, 11.0, SANS_MEDIUM, TEXT)
+                if !idle.read_only && n > 0 { small(mut v, "go", "Archive", !s.dock.busy, .ArchiveIdle { dry: false }, true) }
+                small(mut v, "no", if idle.read_only { "Done" } else { "Cancel" }, true, .ForgetIdle)
+            }
+            if n > 0 { v.row("under", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v => line_in(mut v, "names", std.text.join([t.title.clone() for t in idle.targets], " · "), 11.0, SANS, MUTED) } }
+        }
+        draw_rule(mut v, "top", 0.0)
+        draw_rule(mut v, "bottom", tall - 1.0)
+    }
+}
+
+priv fn mini_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        icon_in(s, mut v, "icon", icon, 14.0, 0.6)
+    }
+}
+
+/// Stands in for `count` turns still loading, in a line `room` points wide.
+pub fn draw_bones(mut v: ui.View<Msg>, count: u64, room: f32) needs { Theme } {
+    let turns: [(f32, u64); 3] = [(240.0, 3), (290.0, 2), (210.0, 3)]
+    v.col("bones", ui.Box { gap: 16.0 }) { mut v =>
+        for i in 0..count {
+            let (wide, lines) = turns[i % 3]
+            v.row_at("said", i, ui.Box { justify: .End }) { mut v => v.rect("bubble", ui.Box { w: .Fixed(wide), h: .Fixed(38.0), style: v.style(ui.Style { bg: ink(SECOND), radius: 18.0 }) }) }
+            v.col_at("reply", i, ui.Box { max_w: 620.0, gap: 8.0 }) { mut v =>
+                for l in 0..lines { v.rect("line-$l", ui.Box { w: if l + 1 == lines { .Fixed(std.num.min(room, 620.0) * 0.6) } else { .Fill }, h: .Fixed(14.0), style: v.style(ui.Style { bg: ink(SECOND), radius: 6.0 }) }) }
+            }
+        }
+    }
+}
+
+/// One thread of the group, open inside the message box.
+priv fn draw_mini(s: State, mut v: ui.View<Msg>, t: GroupThread) needs { Theme } {
+    let title = if t.title.trim().len() > 0 { t.title.replace("\n", " ") } else { "New chat" }
+    v.col("group", ui.Box {}) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, style: v.style(ui.Style { bg: laid_on(CARD, shade(SECOND), 0.75), pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
+            mini_button(s, mut v, "back", "arrow_left", "Back to thread list", .CloseMini)
+            thread_dot(mut v, "dot", t.status)
+            line_in(mut v, "title", title, 11.0, SANS_MEDIUM, TEXT)
+            mini_button(s, mut v, "full", "arrow_up_right", "Open full chat", .Pick(t.id.clone()))
+            mini_button(s, mut v, "collapse", "chevron_down", "Collapse mini chat", .CollapseDock)
+        }
+        v.rect("under", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) })
+        v.stack("body", ui.Box { h: .Fixed(MINI_H) }) { mut v =>
+            let had = s.minis.lookup(t.id)
+            if had is .Some(m) && m.error.len() > 0 {
+                v.col("failed", ui.Box { pad: ui.Insets.xy(13.0, 12.0) }) { mut v => words_in(mut v, "text", m.error, 11.0, SANS, DANGER) }
+            } else if had is .Some(m) && m.page.session.len() > 0 {
+                if s.mini_blocks.len() == 0 { v.row("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => words_in(mut v, "text", "No messages yet", 11.0, SANS, MUTED) } } else {
+                    v.scroll("messages", ui.Box { h: .Fixed(MINI_H) }) { mut v => draw_mini_messages(s, mut v, m.page) }
+                }
+            } else { let room = mini_room(s, v.width()); v.col("loading", ui.Box { pad: ui.Insets.xy(13.0, 12.0) }) { mut v => draw_bones(mut v, 2, room) } }
+            draw_rule(mut v, "edge", MINI_H - 1.0)
+        }
+    }
+}
+
+priv fn draw_mini_messages(s: State, mut v: ui.View<Msg>, page: Page) needs { Theme } {
+    v.col("column", ui.Box { pad: ui.Insets.xy(13.0, 10.0) }) { mut v =>
+        let blocks = s.mini_blocks.clone()
+        for i in 0..blocks.len() {
+            let b = blocks[i].clone()
+            if i > 0 { v.spacer("above-${b.key}", .Fill, .Fixed(if is_live(b) && is_live(blocks[i - 1]) { 10.0 } else { 12.0 })) }
+            v.col_rev(b.key, block_rev(s, b), ui.Box { gap: block_gap(b) }) { mut v => draw_block(s, mut v, b) }
+        }
+        if page.live is .Some(_) { draw_working(mut v, page, blocks, blocks.len(), 12.0) }
+    }
+}
+
+pub fn draw_group_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let id = s.menu.group.clone()
+    let .Some(g) = find_group(s, id) else { return }
+    let main = g.lead_session ?? ""
+    let tall: f32 = if main.len() > 0 { 147.0 } else { 119.0 }
+    overlay(mut v, "menu", CARD, 0.0, s.menu.x, std.num.min(s.menu.y, v.height() - tall - 8.0), 206.0, .CloseMenu, 0.0) { mut v =>
+        v.col("items", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+            if main.len() > 0 { context_item(s, mut v, "open", "message_square", "Open main chat", TEXT, .Pick(main)) }
+            context_item(s, mut v, "rename", "pencil", "Rename group", TEXT, .StartGroupRename(id.clone()))
+            v.row("colors", ui.Box { h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                for color in GROUP_COLORS {
+                    v.rect("color-$color", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: ink(group_ink(color)), radius: 5.0, border_w: if g.color == color { 2.0 } else { 0.0 }, border: ink(TEXT) }) })
+                    v.on_click(.GroupColor { group: id.clone(), color: color.clone() })
+                    v.describe(0, "Group color $color")
+                }
+            }
+            context_line(mut v)
+            context_item(s, mut v, "ungroup", "folder_minus", "Ungroup", TEXT, .Ungroup(id.clone()))
+            context_item(s, mut v, "archive", "archive_red", "Archive group", DANGER, .ArchiveGroup(id.clone()))
+        }
+    }
+}
+
+/// The dialog that moves a chat to another group or a new one.
+pub fn draw_group_picker(s: State, mut v: ui.View<Msg>, session: str) needs { Theme } {
+    let now = if group_of(s, session) is .Some(g) { g.id.clone() } else { "" }
+    v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+        v.scroll("groups", ui.Box { h: .Hug, max_h: 220.0, gap: 4.0 }) { mut v =>
+            for g in s.groups {
+                let on = g.id == now
+                v.row("group-${g.id}", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), bg: if on { edge_on(CARD, 0.1) } else { .None }, hover_bg: edge_on(CARD, if on { 0.1 } else { 0.06 }) }) }) { mut v =>
+                    v.on_click(.MoveTo { session: session.clone(), group: .Some(g.clone()) })
+                    dot_in(mut v, "dot", group_ink(g.color), 9.0)
+                    line_in(mut v, "name", g.name, 13.0, SANS, TEXT)
+                    if on { icon_in(s, mut v, "check", "check", 13.0, 1.0) }
+                }
+            }
+        }
+        if now.len() > 0 { v.row("leave", ui.Box { justify: .Center }) { mut v => ghost_button(mut v, "remove", "Remove from group", true, .MoveTo { session: session.clone(), group: .None }) } }
+        v.col("make", ui.Box { gap: 6.0 }) { mut v =>
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) })
+            v.row("row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                field_in(mut v, "typed", "New group name...", s.typed) { move text => Msg.Typed(move text) }
+                v.on_key(.Enter, ui.Mods {}, .Confirm)
+                big_button(mut v, "create", "Create", PRIMARY, true, .Confirm)
+            }
+        }
+    }
+}

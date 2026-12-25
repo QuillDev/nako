@@ -1,0 +1,28 @@
+namespace nako_gateway
+
+/// What `team_permissions` answers when the owner's message holds the same IDs and words.
+priv fn team(raw: str) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    try { manage_team(parse_json(raw)?, raw, [])? } catch { Refused { why } => tool_error(why), err => fail err }
+}
+
+test "extras add to the team defaults and follow later changes to them, while full permissions replace them" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv("config:default", r#"{"slack":{"default_profile":{"team":"T1","permissions":"read docs"}},"modules":{"slack":{"settings":{"my_account":"UOWNER"}}}}"#)?
+        let show = r#"{"action":"show","slack_id":"USTOCK"}"#
+        for (change, effective) in [
+            (r#"{"action":"create","slack_id":"USTOCK","extras":"run payroll reports"}"#, "read docs\n\nrun payroll reports"),
+            (r#"{"action":"set_defaults","permissions":"work files"}"#, "work files\n\nrun payroll reports"),
+            (r#"{"action":"set","slack_id":"USTOCK","permissions":"inventory only"}"#, "inventory only"),
+            (r#"{"action":"set","slack_id":"USTOCK","extras":"no exports"}"#, "work files\n\nno exports"),
+            (r#"{"action":"clear","slack_id":"USTOCK"}"#, "work files"),
+        ] {
+            assert json_text(team(change)?, "error") is .None
+            assert json_text(team(show)?, "effective") == Option<str>.Some(effective.clone())
+        }
+        // Both at once, or extras for the whole team, changes nothing.
+        let before = nako_agent.db.get_kv("config:default")?
+        for wrong in [r#"{"action":"set","slack_id":"USTOCK","permissions":"a","extras":"b"}"#, r#"{"action":"set_defaults","extras":"b"}"#] { assert json_text(team(wrong)?, "error") is .Some(_) }
+        assert nako_agent.db.get_kv("config:default")? == before
+    }
+}

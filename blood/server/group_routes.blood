@@ -1,0 +1,275 @@
+/// Chat group requests: list, edit, overview, and acting on a group's threads together.
+namespace nako_server
+
+@derive(std.Json)
+priv struct GroupChat { session: str, title: str, status: str, task_state: Option<str>, summary: str, is_lead: bool }
+
+@derive(std.Json)
+priv struct GroupChatCounts { total: i64 = 0, needs_you: i64 = 0, working: i64 = 0, waiting: i64 = 0, idle: i64 = 0, done: i64 = 0 }
+
+@derive(std.Json)
+priv struct GroupSummary { @std.Json(flatten: true) group: ChatGroup, chats: Vec<GroupChat>, counts: GroupChatCounts }
+
+@derive(std.Json)
+priv struct GroupCounts {
+    total: i64 = 0, active: i64 = 0, background: i64 = 0,
+    needs_you: i64 = 0, working: i64 = 0, waiting: i64 = 0, idle: i64 = 0, done: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct GroupOverviewData {
+    group: ChatGroup, lead_session: Option<str>, lead: Option<GroupThread>, children: Vec<GroupThread>, now: f64, read_only: bool,
+    counts: GroupCounts, child_counts: GroupCounts, threads: Vec<GroupThread>,
+}
+
+@derive(std.Json)
+priv struct SetSessionGroup { group: Option<str> }
+
+@derive(std.Json)
+priv struct SessionGroup { session: str, group: Option<ChatGroup> }
+
+@derive(std.Json)
+priv struct ThreadMeta { session: str, task_state: Option<str>, summary: str, links: Vec<AttachedLink> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct GroupSpawn { text: str, title: Option<str>, inherit_goal: Option<bool>, dry_run: Option<bool>, from: Option<str>, preset: Option<str> }
+
+@derive(std.Json)
+priv struct GroupSpawnPreview { dry_run: bool, read_only: bool, group: ChatGroup, title: Option<str>, composed_text: str }
+
+@derive(std.Json)
+priv struct GroupSpawned { dry_run: bool, read_only: bool, group: ChatGroup, session: str, @std.Json(flatten: true) sent: DeliveryFields }
+
+@derive(std.Json)
+priv struct GroupBroadcast { text: str, scope: Option<str>, sessions: Option<Vec<str>>, dry_run: Option<bool>, from: Option<str> }
+
+@derive(std.Json)
+priv struct GroupTarget { id: str, title: str, status: str }
+
+@derive(std.Json)
+priv struct BroadcastFailure { id: str, error: str }
+
+@derive(std.Json)
+priv struct GroupBroadcastResult { dry_run: bool, read_only: bool, group: ChatGroup, text: str, targets: Vec<GroupTarget>, sent: Vec<str>, failed: Vec<BroadcastFailure> }
+
+@derive(std.Json)
+priv struct GroupArchiveIdle { sessions: Option<Vec<str>>, dry_run: Option<bool> }
+
+@derive(std.Json)
+priv struct GroupArchiveIdleResult { dry_run: bool, read_only: bool, group: ChatGroup, targets: Vec<GroupTarget>, archived: Vec<str> }
+
+/// A group whose lead names the session that continues that chat now.
+pub fn with_live_lead(group: ChatGroup) -> ChatGroup needs { sql.Db } fails { sql.Error } {
+    let out = group.clone()
+    if group.lead_session is .Some(lead) {
+        let live = nako_agent.db.live_sessions_of([lead.clone()], "portal", "default")?
+        if live.lookup(lead) is .Some(id) { out.lead_session = .Some(id.clone()) }
+    }
+    out
+}
+
+/// Keeps a new lead by its chat, and makes it a member.
+priv fn adopt_lead(group: ChatGroup) -> ChatGroup needs { sql.Db } fails { sql.Error } {
+    let .Some(lead) = group.lead_session.clone() else { return group.clone() }
+    let chat = chat_of(lead)? ?? (if session_of(lead)?.is_some() { lead.clone() } else { "" })
+    let out = group.clone()
+    if chat != "" {
+        if chat != lead { set_lead(group.id, chat)?; out.lead_session = .Some(chat.clone()) }
+        set_chat_group(chat, .Some(group.id.clone()))?
+        clear_lead(chat, group.id)?
+        if chat != lead { clear_lead(lead, group.id)? }
+    }
+    with_live_lead(out)?
+}
+
+priv fn count_chat(mut c: GroupChatCounts, status: str) {
+    c.total += 1
+    match status { "needs_you" => { c.needs_you += 1 }, "working" => { c.working += 1 }, "waiting" => { c.waiting += 1 }, "idle" => { c.idle += 1 }, "done" => { c.done += 1 }, _ => {} }
+}
+
+priv fn count_threads(threads: Vec<GroupThread>) -> GroupCounts {
+    let c = GroupCounts {}
+    for t in threads {
+        c.total += 1
+        if t.background { c.background += 1 } else { c.active += 1 }
+        match t.status { "needs_you" => { c.needs_you += 1 }, "working" => { c.working += 1 }, "waiting" => { c.waiting += 1 }, "idle" => { c.idle += 1 }, "done" => { c.done += 1 }, _ => {} }
+    }
+    c
+}
+
+priv fn groups_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let members = chat_groups()?
+    let notes = thread_notes()?
+    let out: Vec<GroupSummary> = []
+    for group in all_groups()? { out.push(GroupSummary { group: with_live_lead(group)?, chats: [], counts: GroupChatCounts {} }) }
+    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", limit: 300 })? {
+        let chat = row.chat_id.clone() ?? ""
+        let .Some(group) = members.lookup(chat) else { continue }
+        let .Some(at) = out.find_index({ g => g.group.id == group.id }) else { continue }
+        let thread = brief_thread(realm, site, row, notes.lookup(chat))?
+        count_chat(mut out[at].counts, thread.status)
+        out[at].chats.push(GroupChat {
+            session: row.id.clone(), title: thread.title.clone(), status: thread.status.clone(), task_state: thread.task_state.clone(),
+            summary: thread.summary.clone(), is_lead: out[at].group.lead_session == .Some(row.id.clone()),
+        })
+    }
+    json_reply(out)
+}
+
+priv fn overview_reply(ref: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
+{
+    let group = with_live_lead(find_group(ref)?)?
+    let threads = group_threads(realm, site, group.id)?
+    let lead: Option<GroupThread> = .None
+    let children: Vec<GroupThread> = []
+    for t in mut threads {
+        t.is_lead = group.lead_session == .Some(t.id.clone())
+        if t.is_lead { lead = .Some(t.clone()) } else { children.push(t.clone()) }
+    }
+    json_reply(GroupOverviewData {
+        lead_session: group.lead_session.clone(), group, lead, now: nako_agent.db.now(), read_only: site.read_only,
+        counts: count_threads(threads), child_counts: count_threads(children), children, threads,
+    })
+}
+
+priv fn spawn_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let group = find_group(ref)?
+    let body = read_body<GroupSpawn>(req, "Write a prompt first")?
+    let text = nako_agent.text.trim(body.text)
+    if text == "" { fail refuse("Write a prompt first") }
+    let title = some_text(.Some(nako_agent.text.head_chars(nako_agent.text.trim(body.title ?? ""), 200)))
+    let composed = if (body.inherit_goal ?? true) && group.goal != "" { "[Group goal: ${group.name}]\n${group.goal}\n\n$text" } else { text }
+    if body.dry_run ?? false {
+        return json_reply(GroupSpawnPreview { dry_run: true, read_only: false, group: with_live_lead(group)?, title, composed_text: composed })
+    }
+    let preset = body.preset ?? ""
+    let model: Option<nako_agent.model.ModelChange> = if preset == "" { .None } else { .Some(preset_named(preset)?) }
+    let (session, sent) = create_chat(realm, composed, [], NewChat { title, from: some_text(body.from), model }, site)?
+    if chat_of(session)? is .Some(chat) { set_chat_group(chat, .Some(group.id.clone()))? }
+    changed(realm)
+    json_reply(GroupSpawned { dry_run: false, read_only: false, group: with_live_lead(group)?, session, sent: delivery_fields(sent) })
+}
+
+priv fn targets_of(threads: Vec<GroupThread>) -> Vec<GroupTarget> { [GroupTarget { id: t.id.clone(), title: t.title.clone(), status: t.status.clone() } for t in threads] }
+
+/// A broadcast that was checked but not sent. `from` is the thread that asked for it.
+pub struct BroadcastPlan { result: GroupBroadcastResult, from: Option<str> }
+
+pub fn plan_broadcast(ref: str, given: [u8], realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> BroadcastPlan needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused } {
+    let found = find_group(ref)?
+    let raw = std.json.decode_bytes<std.json.Value>(given) ?? fail refuse("Invalid JSON")
+    if raw.get_view("sessions") is .Some(list) && !(list is .Null | .List { .. }) { fail refuse("sessions must be a list of session ids") }
+    let body = std.json.decode_bytes<GroupBroadcast>(given) ?? fail refuse("Write a follow-up message first")
+    let text = nako_agent.text.trim(body.text)
+    if text == "" { fail refuse("Write a follow-up message first") }
+    let scope = some_text(body.scope) ?? "active"
+    if body.sessions.is_none() && scope != "active" && scope != "needs_you" && scope != "working" { fail refuse("Pick a scope from active, needs_you, working, or pass sessions") }
+    let targets: Vec<GroupThread> = []
+    for t in group_threads(realm, site, found.id)? {
+        if t.archived { continue }
+        let chosen = match body.sessions { .Some(ids) => ids.contains(t.id), .None => if scope == "active" { !t.background } else { t.status == scope } }
+        if chosen { targets.push(t.clone()) }
+    }
+    let result = GroupBroadcastResult { dry_run: body.dry_run ?? false, read_only: false, group: with_live_lead(found)?, text, targets: targets_of(targets), sent: [], failed: [] }
+    BroadcastPlan { result, from: some_text(body.from) }
+}
+
+priv fn broadcast_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
+{
+    let plan = plan_broadcast(ref, req.body_bytes(), realm, site)?
+    let out = plan.result.clone()
+    if out.dry_run { return json_reply(out) }
+    for t in out.targets.clone() {
+        try { let _ = send_to_chat(realm, t.id, out.text, [], .None, plan.from)?; out.sent.push(t.id.clone()) } catch {
+            Refused { message, .. } => out.failed.push(BroadcastFailure { id: t.id.clone(), error: message.clone() }),
+            err => fail err,
+        }
+    }
+    changed(realm)
+    json_reply(out)
+}
+
+priv fn archive_idle_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
+{
+    let group = with_live_lead(find_group(ref)?)?
+    let body = GroupArchiveIdle { sessions: .None, dry_run: .None }
+    if req.body_bytes().len() > 0 { body = read_body<GroupArchiveIdle>(req, "sessions must be a list of session ids")? }
+    let targets: Vec<GroupThread> = []
+    for t in group_threads(realm, site, group.id)? {
+        if t.archived { continue }
+        let settled = t.status == "idle" || t.status == "done"
+        let chosen = match body.sessions { .Some(ids) => ids.contains(t.id), .None => settled && !t.pinned && group.lead_session != .Some(t.id.clone()) }
+        if chosen { targets.push(t.clone()) }
+    }
+    let dry = body.dry_run ?? false
+    let archived: Vec<str> = []
+    if !dry {
+        for t in targets {
+            archive_chat(realm, t.id, true)?
+            archived.push(t.id.clone())
+        }
+        changed(realm)
+    }
+    json_reply(GroupArchiveIdleResult { dry_run: dry, read_only: false, group, targets: targets_of(targets), archived })
+}
+
+priv fn set_group_reply(session: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db } fails { sql.Error, Refused } {
+    let body = read_body<SetSessionGroup>(req, "Pick a group")?
+    let chat = chat_of(session)? ?? ""
+    if chat == "" { fail refuse("Only portal chats can be grouped") }
+    let group: Option<ChatGroup> = match some_text(body.group) { .Some(ref) => .Some(find_group(ref)?), .None => .None }
+    let id = match group { .Some(g) => g.id.clone(), .None => "" }
+    set_chat_group(chat, some_text(.Some(id.clone())))?
+    clear_lead(chat, id)?
+    clear_lead(session, id)?
+    changed(realm)
+    json_reply(SessionGroup { session: session.clone(), group: match group { .Some(g) => .Some(with_live_lead(g)?), .None => .None } })
+}
+
+priv fn set_meta_reply(session: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let body = read_body<ThreadMetaUpdate>(req, "Send a JSON object")?
+    let chat = chat_of(session)? ?? ""
+    if chat == "" { fail refuse("Only portal chats support group thread metadata") }
+    let note = set_thread_note(chat, body)?
+    changed(realm)
+    json_reply(ThreadMeta { session: session.clone(), task_state: note.task_state.clone(), summary: note.summary.clone(), links: note.links.clone() })
+}
+
+/// Answers a group route.
+pub fn answer_group(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let ref = path_param(req)
+    match route {
+        .Groups => groups_reply(realm, site)?,
+        .Overview => overview_reply(ref, realm, site)?,
+        .Spawn => spawn_reply(ref, req, realm, site)?,
+        .Broadcast => broadcast_reply(ref, req, realm, site)?,
+        .ArchiveIdle => archive_idle_reply(ref, req, realm, site)?,
+        .SetGroup => set_group_reply(session_param(req)?, req, realm)?,
+        .SetMeta => set_meta_reply(session_param(req)?, req, realm)?,
+        .NewGroup => {
+            let group = adopt_lead(create_group(read_body<CreateGroup>(req, "Give the group a name")?)?)?
+            changed(realm)
+            json_reply(group)
+        }
+        .EditGroup => {
+            let change = read_body<UpdateGroup>(req, "Invalid request body")?
+            let edited = update_group(ref, change)?
+            let group = if change.lead_session is .Unchanged { with_live_lead(edited)? } else { adopt_lead(edited)? }
+            changed(realm)
+            json_reply(group)
+        }
+        _ => {
+            let gone = with_live_lead(remove_group(ref)?)?
+            changed(realm)
+            json_reply(gone)
+        }
+    }
+}

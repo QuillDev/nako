@@ -1,0 +1,446 @@
+/// How Google tells the Drive comment channel to look: events through a Pub/Sub queue, and calls to a public address when a file is shared.
+/// Both only wake it. Text, authors and threads are always read from Drive. Ported from drive_comments/events.ts and changes.ts.
+/// This is everything the channel writes to Google: event subscriptions on its own topic, the queue's acknowledgements, and the change channel.
+namespace nako_server
+
+priv const COMMENT_MADE: str = "google.workspace.drive.comment.v3.created"
+priv const REPLY_MADE: str = "google.workspace.drive.reply.v3.created"
+priv const FILE_TARGET: str = "//drive.googleapis.com/files/"
+priv const DRIVE_TARGET: str = "//drive.googleapis.com/drives/"
+priv const DAY_MS: i64 = 86_400_000
+/// The most requests of a kind in one pass. Google allows 100 a minute.
+priv const PASS_SIZE: u64 = 20
+priv const PASS_NS: u64 = 15_000_000_000
+
+/// What is saved about one file, folder or shared drive. `pending` is a change Google hasn't finished, and whether it is a removal.
+priv struct DriveWatch { sub: Option<std.json.Value> = .None, pending: Option<(str, bool)> = .None, retry_at: Option<i64> = .None }
+
+/// `targets` says for each whether it holds other files.
+priv struct Discovered { targets: Map<str, bool>, root: str, failure: Option<GoogleFault> }
+
+priv struct WatchBook { topic: str, prefix: str, watches: Map<str, DriveWatch>, more: bool = false }
+
+/// What the subscriptions need between passes. Times are the monotonic clock's, in nanoseconds.
+pub struct DriveListener {
+    on: bool = false, found: Option<Discovered> = .None, requested: bool = true, writes_after: u64 = 0, looked_at: u64 = 0, next_sync: u64 = 0, refresh_at: u64 = 0,
+    previous: str = "", added: Vec<std.json.Value> = [], retries: Map<str, u64> = Map.new(),
+}
+
+/// Someone's change channel, while Google is still being asked for it.
+priv struct OpeningChannel { id: str, hash: str }
+
+priv fn kept_value(key: str) -> std.json.Value needs { DriveDesk } fails { GoogleFault } {
+    if desk_ask(.Get { key: key.clone() })? is .Value { value: .Some(raw) } { std.json.Value.parse(raw) ?? std.json.Value.Null } else { .Null }
+}
+
+priv fn kept_text(key: str) -> str needs { DriveDesk } fails { GoogleFault } { kept_value(key)?.as_str() ?? "" }
+
+priv fn keep_value(key: str, value: Option<std.json.Value>) needs { DriveDesk } fails { GoogleFault } {
+    let raw: Option<str> = match value { .Some(v) => .Some(v.encode()), .None => .None }
+    let _ = desk_ask(.Set { key: key.clone(), value: raw })?
+}
+
+priv fn kept_rows(prefix: str) -> Vec<(str, std.json.Value)> needs { DriveDesk } fails { GoogleFault } {
+    let .Rows { rows } = desk_ask(.List { prefix: prefix.clone() })? else { return [] }
+    [(r.0.clone(), std.json.Value.parse(r.1) ?? std.json.Value.Null) for r in rows]
+}
+
+// Subscriptions
+
+priv fn is_google_name(kind: str, name: str) -> bool { nako_gateway.text_matches("$kind/[A-Za-z0-9_-]+", name) }
+
+/// The parts of a subscription worth keeping, or none when it isn't ours: another topic's, or for other events.
+priv fn own_sub(v: std.json.Value, topic: str) -> Option<std.json.Value> {
+    let name = nako_gateway.json_text(v, "name") ?? return .None
+    let target = nako_gateway.json_text(v, "targetResource") ?? return .None
+    let state = nako_gateway.json_text(v, "state") ?? return .None
+    let ends = nako_gateway.json_text(v, "expireTime") ?? return .None
+    let types = nako_gateway.string_list(nako_gateway.json_get(v, "eventTypes")) ?? return .None
+    if !is_google_name("subscriptions", name) || (try std.time.parse_rfc3339(ends)).is_err() { return .None }
+    if nako_gateway.json_text(nako_gateway.json_get(v, "notificationEndpoint"), "pubsubTopic") != .Some(topic.clone()) { return .None }
+    if !target.starts_with(FILE_TARGET) && !target.starts_with(DRIVE_TARGET) { return .None }
+    if types.len() != 2 || !types.contains(COMMENT_MADE) || !types.contains(REPLY_MADE) { return .None }
+    let out: Vec<(str, std.json.Value)> = [("name", js_text(name)), ("targetResource", js_text(target)), ("notificationEndpoint", js_object([("pubsubTopic", js_text(topic))])), ("eventTypes", nako_gateway.json_strings(types))]
+    if holds_files(v) { out.push(("driveOptions", js_object([("includeDescendants", .Bool { value: true })]))) }
+    out.push(("expireTime", js_text(ends)))
+    out.push(("state", js_text(state)))
+    .Some(js_object(out))
+}
+
+priv fn holds_files(sub: std.json.Value) -> bool { nako_gateway.json_flag(nako_gateway.json_get(sub, "driveOptions"), "includeDescendants") }
+
+priv fn target_of(sub: std.json.Value) -> str { nako_gateway.json_text(sub, "targetResource") ?? "" }
+
+priv fn ends_ms(sub: std.json.Value) -> i64 { match (try std.time.parse_rfc3339(nako_gateway.json_text(sub, "expireTime") ?? "")) { .Ok(t) => t.ns / 1_000_000, .Err(_) => 0 } }
+
+priv fn DriveWatch.json(w: DriveWatch) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    if w.sub is .Some(s) { out.push(("subscription", s.clone())) }
+    if w.pending is .Some(p) { out.push(("pending", js_object([("name", js_text(p.0)), ("deleting", .Bool { value: p.1 })]))) }
+    if w.retry_at is .Some(at) { out.push(("retryAt", std.json.Value.from_i64(at))) }
+    js_object(out)
+}
+
+/// None when the saved subscription isn't this target's on this topic.
+priv fn read_watch(v: std.json.Value, target: str, topic: str) -> Option<DriveWatch> {
+    let out = DriveWatch {}
+    if nako_gateway.json_has(v, "subscription") {
+        let sub = own_sub(nako_gateway.json_get(v, "subscription"), topic) ?? return .None
+        if target_of(sub) != target { return .None }
+        out.sub = .Some(sub)
+    }
+    let pending = nako_gateway.json_get(v, "pending")
+    if nako_gateway.json_text(pending, "name") is .Some(name) { out.pending = .Some((name, nako_gateway.json_flag(pending, "deleting"))) }
+    out.retry_at = match nako_gateway.json_get(v, "retryAt").as_f64() { .Some(at) => .Some(at.to_i64()), .None => .None }
+    .Some(out)
+}
+
+priv fn WatchBook.save(mut b: WatchBook, target: str, watch: Option<DriveWatch>) needs { DriveDesk } fails { GoogleFault } {
+    let key = "${b.prefix}$target"
+    let .Some(w) = watch else { let _ = b.watches.remove(target); return keep_value(key, .None)? }
+    if b.watches.lookup(target) is .Some(was) && was.json().encode() == w.json().encode() { return }
+    b.watches.insert(target.clone(), w.clone())
+    keep_value(key, .Some(w.json()))?
+}
+
+priv fn WatchBook.sub_of(b: WatchBook, target: str) -> Option<std.json.Value> { match b.watches.lookup(target) { .Some(w) => w.sub.clone(), .None => .None } }
+
+priv fn WatchBook.remember(mut b: WatchBook, sub: std.json.Value) needs { DriveDesk } fails { GoogleFault } {
+    let target = target_of(sub)
+    if b.watches.lookup(target) is .Some(w) && w.pending.is_some() { return }
+    b.save(target, .Some(DriveWatch { sub: .Some(sub.clone()) }))?
+}
+
+/// The watches saved for the signed-in account. Its My Drive names it, so another account's are left alone.
+priv fn open_book(topic: str, root: str) -> WatchBook needs { DriveDesk } fails { GoogleFault } {
+    let previous = kept_text("root:$topic")?
+    let prefix = "watch:$topic:${if root != "" { root.clone() } else { previous.clone() }}:"
+    if root != "" && previous == "" {
+        // The first look may have made some before the account was known.
+        let start = "watch:$topic::"
+        for (key, value) in kept_rows(start)? {
+            keep_value("$prefix${key[start.len()..]}", .Some(value.clone()))?
+            keep_value(key, .None)?
+        }
+    }
+    if root != "" && root != previous { keep_value("root:$topic", .Some(js_text(root)))? }
+    let b = WatchBook { topic: topic.clone(), prefix: prefix.clone(), watches: Map.new() }
+    for (key, value) in kept_rows(prefix)? {
+        let target: str = key[prefix.len()..].clone()
+        if read_watch(value, target, topic) is .Some(w) { b.watches.insert(target, w.clone()) }
+    }
+    b
+}
+
+/// Saves what a change came to. Google may still be working on it.
+priv fn WatchBook.settle(mut b: WatchBook, target: str, deleting: bool, op: std.json.Value) needs { DriveDesk } fails { GoogleFault } {
+    let before: Option<DriveWatch> = match b.sub_of(target) { .Some(sub) => .Some(DriveWatch { sub: .Some(sub.clone()) }), .None => .None }
+    let error = nako_gateway.json_get(op, "error")
+    if error.is_object() {
+        b.save(target, before)?
+        fail GoogleFault { why: nako_gateway.json_text(error, "message") ?? "Google refused a Drive subscription" }
+    }
+    if !nako_gateway.json_flag(op, "done") {
+        let name = nako_gateway.json_text(op, "name") ?? ""
+        if !is_google_name("operations", name) { fail GoogleFault { why: "Google's answer about a Drive subscription couldn't be read" } }
+        b.save(target, .Some(DriveWatch { sub: b.sub_of(target), pending: .Some((name, deleting)) }))?
+        b.more = true
+        return
+    }
+    if deleting { return b.save(target, .None)? }
+    let sub = own_sub(nako_gateway.json_get(op, "response"), b.topic)
+    if !(sub is .Some(s) && target_of(s) == target) { fail GoogleFault { why: "Google didn't confirm the Drive subscription" } }
+    b.save(target, .Some(DriveWatch { sub }))?
+}
+
+/// Google may leave active subscriptions out of its list, so each one it confirmed is remembered. Answers the list's failure and the first other one.
+priv fn WatchBook.load(mut b: WatchBook, mut l: DriveListener) -> (Option<GoogleFault>, Option<GoogleFault>) needs { GoogleWeb, DriveDesk, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let listed: Option<GoogleFault> = .None
+    let failed: Option<GoogleFault> = .None
+    match (try list_subs(b.topic)) { .Ok(subs) => for sub in subs { b.remember(sub)? }, .Err(f) => listed = .Some(f.clone()) }
+    let reads: u64 = 0
+    for target in b.watches.keys() {
+        let w = b.watches.lookup(target) ?? continue
+        let .Some(pending) = w.pending else { continue }
+        if reads >= PASS_SIZE { b.more = true; break }
+        reads += 1
+        match (try events_call(.Get, pending.0, .None)) {
+            .Ok(op) => if (try b.settle(target, pending.1, op)) is .Err(f) && failed.is_none() { failed = .Some(f.clone()) },
+            .Err(f) => {
+                if f.status == 404 || f.status == 403 { b.save(target, if w.sub.is_some() { .Some(DriveWatch { sub: w.sub.clone() }) } else { .None })? }
+                if failed.is_none() { failed = .Some(f.clone()) }
+            }
+        }
+    }
+    // An event can bring back an older watch whose name was never saved. Only Google's own record of it counts.
+    for (key, value) in kept_rows("source:${queue_of(b.topic)}:")? {
+        if reads >= PASS_SIZE { b.more = true; break }
+        reads += 1
+        let name = value.as_str() ?? ""
+        if is_google_name("subscriptions", name) {
+            match (try events_call(.Get, name, .None)) {
+                .Ok(v) => if own_sub(v, b.topic) is .Some(sub) && nako_gateway.json_text(sub, "name") == .Some(name.clone()) { b.remember(sub)? },
+                .Err(f) => if f.status != 403 && f.status != 404 { if failed.is_none() { failed = .Some(f.clone()) }; continue },
+            }
+        }
+        keep_value(key, .None)?
+    }
+    if reads > 0 { l.writes_after = std.sys.Clock.now() + PASS_NS }
+    let now = work_now()
+    for target in b.watches.keys() {
+        let w = b.watches.lookup(target) ?? continue
+        if w.pending.is_some() || (w.retry_at ?? 0) > now { continue }
+        let over = match w.sub { .Some(s) => nako_gateway.json_text(s, "state") == .Some("DELETED") || ends_ms(s) <= now, .None => true }
+        if over { b.save(target, .None)? }
+    }
+    (listed, failed)
+}
+
+priv fn list_subs(topic: str) -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let out: Vec<std.json.Value> = []
+    let token = ""
+    loop {
+        let pairs: Vec<(str, str)> = [("filter", "event_types:\"$COMMENT_MADE\"")]
+        if token != "" { pairs.push(("pageToken", token.clone())) }
+        let page = events_call(.Get, "subscriptions?${work_form(pairs).1}", .None)?
+        for v in json_items(nako_gateway.json_get(page, "subscriptions")) { if own_sub(v, topic) is .Some(sub) { out.push(sub.clone()) } }
+        token = nako_gateway.json_text(page, "nextPageToken") ?? ""
+        if token == "" { return out }
+    }
+}
+
+/// One write to Google, and what it came to.
+priv fn WatchBook.change(mut b: WatchBook, target: str, method: http.Method, path: str, body: Option<std.json.Value>) needs { GoogleWeb, DriveDesk, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let op = match (try events_call(method, path, body)) {
+        .Ok(v) => v.clone(),
+        .Err(f) => {
+            let making = path == "subscriptions"
+            // Someone else's watch may be there already, or this account may only view the file. Either can change, so it is asked again later.
+            if making && (f.status == 409 || (f.status != 0 && f.body.contains("TARGET_RESOURCE_ACCESS_DENIED"))) { return b.save(target, .Some(DriveWatch { retry_at: .Some(work_now() + DAY_MS / 4) }))? }
+            if !making && f.status == 404 { b.more = true; return b.save(target, .None)? }
+            fail f.clone()
+        }
+    }
+    b.settle(target, method is .Delete, op)?
+}
+
+/// Google takes no subscription on My Drive itself, so its loose files and top folders each get one.
+priv fn discover_drive() -> Discovered needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } {
+    let d = Discovered { targets: Map.new(), root: "", failure: .None }
+    match (try file_meta("", "root")) { .Ok(v) => d.root = item_id(v), .Err(f) => d.failure = .Some(f.clone()) }
+    match (try drive_root()) { .Ok(files) => for f in files { d.targets.insert("$FILE_TARGET${item_id(f)}", is_folder(f)) }, .Err(f) => if d.failure.is_none() { d.failure = .Some(f.clone()) } }
+    match (try shared_drives()) { .Ok(ids) => for id in ids { d.targets.insert("$DRIVE_TARGET$id", true) }, .Err(f) => if d.failure.is_none() { d.failure = .Some(f.clone()) } }
+    match (try shared_with_me()) { .Ok(files) => for f in files { if !in_drive(d, f) { d.targets.insert("$FILE_TARGET${item_id(f)}", is_folder(f)) } }, .Err(f) => if d.failure.is_none() { d.failure = .Some(f.clone()) } }
+    d
+}
+
+priv fn is_folder(meta: std.json.Value) -> bool { nako_gateway.json_text(meta, "mimeType") == .Some(FOLDER_MIME.clone()) }
+
+/// Whether a shared drive that is watched already covers it.
+priv fn in_drive(d: Discovered, meta: std.json.Value) -> bool { match nako_gateway.json_text(meta, "driveId") { .Some(id) => d.targets.contains("$DRIVE_TARGET$id"), .None => false } }
+
+priv fn queue_of(topic: str) -> str { topic.replace("/topics/", "/subscriptions/") }
+
+/// Makes, renews and removes subscriptions until they match what the account can see. Answers whether another pass is needed.
+/// One bad target must leave room for the next batch, so a refused one rests for 15 minutes.
+priv fn sync_subs(topic: str, files: Vec<str>, d: Discovered, mut l: DriveListener) -> bool needs { GoogleWeb, DriveDesk, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let wanted: Map<str, bool> = Map.new()
+    for id in files { wanted.insert("$FILE_TARGET$id", false) }
+    for t in d.targets.keys() { wanted.insert(t.clone(), d.targets.lookup(t) ?? false) }
+    let b = open_book(topic, d.root)?
+    let (unlisted, unread) = b.load(mut l)?
+    let plan: Vec<(str, http.Method, str, Option<std.json.Value>)> = []
+    for target in b.watches.keys() {
+        let holds = wanted.remove(target)
+        let w = b.watches.lookup(target) ?? continue
+        let .Some(sub) = w.sub else { continue }
+        if w.pending.is_some() { continue }
+        let name = nako_gateway.json_text(sub, "name") ?? ""
+        let whole = holds == .Some(true)
+        if whole && !holds_files(sub) && d.failure.is_none() {
+            // This can't be changed, so it is made again on the next pass.
+            plan.push((target.clone(), .Delete, name, .None))
+            b.more = true
+        } else if holds.is_none() { if d.failure.is_none() { plan.push((target.clone(), .Delete, name, .None)) } }
+        else if nako_gateway.json_text(sub, "state") == .Some("SUSPENDED") { plan.push((target.clone(), .Post, "$name:reactivate", .Some(js_object([])))) }
+        else if ends_ms(sub) < work_now() + DAY_MS { plan.push((target.clone(), .Patch, "$name?updateMask=ttl", .Some(js_object([("ttl", js_text("0s"))])))) }
+    }
+    // Without Google's list, a new one could be a duplicate.
+    if unlisted.is_none() {
+        for target in wanted.keys() {
+            let body: Vec<(str, std.json.Value)> = [
+                ("targetResource", js_text(target)), ("eventTypes", nako_gateway.json_strings([COMMENT_MADE.clone(), REPLY_MADE.clone()])), ("notificationEndpoint", js_object([("pubsubTopic", js_text(topic))])),
+                ("payloadOptions", js_object([("includeResource", .Bool { value: false })])),
+            ]
+            if wanted.lookup(target) ?? false { body.push(("driveOptions", js_object([("includeDescendants", .Bool { value: true })]))) }
+            plan.push((target.clone(), .Post, "subscriptions", .Some(js_object(body))))
+        }
+    }
+    let failed: Option<GoogleFault> = .None
+    let written: u64 = 0
+    for (target, method, path, body) in plan {
+        if (l.retries.lookup(target) ?? 0) > std.sys.Clock.now() { continue }
+        if written >= PASS_SIZE { b.more = true; break }
+        written += 1
+        l.writes_after = std.sys.Clock.now() + PASS_NS
+        if (try b.change(target, method, path, body)) is .Err(f) {
+            l.retries.insert(target.clone(), std.sys.Clock.now() + 60 * PASS_NS)
+            if failed.is_none() { failed = .Some(f.clone()) }
+        }
+    }
+    for f in [failed, unlisted, unread, d.failure.clone()] { if f is .Some(why) { fail why.clone() } }
+    b.more
+}
+
+/// Notes a change in the account's own feed that may need another subscription, or one less.
+pub fn DriveListener.heard(mut l: DriveListener, change: std.json.Value, now: u64) {
+    if !l.on { return }
+    let file = nako_gateway.json_get(change, "file")
+    if nako_gateway.json_text(change, "changeType") == .Some("drive") || nako_gateway.json_flag(change, "removed") || nako_gateway.json_flag(file, "trashed") { l.refresh_at = now; l.requested = true; return }
+    if !nako_gateway.json_has(file, "sharedWithMeTime") && nako_gateway.json_get(file, "parents").len() == 0 { return }
+    if l.found is .Some(d) {
+        if d.root != "" && !needs_watch(file, d.root) { return }
+        if d.targets.contains("$FILE_TARGET${item_id(file)}") || in_drive(d, file) { return }
+    }
+    l.added.push(file)
+    l.requested = true
+}
+
+priv fn needs_watch(file: std.json.Value, root: str) -> bool {
+    if nako_gateway.json_has(file, "sharedWithMeTime") { return true }
+    root != "" && (nako_gateway.string_list(nako_gateway.json_get(file, "parents")) ?? []).contains(root)
+}
+
+/// A pass every 15 seconds at most, and only when something changed or is due.
+priv fn sync_listener(topic: str, mut l: DriveListener) needs { GoogleWeb, DriveDesk, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let now = std.sys.Clock.now()
+    if now < l.writes_after || (!l.requested && now < l.looked_at) { return }
+    l.looked_at = now + PASS_NS
+    let done = try sync_due(topic, mut l, now)
+    if done is .Err(f) { l.writes_after = std.sys.Clock.now() + PASS_NS; l.next_sync = 0; fail f.clone() }
+}
+
+priv fn sync_due(topic: str, mut l: DriveListener, now: u64) needs { GoogleWeb, DriveDesk, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let files = [f.id.clone() for f in watched_since()?.0]
+    let key = nako_gateway.json_strings(files).encode()
+    if !l.requested && key == l.previous && now < l.next_sync { return }
+    if !((try GoogleWeb.is_signed_in()).ok() ?? false) { fail GoogleFault { why: "No Drive sign-in for event subscriptions" } }
+    l.requested = false
+    if l.found.is_none() || now >= l.refresh_at {
+        let d = discover_drive()
+        l.refresh_at = now + (if d.failure.is_some() { 4 } else { 60 }) * PASS_NS
+        l.found = .Some(d)
+    }
+    let d = l.found.clone() ?? return
+    for file in std.mem.replace(mut l.added, []) { if needs_watch(file, d.root) && !in_drive(d, file) { d.targets.insert("$FILE_TARGET${item_id(file)}", is_folder(file)) } }
+    l.found = .Some(d.clone())
+    let more = sync_subs(topic, files, d, mut l)?
+    l.previous = key
+    l.next_sync = if more { 0 } else { l.refresh_at }
+}
+
+// The queue
+
+/// The file an event is about. Nothing else in it is used.
+priv fn event_file(message: std.json.Value) -> str {
+    let kind = nako_gateway.json_text(nako_gateway.json_get(message, "attributes"), "ce-type") ?? ""
+    if kind != COMMENT_MADE && kind != REPLY_MADE { return "" }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(nako_gateway.json_text(message, "data") ?? ""), .Standard) ?? return ""
+    let item = nako_gateway.json_get(std.json.Value.parse(std.text.from_utf8_lossy(raw)) ?? std.json.Value.Null, if kind == COMMENT_MADE { "comment" } else { "reply" })
+    let id = nako_gateway.json_text(item, "file_id") ?? nako_gateway.json_text(item, "fileId") ?? ""
+    if nako_gateway.text_matches("[A-Za-z0-9_-]+", id) { id } else { "" }
+}
+
+priv fn listens_to(realm: std.sync.Shared<std.sync.Mutex<Realm>>, topic: str) -> bool { !is_closing(realm) && realm.with_mutex({ mut r => match r.watch.live { .Some(s) => s.topic == topic, .None => false } }) }
+
+/// Waits for events and checks the files they name. One is acknowledged only once its file was read, so a failure brings it back.
+priv fn receive_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, topic: str, name: str)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let queue = queue_of(topic)
+    let batch = queue_call("$queue:pull", js_object([("maxMessages", std.json.Value.from_i64(50))]))?
+    let groups: Vec<(str, Vec<str>)> = []
+    for m in json_items(nako_gateway.json_get(batch, "receivedMessages")) {
+        if !listens_to(realm, topic) { return }
+        let message = nako_gateway.json_get(m, "message")
+        let from = nako_gateway.json_text(nako_gateway.json_get(message, "attributes"), "ce-source") ?? ""
+        let start = "//workspaceevents.googleapis.com/"
+        if from.starts_with(start) && is_google_name("subscriptions", from[start.len()..]) { keep_value("source:$queue:${from[start.len()..]}", .Some(js_text(from[start.len()..].clone())))? }
+        let id = event_file(message)
+        let ack = nako_gateway.json_text(m, "ackId") ?? ""
+        if groups.find_index({ g => g.0 == id }) is .Some(i) { groups[i].1.push(ack) } else { groups.push((id, [ack])) }
+    }
+    let read: Vec<str> = []
+    let failed: Option<GoogleFault> = .None
+    for (id, acks) in groups {
+        // Turned off or changed meanwhile.
+        if !listens_to(realm, topic) { return }
+        if id != "" { if (try check_named(realm, site, door, id, name)) is .Err(f) { failed = .Some(f.clone()); continue } }
+        read.append_cloned(acks)
+    }
+    if read.len() > 0 { let _ = queue_call("$queue:acknowledge", js_object([("ackIds", nako_gateway.json_strings(read))]))? }
+    if failed is .Some(f) { fail f.clone() }
+}
+
+/// Listens to the queue on the thread `plan_comments` took, beside the checks, since one wait can take minutes.
+pub fn hear_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor)
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.watch.run.hearing = false } }
+    let live: Option<CommentSettings> = realm.with_mutex { mut r => r.watch.live.clone() }
+    let s = live ?? return
+    provide { GoogleWeb.Https(site), DriveDesk.Remote(realm), nako_gateway.ReplyModel.Live } {
+        while listens_to(realm, s.topic) {
+            let done = try receive_events(realm, site, door, s.topic, s.name)
+            let next = std.sys.Clock.now() + (if done.is_ok() { SECOND } else { 30 * SECOND })
+            if !is_closing(realm) { say_drive("listening for events", done) }
+            while std.sys.Clock.now() < next && listens_to(realm, s.topic) { std.sys.Clock.sleep(std.time.millis(100)) }
+        }
+    }
+}
+
+// The change channel
+
+/// Asks Google to call the public address, and asks again a day before that ends.
+priv fn renew_channel(realm: std.sync.Shared<std.sync.Mutex<Realm>>, address: str, starting: bool) needs { GoogleWeb, DriveDesk, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let now = work_now()
+    let was = kept_value("channel")?
+    if nako_gateway.json_text(was, "address") == .Some(address.clone()) && (nako_gateway.json_get(was, "expires").as_f64() ?? 0.0) > (now + DAY_MS).to_f64() {
+        if starting { realm.with_mutex { mut r => r.watch.woken = true } }
+        return
+    }
+    let cursor = kept_text("changes:")?
+    if cursor == "" || !((try GoogleWeb.is_signed_in()).ok() ?? false) { return }
+    let id = new_uuid() ?? fail GoogleFault { why: "No random numbers are available" }
+    let token = nako_gateway.random_hex(32) ?? fail GoogleFault { why: "No random numbers are available" }
+    let hash = nako_gateway.sha256_hex(token)
+    realm.with_mutex { mut r => r.watch.opening = .Some(OpeningChannel { id: id.clone(), hash: hash.clone() }) }
+    defer realm.with_mutex { mut r => r.watch.opening = .None }
+    let said = watch_changes(cursor, js_object([("id", js_text(id)), ("token", js_text(token)), ("address", js_text(address)), ("expiration", js_text("${now + 6 * DAY_MS}")), ("type", js_text("web_hook"))]))?
+    let ends = nako_gateway.json_get(said, "expiration")
+    let until = std.num.parse_i64(ends.as_str() ?? "") ?? ends.as_i64() ?? 0
+    let resource = nako_gateway.json_text(said, "resourceId") ?? ""
+    if nako_gateway.json_text(said, "id") != .Some(id.clone()) || resource == "" || until <= work_now() { fail GoogleFault { why: "Drive didn't confirm the change channel" } }
+    keep_value("channel", .Some(js_object([("id", js_text(id)), ("hash", js_text(hash)), ("address", js_text(address)), ("expires", std.json.Value.from_i64(until)), ("resource", js_text(resource))])))?
+    realm.with_mutex { mut r => r.watch.woken = true }
+}
+
+priv fn same_hash(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+/// Google's call that something changed. Anyone can reach this, so it needs the token only Google was given, and all it does is wake the channel.
+pub fn answer_drive_change(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (live, opening) = realm.with_mutex { mut r => (r.watch.live.clone(), r.watch.opening.clone()) }
+    let address = match live { .Some(s) => s.changes_url.clone(), .None => "" }
+    if address == "" { return http.Response.text(404, "Not found") }
+    let hash = nako_gateway.sha256_hex(req.header("X-Goog-Channel-Token") ?? "")
+    let id = req.header("X-Goog-Channel-ID") ?? ""
+    if id == "" || (req.header("X-Goog-Channel-Token") ?? "") == "" { return http.Response.empty(401) }
+    // Google's first call may come before its answer. The read right after covers it.
+    if opening is .Some(o) && o.id == id && same_hash(hash, o.hash) { return http.Response.empty(204) }
+    let c = std.json.Value.parse(drive_kv("channel")? ?? "") ?? std.json.Value.Null
+    let good = nako_gateway.json_text(c, "address") == .Some(address) && (nako_gateway.json_get(c, "expires").as_f64() ?? 0.0) > work_now().to_f64() && nako_gateway.json_text(c, "id") == .Some(id)
+        && nako_gateway.json_text(c, "resource") == .Some(req.header("X-Goog-Resource-ID") ?? "") && same_hash(hash, nako_gateway.json_text(c, "hash") ?? "")
+    if !good { return http.Response.empty(401) }
+    realm.with_mutex { mut r => r.watch.woken = true }
+    http.Response.empty(204)
+}

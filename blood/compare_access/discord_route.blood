@@ -1,0 +1,41 @@
+/// The Blood side of discord_route.ts.
+namespace nako_compare_access
+
+@derive(sql.Row)
+priv struct DiscordLogged {
+    kind: str, channel: str, message_id: Option<str>, target_id: Option<str>, user_id: Option<str>,
+    user_name: Option<str>, text: Option<str>, detail: Option<str>, reason: Option<str>, raw: Option<str>,
+}
+
+priv const DISCORD_OWNER: str = "123456789012345678"
+
+priv fn discord_next(c: std.json.Value) -> nako_gateway.DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
+    let next = nako_gateway.begin_discord("900", DISCORD_OWNER, get(c, "message"), nako_gateway.json_flag(c, "edit"))?
+    if next is .AskPlace { m, token, team } {
+        let after = get(c, "after")
+        for i in 0..after.len() { if after.at_view(i) is .Some(r) { nako_agent.db.set_kv(need(r, "key"), need(r, "value"))? } }
+        return nako_gateway.place_discord("900", DISCORD_OWNER, m, token, team, nako_gateway.discord_place(m, get(c, "info")))?
+    }
+    next
+}
+
+priv fn discord_route(c: std.json.Value) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = sql"DELETE FROM platform_events".exec()?
+    let turns: Vec<std.json.Value> = []
+    let next = try { discord_next(c)? } catch { nako_gateway.Refused { .. } => nako_gateway.DiscordNext.Done, e => fail e }
+    if next is .Turn { plan: p } {
+        turns.push(nako_gateway.json_list([
+            nako_gateway.json_str(p.chat), nako_gateway.json_str(p.text), nako_gateway.json_str(p.m.user), .Bool { value: p.owner }, nako_gateway.json_str(p.kind),
+            nako_gateway.json_str(p.said), nako_gateway.json_opt(p.m.guild), nako_gateway.json_opt(p.m.reply_to),
+        ]))
+    }
+    let out: Vec<str> = [nako_gateway.json_list(turns).encode()]
+    let rows = sql"SELECT kind, channel, message_id, target_id, user_id, user_name, text, detail, reason, raw FROM platform_events ORDER BY id".query_as<DiscordLogged>()?
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let cells: Vec<std.json.Value> = [nako_gateway.json_str(r.kind), nako_gateway.json_str(r.channel)]
+        for v in [r.message_id, r.target_id, r.user_id, r.user_name, r.text, r.detail, r.reason, r.raw] { cells.push(nako_gateway.json_opt(v)) }
+        out.push(nako_gateway.json_list(cells).encode())
+    }
+    out
+}

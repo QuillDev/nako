@@ -1,0 +1,75 @@
+/// Works out who sent the user rows saved before messages recorded a sender.
+namespace nako_agent.db
+
+pub struct Sender { pub kind: str, pub id: Option<str> }
+
+priv const SENDERS_DONE: str = "migration:message-senders:v1"
+
+/// Pattern, sender type, and the id: "$1" is the first group and "" is none.
+priv const SENDER_RULES: [(str, str, str); 10] = [
+    (r#"^\[From another thread, not typed by the user: "[^"\n]*" \(session ([\w.-]{1,120})\)\]"#, "thread", "$1"),
+    (r#"^\[Cron delivery: ([^\]\n]+)\]"#, "cron", "$1"),
+    (r#"^(?:\[[^\]\n]+\] )?\[(?:IMPORTANT: )?Background process (\S+?)(?: |\.)"#, "process", "$1"),
+    (r#"^\[IMPORTANT: \d+ background (?:processes|subagent delegations) completed"#, "process", ""),
+    (r#"^\[ASYNC DELEGATION (?:BATCH )?COMPLETE — (\S+?)\]"#, "process", "$1"),
+    (r#"^\[review follow-up watcher, not [^\]\n]+\]"#, "process", "review-followups"),
+    (r#"^\[(?:Nako restarted while|System: |Note: model was just switched|CONTEXT COMPACTION|Resumed by the coordinating|Interrupted and resumed|Your active task list was pre)"#, "agent", ""),
+    (r#"^\[Slack: from <@(\w+)>"#, "user", "$1"),
+    (r#"^\[[^\]\n|]+ \| Slack user <@(\w+)>"#, "user", "$1"),
+    (r#"^\[Discord: from <@(\d+)>"#, "user", "$1"),
+]
+
+pub struct SenderRules { priv patterns: Vec<regex.Matcher> }
+
+pub fn SenderRules.compile() -> SenderRules fails { regex.Refused } {
+    let patterns: Vec<regex.Matcher> = []
+    for rule in SENDER_RULES { patterns.push(regex.Matcher.compile(rule.0, regex.CompileOptions { budget: .Runtime })?) }
+    SenderRules { patterns: move patterns }
+}
+
+/// Who sent a saved user row, or none when its text and chat can't tell.
+pub fn SenderRules.sender(rules: SenderRules, text: str, source: str, chat: Option<str>) -> Option<Sender> {
+    for i in 0..rules.patterns.len() {
+        if rules.patterns[i].captures(text) is .Some(found) {
+            let rule = SENDER_RULES[i]
+            let id: Option<str> = .None
+            if rule.2 == "$$1" {
+                let group = found.text(text, 1) ?? ""
+                id = .Some(nako_agent.text.trim(group))
+            } else if rule.2 != "" { id = .Some(rule.2.clone()) }
+            return .Some(Sender { kind: rule.1.clone(), id })
+        }
+    }
+    if source == "cron" {
+        let id: Option<str> = match chat { .Some(c) if c != "" => .Some(c.split(":")[0].clone()), _ => .None }
+        return .Some(Sender { kind: "cron", id })
+    }
+    for own in ["portal", "desktop", "local", "cli", "tui", "oneshot"] {
+        if source == own { return .Some(Sender { kind: "user", id: if source == "portal" { .Some("owner") } else { .None } }) }
+    }
+    .None
+}
+
+@derive(sql.Row)
+priv struct UnknownSender { id: i64, source: str, chat_id: Option<str>, head: Option<str> }
+
+/// Fills in missing senders once per database, in small batches so a running server can still write.
+pub fn backfill_senders() needs { sql.Db, std.sys.Clock } fails { sql.Error, regex.Refused } {
+    if get_kv(SENDERS_DONE)?.is_some() { return }
+    let rules = SenderRules.compile()?
+    let after: i64 = 0
+    while true {
+        let rows = sql"SELECT m.id AS id, s.source AS source, s.chat_id AS chat_id, substr(m.content, 1, 400) AS head FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.role = 'user' AND m.sender_type IS NULL AND m.id > $after ORDER BY m.id LIMIT 500".query_as<UnknownSender>()?
+        if rows.len() == 0 { break }
+        after = rows[rows.len() - 1].id
+        sql.tx_write { mut tx =>
+            for row in rows {
+                if rules.sender(row.head ?? "", row.source, row.chat_id) is .Some(who) {
+                    let _ = tx.exec(sql"UPDATE messages SET sender_type = ${who.kind}, sender_id = ${who.id} WHERE id = ${row.id} AND sender_type IS NULL")?
+                }
+            }
+        }?
+    }
+    let done = "${(now() * 1000.0).to_i64()}"
+    let _ = sql"INSERT INTO kv(key, value) VALUES($SENDERS_DONE, $done) ON CONFLICT(key) DO NOTHING".exec()?
+}

@@ -1,0 +1,313 @@
+/// Settings from the kv table. Fields are checked and listed in the TypeScript schema's order, since permission keys hash them.
+namespace nako_gateway
+
+pub enum Extra { Keep, Strip, Refuse }
+
+pub enum Rule {
+    Any,
+    Text,
+    Number,
+    Positive,
+    Flag,
+    /// Text that matches as a whole, of at most `most` bytes. A count like {0,127} in the pattern is about fifty times slower to compile.
+    Pattern { source: str, most: u64 },
+    /// Trimmed text of `min` to `max` UTF-16 units.
+    Trimmed { min: u64, max: u64 },
+    True,
+    Email,
+    Account,
+    List { item: Vec<Rule>, min: u64, max: u64 },
+    Record { key: str, most: u64, item: Vec<Rule> },
+    TextOrList,
+    TextOrRecord,
+    /// "all", or a list.
+    AllOrList { item: Vec<Rule> },
+    Object { fields: Vec<Field>, extra: Extra },
+}
+
+pub struct Field { pub name: str, pub rule: Rule, pub required: bool = false }
+
+priv fn opt(name: str, move rule: Rule) -> Field { Field { name: name.clone(), rule: move rule } }
+
+priv fn must(name: str, move rule: Rule) -> Field { Field { name: name.clone(), rule: move rule, required: true } }
+
+priv fn pattern(source: str, most: u64 = NO_LIMIT) -> Rule { .Pattern { source: source.clone(), most } }
+
+priv fn list_of(move item: Rule, min: u64, max: u64) -> Rule {
+    let one: Vec<Rule> = []
+    one.push(move item)
+    .List { item: move one, min, max }
+}
+
+priv fn all_or_list_of(move item: Rule) -> Rule {
+    let one: Vec<Rule> = []
+    one.push(move item)
+    .AllOrList { item: move one }
+}
+
+priv fn record_of(key: str, move item: Rule, most: u64 = NO_LIMIT) -> Rule {
+    let one: Vec<Rule> = []
+    one.push(move item)
+    .Record { key: key.clone(), most, item: move one }
+}
+
+pub fn text_matches(source: str, text: str) -> bool {
+    let m = regex.Matcher.compile(source, regex.CompileOptions { unicode: true, budget: .Runtime }) ?? return false
+    m.matches(text)
+}
+
+priv const SLACK_USER: str = "[UW][A-Z0-9]+"
+priv const TEAM: str = "T[A-Z0-9]+"
+priv const WORK_NAME: str = "[A-Za-z0-9_][A-Za-z0-9_.-]*"
+priv const WORK_NAME_MOST: u64 = 128
+
+priv fn person_rule() -> Rule {
+    .Object { extra: .Refuse, fields: [
+        opt("prompt_version", .Positive), opt("slack_id", pattern(SLACK_USER)), opt("discord_id", pattern("[1-9][0-9]*", 20)),
+        opt("portal_account", .Account), opt("name", .Trimmed { min: 1, max: 100 }),
+        opt("permissions", .Trimmed { min: 1, max: 8000 }), opt("extras", .Trimmed { min: 1, max: 8000 }), opt("context", .Trimmed { min: 0, max: 8000 }), opt("google_email", .Email),
+    ] }
+}
+
+priv fn draft_rule() -> Rule {
+    .Object { extra: .Refuse, fields: [
+        must("team", pattern(TEAM)), opt("feedback_bot", pattern("B[A-Z0-9]+")),
+        opt("requesters", list_of(pattern(SLACK_USER), 1, NO_LIMIT)), opt("draft_only", list_of(pattern(SLACK_USER), 1, NO_LIMIT)),
+        must("repo", pattern("[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*")), must("id", .Positive),
+        must("base", pattern("[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*")),
+        must("roots", list_of(pattern("(?:[a-zA-Z0-9_-]+/)+"), 1, 10)),
+        must("app_id", .Positive), must("installation", .Positive), must("key", pattern(WORK_NAME, WORK_NAME_MOST)),
+        must("preset", .Trimmed { min: 1, max: NO_LIMIT }), must("allow_same_repo", .True),
+    ] }
+}
+
+priv fn slack_rule() -> Rule {
+    let thread_link: Rule = .Object { extra: .Refuse, fields: [
+        must("team", pattern(TEAM)), must("user", pattern(SLACK_USER)), must("channel", pattern("C[A-Z0-9]+")), must("source", pattern("C[A-Z0-9]+")),
+    ] }
+    let profile: Rule = .Object { extra: .Refuse, fields: [must("team", pattern(TEAM)), must("permissions", .Trimmed { min: 1, max: 8000 })] }
+    let channel_model: Rule = .Object { extra: .Strip, fields: [must("provider", .Text), must("model", .Text), opt("effort", .Text), opt("speed", .Text)] }
+    .Object { extra: .Keep, fields: [
+        opt("people", list_of(person_rule(), 0, NO_LIMIT)), opt("thread_links", list_of(move thread_link, 0, NO_LIMIT)),
+        opt("draft_channels", record_of("[CG][A-Z0-9]+", draft_rule())),
+        opt("instructions_version", .Positive), opt("default_permissions_version", .Positive),
+        opt("profile_instructions", .Trimmed { min: 1, max: 8000 }), opt("default_profile", move profile),
+        opt("coworker_access", .Flag), opt("team_invoice_submissions", .Flag),
+        opt("work_tools", record_of(WORK_NAME, list_of(pattern(WORK_NAME, WORK_NAME_MOST), 0, NO_LIMIT), WORK_NAME_MOST)),
+        opt("work_channels", list_of(pattern("[CG][A-Z0-9]+"), 0, NO_LIMIT)), opt("shared_threads", all_or_list_of(pattern("[CG][A-Z0-9]+"))),
+        opt("team_preset", .Trimmed { min: 1, max: NO_LIMIT }), opt("chat_preset", .Trimmed { min: 1, max: NO_LIMIT }),
+        opt("channel_prompts", record_of("", .Text)), opt("channel_models", record_of("", move channel_model)),
+        opt("free_response_channels", .TextOrList),
+    ] }
+}
+
+priv fn texts(names: Vec<str>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for name in names { out.push(opt(name, .Text)) }
+    out
+}
+
+priv fn config_rule() -> Rule {
+    let server: Rule = .Object { extra: .Keep, fields: [
+        opt("command", .Text), opt("team_stdio", .Flag), opt("args", list_of(.Text, 0, NO_LIMIT)), opt("env", record_of("", .Text)),
+        opt("url", .Text), opt("headers", record_of("", .Text)), opt("enabled", .Flag), opt("auth", .TextOrRecord),
+        opt("timeout", .Number), opt("connect_timeout", .Number), opt("deferred", .Flag),
+        opt("tools", list_of(.Text, 0, NO_LIMIT)), opt("disabled_tools", list_of(.Text, 0, NO_LIMIT)),
+    ] }
+    let module: Rule = .Object { extra: .Strip, fields: [opt("enabled", .Flag), opt("settings", record_of("", .Any))] }
+    let model = texts(["default", "provider", "base_url", "api_key", "api_mode", "reasoning_effort", "service_tier"])
+    let append: Rule = .Object { extra: .Keep, fields: [opt("append", .Text)] }
+    .Object { extra: .Keep, fields: [
+        opt("custom_providers", list_of(record_of("", .Any), 0, NO_LIMIT)),
+        opt("model", .Object { extra: .Keep, fields: move model }),
+        opt("fallback_model", .Object { extra: .Keep, fields: texts(["provider", "model", "base_url"]) }),
+        opt("database", .Object { extra: .Keep, fields: texts(["url"]) }),
+        opt("terminal", .Object { extra: .Keep, fields: [opt("cwd", .Text), opt("timeout", .Number)] }),
+        opt("mcp_servers", record_of("", move server)), opt("platforms", record_of("", .Any)), opt("slack", slack_rule()),
+        opt("platform_hints", record_of("", move append)), opt("prompts", record_of("", record_of("", .Text))), opt("cron", record_of("", .Any)), opt("docs", record_of("", .Any)),
+        opt("browser", record_of("", .Any)), opt("desktops", record_of("", .Any)), opt("prompt_caching", record_of("", .Any)),
+        opt("compression", record_of("", .Any)), opt("agent", .Object { extra: .Keep, fields: [opt("max_turns", .Number)] }),
+        opt("modules", record_of("", move module)), opt("plugins", record_of("", .Any)),
+    ] }
+}
+
+pub fn is_account(id: str) -> bool {
+    // Names on JavaScript's object prototype are refused, as in the TypeScript schema.
+    let reserved: Vec<str> = ["default", "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString",
+        "toString", "valueOf", "__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"]
+    !reserved.contains(id) && text_matches("[A-Za-z0-9_-]{1,128}", id)
+}
+
+pub fn is_email(s: str) -> bool {
+    !s.starts_with(".") && !s.contains("..") && text_matches("[A-Za-z0-9_'+.-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,}", s)
+}
+
+priv fn text_of(v: std.json.Value, path: str) -> str fails { Refused } {
+    match v.as_str() { .Some(s) => s, .None => fail Refused { why: "$path must be text" } }
+}
+
+/// Checks `v` and returns it with its fields in the schema's order.
+pub fn conform(rule: Rule, v: std.json.Value, path: str) -> std.json.Value fails { Refused } {
+    match rule {
+        .Any => v.clone(),
+        .Text => { let _ = text_of(v, path)?; v.clone() }
+        .Number => { if !v.is_number() { fail Refused { why: "$path must be a number" } }; v.clone() }
+        .Positive => {
+            let n = v.as_u64() ?? 0
+            if n == 0 || n > 9_007_199_254_740_991 { fail Refused { why: "$path must be a positive whole number" } }
+            v.clone()
+        }
+        .Flag => { if !v.is_bool() { fail Refused { why: "$path must be true or false" } }; v.clone() }
+        .True => { if !(v.as_bool() ?? false) { fail Refused { why: "$path must be true" } }; v.clone() }
+        .Pattern { source, most } => {
+            let s = text_of(v, path)?
+            if s.len() > most || !text_matches(source, s) { fail Refused { why: "$path is not valid" } }
+            v.clone()
+        }
+        .Trimmed { min, max } => {
+            let raw = text_of(v, path)?
+            let s = nako_agent.text.trim(raw)
+            if nako_agent.text.count_chars(s) < min || nako_agent.text.count_chars(s) > max { fail Refused { why: "$path has the wrong length" } }
+            json_str(s.clone())
+        }
+        .Email => {
+            let s = text_of(v, path)?
+            if !is_email(s) { fail Refused { why: "$path must be an email" } }
+            json_str(std.text.lower(s))
+        }
+        .Account => {
+            if !is_account(text_of(v, path)?) { fail Refused { why: "$path is not a member account" } }
+            v.clone()
+        }
+        .TextOrList => { if !v.is_str() { let _ = string_list(v)? }; v.clone() }
+        .TextOrRecord => { if !v.is_str() && !v.is_object() { fail Refused { why: "$path is not valid" } }; v.clone() }
+        .AllOrList { item } => {
+            if v.as_str() == Option<str>.Some("all") { return v.clone() }
+            if !v.is_array() { fail Refused { why: "$path is not a valid list" } }
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(one) { out.push(conform(item[0], one, "$path.$i")?) } }
+            json_list(out)
+        }
+        .List { item, min, max } => {
+            if !v.is_array() || v.len() < min || v.len() > max { fail Refused { why: "$path is not a valid list" } }
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(one) { out.push(conform(item[0], one, "$path.$i")?) } }
+            json_list(out)
+        }
+        .Record { key, most, item } => match v {
+            .Object { keys, values } => {
+                let names: Vec<str> = []
+                let out: Vec<std.json.Value> = []
+                for i in 0..keys.len() {
+                    if keys.get(i).len() > most || (key.len() > 0 && !text_matches(key, keys.get(i))) { fail Refused { why: "$path has a bad key" } }
+                    names.push(keys.get(i).clone())
+                    out.push(conform(item[0], values.get(i), "$path.${keys.get(i)}")?)
+                }
+                json_object(names, out)
+            }
+            _ => fail Refused { why: "$path must be an object" },
+        },
+        .Object { fields, extra } => match v {
+            .Object { keys, values } => {
+                let names: Vec<str> = []
+                let out: Vec<std.json.Value> = []
+                for f in fields {
+                    match v.get_view(f.name) {
+                        .Some(found) => { names.push(f.name.clone()); out.push(conform(f.rule, found, "$path.${f.name}")?) }
+                        .None => if f.required { fail Refused { why: "$path.${f.name} is missing" } },
+                    }
+                }
+                for i in 0..keys.len() {
+                    if names.contains(keys.get(i)) { continue }
+                    match extra {
+                        .Refuse => fail Refused { why: "$path has an unknown field" },
+                        .Strip => (),
+                        .Keep => { names.push(keys.get(i).clone()); out.push(values.get(i).clone()) }
+                    }
+                }
+                json_object(names, out)
+            }
+            _ => fail Refused { why: "$path must be an object" },
+        },
+    }
+}
+
+/// An object without the named keys.
+pub fn json_without(v: std.json.Value, drop: Vec<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let out: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if !drop.contains(keys.get(i)) { names.push(keys.get(i).clone()); out.push(values.get(i).clone()) }
+            }
+            json_object(names, out)
+        }
+        _ => v.clone(),
+    }
+}
+
+/// An object with `key` replaced in place, or added last.
+pub fn json_with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    let done = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            names.push(keys.get(i).clone())
+            if keys.get(i) == key { out.push(value.clone()); done = true } else { out.push(values.get(i).clone()) }
+        }
+    }
+    if !done { names.push(key.clone()); out.push(value.clone()) }
+    json_object(names, out)
+}
+
+pub struct Config { pub root: std.json.Value }
+
+/// A prompt in the owner's wording, or the shipped one.
+pub fn Config.prompt(c: Config, path: str, values: Vec<(str, str)> = []) -> str { nako_agent.prompts.prompt(c.root, path, values) }
+
+/// The settings for a prompt where unreadable ones may not stop the work. They then give the shipped wording.
+pub fn prompt_settings() -> Config needs { sql.Db } { get_config() ?? Config { root: std.json.Value.Null } }
+
+pub fn Config.slack(c: Config) -> std.json.Value { json_get(c.root, "slack") }
+
+pub fn Config.module(c: Config, name: str) -> std.json.Value { json_get(json_get(c.root, "modules"), name) }
+
+pub fn Config.module_enabled(c: Config, name: str) -> bool { json_flag(c.module(name), "enabled") }
+
+/// The owner's own id on a platform, when set.
+pub fn Config.my_account(c: Config, platform: str) -> Option<str> { json_text(json_get(c.module(platform), "settings"), "my_account") }
+
+priv fn check_people(c: Config) fails { Refused } {
+    let people = json_get(c.slack(), "people")
+    let slack_owner = c.my_account("slack")
+    let discord_owner = c.my_account("discord")
+    let seen: Set<str> = Set.new()
+    for i in 0..people.len() {
+        let .Some(person) = people.at_view(i) else { continue }
+        let slack = json_text(person, "slack_id")
+        let discord = json_text(person, "discord_id")
+        if slack is .None && discord is .None && json_text(person, "portal_account") is .None { fail Refused { why: "Provide a chat identity" } }
+        if json_has(person, "permissions") && json_has(person, "extras") { fail Refused { why: "Use permissions or extras, not both" } }
+        if (slack is .Some(_) && slack == slack_owner) || (discord is .Some(_) && discord == discord_owner) {
+            fail Refused { why: "The owner cannot be linked to a teammate" }
+        }
+        let keys: Vec<str> = ["slack_id", "discord_id", "portal_account", "google_email"]
+        for key in keys {
+            if json_text(person, key) is .Some(id) && !seen.insert("$key:$id") { fail Refused { why: "An identity can only belong to one person" } }
+        }
+    }
+}
+
+pub fn read_config(raw: str) -> Config fails { Refused } {
+    let parsed = parse_json(raw)?
+    // A stored list or plain value counts as empty settings, as in the TypeScript store.
+    let root = conform(config_rule(), if parsed.is_object() { parsed } else { json_object([], []) }, "config")?
+    if json_get(root, "slack") is .Object { .. } {
+        root = json_with(root, "slack", json_without(json_get(root, "slack"), ["team_repos", "team_skills"]))
+    }
+    let config = Config { root: move root }
+    check_people(config)?
+    config
+}

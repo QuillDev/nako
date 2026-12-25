@@ -1,0 +1,103 @@
+/// A desktop's video in the viewer: records of a 4-byte length and a frame, H.264 for hosted desktops and JPEG for personal computers.
+namespace nako_desktop
+
+pub enum VideoAsk {
+    /// Shows the desktop opened with `ticket`. `own` is a personal computer.
+    Show { server: Server, name: str, path: str, ticket: str, own: bool },
+    Stop,
+}
+
+@derive(Copy)
+pub enum VideoState { Playing, Lost, Broken }
+
+/// What became of the video for `ticket`.
+pub struct VideoSaid { pub ticket: str, pub now: VideoState }
+
+@derive(std.Json)
+priv struct TicketBody { ticket: str }
+
+priv const MOST_FRAME: u64 = 4_194_304
+/// How much the window may have waiting before a picture waits too.
+priv const MOST_NEWS: u64 = 3
+
+priv fn show_frame(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, name: str, news: std.sync.Channel<News>, w: u32, h: u32, move rgba: Vec<u8>) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 500_000_000
+    while news.len() >= MOST_NEWS && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(4)) }
+    tell(line, server, news, News.Screen { name: name.clone(), shot: Pixels { path: SCREEN, w, h, rgba } })
+}
+
+/// Plays until the stream ends or the task is cancelled. Every frame is decoded, but only the newest of those that came together is shown.
+priv fn play_screen(line: std.sync.Shared<std.sync.Mutex<Server>>, ask: VideoAsk, news: std.sync.Channel<News>, said: std.sync.Channel<VideoSaid>) -> VideoState
+    needs { nako_media.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+{
+    let .Show { server, name, path, ticket, own } = ask else { return .Lost }
+    if !may_dial(server.url, server.test_tls) { return .Lost }
+    if !own && nako_media.C.video_open() != 0 { return .Broken }
+    defer { if !own { let _ = nako_media.C.video_close() } }
+    let how = try {
+        // The viewer owns this request until it closes, and a desktop where nothing moves sends little.
+        let request = http.ClientRequest.post("${server.url}$path").with_json(TicketBody { ticket: ticket.clone() })
+            .with_timeout(http.ClientTimeout { total_ms: 0, idle_ms: 0 }).with_max_response_bytes(1u64 << 50)
+        for header in login_headers(server) { request.headers.set(header.0, header.1)? }
+        let stream = nako_tls.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+        defer http.HttpStream.close(move stream)
+        if !stream.is_ok() { return .Lost }
+        let held: Vec<u8> = []
+        let playing = false
+        while stream.next_chunk()? is .Some(chunk) {
+            held.append_move(chunk.clone())
+            let at: u64 = 0
+            let last: (u64, u64) = (0, 0)
+            let size: [i32; 2] = [0, 0]
+            let found = false
+            while held.len() - at >= 4 {
+                let n = held[at].to_u64() + held[at + 1].to_u64() * 256 + held[at + 2].to_u64() * 65536 + held[at + 3].to_u64() * 16777216
+                if n == 0 || n > MOST_FRAME { return .Broken }
+                if held.len() - at < n + 4 { break }
+                last = (at + 4, at + 4 + n)
+                if !own {
+                    let got = nako_media.C.video_take(held[last.0..last.1], mut size)
+                    if got < 0 { return .Broken }
+                    if got == 1 { found = true }
+                }
+                at += n + 4
+            }
+            if at == 0 { continue }
+            if own {
+                // Each JPEG stands alone.
+                let .Some(art) = (try image.decode(held[last.0..last.1], image.Caps {})).ok() else { return .Broken }
+                show_frame(line, server, name, news, art.w, art.h, art.pixels.clone())
+            } else if found {
+                let rgba: Vec<u8> = Vec.filled(size[0].to_u64() * size[1].to_u64() * 4, 0u8)
+                if nako_media.C.video_picture(mut rgba) != 0 { return .Broken }
+                show_frame(line, server, name, news, size[0].to_u32(), size[1].to_u32(), move rgba)
+            }
+            if !playing && (own || found) { playing = true; let _ = said.send(VideoSaid { ticket: ticket.clone(), now: .Playing }) }
+            held = held[at..held.len()].to_vec()
+        }
+        VideoState.Lost
+    } catch { _ => VideoState.Lost }
+    how
+}
+
+/// Plays one desktop's video at a time, until the next ask.
+pub fn answer_video(line: std.sync.Shared<std.sync.Mutex<Server>>, test_ca: str, asks: std.sync.Channel<VideoAsk>, news: std.sync.Channel<News>, said: std.sync.Channel<VideoSaid>)
+    needs { nako_tls.C, nako_media.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let next = (try asks.recv()).ok()
+    while next is .Some(ask) {
+        if ask is .Stop { next = (try asks.recv()).ok(); continue }
+        let now = ask.clone()
+        next = scope {
+            let mine = std.tasks.scope_token()
+            let player = fork {
+                let how = provide { nako_tls.OpenSsl(test_ca) } { play_screen(line, now, news, said) }
+                if now is .Show { ticket, .. } { let _ = said.send(VideoSaid { ticket: ticket.clone(), now: how }) }
+            }
+            let after = (try asks.recv()).ok()
+            mine.cancel()
+            player.join_ok()
+            after
+        }
+    }
+}

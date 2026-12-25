@@ -1,0 +1,24 @@
+namespace nako_server
+
+test "a photo's rotation tag stands it upright" {
+    let tag = b"\xff\xd8\xff\xe1\x00\x22Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00\xff\xda"
+    assert photo_turn(tag) == 6
+    assert photo_turn(b"\xff\xd8\xff\xe1\xff\xffExif") == 1 && photo_turn(b"\xff\xd8") == 1
+    // Two pixels side by side, turned a quarter to the left.
+    let art = turn_photo(image.Image { w: 2, h: 1, pixels: [1, 1, 1, 255, 2, 2, 2, 255] }, 8)
+    assert art.w == 1 && art.h == 2 && art.pixels[0] == 2 && art.pixels[4] == 1
+}
+
+test "an uploaded name can't leave its folder" {
+    assert !upload_name("../../etc/passwd").contains("/")
+    assert upload_name("..") == "_." && upload_name("-rf") == "_rf" && upload_name(" a b.txt ") == "a b.txt"
+    assert !upload_name("a\nb]\0.txt").contains("\n")
+}
+
+test "files with nothing in them, too many or too large are refused" {
+    let one = Upload { filename: "a.txt", content_type: "text/plain", data: [65] }
+    assert (try prepare_uploads([Upload { data: [], ..one.clone() }])) is .Err(_)
+    assert (try prepare_uploads([one.clone() for _ in 0..11])) is .Err(_)
+    assert (try prepare_uploads([Upload { filename: "a.png", ..one.clone() }])) is .Err(_)
+    assert prepare_uploads([one])?[0].photo == .Some("")
+}

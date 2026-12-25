@@ -1,0 +1,40 @@
+/// When a Slack message was sent, written as the TypeScript's `Intl` does: "Thu, Jan 1, 1970, 12:01 AM UTC".
+namespace nako_gateway
+
+priv const WEEKDAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+/// The only zones `Intl` names in US English, by their hours behind UTC.
+priv const US_ZONES: [(str, i64); 13] = [("HST", 10), ("AKST", 9), ("AKDT", 8), ("PST", 8), ("PDT", 7), ("MST", 7), ("MDT", 6), ("CST", 6), ("CDT", 5), ("EST", 5), ("EDT", 4), ("AST", 4), ("ADT", 3)]
+
+/// One person's time zone.
+pub struct SlackClock { name: str, zone: time.TimeZone }
+
+/// UTC when `name` is "" or no zone.
+pub fn slack_clock(name: str) -> SlackClock needs { std.sys.Fs } {
+    if name.len() > 0 && (try load_zone(name)).ok() is .Some(zone) { SlackClock { name: name.clone(), zone } } else { SlackClock { name: "UTC", zone: time.TimeZone.utc() } }
+}
+
+priv fn zone_label(name: str, short: str, offset: i64) -> str {
+    match name {
+        "America/Adak" | "America/Atka" | "US/Aleutian" => return if offset == -36_000 { "HAST" } else { "HADT" },
+        // `Intl` gives these only an offset.
+        "America/Dawson" | "America/Hermosillo" | "America/Mazatlan" | "America/Whitehorse" | "Canada/Yukon" | "Mexico/BajaSur" => {}
+        _ => for (known, behind) in US_ZONES { if known == short && offset == -3600 * behind { return short.clone() } },
+    }
+    if offset == 0 && (short == "UTC" || short == "GMT") { return short.clone() }
+    let minutes = (if offset < 0 { -offset } else { offset }) / 60
+    let rest = minutes % 60
+    "GMT${if offset < 0 { "-" } else { "+" }}${minutes / 60}${if rest == 0 { "" } else if rest < 10 { ":0$rest" } else { ":$rest" }}"
+}
+
+/// `ts` is Slack's message id, which starts with the time in seconds.
+pub fn SlackClock.at(c: SlackClock, ts: str) -> str {
+    let secs = std.num.parse_i64(before(ts, ".")) ?? -1
+    // Up to the year 9999. Slack never sends anything else.
+    if secs < 0 || secs > 253_402_000_000 { return "at an unknown time" }
+    let info = c.zone.offset_at(secs)
+    let p = parts_at(secs * 1000, c.zone)
+    let year = std.time.civil_from_days(std.i64.div_floor(secs + info.offset_secs.to_i64(), 86_400)).year
+    let hour = if p.hour % 12 == 0 { 12 } else { p.hour % 12 }
+    "${WEEKDAYS[p.weekday]}, ${MONTHS[p.month - 1]} ${p.day}, $year, $hour:${if p.minute < 10 { "0" } else { "" }}${p.minute} ${if p.hour < 12 { "AM" } else { "PM" }} ${zone_label(c.name, info.abbrev, info.offset_secs.to_i64())}"
+}

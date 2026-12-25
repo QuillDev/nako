@@ -1,0 +1,127 @@
+/// Who may use a chat, and as whom. The scope is part of the chat key, so a permission change can never upgrade old history.
+namespace nako_gateway
+
+/// Checks only a live connector can make, asked again each time they matter.
+pub service Verify {
+    /// Whether the sender still sees this workspace channel.
+    fn workspace(channel: str, user: str) -> bool;
+    /// Whether the draft channel still has the audience it was approved for.
+    fn draft(channel: str) -> bool;
+}
+
+pub layer Verify.Never: Verify {
+    fn workspace(_channel: str, _user: str) -> bool { false }
+    fn draft(_channel: str) -> bool { false }
+}
+
+pub struct EventWorkspace { pub channel: str, pub user: str, pub linked_turn: Option<str> }
+
+/// A message that may ask for a code change in a draft channel. `target` is the channel's settings then, and `text` the sender's own words.
+pub struct EventDraft { pub channel: str, pub target: str, pub text: str = "",
+    /// The post that began the thread, and what Nako asked this sender before, as a list of `human` and `question`.
+    pub root: Option<str> = .None, pub clarification: Option<std.json.Value> = .None }
+
+/// A message whose sender may ask for links to their own messages in `source`. `text` is what they sent, `body` what the turn was asked and
+/// `slack` the settings then.
+pub struct EventLinks { pub channel: str, pub user: str, pub source: str, pub ts: str, pub text: str, pub body: str, pub slack: str }
+
+/// What the connector itself verified about a message. Never built from message text.
+pub struct ChatEvent {
+    pub team: str,
+    pub internal: bool,
+    pub workspace: Option<EventWorkspace>,
+    pub draft: Option<EventDraft>,
+    pub links: Option<EventLinks> = .None,
+}
+
+pub struct Teammate {
+    pub scope: str,
+    pub account_id: Option<str>,
+    pub accounts: Option<WorkAccounts>,
+    pub draft_only: bool,
+    pub team_workspace: bool,
+    pub profile: Option<Profile>,
+}
+
+pub enum Audience { Nobody, Owner, Team { who: Teammate } }
+
+/// The chat a scope suffix must sit on, or none when the sender or chat type is not valid.
+priv fn matches_chat(c: Config, source: str, kind: str, sender: str, chat: str, scope: str) -> bool {
+    // A shared thread names no sender. Blocks, allow lists and the verified event still apply to each one.
+    if is_shared_key(source, chat) { return kind == "thread" && is_slack_user(sender) && shares_threads(c, chat_channel(chat)) && scope != "draft:team" }
+    let suffix = ":$scope:$sender"
+    if !chat.ends_with(suffix) { return false }
+    let base: str = chat[0..chat.len() - suffix.len()].clone()
+    if source != "slack" { return is_digits(base, 1, 20) }
+    let channel = chat_channel(base)
+    if !is_platform_id(channel, if kind == "dm" { "D" } else { "CG" }, 1, NO_LIMIT) { return false }
+    if channel.len() == base.len() { return true }
+    is_timestamp(base[channel.len() + 1..base.len()], NO_LIMIT, NO_LIMIT)
+}
+
+priv fn draft_target(c: Config, chat: str, event: Option<ChatEvent>) -> Option<std.json.Value> {
+    let .Some(e) = event else { return .None }
+    let .Some(draft) = e.draft.clone() else { return .None }
+    if !e.internal || draft.channel != chat_channel(chat) { return .None }
+    let target = json_get(json_get(c.slack(), "draft_channels"), draft.channel)
+    if json_text(target, "team") == Option<str>.Some(e.team.clone()) && target.encode() == draft.target { .Some(target) } else { .None }
+}
+
+priv fn draft_audience(c: Config, source: str, scope: str, sender: str, chat: str, allowed: Vec<str>, event: Option<ChatEvent>) -> Audience
+    needs { sql.Db } fails { sql.Error, Refused }
+{
+    if source != "slack" || scope != "team" || allowed.contains(sender) || json_text(c.slack(), "team_preset") is .None ||
+        person_for(c, "slack", sender) is .Some(_) || c.my_account("slack") == Option<str>.Some(sender.clone()) { return .Nobody }
+    let .Some(target) = draft_target(c, chat, event) else { return .Nobody }
+    if !draft_requester(target, sender, true) || work_identity(c, source, sender)?.token is .Some(_) { return .Nobody }
+    .Team(Teammate { scope: scope.clone(), account_id: .None, accounts: .None, draft_only: true, team_workspace: false, profile: .None })
+}
+
+priv fn event_profile(c: Config, sender: str, scope: str, channel: str, event: ChatEvent) -> Option<Profile> {
+    let internal = event.internal && Option<str>.Some(event.team.clone()) == default_team(c)
+    let .Some(w) = event.workspace.clone() else { return slack_profile(c, sender, internal && scope == "dm") }
+    if !internal || w.channel != channel || w.user != sender || !slack_workspace(c, sender, channel) { return .None }
+    slack_profile(c, sender, true)
+}
+
+priv fn owner_audience(c: Config, source: str, kind: str, sender: str, chat: str, allowed: Vec<str>) -> Audience needs { sql.Db } fails { sql.Error, Refused } {
+    if allowed.len() > 0 && !allowed.contains(sender) { return .Nobody }
+    if !access_list(if source == "slack" { "slack-admins" } else { "discord-owners" })?.contains(sender) { return .Nobody }
+    if matches_chat(c, source, kind, sender, chat, if kind == "dm" { "owner" } else { "owner-channel" }) { .Owner } else { .Nobody }
+}
+
+pub fn audience(c: Config, source: str, chat: Option<str>, kind: Option<str>, sender: Option<str>, event: Option<ChatEvent>) -> Audience
+    needs { sql.Db } fails { sql.Error, Refused }
+{
+    if source != "slack" && source != "discord" { return .Nobody }
+    let user: str = (sender ?? "").clone()
+    let key = chat ?? ""
+    let type_name = kind ?? ""
+    if user.len() == 0 || key.len() == 0 || !c.module_enabled(source) { return .Nobody }
+    if !(if source == "slack" { is_slack_user(user) } else { is_digits(user, 1, 20) }) { return .Nobody }
+    if type_name != "dm" && type_name != "channel" && type_name != "thread" { return .Nobody }
+    let allowed = access_list("$source-users")?
+    if source == "slack" && access_list("slack-blocked")?.contains(user) { return .Nobody }
+    let scope: str = if type_name == "dm" { "dm" } else { "team" }
+    if matches_chat(c, source, type_name, user, key, "draft:team") { return draft_audience(c, source, scope, user, key, allowed, event)? }
+    if c.my_account(source) == Option<str>.Some(user.clone()) { return owner_audience(c, source, type_name, user, key, allowed)? }
+    if !allowed.contains(user) || !workspace_enabled(c) { return .Nobody }
+    let who = work_identity(c, source, user)?
+    if source == "discord" {
+        if event is .Some(_) { return .Nobody }
+        let profile = person_profile(c, "discord", user)
+        if profile is .None || !matches_chat(c, source, type_name, user, key, "${team_discord_token(c, user, who.token)}:$scope") { return .Nobody }
+        return .Team(Teammate { scope, account_id: who.account_id.clone(), accounts: .Some(who.accounts.clone()), draft_only: false, team_workspace: true, profile })
+    }
+    let .Some(e) = event else { return .Nobody }
+    let .Some(w) = e.workspace.clone() else { return .Nobody }
+    let .Some(profile) = event_profile(c, user, scope, chat_channel(key), e) else { return .Nobody }
+    let policy = profile_scope(c, .Some(profile.clone()), .Some(Workspace { channel: .Some(w.channel.clone()), linked_turn: w.linked_turn.clone() }), .Some(user.clone()))
+    if !matches_chat(c, source, type_name, user, key, "${who.token ?? "guest"}$policy:$scope") { return .Nobody }
+    .Team(Teammate { scope, account_id: who.account_id.clone(), accounts: .Some(who.accounts.clone()), draft_only: false, team_workspace: true, profile: .Some(profile) })
+}
+
+pub fn is_owner_chat(row: nako_agent.db.Session) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    if row.account_id != "default" { return false }
+    audience(get_config()?, row.source, row.chat_id, row.chat_type, row.user_id, .None)? is .Owner
+}

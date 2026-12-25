@@ -1,0 +1,40 @@
+/// What someone wrote back in a Slack DM, for the review module. Only times are read, never the words. Ported from review/slack.ts.
+namespace nako_gateway
+
+/// Waits out Slack's rate limit twice.
+priv fn dm_messages(method: str, body: std.json.Value) -> Vec<std.json.Value> needs { SlackWeb, std.sys.Clock } fails { Refused } {
+    for go in 0..3 {
+        let r = SlackWeb.send(method, body, false)?
+        if r.status == 429 && go < 2 { std.sys.Clock.sleep(std.time.millis((1000 * std.num.min<u64>(if r.retry_after == 0 { 5 } else { r.retry_after }, 30)).to_i64())); continue }
+        let said = checked_reply(method, r)?
+        let list = json_get(said, "messages")
+        let out: Vec<std.json.Value> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(m) { out.push(m.to_owned()) } }
+        return out
+    }
+    fail Refused { why: "Slack is rate limiting" }
+}
+
+/// The times of this person's messages after `ts`, oldest first: top level in the DM, and in the thread under it.
+pub fn replies_after(channel: str, user: str, ts: str) -> Vec<str> needs { SlackWeb, std.sys.Clock } fails { Refused } {
+    let all = dm_messages("conversations.history", json_object(["channel", "oldest", "limit"], [json_str(channel), json_str(ts), json_str("50")]))?
+    all.append_move(dm_messages("conversations.replies", json_object(["channel", "ts", "limit"], [json_str(channel), json_str(ts), json_str("200")]))?)
+    let out: Vec<str> = []
+    for m in all {
+        let at = json_text(m, "ts") ?? fail Refused { why: "Slack's messages couldn't be read" }
+        if json_text(m, "user") == Option<str>.Some(user.clone()) && ts_value(at) > ts_value(ts) && !out.contains(at) { out.push(at) }
+    }
+    out.sort_by { a, b => by_ts(a, b) }
+    out
+}
+
+/// Asks Slack. Without a Slack login there is nothing to read.
+pub fn slack_replies(keys: AccountKeys, channel: str, user: str, ts: str) -> Vec<str>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    if keys.token == "" { return [] }
+    if !may_carry(keys.secure, keys.api, SLACK_API) { fail Refused { why: "This server can't read Slack replies yet" } }
+    provide { ChatWire.Live(keys.secure.test_ca) } {
+        provide { SlackWeb.Http(SlackKeys { api: keys.api.clone(), bot: keys.token.clone(), app: "", secure: keys.secure.clone() }) } { replies_after(channel, user, ts)? }
+    }
+}

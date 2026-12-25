@@ -1,0 +1,174 @@
+/// Which Nako release is installed and which is newest. Ported from portal/server/machine/release_update.ts.
+/// The install's own script looks up the newest version, and changes nothing when asked with --check.
+namespace nako_server
+
+priv const RELEASE_SECONDS: u64 = 60
+priv const RELEASE_FRESH_NS: u64 = 55_000_000_000
+/// How long a started update counts as running before its unit is asked.
+priv const START_GRACE_NS: u64 = 15_000_000_000
+priv const UPDATE_UNIT: str = "nako-update.service"
+/// Updates this server itself, when it runs from a release of its own.
+priv const OWN_UPDATE_UNIT: str = "nako-server-update.service"
+priv const FAILED_START: str = "Couldn't start the update"
+priv const HOLDS_HOME: str = "This server does the background work for this home, so the installed Nako can't take over. Turn NAKO_BLOOD_BACKGROUND off first."
+priv const NO_RELEASE: str = "this portal doesn't run from an installed release"
+
+/// `notes` are the changes between two versions, by both. `target` is the version an update is on its way to, or "".
+pub struct ReleaseBoard { priv busy: bool = false, priv target: str = "", priv started: u64 = 0, priv error: str = "", priv latest: str = "", priv checked: Option<u64> = .None, priv notes: Map<(str, str), Vec<str>> = Map.new() }
+
+@derive(std.Json)
+priv struct ReleaseState { installed: Option<str>, latest: Option<str>, available: bool, updating: bool, error: Option<str>, changes: Option<Vec<str>> }
+
+/// Where releases are kept: this server's own when it runs from one, else the TypeScript's.
+priv fn release_root(site: Site) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let shared = shared_root(site)
+    let program = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
+    if program.starts_with("$shared/blood/releases/") { "$shared/blood" } else { shared }
+}
+
+priv fn is_own_release(root: str) -> bool { root.ends_with("/nako/blood") }
+
+priv fn update_unit(root: str) -> str { if is_own_release(root) { OWN_UPDATE_UNIT.clone() } else { UPDATE_UNIT.clone() } }
+
+priv fn shared_root(site: Site) -> str needs { nako_agent.tools.ToolState } {
+    for entry in nako_agent.tools.ToolState.env() { if entry.starts_with("XDG_DATA_HOME=") && entry.len() > 14 { return "${entry[14..]}/nako" } }
+    "${site.user_home}/.local/share/nako"
+}
+
+/// The version in package.blood, which code can't read. Change both together.
+priv const OWN_VERSION: str = "0.1.0-blood"
+
+/// This server's own version: the VERSION file beside its program, or the one above.
+pub fn own_build() -> AgentBuild needs { std.sys.Fs } {
+    let program = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
+    let folder = (try std.path.parent(program)).ok() ?? ""
+    let found = if folder == "" { "" } else { nako_agent.text.trim(std.sys.Fs.read_text("$folder/VERSION") ?? "") }
+    let version = if found == "" { OWN_VERSION.clone() } else { found }
+    AgentBuild { version: version.clone(), build: version, queued: .None }
+}
+
+priv fn installed_release(root: str) -> str needs { std.sys.Fs } { nako_agent.text.trim(std.sys.Fs.read_text("$root/current/VERSION") ?? "") }
+
+/// The commit a nightly names, or a release's tag.
+priv fn release_ref(version: str) -> str {
+    let parts = version.split(".")
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() > 1 && nako_gateway.text_matches("[0-9a-f]{7,40}", last) { last } else { "v$version" }
+}
+
+/// What changed, newest first. None when GitHub can't be asked.
+priv fn release_changes(root: str, installed: str, latest: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> Option<Vec<str>>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let key = (installed.clone(), latest.clone())
+    if realm.with_mutex({ mut r => r.release.notes.lookup(key) }) is .Some(known) { return .Some(known.clone()) }
+    let repo = ""
+    for line in (std.sys.Fs.read_text("$root/current/scripts/install.sh") ?? "").split("\n") {
+        if repo != "" || !line.starts_with("repo=https://github.com/") { continue }
+        let rest = line[24..].clone()
+        let parts = rest.split("/")
+        if parts.len() >= 3 && parts[2].starts_with("releases") && nako_gateway.text_matches("[^/\\s]+/[^/\\s]+", "${parts[0]}/${parts[1]}") { repo = "${parts[0]}/${parts[1]}" }
+    }
+    if repo == "" { return .None }
+    let said = (try send_work(site.reach, "https://api.github.com/repos/$repo/compare/${release_ref(installed)}...${release_ref(latest)}", [], .None, 16_000_000)).ok() ?? return .None
+    if said.status < 200 || said.status > 299 { return .None }
+    let commits = nako_gateway.json_get(std.json.Value.parse(said.text) ?? return .None, "commits")
+    if !commits.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..commits.len() {
+        let title = (nako_gateway.json_text(nako_gateway.json_get(commits.at(commits.len() - 1 - i) ?? std.json.Value.Null, "commit"), "message") ?? "").split("\n")[0].clone()
+        if title != "" && !title.starts_with("Merge ") { out.push(title) }
+    }
+    realm.with_mutex { mut r => r.release.notes.insert(key, out.clone()) }
+    .Some(out)
+}
+
+/// Asks the install's script for the newest version.
+priv fn check_release(root: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    let ran = (try run_program(["bash", "$root/current/scripts/install.sh", "--check"], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576, realm)).ok()
+    let found = ""
+    if ran is .Some(r) && r.code == "0" { let lines = nako_agent.text.trim(std.text.from_utf8_lossy(r.out)).split("\n"); found = nako_agent.text.trim(lines[lines.len() - 1]) }
+    let now = std.sys.Clock.now()
+    realm.with_mutex { mut r => if found != "" { r.release.latest = found.clone() }; r.release.checked = .Some(now) }
+}
+
+priv fn is_updating(root: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    let ran = (try run_program(["systemctl", "--user", "is-active", update_unit(root)], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576, realm)).ok() ?? return false
+    let said = nako_agent.text.trim(std.text.from_utf8_lossy(ran.out))
+    said == "activating" || said == "active" || said == "reloading"
+}
+
+/// One request at a time asks or starts, so two presses start one update.
+priv fn claim_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Clock } fails { Refused } {
+    while !is_closing(realm) {
+        if realm.with_mutex({ mut r => let free = !r.release.busy; r.release.busy = true; free }) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail offline()
+}
+
+priv fn free_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>) { realm.with_mutex { mut r => r.release.busy = false } }
+
+priv fn release_state(root: str, updating: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> ReleaseState
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let installed = installed_release(root)
+    let (latest, target, error) = realm.with_mutex { mut r => (r.release.latest.clone(), r.release.target.clone(), r.release.error.clone()) }
+    let available = latest != "" && latest != installed
+    ReleaseState {
+        installed: some_text(.Some(installed.clone())), latest: some_text(.Some(if updating { target } else { latest.clone() })), available, updating, error: some_text(.Some(error)),
+        changes: if available && !updating { release_changes(root, installed, latest, realm, site) } else { .None },
+    }
+}
+
+/// What is installed, newest and under way. The caller has claimed the board.
+priv fn look_at_release(root: str, fresh: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> ReleaseState
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let (target, started, checked) = realm.with_mutex { mut r => (r.release.target.clone(), r.release.started, r.release.checked) }
+    // The unit takes a moment to show that it runs.
+    if target != "" && (std.sys.Clock.now() - started < START_GRACE_NS || is_updating(root, realm)) { return release_state(root, true, realm, site) }
+    let due = match checked { .Some(at) => std.sys.Clock.now() - at >= RELEASE_FRESH_NS, .None => true }
+    if due || fresh { check_release(root, realm) }
+    if target != "" {
+        let installed = installed_release(root)
+        realm.with_mutex { mut r =>
+            if installed != target { r.release.error = "The update to $target didn't finish. Still on ${if installed == "" { "unknown" } else { installed }}." }
+            r.release.target = ""
+        }
+    }
+    release_state(root, false, realm, site)
+}
+
+/// Runs on a worker, since the script asks GitHub.
+pub fn answer_release(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+{
+    let root = release_root(site)
+    if installed_release(root) == "" { fail Refused { status: 404, message: NO_RELEASE } }
+    claim_release(realm)?
+    defer free_release(realm)
+    json_reply(look_at_release(root, query_value(req, "check") == .Some("1"), realm, site))
+}
+
+/// Starts the update of the releases this server runs from, or else of the installed TypeScript Nako. Nothing in the request matters.
+pub fn start_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+{
+    let root = release_root(site)
+    if installed_release(root) == "" { fail Refused { status: 409, message: "This portal doesn't run from an installed release" } }
+    if site.background && !is_own_release(root) { fail Refused { status: 409, message: HOLDS_HOME } }
+    claim_release(realm)?
+    defer free_release(realm)
+    let now = look_at_release(root, false, realm, site)
+    if now.updating { return json_reply(now) }
+    if !now.available { fail Refused { status: 409, message: "Already up to date" } }
+    let why = try {
+        let ran = run_program(["systemctl", "--user", "start", "--no-block", update_unit(root)], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576, realm)?
+        if ran.code == "0" { "" } else { let said = nako_agent.text.trim(std.text.from_utf8_lossy(ran.out)); if said == "" { FAILED_START.clone() } else { "$FAILED_START: $said" } }
+    } catch { BadCommand { why } => "$FAILED_START: $why", std.sys.IoError { kind, .. } => "$FAILED_START: ${kind.message()}" }
+    if why != "" { fail Refused { status: 409, message: why } }
+    let at = std.sys.Clock.now()
+    realm.with_mutex { mut r => r.release.target = r.release.latest.clone(); r.release.started = at; r.release.error = "" }
+    json_reply(release_state(root, true, realm, site))
+}

@@ -1,0 +1,37 @@
+/// Linking chat identities to member accounts.
+namespace nako_gateway
+
+test "a link code works once, for the account that enters it, and never displaces another link" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv("config:default", "{\"modules\":{\"slack\":{\"enabled\":true,\"settings\":{\"my_account\":\"UOWNER\"}}}}")?
+        for m in ["ann", "bob"] { nako_agent.db.set_kv("portal:role:$m", "user")? }
+        let who = ChatUser { platform: "slack", user_id: "U1" }
+        assert change_links(.Issue { who: ChatUser { platform: "slack", user_id: "UOWNER" } })? is .None
+        let code = change_links(.Issue { who: who.clone() })? ?? ""
+        assert code.len() == 11 && !(nako_agent.db.get_kv("portal:chat-bindings")? ?? "").contains(code)
+        assert change_links(.Claim { account: "ann", code: code.clone(), platform: .Some("discord") })? is .None
+        assert change_links(.Claim { account: "ann", code: std.text.lower(code), platform: .Some("slack") })?.is_some()
+        assert change_links(.Claim { account: "bob", code, platform: .Some("slack") })? is .None
+        assert change_links(.Assign { account: "bob", who: who.clone() })? is .None
+        assert change_links(.Assign { account: "default", who: ChatUser { platform: "slack", user_id: "U2" } })? is .None
+        assert connections(.None)? == [Connection { account_id: "ann", platform: "slack", user_id: "U1" }]
+
+        assert change_links(.Unlink { account: "bob", who: who.clone() })? is .None
+        let _ = change_links(.Clear { account: "ann" })?
+        assert connections(.None)?.len() == 0
+        // The contact stays remembered as hers, so her connected accounts still block the shared login.
+        assert read_links(link_state()?, "former", false)?.any({ l => l.account_id == "ann" && l.user_id == "U1" })
+    }
+}
+
+test "five wrong codes lock an account out, even for a right one" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv("config:default", "{\"modules\":{\"slack\":{\"enabled\":true}}}")?
+        nako_agent.db.set_kv("portal:role:ann", "user")?
+        let code = change_links(.Issue { who: ChatUser { platform: "slack", user_id: "U1" } })? ?? ""
+        for _ in 0..5 { assert change_links(.Claim { account: "ann", code: "WRONG-CODES", platform: .None })? is .None }
+        assert change_links(.Claim { account: "ann", code, platform: .None })? is .None && connections(.None)?.len() == 0
+    }
+}

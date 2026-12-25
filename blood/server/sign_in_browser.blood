@@ -1,0 +1,225 @@
+/// One DevTools connection to a desktop's Chrome, for one sign-in. It ends with it. Ported from gateway/auth/cdp.ts.
+/// Nothing a page or Chrome says is logged, since it can repeat what was typed.
+namespace nako_server
+
+priv const CDP_GONE: str = "CDP connection closed"
+priv const CANCELLED: str = "Sign-in cancelled"
+priv const CDP_NS: u64 = 15_000_000_000
+priv const CLEAN_NS: u64 = 3_000_000_000
+priv const MS: u64 = 1_000_000
+
+/// Why the browser part ended early.
+priv struct Snag { why: str }
+
+/// Something Chrome reported by itself.
+priv struct CdpNews { method: str, params: std.json.Value }
+
+/// Where the page in front is heading. `revision` counts what it did, and `pending` is the load it started.
+priv struct FrameWatch { frame: str, revision: u64, pending: str }
+
+pub linear struct SignInTab {
+    conn: http.WsConn, sent: i64, turn: str,
+    /// The page messages go to on a connection to the whole browser, else "".
+    session: str,
+    /// Reports about passkeys, kept until someone looks.
+    news: Vec<CdpNews>,
+    loads: u64, over: bool, watch: Option<FrameWatch>,
+}
+
+priv fn tab_address(port: u64) -> str { "http://127.0.0.1:$port" }
+
+priv fn cdp_ask(port: u64, path: str, put: bool) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Snag } {
+    let wait = http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 }
+    provide { http.TlsNone } {
+        try {
+            let url = "${tab_address(port)}$path"
+            let q = if put { http.ClientRequest.put(url) } else { http.ClientRequest.get(url) }
+            let s = http.HttpStream.open(q.with_timeout(wait), http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(4_194_304) })?
+            defer http.HttpStream.close(move s)
+            if !s.is_ok() { fail Snag { why: "Desktop Chrome answered HTTP ${s.status()}" } }
+            std.json.Value.parse(s.read_all_text()?)?
+        } catch {
+            Snag { why } => fail Snag { why },
+            _ => fail Snag { why: "Desktop Chrome is not reachable. Open the desktop first." },
+        }
+    }
+}
+
+priv fn await_chrome(port: u64, turn: str, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, nako_agent.tools.ToolState } fails { Snag } {
+    while true {
+        if nako_agent.tools.ToolState.stopped(turn) { fail Snag { why: CANCELLED } }
+        if (try cdp_ask(port, "/json/version", false)).is_ok() { return }
+        if std.sys.Clock.now() >= until { fail Snag { why: "Desktop Chrome is not reachable. Open the desktop first." } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn origin_in(raw: str) -> str { match (try std.url.parse(raw)).ok() { .Some(u) => u.origin(), .None => "" } }
+
+/// The tab already on that site, else the first one showing a site, else any, else a new one.
+priv fn pick_tab(port: u64, wanted: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Snag } {
+    let pages: Vec<(str, str)> = []
+    for t in list_items(cdp_ask(port, "/json/list", false)?) {
+        let url = nako_gateway.json_text(t, "url") ?? ""
+        let at = nako_gateway.json_text(t, "webSocketDebuggerUrl") ?? ""
+        if nako_gateway.json_text(t, "type") == .Some("page") && at != "" && !url.starts_with("chrome-extension://") && !url.starts_with("devtools://") { pages.push((url, at)) }
+    }
+    let site = origin_in(wanted)
+    if site != "" { for p in pages { if origin_in(p.0) == site { return p.1.clone() } } }
+    for p in pages { if p.0 != "about:blank" && !p.0.starts_with("chrome://") { return p.1.clone() } }
+    if pages.len() > 0 { return pages[0].1.clone() }
+    nako_gateway.json_text(cdp_ask(port, "/json/new?about:blank", true)?, "webSocketDebuggerUrl") ?? fail Snag { why: "Desktop Chrome target has no debugger socket" }
+}
+
+priv fn open_sign_in_tab(port: u64, wanted: str, turn: str) -> SignInTab
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState } fails { Snag }
+{
+    let t = connect_devtools(port, pick_tab(port, wanted)?, turn)?
+    let none: Vec<(str, std.json.Value)> = []
+    let _ = (try t.ask("Page.enable", none)).ok()
+    let _ = (try t.ask("Page.bringToFront", none)).ok()
+    let _ = (try t.ask("Emulation.setFocusEmulationEnabled", [("enabled", js_flag(true))])).ok()
+    move t
+}
+
+/// Connects to a DevTools address Chrome gave, which must be on that port of this machine.
+pub fn connect_devtools(port: u64, url: str, turn: str) -> SignInTab needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Snag } {
+    if !url.starts_with("ws://127.0.0.1:$port/") && !url.starts_with("ws://localhost:$port/") { fail Snag { why: "CDP websocket failed to open" } }
+    let limits = http.WsClientConfig { max_frame_bytes: 16_777_216, max_message_bytes: 16_777_216 }
+    let conn = http.WsConn.connect(url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: limits }) ?? fail Snag { why: "CDP websocket failed to open" }
+    SignInTab { conn: move conn, sent: 0, turn: turn.clone(), session: "", news: [], loads: 0, over: false, watch: .None }
+}
+
+pub fn SignInTab.close(move t: SignInTab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let SignInTab { conn, sent: _, turn: _, session: _, news: _, loads: _, over: _, watch: _ } = move t
+    http.WsConn.abort(move conn)
+}
+
+priv fn js_flag(b: bool) -> std.json.Value { .Bool { value: b } }
+
+/// Reads one message, or nothing by `until`. Answers a reply to `id`, and keeps the rest.
+priv fn SignInTab.hear(mut t: SignInTab, id: i64, until: u64) -> Option<std.json.Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Snag } {
+    match (try t.conn.next_event(until)) {
+        .Ok(.Some(.Message(.Text(raw)))) => {
+            let m = std.json.Value.parse(raw) ?? return .None
+            let method = nako_gateway.json_text(m, "method") ?? ""
+            if method != "" { t.note(method, nako_gateway.json_get(m, "params")); return .None }
+            if nako_gateway.json_get(m, "id").as_i64() == .Some(id) { .Some(m) } else { .None }
+        }
+        .Ok(.Some(.Closed(_))) | .Ok(.None) => { t.over = true; fail Snag { why: CDP_GONE } }
+        .Ok(.Some(_)) => .None,
+        .Err(.Transport(why)) => { if why is .Timeout {} { return .None }; t.over = true; fail Snag { why: CDP_GONE } }
+        .Err(.Protocol(_)) => { t.over = true; fail Snag { why: CDP_GONE } }
+    }
+}
+
+priv fn SignInTab.note(mut t: SignInTab, method: str, params: std.json.Value) {
+    if method == "Page.loadEventFired" { t.loads += 1 }
+    if method.starts_with("WebAuthn.") { t.news.push(CdpNews { method: method.clone(), params: params.clone() }) }
+    let .Some(w) = t.watch.clone() else { return }
+    let frame = nako_gateway.json_get(params, "frame")
+    let id = if method == "Page.frameNavigated" { nako_gateway.json_text(frame, "id") } else { nako_gateway.json_text(params, "frameId") }
+    if id != .Some(w.frame.clone()) { return }
+    match method {
+        "Page.frameStartedNavigating" => {
+            let kind = nako_gateway.json_text(params, "navigationType") ?? ""
+            let loader = nako_gateway.json_text(params, "loaderId") ?? return
+            // History and fragment changes load nothing new.
+            if kind != "sameDocument" && kind != "historySameDocument" { w.pending = loader }
+        }
+        // An older page can arrive after the next load has begun.
+        "Page.frameNavigated" => { if nako_gateway.json_text(frame, "loaderId") == .Some(w.pending.clone()) { w.pending = "" } }
+        "Page.navigatedWithinDocument" => {}
+        "Page.frameStoppedLoading" => { if w.pending == "" { return }; w.pending = "" }
+        _ => return,
+    }
+    w.revision += 1
+    t.watch = .Some(w)
+}
+
+/// Listens for a while without asking anything.
+pub fn SignInTab.pause(mut t: SignInTab, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    let until = std.sys.Clock.now() + ms * MS
+    while std.sys.Clock.now() < until {
+        if nako_agent.tools.ToolState.stopped(t.turn) { fail Snag { why: CANCELLED } }
+        let _ = t.hear(-1, std.num.min(until, std.sys.Clock.now() + 50 * MS))?
+    }
+}
+
+/// `clean` also works in a stopped turn, for putting Chrome back as it was.
+pub fn SignInTab.send(mut t: SignInTab, method: str, params: Vec<(str, std.json.Value)>, wait: u64, clean: bool) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag }
+{
+    if t.over { fail Snag { why: CDP_GONE } }
+    if !clean && nako_agent.tools.ToolState.stopped(t.turn) { fail Snag { why: CANCELLED } }
+    t.sent += 1
+    let id = t.sent
+    let until = std.sys.Clock.now() + wait
+    let fields: Vec<(str, std.json.Value)> = [("id", std.json.Value.from_i64(id)), ("method", js_text(method)), ("params", js_object(params))]
+    if t.session != "" { fields.push(("sessionId", js_text(t.session))) }
+    let line = js_object(fields).encode()
+    if (try t.conn.send_text(line, until)).is_err() { t.over = true; fail Snag { why: CDP_GONE } }
+    while std.sys.Clock.now() < until {
+        if !clean && nako_agent.tools.ToolState.stopped(t.turn) { fail Snag { why: CANCELLED } }
+        let .Some(m) = t.hear(id, std.num.min(until, std.sys.Clock.now() + 100 * MS))? else { continue }
+        if given_field(m, "error") is .Some(e) { fail Snag { why: nako_gateway.json_text(e, "message") ?? "CDP $method failed" } }
+        return nako_gateway.json_get(m, "result")
+    }
+    fail Snag { why: "CDP $method timed out" }
+}
+
+pub fn SignInTab.ask(mut t: SignInTab, method: str, params: Vec<(str, std.json.Value)>) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } { t.send(method, params, CDP_NS, false)? }
+
+/// Undoes something, whatever became of the turn.
+pub fn SignInTab.tidy(mut t: SignInTab, method: str, params: Vec<(str, std.json.Value)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+    let _ = (try t.send(method, params, CLEAN_NS, true)).ok()
+}
+
+/// Runs a script from sign_in_pages.blood with these values. Never pass it a secret: what a script is given can show up in Chrome's errors.
+pub fn SignInTab.run(mut t: SignInTab, script: str, given: Vec<std.json.Value>, wait: u64) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag }
+{
+    let words = std.text.join([v.encode() for v in given], ", ")
+    let said = t.send("Runtime.evaluate", [("expression", js_text("($script)($words)")), ("returnByValue", js_flag(true)), ("awaitPromise", js_flag(true))], wait, false)?
+    if given_field(said, "exceptionDetails") is .Some(_) { fail Snag { why: "The page could not be read" } }
+    nako_gateway.json_get(nako_gateway.json_get(said, "result"), "value")
+}
+
+pub fn SignInTab.is_true(mut t: SignInTab, script: str, given: Vec<std.json.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    t.run(script, given, CDP_NS)?.as_bool() ?? false
+}
+
+pub fn SignInTab.address(mut t: SignInTab) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    t.run("() => location.href", [], CDP_NS)?.as_str() ?? ""
+}
+
+/// Opens an address and waits until it has loaded, at most until `until`.
+pub fn SignInTab.go(mut t: SignInTab, url: str, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    let seen = t.loads
+    let said = t.ask("Page.navigate", [("url", js_text(url))])?
+    let why = nako_gateway.json_text(said, "errorText") ?? ""
+    if why != "" { fail Snag { why: "Navigation failed: $why" } }
+    while t.loads == seen && std.sys.Clock.now() < until { t.pause(20)? }
+}
+
+/// Types into a field through Chrome's own input, so the text is never part of a script.
+pub fn SignInTab.fill(mut t: SignInTab, selector: str, value: str, password: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    if !t.is_true(FOCUS_FIELD, [js_text(selector), js_flag(password)])? { return false }
+    if (try t.ask("Input.insertText", [("text", js_text(value))])).is_err() { fail Snag { why: "Chrome did not take the text" } }
+    true
+}
+
+pub fn SignInTab.press(mut t: SignInTab, key: str, code: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    for kind in ["rawKeyDown", "keyUp"] {
+        let n = std.json.Value.from_i64(code)
+        let _ = t.ask("Input.dispatchKeyEvent", [("type", js_text(kind)), ("key", js_text(key)), ("code", js_text(key)), ("windowsVirtualKeyCode", n.clone()), ("nativeVirtualKeyCode", n)])?
+    }
+}
+
+/// Starts following where the page in front goes.
+pub fn SignInTab.follow(mut t: SignInTab, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    let tree = t.send("Page.getFrameTree", [], wait, false)?
+    let id = nako_gateway.json_text(nako_gateway.json_get(nako_gateway.json_get(tree, "frameTree"), "frame"), "id") ?? fail Snag { why: "The page could not be read" }
+    t.watch = .Some(FrameWatch { frame: id, revision: 0, pending: "" })
+}

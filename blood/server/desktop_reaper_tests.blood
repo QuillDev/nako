@@ -1,0 +1,60 @@
+namespace nako_server
+
+test "a finished chat's desktop is deleted, but not once the chat is open again, unknown or can't be read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nako_sqlite.C } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = dir.path()
+        put_file("$top/bin/systemctl", "#!/bin/sh\necho ActiveState=inactive\n", 0o700)?
+        let site = Site {
+            background: true, db: "$top/nako.db", server: "", peer_token: "", read_only: false, origin: "", home: top.clone(), user_home: top.clone(), own_host: "", preview_host: "",
+            rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: "", speech: SpeechRules.compile()?, doc_store: "", doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?,
+            environments: .None, reach: nako_agent.model.Reach { home: top.clone() }, hex: .None, proxies: nako_gateway.ConnectorProxies {},
+        }
+        let env: Vec<str> = ["PATH=$top/bin", "XDG_RUNTIME_DIR=$top/run"]
+        let r = DesktopRoot { root: "$top/desks", service: "made-up", prefix: "made-up", viewer_url: "", expose: "", unexpose: "", port_base: 1, slots: 1, user_home: top.clone(), runtime_dir: "$top/run", env: env.clone() }
+        let realm = std.sync.Shared.new_mutex(Realm.new())
+        defer std.sync.Shared.release_mutex(move realm)
+        provide { nako_agent.tools.ToolState.Memory(env), nako_sqlite.OpenAs(site.db, false) } {
+            nako_agent.db.migrate()?
+            let chat = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("c"), title: .None })?.id
+            put_file("${r.root}/work/env", "KIND=wayland\nOWNER_SESSION=$chat\n", 0o600)?
+            put_file("${r.root}/lost/env", "KIND=wayland\nOWNER_SESSION=nobody\n", 0o600)?
+            let work = read_desktop(r, "work") ?? fail refuse("no desktop")
+            let lost = read_desktop(r, "lost") ?? fail refuse("no desktop")
+            // Open again by the time of the second look.
+            assert !purge_finished(r, work, site, realm)? && is_there("${r.root}/work/env")
+            assert !purge_finished(r, lost, site, realm)? && is_there("${r.root}/lost/env")
+            let _ = sql"UPDATE sessions SET archived = 1 WHERE id = $chat".exec()?
+            assert !purge_finished(r, work, Site { db: "$top/missing.db", ..site.clone() }, realm)? && is_there("${r.root}/work/env")
+            assert !purge_finished(r, HostedDesktop { owner: "someone", ..work.clone() }, site, realm)? && is_there("${r.root}/work/env")
+            assert purge_finished(r, work, site, realm)? && !is_there("${r.root}/work")
+        }
+    }
+}
+
+test "a pass takes a spare thread only when it is due, one at a time, and tries again soon without one" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    provide { std.sys.MemFs, std.sys.Clock.Live, nako_agent.tools.ToolState.Memory([]) } {
+        let site = Site {
+            background: true, db: "", server: "", peer_token: "", read_only: false, origin: "", home: "/home", user_home: "/user", own_host: "", preview_host: "",
+            rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: "", speech: SpeechRules.compile()?, doc_store: "", doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?,
+            environments: .None, reach: nako_agent.model.Reach { home: "/home" }, hex: .None, proxies: nako_gateway.ConnectorProxies {},
+        }
+        let now = std.sys.Clock.now()
+        nako_agent.tools.ToolState.set_spare(0)
+        let due = now
+        assert !may_run_reaper(realm, site, mut due) && due > now && due < now + REAP_NS
+        nako_agent.tools.ToolState.set_spare(2)
+        due = now + REAP_NS
+        assert !may_run_reaper(realm, site, mut due)
+        due = now
+        assert !may_run_reaper(realm, Site { background: false, ..site.clone() }, mut due) && !may_run_reaper(realm, Site { extension: "/ext", ..site.clone() }, mut due)
+        assert may_run_reaper(realm, site, mut due) && due >= now + REAP_NS
+        // The next one waits until this one is over, and only one thread was taken.
+        due = now
+        assert !may_run_reaper(realm, site, mut due)
+        assert nako_agent.tools.ToolState.take_thread() && !nako_agent.tools.ToolState.take_thread()
+    }
+}

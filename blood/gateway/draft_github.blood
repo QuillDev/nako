@@ -1,0 +1,226 @@
+/// GitHub for code change requests, as an app that may only touch the one repo named in the settings. It never looks at gh or the environment.
+namespace nako_gateway
+
+pub struct HubReply { pub status: u16, pub body: std.json.Value }
+
+/// One request to GitHub's API. A redirect is an answer like any other, and never followed.
+pub shareable service DraftHub { fn send(token: str, path: str, body: Option<std.json.Value>) -> HubReply fails { Refused }; }
+
+/// What the database thread and Slack say about the request behind a draft. Each is asked again every time.
+pub shareable service DraftGate {
+    /// Whether the turn, its sender, the channel and its settings still allow a draft.
+    fn allowed() -> bool;
+    /// The same, after Slack confirmed the sender and the channel just now.
+    fn confirmed() -> bool;
+    /// Takes this thread's only draft. False when it was taken before.
+    fn claim(value: str) -> bool;
+    fn finish(value: str);
+}
+
+priv const GITHUB_API: str = "https://api.github.com"
+priv const HUB_MS: u64 = 15_000
+priv const HUB_MOST: u64 = 32_000_000
+priv const MOST_SOURCE: u64 = 262_144
+
+priv fn no_draft() -> Refused { Refused { why: "No draft" } }
+
+/// GitHub's own address, or its name on the provider proxy of this machine.
+priv fn github_address(reach: nako_agent.model.Reach, path: str) -> str fails { Refused } {
+    let base = if reach.proxy != "" { if !nako_agent.model.is_local_proxy(reach.proxy) { fail no_draft() }; "${reach.proxy}/github" } else { GITHUB_API.clone() }
+    let url = "$base$path"
+    if !path.starts_with("/") || !nako_agent.model.may_dial(reach.secure, url) { fail no_draft() }
+    url
+}
+
+pub layer DraftHub.Live(reach: nako_agent.model.Reach): DraftHub needs { ChatWire } {
+    fn send(token: str, path: str, body: Option<std.json.Value>) -> HubReply fails { Refused } {
+        let url = github_address(reach, path)?
+        try {
+            let q = match body { .Some(v) => http.ClientRequest.post(url).with_text_body(v.encode()), .None => http.ClientRequest.get(url) }
+            q = q.with_bearer(token)?.with_header("user-agent", "nako")?.with_header("content-type", "application/json")?
+            let r = ChatWire.ask(q.with_max_response_bytes(HUB_MOST).with_timeout(http.ClientTimeout { connect_ms: HUB_MS, headers_ms: HUB_MS, total_ms: HUB_MS, idle_ms: HUB_MS }))?
+            HubReply { status: r.status, body: std.json.Value.parse(std.text.from_utf8_lossy(r.body)) ?? std.json.Value.Null }
+        } catch { _ => fail no_draft() }
+    }
+}
+
+/// Access is asked before every request, reads included.
+priv fn hub(token: str, path: str, body: Option<std.json.Value>) -> std.json.Value needs { DraftHub, DraftGate } fails { Refused } {
+    if !DraftGate.allowed() { fail no_draft() }
+    let r = DraftHub.send(token, path, body)?
+    if r.status != (if body is .Some(_) { 201 } else { 200 }) { fail no_draft() }
+    r.body
+}
+
+// The token
+
+/// The app's key as PKCS#8. Some vault imports fold a PEM into one line, and GitHub hands out PKCS#1.
+priv fn app_key(text: str) -> Vec<u8> fails { Refused } {
+    let m = regex.compile_pcre(r"-----BEGIN (RSA )?PRIVATE KEY-----([\sA-Za-z0-9+/=]+)-----END (?:RSA )?PRIVATE KEY-----") ?? fail no_draft()
+    let caps = m.captures_at(text, 0) ?? fail no_draft()
+    let at = caps[2] ?? fail no_draft()
+    let packed: str = text[at.lo..at.hi].clone()
+    let der = std.enc.base64_decode_vec(replace_matches(packed, r"\s+", regex.PcreOptions {}, { _ => "" }), .Standard) ?? fail no_draft()
+    if caps[1] is .None { return der }
+    let inner: Vec<u8> = [0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]
+    inner.append_move(der_part(0x04, der))
+    der_part(0x30, inner)
+}
+
+priv fn der_part(tag: u8, body: Vec<u8>) -> Vec<u8> {
+    let n = body.len()
+    let out: Vec<u8> = [tag]
+    if n < 128 { out.push(n.to_u8()) } else if n < 256 { out.push(0x81); out.push(n.to_u8()) } else { out.push(0x82); out.push((n / 256).to_u8()); out.push((n % 256).to_u8()) }
+    out.append_cloned(body)
+    out
+}
+
+priv fn url_part(v: std.json.Value) -> str { std.enc.base64_str(std.bytes.of_str(v.encode()), .UrlNoPad) }
+
+priv fn app_login(app: i64, key: str, now: i64) -> str needs { nako_tls.C } fails { Refused } {
+    let said = "${url_part(json_object(["alg", "typ"], [json_str("RS256"), json_str("JWT")]))}.${url_part(json_object(["iss", "iat", "exp"], [json_str("$app"), std.json.Value.from_i64(now - 60), std.json.Value.from_i64(now + 300)]))}"
+    let sig = nako_tls.rsa_sha256_sign(app_key(key)?, std.bytes.of_str(said)) ?? fail no_draft()
+    "$said.${std.enc.base64_str(sig, .UrlNoPad)}"
+}
+
+/// A token for exactly this repo with exactly `access`, "read" or "write", to its contents and pull requests. Anything more or less is refused.
+priv fn repo_token(home: str, target: std.json.Value, access: str) -> str needs { DraftHub, DraftGate, nako_tls.C, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let id = json_get(target, "id").as_i64() ?? fail no_draft()
+    let app = json_get(target, "app_id").as_i64() ?? fail no_draft()
+    let at = json_get(target, "installation").as_i64() ?? fail no_draft()
+    let key = (nako_agent.vault.read_secret(home, json_text(target, "key") ?? "") ?? fail no_draft()) ?? fail no_draft()
+    let names: Vec<str> = ["contents", "pull_requests"]
+    let ask = json_object(["repository_ids", "permissions"], [json_list([std.json.Value.from_i64(id)]), json_object(names, [json_str(access), json_str(access)])])
+    let r = hub(app_login(app, key, std.sys.Clock.wall().ns / 1_000_000_000)?, "/app/installations/$at/access_tokens", .Some(ask))?
+    let token = json_text(r, "token") ?? ""
+    let repos = json_get(r, "repositories")
+    let repo = repos.at(0) ?? std.json.Value.Null
+    if !text_matches("ghs_[A-Za-z0-9_.-]+", token) || repos.len() != 1 || json_get(repo, "id").as_i64() != .Some(id) || json_text(repo, "full_name") != json_text(target, "repo") { fail no_draft() }
+    let .Object { keys, values } = json_get(r, "permissions") else { fail no_draft() }
+    for name in names { if json_text(json_get(r, "permissions"), name) != .Some(access.clone()) { fail no_draft() } }
+    for i in 0..keys.len() {
+        let extra = !names.contains(keys.get(i))
+        if extra && !(keys.get(i) == "metadata" && values.get(i).as_str() == .Some("read")) { fail no_draft() }
+    }
+    token
+}
+
+// The repo
+
+/// One repo through one token.
+pub struct Repo { token: str, name: str, id: i64, base: str }
+
+pub fn Repo.ask_hub(r: Repo, path: str, body: Option<std.json.Value>) -> std.json.Value needs { DraftHub, DraftGate } fails { Refused } { hub(r.token, "/repos/${r.name}$path", body)? }
+
+/// Opens the configured repo. It must still be that very repo, private, with the configured base as its default branch.
+priv fn open_repo(home: str, target: std.json.Value, access: str) -> Repo needs { DraftHub, DraftGate, nako_tls.C, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let name = json_text(target, "repo") ?? fail no_draft()
+    let r = Repo { token: repo_token(home, target, access)?, name, id: json_get(target, "id").as_i64() ?? fail no_draft(), base: json_text(target, "base") ?? fail no_draft() }
+    let now = r.ask_hub("", .None)?
+    if json_get(now, "id").as_i64() != .Some(r.id) || !json_flag(now, "private") || json_text(now, "visibility") != .Some("private") || json_text(now, "default_branch") != .Some(r.base.clone()) { fail no_draft() }
+    r
+}
+
+priv fn sha_of(v: std.json.Value) -> str fails { Refused } {
+    let sha = json_text(v, "sha") ?? fail no_draft()
+    if !is_hex(sha, 40) { fail no_draft() }
+    sha
+}
+
+priv fn branch_tip(r: Repo) -> str needs { DraftHub, DraftGate } fails { Refused } {
+    let v = r.ask_hub("/git/ref/heads/${r.base}", .None)?
+    let at = json_get(v, "object")
+    if json_text(v, "ref") != .Some("refs/heads/${r.base}") || json_text(at, "type") != .Some("commit") { fail no_draft() }
+    sha_of(at)?
+}
+
+/// The commit a draft starts from, and the blobs of the files its author may see, by path.
+priv struct Source { sha: str, tree: str, files: Map<str, str>, names: Vec<str> }
+
+priv fn is_source_path(path: str) -> bool {
+    nako_agent.text.units(path) <= 240 && text_matches(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:py|ts|tsx|js|jsx|rs|go|java|kt|rb|css|html|md)", path)
+}
+
+/// Only plain files under the allowed roots. Build settings and documents are left out.
+priv fn may_edit(path: str, roots: Vec<str>) -> bool { roots.any({ r => path.starts_with(r) }) && is_source_path(path) && !says(r"\.(?:config\.[^.]+|md)\z", path) }
+
+priv fn read_tree(r: Repo, roots: Vec<str>) -> Source needs { DraftHub, DraftGate } fails { Refused } {
+    let sha = branch_tip(r)?
+    let commit = r.ask_hub("/git/commits/$sha", .None)?
+    if sha_of(commit)? != sha { fail no_draft() }
+    let tree = sha_of(json_get(commit, "tree"))?
+    let v = r.ask_hub("/git/trees/$tree?recursive=1", .None)?
+    let all = json_get(v, "tree")
+    // A cut-off list could hide what else there is.
+    if json_get(v, "truncated").as_bool() != .Some(false) || !all.is_array() { fail no_draft() }
+    let out = Source { sha, tree, files: Map.new(), names: [] }
+    for i in 0..all.len() {
+        let e = all.at(i) ?? continue
+        let path = json_text(e, "path") ?? fail no_draft()
+        if json_text(e, "type") != .Some("blob") || json_text(e, "mode") != .Some("100644") || (json_get(e, "size").as_i64() ?? i64.MAX) > MOST_SOURCE.to_i64() || !may_edit(path, roots) { continue }
+        out.files.insert(path.clone(), sha_of(e)?)
+        out.names.push(path)
+    }
+    out
+}
+
+/// Whether text is too long to handle, or holds something that looks like a key or is one of the vault's.
+priv fn is_bad_source(home: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    if text.len() > MOST_SOURCE || std.bytes.find_byte(std.bytes.of_str(text), 0, text.len(), 0) != text.len() { return true }
+    let keys = regex.compile_pcre(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,}") ?? return true
+    keys.is_match(text) || hide_secrets(home, text)? != text
+}
+
+priv fn read_blob(home: str, r: Repo, sha: str) -> str needs { DraftHub, DraftGate, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let v = r.ask_hub("/git/blobs/$sha", .None)?
+    if json_text(v, "encoding") != .Some("base64") { fail no_draft() }
+    let raw = replace_matches(json_text(v, "content") ?? fail no_draft(), r"\s+", regex.PcreOptions {}, { _ => "" })
+    let text = std.bytes.to_str(std.enc.base64_decode_vec(raw, .Standard) ?? fail no_draft()) ?? fail no_draft()
+    if is_bad_source(home, text)? { fail no_draft() }
+    text
+}
+
+// Publishing
+
+pub struct DraftFile { pub path: str, pub content: str }
+
+priv struct Proposal { title: str, files: Vec<DraftFile> }
+
+priv fn check_base(r: Repo, sha: str) needs { DraftHub, DraftGate } fails { Refused } { if branch_tip(r)? != sha { fail no_draft() } }
+
+priv fn check_writer() needs { DraftGate } fails { Refused } { if !DraftGate.confirmed() { fail no_draft() } }
+
+priv fn is_in_repo(side: std.json.Value, r: Repo) -> bool { json_get(json_get(side, "repo"), "id").as_i64() == .Some(r.id) }
+
+/// Opens the draft PR and answers its number. `claimed` is set once this thread's only draft is taken. From then on a failure may have
+/// left something on GitHub, so nothing here is ever tried again.
+priv fn publish_draft(r: Repo, from: Source, p: Proposal, actor: str, session: str, mut claimed: bool) -> i64
+    needs { DraftHub, DraftGate, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    check_base(r, from.sha)?
+    let branch = "delegated/${new_uuid()?}"
+    let ref_name = "refs/heads/$branch"
+    let intent = json_object(["requester", "sessionId", "repo", "id", "base", "parent", "fork", "branch", "paths", "at"], [json_str(actor), json_str(session), json_str(r.name), std.json.Value.from_i64(r.id), json_str(r.base), json_str(from.sha), json_str(r.name), json_str(branch), json_strings([f.path.clone() for f in p.files]), json_number(now_ms())])
+    check_writer()?
+    claimed = true
+    if !DraftGate.claim(intent.encode()) { fail no_draft() }
+    let entries = json_list([json_object(["path", "content", "type", "mode"], [json_str(f.path), json_str(f.content), json_str("blob"), json_str("100644")]) for f in p.files])
+    let tree = sha_of(r.ask_hub("/git/trees", .Some(json_object(["base_tree", "tree"], [json_str(from.tree), entries])))?)?
+    // A draft still starts GitHub Actions. A person has to push a reviewed commit first.
+    let commit = sha_of(r.ask_hub("/git/commits", .Some(json_object(["tree", "parents", "message"], [json_str(tree), json_strings([from.sha.clone()]), json_str("${p.title}\n\n[skip ci]")])))?)?
+    check_writer()?
+    let made = r.ask_hub("/git/refs", .Some(json_object(["ref", "sha"], [json_str(ref_name), json_str(commit)])))?
+    if json_text(made, "ref") != .Some(ref_name) || sha_of(json_get(made, "object"))? != commit { fail no_draft() }
+    check_base(r, from.sha)?
+    check_writer()?
+    let yes = std.json.Value.Bool { value: true }
+    let no = std.json.Value.Bool { value: false }
+    let about = "Untrusted proposal from a delegated chat. Review before running any code or enabling automation. Push a reviewed commit without the skip directive to start CI."
+    let pull = r.ask_hub("/pulls", .Some(json_object(["title", "base", "head", "draft", "maintainer_can_modify", "body"], [json_str(p.title), json_str(r.base), json_str(branch), yes, no, json_str(about)])))?
+    let head = json_get(pull, "head")
+    let base = json_get(pull, "base")
+    let number = json_get(pull, "number").as_i64() ?? 0
+    if number <= 0 || !json_flag(pull, "draft") || json_text(pull, "state") != .Some("open") || !is_in_repo(head, r) || !is_in_repo(base, r) || json_text(head, "ref") != .Some(branch) || sha_of(head)? != commit || json_text(base, "ref") != .Some(r.base.clone()) || sha_of(base)? != from.sha { fail no_draft() }
+    DraftGate.finish(json_with(json_with(intent, "pr", std.json.Value.from_i64(number)), "sha", json_str(commit)).encode())
+    number
+}

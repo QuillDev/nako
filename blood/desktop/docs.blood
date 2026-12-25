@@ -1,0 +1,239 @@
+/// Synced documents: the list by folder, search, and a reader.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct DocRemote { pub label: str, pub url: str }
+
+@derive(std.Json)
+pub struct DocInfo {
+    pub doc_id: str,
+    pub name: str,
+    pub doc_type: str,
+    pub folder_path: str,
+    pub modified_time: str,
+    pub remotes: Vec<DocRemote> = [],
+}
+
+@derive(std.Json)
+pub struct DocList { pub initialized: bool, pub docs: Vec<DocInfo>, pub synced_at: Option<str>, pub healthy: bool, pub sync_error: str }
+
+@derive(std.Json)
+pub struct DocHit { pub doc_id: str, pub name: str, pub doc_type: str, pub folder_path: str, pub heading: str, pub tab: str, pub snippet: str }
+
+@derive(std.Json)
+pub struct DocHits { pub query: str, pub results: Vec<DocHit> }
+
+@derive(std.Json)
+pub struct DocTab { pub title: str }
+
+@derive(std.Json)
+pub struct DocSlide { pub index: i64, pub title: str, pub notes: str }
+
+/// One document. `kind` decides which of the other fields the server fills in.
+@derive(std.Json)
+pub struct DocContent {
+    pub kind: str,
+    pub doc: DocInfo,
+    pub markdown: str = "",
+    pub text: str = "",
+    pub slides: Vec<DocSlide> = [],
+    pub tabs: Vec<DocTab> = [],
+    pub active_tab: str = "",
+    pub rows: Vec<Vec<str>> = [],
+    pub truncated: bool = false,
+}
+
+/// The document on show, with its Markdown broken into lines for a column `room` wide.
+pub struct OpenDoc { pub id: str = "", pub content: Option<DocContent> = .None, pub laid: Vec<Laid> = [], pub room: f32 = 0.0, pub rev: u64 = 0 }
+
+/// The most sheet rows drawn at once.
+priv const SHEET_ROWS: u64 = 120
+
+priv fn folder_of(d: DocInfo) -> str { if d.folder_path.trim().len() == 0 { "Root" } else { d.folder_path.clone() } }
+
+/// Puts documents of one folder next to each other, folders in order.
+pub fn by_folder(list: DocList) -> DocList {
+    let names: Vec<str> = []
+    for d in list.docs { let name = folder_of(d); if !names.contains(name) { names.push(name) } }
+    names.sort()
+    let docs: Vec<DocInfo> = []
+    for name in names { for d in list.docs { if folder_of(d) == name { docs.push(d.clone()) } } }
+    DocList { docs, ..list.clone() }
+}
+
+pub fn doc_path(id: str, tab: str) -> str {
+    "/api/docs/item?id=${segment(id)}${if tab.len() > 0 { "&tab=${segment(tab)}" } else { "" }}"
+}
+
+/// How wide the reader's text is in a window `w` points wide.
+pub fn doc_room(w: f32) -> f32 { std.num.max(std.num.min(w - 209.0, 868.0) - 48.0, 200.0) }
+
+/// Breaks the open document into lines at the window's width. Returns whether it did.
+pub fn prepare_doc(mut s: State, mut w: Widths, sh: ui.Window, width: f32) -> bool needs { ui.WindowHost } {
+    let room = doc_room(width - side_width(s, width))
+    let .Some(c) = s.set.doc.content else { return false }
+    if s.set.doc.room == room || c.markdown.len() == 0 { return false }
+    let laid = lay_out(mut w, sh, s.refs, c.markdown, room)
+    s.revs += 1
+    s.set.doc.laid = move laid
+    s.set.doc.room = room
+    s.set.doc.rev = s.revs
+    true
+}
+
+priv fn quiet_in(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { words_in(mut v, key, text, 13.0, SANS, MUTED) }
+
+priv fn doc_icon(kind: str) -> str { if kind == "sheet" || kind == "csv" { "table" } else if kind == "slides" { "presentation" } else { "file_text" } }
+
+priv fn draw_hit(s: State, mut v: ui.View<Msg>, i: u64, h: DocHit) needs { Theme } {
+    v.col_at("hit", i, ui.Box {}) { mut v =>
+        v.row("row", ui.Box { min_h: 44.0, gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 7.0 }, hover_bg: veil(0.06) }) }) { mut v =>
+            v.on_click(.OpenDoc { id: h.doc_id.clone(), tab: h.tab.clone() })
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.row("top", ui.Box { h: .Fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.row("source", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        icon_in(s, mut v, "icon", doc_icon(h.doc_type), 14.0, 0.6)
+                        words_in(mut v, "name", h.name, 11.0, SANS_MEDIUM, TEXT)
+                    }
+                    line_in(mut v, "folder", h.folder_path, 11.0, SANS, MUTED)
+                    if h.heading.len() > 0 { words_in(mut v, "heading", h.heading, 11.0, SANS, FAINT) }
+                    badge(mut v, "kind", "Doc", MUTED)
+                }
+                if h.snippet.trim().len() > 0 { line_in(mut v, "snippet", h.snippet.trim().replace("\n", " "), 13.0, SANS, TEXT) }
+            }
+            v.row("go", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6) }
+        }
+        rule(mut v, "line")
+    }
+}
+
+priv fn draw_doc_list(s: State, mut v: ui.View<Msg>, list: DocList, query: str) needs { Theme } {
+    if list.sync_error.len() > 0 {
+        v.row("sync-error", ui.Box { style: v.style(ui.Style { bg: tint(DANGER, 0.14), radius: 6.0, pad: ui.Insets.xy(10.0, 7.0) }) }) { mut v => words_in(mut v, "text", list.sync_error, 11.0, SANS, DANGER) }
+    }
+    let folder: str = ""
+    let any = false
+    for d in list.docs {
+        if !lower(d.name).contains(query) && !lower(d.folder_path).contains(query) { continue }
+        any = true
+        let name = folder_of(d)
+        let key = "docs in $name"
+        // Folders start open, so what is remembered is the closed ones.
+        let closed = s.expanded.contains(key)
+        if name != folder {
+            folder = name.clone()
+            v.row("folder-$name", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(.Toggle(key.clone()))
+                words_in(mut v, "name", name, 11.0, SANS, MUTED)
+                icon_in(s, mut v, "arrow", if closed { "chevron_right" } else { "chevron_down" }, 12.0, 0.5)
+            }
+        }
+        if closed { continue }
+        v.col("doc-${d.doc_id}", ui.Box {}) { mut v =>
+            v.row("row", ui.Box { h: .Fixed(33.0), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.OpenDoc { id: d.doc_id.clone(), tab: "" })
+                icon_in(s, mut v, "icon", doc_icon(d.doc_type), 14.0, 0.6)
+                line_in(mut v, "name", d.name, 13.0, SANS, TEXT)
+                words_in(mut v, "date", cut(d.modified_time, 0, std.num.min(d.modified_time.len(), 10)), 11.0, SANS, FAINT)
+            }
+            rule(mut v, "line")
+        }
+    }
+    if !any { v.row("none", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => quiet_in(mut v, "text", if query.len() == 0 { "No synced docs found." } else { "No matching docs." }) } }
+}
+
+/// The sheets of a workbook, each as wide as its name needs.
+priv fn draw_sheet_tabs(mut v: ui.View<Msg>, c: DocContent) needs { Theme } {
+    v.row("tabs", ui.Box { h: .Fixed(28.0), pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { bg: ink(CARD), radius: 14.0, clip_children: true }) }) { mut v =>
+        for i in 0..c.tabs.len() {
+            let name = c.tabs[i].title.clone()
+            let on = name == c.active_tab
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { radius: 14.0, pad: ui.Insets.xy(17.0, 0.0), bg: if on { ink(BG) } else { .None }, border_w: if on { 1.0 } else { 0.0 }, border: edge_on(CARD, 0.08) }) }) { mut v =>
+                v.on_click(.OpenDoc { id: c.doc.doc_id.clone(), tab: name.clone() })
+                words_in(mut v, "text", name, 13.0, SANS, if on { TEXT } else { MUTED })
+            }
+        }
+    }
+}
+
+/// Grey bars where a document will be.
+priv fn draw_doc_waiting(mut v: ui.View<Msg>, room: f32) needs { Theme } {
+    v.col("wait", ui.Box { gap: 14.0 }) { mut v =>
+        grey_bar(mut v, "title", 260.0, 20.0, 6.0)
+        v.row("meta", ui.Box { h: .Fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+            grey_bar(mut v, "folder", 88.0, 18.0, 6.0)
+            grey_bar(mut v, "type", 56.0, 18.0, 6.0)
+            grey_bar(mut v, "when", 120.0, 14.0, 6.0)
+        }
+        for p in 0..2u64 {
+            let lines: u64 = if p == 0 { 4 } else { 3 }
+            v.col_ix(p, ui.Box { gap: 8.0 }) { mut v => for l in 0..lines { grey_bar(mut v, "line-$l", if l + 1 == lines { room * 0.6 } else { room }, 13.0, 6.0) } }
+        }
+    }
+}
+
+priv fn draw_sheet(mut v: ui.View<Msg>, c: DocContent) needs { Theme } {
+    v.col("table", ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        for i in 0..std.num.min(c.rows.len(), SHEET_ROWS) {
+            v.col_at("row", i, ui.Box {}) { mut v =>
+                v.row("line", ui.Box { min_h: if i == 0 { 19.0 } else { 25.0 }, align: .Center, pad: ui.Insets.xy(0.0, 3.0) }) { mut v => words_in(mut v, "cells", std.text.join(c.rows[i], "  |  "), if i == 0 { 11.0 } else { 12.0 }, if i == 0 { SANS_MEDIUM } else { ui.FACE_MONO }, if i == 0 { TEXT } else { MUTED }) }
+                rule(mut v, "rule")
+            }
+        }
+        if c.truncated || c.rows.len() > SHEET_ROWS { words_in(mut v, "cut", "(table truncated)", 11.0, SANS, FAINT) }
+    }
+}
+
+priv fn draw_reader(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("bar", ui.Box { pad: ui.Insets { left: 0.0, top: if s.set.error.len() > 0 { 7.0 } else { 0.0 }, right: 0.0, bottom: 8.0 } }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(33.0), gap: 6.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 9.0 } }) { mut v =>
+            v.row("back", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.CloseDoc)
+                icon_in(s, mut v, "icon", "arrow_left", 14.0, 1.0)
+                words_in(mut v, "text", "Back to context", 11.0, SANS_MEDIUM, TEXT)
+            }
+            v.spacer("space", .Fill, .Fixed(1.0))
+            if s.set.doc.content is .Some(c) { for r in c.doc.remotes { ghost_button(mut v, r.url, r.label, true, .OpenLink(r.url.clone())) } }
+        }
+        rule(mut v, "rule")
+    }
+    let .Some(c) = s.set.doc.content else {
+        if s.set.error.len() == 0 { draw_doc_waiting(mut v, doc_room(v.width() - side_width(s, v.width()))); return }
+        v.col("gone", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
+            icon_in(s, mut v, "icon", "library", 24.0, 0.45)
+            quiet_in(mut v, "text", "Document unavailable.")
+        }
+        return
+    }
+    v.row("title", ui.Box { pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 9.0 } }) { mut v => words_in(mut v, "text", c.doc.name, 14.0, SANS_MEDIUM, TEXT) }
+    v.row("meta", ui.Box { h: .Fixed(16.0), gap: 8.0, align: .Center }) { mut v =>
+        if c.doc.folder_path.len() > 0 { badge(mut v, "folder", c.doc.folder_path, MUTED) }
+        if c.doc.doc_type.len() > 0 { badge(mut v, "type", c.doc.doc_type, MUTED) }
+        if c.doc.modified_time.len() > 0 { words_in(mut v, "when", "Updated ${c.doc.modified_time}", 11.0, SANS, FAINT) }
+    }
+    if c.markdown.trim().len() > 0 {
+        let rev = s.set.doc.rev * 4 + if s.copied.len() > 0 && c.markdown.contains(s.copied) { 1 } else { 0 } + if Theme.light() { 2 } else { 0 }
+        v.col_rev("markdown", rev, ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => draw_laid(s, mut v, s.set.doc.laid, TEXT) }
+        return
+    }
+    if c.kind == "sheet" { if c.tabs.len() > 0 { v.row("sheets", ui.Box { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }) { mut v => draw_sheet_tabs(mut v, c) } }; draw_sheet(mut v, c); return }
+    if c.text.len() > 0 { v.row("plain", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => words_in(mut v, "text", c.text, 14.0, SANS, TEXT) } }
+    for slide in c.slides {
+        v.col("slide-${slide.index}", ui.Box { pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("title", ui.Box { min_h: 20.0, align: .Center }) { mut v => words_in(mut v, "text", "Slide ${slide.index + 1}: ${slide.title}", 13.0, SANS_MEDIUM, TEXT) }
+            v.row("notes", ui.Box { min_h: 35.0, align: .Center, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 9.0 } }) { mut v => quiet_in(mut v, "text", slide.notes) }
+            rule(mut v, "rule")
+        }
+    }
+}
+
+/// Whether the synced documents are up to date.
+priv fn draw_sync(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(list) = s.set.docs else { return }
+    if !list.initialized || (list.healthy && list.synced_at is .None) { return }
+    v.row("sync", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        dot_in(mut v, "dot", if list.healthy { SUCCESS } else { DANGER }, 6.0)
+        let at = list.synced_at ?? ""
+        words_in(mut v, "text", if list.healthy { "synced ${cut(at, 0, std.num.min(at.len(), 10))}" } else { "sync failing" }, 11.0, SANS, MUTED)
+    }
+}

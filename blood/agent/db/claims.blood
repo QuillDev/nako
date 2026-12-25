@@ -1,0 +1,67 @@
+/// One server at a time per chat, on a home two servers share. The row and its key match the TypeScript's.
+namespace nako_agent.db
+
+pub const CLAIM_MS: i64 = 20_000
+pub const RENEW_MS: i64 = 5_000
+
+/// A chat this server holds. `token` changes each time a chat is taken.
+pub struct Claim { pub key: str, pub server: str, pub token: str }
+
+/// Another server took the chat over, so nothing more may be saved for this turn.
+pub struct ClaimLost { pub key: str }
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { (now() * 1000.0).to_i64() }
+
+pub fn claim_key(s: Session) -> str {
+    let parts: Vec<str> = [s.account_id.clone(), s.source.clone(), s.chat_id.clone() ?? s.id.clone()]
+    "turn-claim:${std.json.encode(parts)}"
+}
+
+priv fn claim_row(c: Claim, expires: i64) -> str {
+    let o = std.json.object()
+    o.push("server", std.json.Value.Str { value: c.server.clone() })
+    o.push("token", std.json.Value.Str { value: c.token.clone() })
+    o.push("expires", std.json.Value.from_i64(expires))
+    o.finish().encode()
+}
+
+/// Takes the chat unless another turn holds it. A claim left by a crash can be taken once it expires.
+pub fn take_claim(s: Session, server: str, token: str) -> Option<Claim> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let c = Claim { key: claim_key(s), server: server.clone(), token: token.clone() }
+    let at = wall_ms()
+    let value = claim_row(c, at + CLAIM_MS)
+    let n = sql"INSERT INTO kv(key, value) VALUES(${c.key}, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE json_extract(kv.value, '$$.expires') <= $at".exec()?
+    if n == 1 { .Some(c) } else { .None }
+}
+
+/// The other server working in this chat, if one is.
+pub fn claim_holder(s: Session, server: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = claim_key(s)
+    let at = wall_ms()
+    sql"SELECT json_extract(value, '$$.server') FROM kv WHERE key = $key AND json_extract(value, '$$.expires') > $at AND json_extract(value, '$$.server') <> $server".scalar_opt<str>()?
+}
+
+/// The owner's Portal chats that other servers hold: each claim's key, with the server as its value.
+pub fn owner_claims(server: str) -> Vec<Kv> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = wall_ms()
+    sql"SELECT key, json_extract(value, '$$.server') AS value FROM kv WHERE key LIKE 'turn-claim:[\"default\",\"portal\",%' AND json_extract(value, '$$.expires') > $at AND json_extract(value, '$$.server') <> $server".query_as<Kv>()?
+}
+
+/// Whether any server is working in this chat now.
+pub fn is_claimed(s: Session) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } { claim_holder(s, "")?.is_some() }
+
+/// False when the claim is no longer this one.
+pub fn renew_claim(c: Claim) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let value = claim_row(c, wall_ms() + CLAIM_MS)
+    sql"UPDATE kv SET value = $value WHERE key = ${c.key} AND json_extract(value, '$$.token') = ${c.token}".exec()? == 1
+}
+
+pub fn release_claim(c: Claim) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM kv WHERE key = ${c.key} AND json_extract(value, '$$.token') = ${c.token}".exec()?
+}
+
+/// Call first in a write transaction: its lock keeps the answer true until the commit.
+pub fn check_claim(c: Claim) needs { sql.Db } fails { sql.Error, ClaimLost } {
+    let held = sql"SELECT json_extract(value, '$$.token') FROM kv WHERE key = ${c.key}".scalar_opt<str>()?
+    if held != .Some(c.token.clone()) { fail ClaimLost { key: c.key.clone() } }
+}

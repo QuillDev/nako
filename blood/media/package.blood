@@ -1,0 +1,9 @@
+/// Plays sound and video through the system's GStreamer, and a desktop's video through its libavcodec. Both are found when first used, and building needs neither.
+Package {
+    name: "nako_media"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["nako_media_*"]
+        linux: Link { c_sources: ["shim.c", "video.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["dl"] }
+    }
+}

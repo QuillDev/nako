@@ -1,0 +1,242 @@
+/// The rules that turn stored rows into the messages a chat shows.
+namespace nako_agent.transcript
+
+pub struct Origin { pub kind: str, pub id: Option<str> }
+pub struct ThreadRef { pub session: str, pub title: str }
+
+pub struct Entry {
+    pub role: str,
+    pub row_id: i64,
+    pub timestamp: f64,
+    pub text: Option<str> = .None,
+    pub display_kind: Option<str> = .None,
+    pub reasoning: Option<str> = .None,
+    pub label: Option<str> = .None,
+    pub post: bool = false,
+    pub ended: bool = false,
+    pub steered: bool = false,
+    pub sender: Option<ThreadRef> = .None,
+    pub origin: Option<Origin> = .None,
+    pub name: Option<str> = .None,
+    pub context: Option<str> = .None,
+    pub tool_call_id: Option<str> = .None,
+    pub result: Option<str> = .None,
+    /// Who wrote a Slack message, and the messages quoted above it.
+    pub speaker: Option<str> = .None,
+    pub earlier: Vec<Earlier> = [],
+}
+
+pub struct Earlier { pub name: str, pub text: str }
+
+pub const PAGE_MESSAGES: u64 = 30
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+priv fn optional(text: Option<str>) -> std.json.Value { match text { .Some(t) => text_value(t), .None => .Null } }
+
+/// The message as clients read it.
+pub fn Entry.to_value(e: Entry) -> std.json.Value {
+    let handoff = (e.display_kind ?? "") == "dive_handoff"
+    let o = std.json.object()
+    // A control change shows as a notice, whichever side saved it.
+    o.push("role", text_value(if handoff { "user" } else { e.role.clone() }))
+    if e.role != "tool" { o.push("text", optional(e.text)) }
+    o.push("row_id", std.json.Value.from_i64(e.row_id))
+    if e.role != "tool" { o.push("timestamp", std.json.Value.from_f64(e.timestamp)) }
+    if !handoff {
+        if e.reasoning is .Some(t) { o.push("reasoning", text_value(t)) }
+        if e.label is .Some(t) { o.push("label", text_value(t)) }
+        if e.post { o.push("post", .Bool { value: true }) }
+        if e.ended { o.push("ended", .Bool { value: true }) }
+        if e.steered { o.push("steered", .Bool { value: true }) }
+        if e.sender is .Some(s) {
+            let from = std.json.object()
+            from.push("session", text_value(s.session))
+            from.push("title", text_value(s.title))
+            o.push("sender", from.finish())
+        }
+        if e.name is .Some(t) { o.push("name", text_value(t)) }
+        if e.context is .Some(t) { o.push("context", text_value(t)) }
+        if e.tool_call_id is .Some(t) { o.push("tool_call_id", text_value(t)) }
+        if e.speaker is .Some(t) { o.push("speaker", text_value(t)) }
+        if e.earlier.len() > 0 {
+            let said: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for one in e.earlier {
+                let row = std.json.object()
+                row.push("name", text_value(one.name))
+                row.push("text", text_value(one.text))
+                said.push(row.finish())
+            }
+            o.push("earlier", .List { items: move said })
+        }
+    }
+    let shown_origin: Option<Origin> = if handoff { .Some(Origin { kind: "dive_handoff", id: .None }) } else { e.origin.clone() }
+    if shown_origin is .Some(from) {
+        let origin = std.json.object()
+        origin.push("type", text_value(from.kind))
+        origin.push("id", optional(from.id))
+        o.push("origin", origin.finish())
+    }
+    o.finish()
+}
+
+pub fn published(kind: Option<str>) -> bool {
+    match kind { .None => true, .Some(k) => k == "" || k == "steer" || k == "failed_turn" }
+}
+
+pub fn is_silence_marker(text: str) -> bool {
+    let bare = std.text.upper(nako_agent.text.squash(split_sign_off(text).text))
+    bare == "[SILENT]" || bare == "SILENT" || bare == "NO_REPLY" || bare == "NO REPLY"
+}
+
+priv fn has_text(e: Entry) -> bool { !nako_agent.text.is_blank(e.text ?? "") }
+
+/// The thread, title and message of a prompt another thread sent.
+pub fn parse_from_thread(text: str) -> Option<(ThreadRef, str)> {
+    let tag = "[From another thread, not typed by the user: \""
+    if !text.starts_with(tag) { return .None }
+    let quote = (try text.find_from("\"", tag.len())).ok() ?? return .None
+    let title = text[tag.len()..quote].clone()
+    if title.contains("\n") || !std.text.matches_at(text, quote, "\" (session ") { return .None }
+    let start = quote + 11
+    let end = std.text.skip_bytes(text, start, { c => std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' })
+    if end == start || end - start > 120 || !std.text.matches_at(text, end, ")]\n") { return .None }
+    .Some((ThreadRef { session: text[start..end].clone(), title }, nako_agent.text.trim(text[end + 2..])))
+}
+
+/// The line that marks a prompt as another thread's.
+pub fn from_thread_line(session: str, title: str) -> str {
+    let name = nako_agent.text.head_chars(nako_agent.text.squash(title).replace("\"", "'"), 80)
+    if name == "" { name = "untitled" }
+    "[From another thread, not typed by the user: \"$name\" (session $session)]\n\n"
+}
+
+/// The text after a "[STILL IN PROGRESS ...]" tag.
+pub fn restated(text: str) -> Option<str> {
+    let tag = "[STILL IN PROGRESS"
+    if !text.starts_with(tag) { return .None }
+    if text.len() > tag.len() && (std.text.is_ascii_alnum(text.byte(tag.len())) || text.byte(tag.len()) == '_') { return .None }
+    let end = (try text.find_from("]", tag.len())).ok() ?? return .None
+    .Some(nako_agent.text.trim(text[end + 1..]))
+}
+
+/// Removes the note a gateway puts above a message saying where it came from.
+priv fn without_origin_notes(text: str) -> Option<str> {
+    let lines = text.split("\n")
+    let kept: Vec<str> = []
+    let found = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let place = if line.starts_with("Gateway message origin (") && line.ends_with("):") { line[24..line.len() - 2].clone() } else { ")" }
+        if !place.contains(")") && i + 2 < lines.len() && lines[i + 1].len() > 1 && lines[i + 1].starts_with("{") && lines[i + 1].ends_with("}") {
+            found = true
+            i += 2
+            if lines[i].starts_with("Do not guess") && i + 1 < lines.len() { i += 1 }
+            while i < lines.len() && lines[i] == "" { i += 1 }
+        } else {
+            kept.push(line.clone())
+            i += 1
+        }
+    }
+    if found { .Some(nako_agent.text.trim(std.text.join(kept, "\n"))) } else { .None }
+}
+
+priv fn read_thread_tag(mut e: Entry) {
+    if e.role != "user" { return }
+    if parse_from_thread(e.text ?? "") is .Some(found) {
+        e.sender = .Some(found.0.clone())
+        e.text = .Some(found.1.clone())
+    }
+}
+
+/// A user row as shown: steering marked, origin notes and thread tags read, cron posts turned into notifications.
+pub fn clean_user(mut e: Entry) {
+    if e.role != "user" { return }
+    if (e.text ?? "") != "" {
+        if (e.display_kind ?? "") == "steer" { e.steered = true }
+        if without_origin_notes(e.text ?? "") is .Some(text) { e.text = .Some(text.clone()) }
+    }
+    read_thread_tag(mut e)
+    let text = e.text ?? ""
+    let tag = "[Cron delivery: "
+    if text.starts_with(tag) {
+        let end = std.text.skip_bytes(text, tag.len(), { c => c != ']' && c != '\n' })
+        if end > tag.len() {
+            e.role = "assistant"
+            e.label = .Some(nako_agent.text.trim(text[tag.len()..end]))
+            let rest = if end < text.len() && text.byte(end) == ']' { end + 1 } else { end }
+            e.text = .Some(nako_agent.text.trim(text[rest..]))
+        }
+    }
+}
+
+/// Marks replies that answer no prompt, in a chat Nako also posts to.
+pub fn mark_posts(mut rows: Vec<Entry>, open: bool) {
+    let in_turn = open
+    for i in 0..rows.len() {
+        if rows[i].role == "user" { in_turn = true }
+        else if rows[i].role == "assistant" {
+            if !in_turn && has_text(rows[i]) { rows[i].post = true }
+            if i + 1 == rows.len() || rows[i + 1].role != "tool" { in_turn = false }
+        }
+    }
+}
+
+priv fn mark_turn_ends(mut rows: Vec<Entry>) {
+    let clear = true
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if (rows[i].display_kind ?? "") == "dive_handoff" { continue }
+        let spoke = has_text(rows[i])
+        if rows[i].role == "assistant" && spoke && clear { rows[i].ended = true }
+        if rows[i].role == "user" { clear = true } else if rows[i].role == "tool" || spoke { clear = false }
+    }
+}
+
+priv fn is_shown(e: Entry) -> bool {
+    if e.role == "tool" || (e.role == "assistant" && (e.display_kind ?? "") == "dive_handoff") { return true }
+    if (e.role != "user" && e.role != "assistant") || !published(e.display_kind) { return false }
+    e.role == "assistant" || has_text(e)
+}
+
+/// The messages a chat shows for these rows.
+pub fn opened_messages(rows: Vec<Entry>) -> Vec<Entry> {
+    let heard: Vec<Entry> = []
+    let notice = false
+    for e in rows {
+        if e.role == "user" { notice = !published(e.display_kind) }
+        else if e.role == "assistant" && notice && is_silence_marker(e.text ?? "") { continue }
+        heard.push(e.clone())
+    }
+    mark_turn_ends(mut heard)
+    let out: Vec<Entry> = []
+    let sent: Option<str> = .None
+    for raw in heard {
+        if !is_shown(raw) { continue }
+        let e = raw.clone()
+        clean_user(mut e)
+        if e.role == "assistant" && (e.text ?? "") != "" { e.text = .Some(split_sign_off(e.text ?? "").text) }
+        if e.role == "user" {
+            if restated(e.text ?? "") is .Some(again) {
+                e.text = .Some(again.clone())
+                read_thread_tag(mut e)
+                if sent is .Some(before) && before == nako_agent.text.trim(e.text ?? "") { continue }
+            }
+            sent = .Some(nako_agent.text.trim(e.text ?? ""))
+        }
+        out.push(move e)
+    }
+    out
+}
+
+/// Where the last page of up to PAGE_MESSAGES prompts and replies starts.
+pub fn page_start(rows: Vec<Entry>) -> u64 {
+    let start = rows.len()
+    let seen: u64 = 0
+    while start > 0 && seen < PAGE_MESSAGES {
+        start -= 1
+        if rows[start].role != "tool" { seen += 1 }
+    }
+    start
+}

@@ -1,0 +1,175 @@
+/// The private local API: a second port on this machine for scripts and the agent's own tools, off unless it is given a port.
+/// It checks its own token and passes each request on to the main port as the owner, so the work happens in one place.
+namespace nako_server
+
+/// `folder` holds `local-token` and `local-url`. `takes_url` lets this server put its own address over another one.
+pub struct LocalPort { port: u16, token: str, folder: str, takes_url: bool = false }
+
+/// `Transcribe` takes the sound as base64 in JSON, which the main port doesn't. `Refused` ones belong to the TypeScript's agent process and updates.
+@derive(Copy)
+priv enum Onward { Api, Local, Transcribe, Refused }
+
+priv const LOCAL_ROUTES: [(http.Method, str, Onward); 29] = [
+    (.Get, "/presets", .Local),
+    (.Post, "/presets", .Local),
+    (.Post, "/sessions", .Local),
+    (.Get, "/sessions/{session}", .Local),
+    (.Post, "/sessions/{session}/messages", .Local),
+    (.Post, "/sessions/{session}/stop", .Api),
+    (.Post, "/sessions/{session}/handoff", .Local),
+    (.Post, "/sessions/{session}/group", .Api),
+    (.Post, "/sessions/{session}/meta", .Api),
+    (.Get, "/sessions/{session}/prs", .Local),
+    (.Post, "/sessions/{session}/prs", .Local),
+    (.Delete, "/sessions/{session}/prs/{owner}/{repo}/{number}", .Local),
+    (.Get, "/groups", .Api),
+    (.Post, "/groups", .Api),
+    (.Get, "/groups/{group}", .Api),
+    (.Get, "/groups/{group}/overview", .Api),
+    (.Post, "/groups/{group}/spawn", .Api),
+    (.Post, "/groups/{group}/broadcast", .Api),
+    (.Post, "/groups/{group}/archive-idle", .Api),
+    (.Post, "/groups/{group}", .Api),
+    (.Post, "/groups/{group}/remove", .Api),
+    (.Get, "/location", .Local),
+    (.Get, "/team-members", .Local),
+    (.Post, "/dictation/transcribe", .Transcribe),
+    (.Get, "/wake", .Local),
+    (.Post, "/wake", .Local),
+    (.Get, "/health", .Api),
+    (.Get, "/gateway", .Refused),
+    (.Post, "/front/handover", .Refused),
+]
+
+/// Makes the token when there is none. It is linked into place whole, so of two servers starting at once both use the same one.
+priv fn make_token(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let mine = "$path.${nako_agent.tools.random_name()}"
+    defer { let _ = (try std.sys.Fs.remove(mine)).ok() }
+    write_private(mine, nako_gateway.random_hex(32)?)?
+    let _ = (try std.sys.Fs.link_os(std.path.OsPath.from_str(mine), std.path.OsPath.from_str(path))).ok()
+}
+
+/// Reads the port and token. A token that is there is never changed, and anyone else who could read it would be the owner.
+pub fn read_local_port(given: str, main_port: u64, folder: str, takes_url: bool = false) -> Option<LocalPort> needs { std.sys.Fs, std.sys.Random } fails { BadCommand } {
+    if given == "" { return .None }
+    let port = std.num.parse_u64(given) ?? 0
+    if port == 0 || port > 65_535 || port == main_port { fail BadCommand { why: "NAKO_BLOOD_LOCAL_PORT must be a free port other than NAKO_BLOOD_PORT" } }
+    let path = "$folder/local-token"
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_err() { try { make_token(path)? } catch { _ => fail BadCommand { why: "a token for the private API can't be saved in $path" } } }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail BadCommand { why: "the private API needs a token in $path" }
+    if !(st.kind is .File) { fail BadCommand { why: "$path is not a file" } }
+    if (st.mode & 0o077) != 0 { fail BadCommand { why: "other users can read $path. Run chmod 600 on it" } }
+    let token = nako_agent.text.trim(std.sys.Fs.read_text(path) ?? fail BadCommand { why: "$path can't be read" })
+    if token == "" { fail BadCommand { why: "$path is empty" } }
+    .Some(LocalPort { port: port.to_u16(), token, folder: folder.clone(), takes_url })
+}
+
+/// Whether anything takes connections at an address on this machine. None when it isn't one, so it can't be told.
+priv fn is_answering(url: str) -> Option<bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let at = std.url.parse(url) ?? return .None
+    if at.scheme != "http" || (at.host != "127.0.0.1" && at.host != "localhost") { return .None }
+    let dialed = try nako_tls.dial(at.host, at.port ?? 80, std.sys.Clock.now() + 2_000_000_000)
+    match move dialed {
+        .Ok(fd) => { std.sys.Net.close(move fd) ?? (); .Some(true) }
+        .Err(_) => .Some(false),
+    }
+}
+
+/// Tells the agent's tools on this home where the private API is, once its port is open. Another address stays unless the owner asked to
+/// take it over and nothing answers there any more, because a running TypeScript's agent process would follow it here.
+priv fn save_local_url(local: LocalPort) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup } {
+    let path = "${local.folder}/local-url"
+    let ours = "http://127.0.0.1:${local.port}"
+    let there = std.sys.Fs.exists(path) ?? true
+    let old = if there { nako_agent.text.trim(std.sys.Fs.read_text(path) ?? "?") } else { "" }
+    if old == ours { return }
+    if there && !local.takes_url { std.sys.Stdio.eprintln("private API: local-url names another address, so the agent's tools keep using that one"); return }
+    if old != "" {
+        let why = match is_answering(old) { .Some(true) => "something still answers at the old address", .Some(false) => "", .None => "the old address can't be checked" }
+        if why != "" { std.sys.Stdio.eprintln("private API: local-url wasn't replaced, because $why"); return }
+    }
+    let mine = "$path.${nako_agent.tools.random_name()}"
+    let saved = try {
+        write_private(mine, "$ours\n")?
+        if there { std.sys.Fs.rename(mine, path)? } else { std.sys.Fs.link_os(std.path.OsPath.from_str(mine), std.path.OsPath.from_str(path))? }
+        true
+    } catch { _ => false }
+    let _ = (try std.sys.Fs.remove(mine)).ok()
+    std.sys.Stdio.eprintln(if saved { "private API: local-url names this server now" } else { "private API: local-url couldn't be written" })
+}
+
+@derive(std.Json)
+priv struct LocalClip { wav: str }
+
+priv const MAX_CLIP_TEXT: u64 = 1_000_000
+
+/// The same request for the main port. Nothing the caller sent but its path, body and body type goes along.
+priv fn onward(req: http.Request, at: u64, main_port: u16, token: str) -> http.ClientRequest fails { Refused, http.InvalidHeader } {
+    let how = LOCAL_ROUTES[at].2
+    let path = std.bytes.to_str(req.path()) ?? fail refuse("Invalid path")
+    let query = std.bytes.to_str(req.query()) ?? fail refuse("Invalid path")
+    let base = "http://127.0.0.1:$main_port"
+    if how is .Transcribe {
+        let wrong = "Invalid request body"
+        let wav = read_body<LocalClip>(req, wrong)?.wav
+        if wav.len() > MAX_CLIP_TEXT { fail refuse(wrong) }
+        let sound = std.enc.base64_decode_vec(wav, .Standard) ?? fail refuse(wrong)
+        return http.ClientRequest.post("$base/api/dictation/transcribe").with_bytes_body(sound).with_header("Content-Type", "audio/wav")?.with_header("Authorization", "Bearer $token")?
+    }
+    let url = "$base${if how is .Api { "/api" } else { "/local" }}$path${if query == "" { "" } else { "?$query" }}"
+    let q = http.ClientRequest.new(LOCAL_ROUTES[at].0, url)
+    if req.body_bytes().len() > 0 { q = q.with_bytes_body(req.body_bytes().to_vec()).with_header("Content-Type", "application/json")? }
+    q.with_header("Authorization", "Bearer $token")?
+}
+
+priv fn bad_token() -> http.Response { refusal(Refused { status: 401, message: "bad token" }) }
+
+/// `token` is the private API's, `main_token` the main port's.
+priv layer LocalApi(token: str, main_port: u16, main_token: str): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..LOCAL_ROUTES.len() {
+            b.add_with_plan(LOCAL_ROUTES[i].0, LOCAL_ROUTES[i].1, i.to_u32(), if LOCAL_ROUTES[i].0 is .Post { http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) } } else { http.BodyPlan.Discard })?
+        }
+    }
+
+    /// Every request comes through here before its body is read, unknown paths too, so strangers learn nothing about them.
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { if has_token(req, token) { .Proceed } else { .Reply(bad_token()) } }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status != 200 { return .Reply(refusal(Refused { status: meta.match_status, message: "" })) }
+        // 409 makes the TypeScript's agent process try again later, and its installer restart its own service instead.
+        if LOCAL_ROUTES[meta.route_id.to_u64()].2 is .Refused { return .Reply(refusal(Refused { status: 409, message: "This Nako runs its own agent and updates itself" })) }
+        try {
+            // Sending on a shared home can take a minute and speech two, so only a stuck request runs into this.
+            let upstream = onward(req, meta.route_id.to_u64(), main_port, main_token)?.with_timeout(http.ClientTimeout { headers_ms: 300_000, total_ms: 600_000, idle_ms: 60_000 })
+            .Pipe { upstream }
+        } catch {
+            Refused { status, message } => .Reply(refusal(Refused { status, message }))
+            _ => .Reply(refusal(refuse("Invalid request")))
+        }
+    }
+}
+
+/// Ends the private API with the rest of the server.
+priv layer LocalTick(realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if is_closing(realm) { .Stop } else { .Continue } }
+}
+
+/// Serves the private API until the server stops. When its port can't be had, the whole server stops, since a caller can't tell a missing one from another program's.
+pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<LocalPort>, held: u64, main_port: u16, main_token: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
+    let local = set.clone() ?? return
+    let config = http.PipeConfig { client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 } }
+    try {
+        let (server, handle) = bind_or_take(held, http.ServerConfig { port: local.port, tick_ms: .Some(100), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
+        defer http.ServerHandle.release(move handle)
+        std.sys.Stdio.eprintln("private API on http://127.0.0.1:${local.port}. Anyone with its token is the owner")
+        save_local_url(local)
+        provide { LocalApi(local.token, main_port, main_token), LocalTick(realm), http.PipeLane.Live(config), http.WorkerLane.None, http.SseHub.None } { http.BoundServer.run(move server)? }
+    } catch {
+        _ => {}
+    }
+    if !is_closing(realm) {
+        std.sys.Stdio.eprintln("nako stopped: the private API can't use port ${local.port}")
+        realm.with_mutex { mut r => r.local_failed = true }
+    }
+}

@@ -1,0 +1,462 @@
+/// One `agy acp` process holding one conversation. It signs in by itself; Nako never reads its login.
+namespace nako_agent.model
+
+pub linear struct AgySession {
+    child: std.sys.IoChild, lines: Lines, next: i64, id: str, token: str, dir: str,
+    takes_images: bool,
+    /// New enough to be asked for repeat reads and to take a message mid-prompt.
+    lively: bool,
+    /// Instructions still to be sent with the first prompt.
+    system: str,
+    /// Files the owner allowed this conversation to read again, unchanged.
+    reads: Vec<str>,
+}
+
+pub struct AgyOpen { pub command: str, pub cwd: str, pub model: str, pub system: str = "", pub tools: Vec<nako_agent.tools.ToolSpec> = [], pub timeout_ms: u64 = 180_000,
+    /// All a member's program gets to see. None for the owner's.
+    pub member_env: Option<Vec<str>> = .None }
+
+/// Where and under which rules a prompt's tools run.
+pub struct AgyHost { pub context: nako_agent.tools.ToolContext, pub tools: Vec<nako_agent.tools.ToolSpec>, pub rules: HostRules }
+
+/// Messages sent into a prompt: `turn` names whose, and the rest grows with each one that arrived.
+pub struct AgyLive { pub turn: str = "", pub images: Vec<AgyImage> = [], pub steers: Vec<str> = [] }
+
+/// A question for the owner before a tool runs.
+pub struct ToolAsk { pub id: str, pub title: str, pub command: str, pub choices: Vec<str> }
+
+priv const AGY_CLOSED: str = "Antigravity session closed without a response"
+priv const TOOL_LIMIT_NS: u64 = 1_800_000_000_000
+/// The argument that makes this program pass Nako's tools on to Antigravity.
+pub const AGY_TOOLS: str = "agy-tools"
+
+/// Ends the process and removes its private folder.
+pub fn end_agy(move s: AgySession) needs { std.sys.Process, std.sys.Fs } {
+    let AgySession { child, lines: _, next: _, id: _, token: _, dir, takes_images: _, lively: _, system: _, reads: _ } = move s
+    let _ = (try std.sys.Process.kill(child.pid().to_u64(), 15)).ok()
+    let _ = (try child.wait_within(2_000_000_000)).ok()
+    std.sys.IoChild.abort(move child)
+    if dir != "" { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+}
+
+pub fn close_agy(move s: AgySession) needs { std.sys.Process, std.sys.Fs, AgyDesk } {
+    if s.token != "" { AgyDesk.drop_bridge(s.token) }
+    end_agy(move s)
+}
+
+/// The server entry is in a settings file because the command stops calls to any other server after three minutes.
+priv fn private_folder(token: str, tools: Vec<nako_agent.tools.ToolSpec>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState, AgyDesk } fails { std.sys.IoError }
+{
+    let dir = "${temp_root()}/nako-agy-gemini-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let home = ""
+    for e in nako_agent.tools.ToolState.env() { if e.starts_with("HOME=") { home = e[5..].clone() } }
+    std.sys.Fs.symlink("$home/.gemini/antigravity-cli", "$dir/antigravity-cli")?
+    std.sys.Fs.create_dir_mode("$dir/config", 0o700)?
+    let eager = std.json.object()
+    for s in tools { eager.push(s.name, obj([("eager", .Bool { value: true })])) }
+    eager.push(RESULT_PAGE, obj([("eager", .Bool { value: true })]))
+    let server = obj([
+        ("command", t(std.sys.Process.self_path()?)), ("args", list([t(AGY_TOOLS)])),
+        ("env", obj([("NAKO_TOOL_ENDPOINT", t(AgyDesk.address())), ("NAKO_TOOL_TOKEN", t(token))])),
+        ("timeoutSeconds", std.json.Value.from_i64(-1)), ("tools", eager.finish()),
+    ])
+    write_private("$dir/config/mcp_config.json", obj([("mcpServers", obj([("nako", server)]))]).encode())?
+    dir
+}
+
+priv fn start_agy(o: AgyOpen) -> AgySession
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState, AgyDesk } fails { std.sys.IoError }
+{
+    let token = ""
+    let dir = ""
+    if o.tools.len() > 0 {
+        token = std.text.to_hex(std.sys.Random.bytes(32) ?? fail std.sys.IoError { kind: .Denied, path: "random" })
+        dir = private_folder(token, o.tools)?
+    }
+    let cmd = std.sys.command(o.command)
+    for a in ["acp", "--include-default-customizations=false"] { std.sys.arg(mut cmd, a) }
+    if dir != "" { std.sys.arg(mut cmd, "--gemini-dir"); std.sys.arg(mut cmd, dir) }
+    if o.member_env.is_some() { std.sys.arg(mut cmd, "--agent=nako"); std.sys.arg(mut cmd, "--disable-telemetry") }
+    cmd.cwd = o.cwd.clone()
+    cmd.env = .Some(o.member_env.clone() ?? nako_agent.tools.ToolState.env())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.detached = true
+    options.own_group = true
+    errdefer { if dir != "" { let _ = (try std.sys.Fs.remove_tree(dir)).ok() } }
+    let child = std.sys.spawn_io(cmd, options)?
+    if token != "" { AgyDesk.set_bridge(token, AgyBridge { tools: o.tools.clone() }) }
+    AgySession { child: move child, lines: Lines { raw: std.bytes.Bytes.new() }, next: 1, id: "", token, dir, takes_images: false, lively: false, system: "", reads: [] }
+}
+
+priv fn send_agy(mut s: AgySession, fields: Vec<(str, std.json.Value)>, cancel: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { ModelError } {
+    let all: Vec<(str, std.json.Value)> = [("jsonrpc", t("2.0"))]
+    all.append_cloned(fields)
+    // What it said before it stopped listening is still read.
+    let _ = send_line(mut s.child, mut s.lines, "${obj(all).encode()}\n", cancel)?
+}
+
+/// A message that arrived within `wait_ns`, or None. Fails once the process has closed.
+priv fn hear_agy(mut s: AgySession, wait_ns: u64) -> Option<std.json.Value> fails { ModelError } {
+    for again in [true, false] {
+        let size = s.lines.raw.len()
+        let end = std.bytes.find_byte(s.lines.raw.view_of(), 0, size, '\n')
+        if end < size {
+            let line = std.text.from_utf8_lossy(s.lines.raw.view_of()[..end])
+            s.lines.raw.consume(end + 1)
+            return .Some(std.json.Value.parse(line) ?? fail claude_error("Antigravity sent a line that isn't JSON"))
+        }
+        if s.lines.ended { fail claude_error(AGY_CLOSED) }
+        if again { read_more(mut s.child, mut s.lines, wait_ns) }
+    }
+    .None
+}
+
+priv fn agy_refused(frame: std.json.Value) -> ModelError {
+    let said = at(at(frame, "error"), "message")
+    let why = said.as_str() ?? if said.is_null() { "undefined" } else { said.encode() }
+    http_error("antigravity", if why.contains("RESOURCE_EXHAUSTED") || why.contains("429") { 429 } else { 500 }, why, .None)
+}
+
+priv fn refuse_frame(mut s: AgySession, id: std.json.Value, cancel: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { ModelError } {
+    send_agy(mut s, [("id", id.clone()), ("error", obj([("code", std.json.Value.from_i64(-32601)), ("message", t("Client capability unavailable"))]))], cancel)?
+}
+
+priv fn call_agy(mut s: AgySession, method: str, params: std.json.Value, timeout_ms: u64, cancel: std.tasks.CancelToken) -> std.json.Value
+    needs { std.sys.Clock, std.tasks.Tasks } fails { ModelError }
+{
+    let id = s.next
+    s.next += 1
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    send_agy(mut s, [("id", std.json.Value.from_i64(id)), ("method", t(method)), ("params", params.clone())], cancel)?
+    while std.sys.Clock.now() < until {
+        if cancel.is_cancelled() { fail stopped_error() }
+        let .Some(frame) = hear_agy(mut s, 50_000_000)? else { continue }
+        if field(frame, "method") != "" { if frame.get_view("id").is_some() { refuse_frame(mut s, at(frame, "id"), cancel)? }; continue }
+        if count_opt(frame, "id") != .Some(id) { continue }
+        if frame.get_view("error").is_some() { fail agy_refused(frame) }
+        return at(frame, "result")
+    }
+    fail claude_error("Antigravity response exceeded ${timeout_ms / 1000} seconds of inactivity")
+}
+
+/// Whether `version` is a release from `least` on, given as major, minor, patch.
+priv fn version_from(version: str, least: [u64; 3]) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 3 { return false }
+    for i in 0..3 {
+        let n = std.num.parse_u64(parts[i]) ?? return false
+        if n != least[i] { return n > least[i] }
+    }
+    true
+}
+
+priv fn greet_agy(mut s: AgySession, o: AgyOpen, cancel: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } fails { ModelError } {
+    let hi = call_agy(mut s, "initialize", obj([("protocolVersion", std.json.Value.from_i64(1)), ("clientCapabilities", obj([]))]), o.timeout_ms, cancel)?
+    let who = at(hi, "agentInfo")
+    // Older ones could offer lasting choices on questions that must be asked, and hang when steered.
+    s.lively = field(who, "name") == "Antigravity ACP Server" && version_from(field(who, "version"), [1, 5, 31])
+    if o.member_env.is_some() && !(field(who, "name") == "Antigravity ACP Server" && version_from(field(who, "version"), [1, 5, 32])) { fail claude_error("Antigravity does not support isolated chat") }
+    let can = at(hi, "agentCapabilities")
+    s.takes_images = nako_agent.tools.arg_bool(at(can, "promptCapabilities"), "image")
+    let appends = o.system != "" && nako_agent.tools.arg_bool(at(at(at(can, "_meta"), "antigravity"), "systemPrompt"), "append")
+    if !appends { s.system = o.system.clone() }
+    let ask: Vec<(str, std.json.Value)> = [("cwd", t(o.cwd)), ("mcpServers", list([]))]
+    if appends { ask.push(("_meta", obj([("antigravity", obj([("systemPrompt", obj([("append", t(o.system))]))]))]))) }
+    let made = call_agy(mut s, "session/new", obj(ask), o.timeout_ms, cancel)?
+    s.id = field(made, "sessionId")
+    if s.id == "" { fail claude_error("Antigravity returned no session id") }
+    if o.model != "" && o.model != field(at(made, "models"), "currentModelId") {
+        let _ = call_agy(mut s, "session/set_model", obj([("sessionId", t(s.id)), ("modelId", t(o.model))]), o.timeout_ms, cancel)?
+    }
+}
+
+pub fn open_agy(o: AgyOpen, cancel: std.tasks.CancelToken) -> AgySession
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk } fails { ModelError }
+{
+    let s = start_agy(o) ?? fail claude_error("Antigravity couldn't be started. Check that agy is installed.")
+    let failed: Option<ModelError> = try { greet_agy(mut s, o, cancel)?; .None } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
+    }
+    if failed is .Some(e) { close_agy(move s); fail e.clone() }
+    s
+}
+
+priv struct AgyRunning { id: str, call: nako_agent.db.ToolCall, started: u64 }
+/// A question waiting for the owner. `key` names the file when it may be read again.
+priv struct AgyAsked { frame: std.json.Value, ask: str, key: str, title: str, args: std.json.Value, options: std.json.Value }
+
+/// `begun` is set once anything was passed on.
+priv struct AgyTalk { begun: bool = false, answer: str = "", running: Vec<AgyRunning> = [], seen: Set<str>, asked: Vec<AgyAsked> = [] }
+
+/// `b`'s fields over `a`'s.
+priv fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if !b.is_object() { return a.clone() }
+    let o = std.json.object()
+    if a is .Object { keys, values } { for i in 0..keys.len() { o.push(keys.get(i), b.get(keys.get(i)) ?? values.get(i).clone()) } }
+    if b is .Object { keys, values } { for i in 0..keys.len() { if a.get_view(keys.get(i)).is_none() { o.push(keys.get(i), values.get(i)) } } }
+    o.finish()
+}
+
+/// The Nako tool an update is about, or "".
+priv fn nako_tool(u: std.json.Value, host: Option<AgyHost>) -> str {
+    let .Some(h) = host else { return "" }
+    let title = field(u, "title")
+    let raw = at(u, "rawInput")
+    let name = ""
+    if title.starts_with("Run mcp_nako_") { name = title[13..].clone(); if name.ends_with("?") { name = name[..name.len() - 1].clone() } }
+    else if field(raw, "ServerName") == "nako" && title == "MCP Tool ${field(raw, "ToolName")}?" { name = field(raw, "ToolName") }
+    if name == RESULT_PAGE || h.tools.any({ s => s.name == name }) { name } else { "" }
+}
+
+priv fn agy_kind(u: std.json.Value) -> str {
+    let out = "agy_"
+    let kind = nako_agent.tools.arg_opt(u, "kind") ?? "tool"
+    for b in std.bytes.of_str(kind) { if std.text.is_ascii_alnum(b) || b == '_' || b == '-' { out.push_byte(b) } else { out.push("_") } }
+    out
+}
+
+priv fn agy_result(u: std.json.Value) -> str {
+    let none = "Tool failed with no output"
+    let failed = field(u, "status") == "failed"
+    let raw = at(u, "rawOutput")
+    if failed && raw is .Object { keys, .. } {
+        if keys.len() == 0 { return none }
+        if nako_agent.tools.arg_opt(raw, "output") is .Some(out) {
+            if !nako_agent.text.is_blank(out) { return nako_agent.text.trim(out) }
+            if keys.len() == 1 { return none }
+        }
+    }
+    let shown = if !raw.is_null() { raw } else if !at(u, "content").is_null() { at(u, "content") } else { at(u, "status") }
+    let text = shown.as_str() ?? shown.encode()
+    if failed && nako_agent.text.is_blank(text) { none } else { text }
+}
+
+priv fn hear_update(mut talk: AgyTalk, u: std.json.Value, host: Option<AgyHost>, emit: |StreamEvent| -> ()) needs { std.sys.Clock, std.sys.Random } fails { ModelError } {
+    let kind = field(u, "sessionUpdate")
+    let said = at(u, "content")
+    if field(said, "type") == "text" && field(said, "text") != "" {
+        if kind == "agent_message_chunk" { talk.begun = true; talk.answer.push(field(said, "text")); emit(.Text { text: field(said, "text") }) }
+        if kind == "agent_thought_chunk" { talk.begun = true; emit(.Reasoning { text: field(said, "text") }) }
+    }
+    let id = field(u, "toolCallId")
+    if (kind != "tool_call" && kind != "tool_call_update") || id == "" || talk.seen.contains(id) { return }
+    let raw = at(u, "rawInput")
+    let i = talk.running.find_index({ r => r.id == id }) ?? talk.running.len()
+    if i == talk.running.len() {
+        let name = nako_tool(u, host)
+        let native = match host { .Some(h) => h.rules.native, .None => false }
+        if name == "" && !native { fail claude_error("Antigravity attempted an unavailable tool: ${nako_agent.tools.arg_opt(u, "title") ?? field(u, "kind")}") }
+        let first = if name != "" || field(u, "title") == "" { obj([]) } else { obj([("title", t(field(u, "title")))]) }
+        let call = nako_agent.db.ToolCall { id: "agy_${std.text.to_hex(std.sys.Random.bytes(16) ?? [0])}", name: if name != "" { name } else { agy_kind(u) }, arguments: merged(first, raw) }
+        talk.running.push(AgyRunning { id: id.clone(), call: call.clone(), started: std.sys.Clock.now() })
+        talk.answer = ""
+        talk.begun = true
+        emit(.ToolStart { call })
+    } else { talk.running[i].call.arguments = merged(talk.running[i].call.arguments, raw) }
+    let status = field(u, "status")
+    if status != "completed" && status != "failed" { return }
+    let _ = talk.seen.insert(id)
+    let done = talk.running.remove(i) ?? return
+    emit(.ToolEnd { call: done.call.clone(), content: agy_result(u), failed: status == "failed" })
+}
+
+/// Names one unchanged file of the workspace, or "". Never a shell command, a folder or a hidden file.
+priv fn read_key(cwd: str, title: str, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let name = ""
+    if args is .Object { keys, .. } { if keys.len() == 1 { name = keys.get(0).clone() } }
+    if name != "path" && name != "AbsolutePath" { return "" }
+    let path = nako_agent.tools.arg_opt(args, name) ?? return ""
+    for part in path.replace("\\", "/").split("/") { if part.starts_with(".") { return "" } }
+    let root = std.path.normalize(cwd)
+    let file = std.path.normalize(if path.starts_with("/") { path } else { "$root/$path" })
+    if !file.starts_with(if root == "/" { "/" } else { "$root/" }) || (std.sys.Fs.resolve(file) ?? return "") != file { return "" }
+    let st = std.sys.Fs.stat(file) ?? return ""
+    if !(st.kind is .File) { return "" }
+    let parts: Vec<str> = [title.clone(), args.encode(), file, "${st.dev}", "${st.inode}", "${st.changed.ns}"]
+    std.json.encode(parts)
+}
+
+priv fn option_of(options: std.json.Value, kind: str) -> Option<str> {
+    for i in 0..options.len() { let o = options.at(i) ?? std.json.Value.Null; if field(o, "kind") == kind { return .Some(field(o, "optionId")) } }
+    .None
+}
+
+/// Only ever allows once. The command's own lasting permissions are never chosen.
+priv fn settle_ask(mut s: AgySession, frame: std.json.Value, options: std.json.Value, allow: bool, cancel: std.tasks.CancelToken) needs { std.tasks.Tasks } fails { ModelError } {
+    let outcome = match option_of(options, if allow { "allow_once" } else { "reject_once" }) {
+        .Some(id) => obj([("outcome", t("selected")), ("optionId", t(id))]),
+        .None => obj([("outcome", t("cancelled"))]),
+    }
+    send_agy(mut s, [("id", frame.clone()), ("result", obj([("outcome", outcome)]))], cancel)?
+}
+
+priv fn hear_ask(mut s: AgySession, mut talk: AgyTalk, frame: std.json.Value, host: Option<AgyHost>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { ModelError }
+{
+    let params = at(frame, "params")
+    let u = at(params, "toolCall")
+    let options = at(params, "options")
+    let id = at(frame, "id")
+    let ours = nako_tool(u, host) != ""
+    let .Some(h) = host else { return settle_ask(mut s, id, options, false, cancel)? }
+    if ours || !h.rules.native || !h.rules.can_ask { return settle_ask(mut s, id, options, ours, cancel)? }
+    let title = nako_agent.tools.arg_opt(u, "title") ?? "Antigravity tool"
+    let args = at(u, "rawInput")
+    if args.is_null() { args = obj([]) }
+    // Offering to always allow only tells that this question may be repeated.
+    let again = h.rules.owner_chat && s.lively && field(params, "sessionId") == s.id && field(u, "kind") == "read" && u.get_view("_meta").is_none() && params.get_view("_meta").is_none()
+        && option_of(options, "allow_always").is_some() && option_of(options, "allow_once").is_some()
+    let key = if again { read_key(h.context.cwd, title, args) } else { "" }
+    if key != "" && s.reads.contains(key) { return settle_ask(mut s, id, options, true, cancel)? }
+    let ask = std.text.to_hex(std.sys.Random.bytes(16) ?? return settle_ask(mut s, id, options, false, cancel)?)
+    let choices: Vec<str> = if key != "" { ["once", "thread_read", "deny"] } else { ["once", "deny"] }
+    talk.asked.push(AgyAsked { frame: id, ask: ask.clone(), key, title: title.clone(), args: args.clone(), options })
+    emit(.Ask { ask: ToolAsk { id: ask, title, command: args.encode(), choices } })
+}
+
+/// Passes on the owner's answers. True when there was one.
+priv fn pass_answers(mut s: AgySession, mut talk: AgyTalk, cwd: str, cancel: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.tasks.Tasks, AgyDesk } fails { ModelError } {
+    let some = false
+    let i: u64 = 0
+    while i < talk.asked.len() {
+        let .Some(choice) = AgyDesk.take_answer(talk.asked[i].ask) else { i += 1; continue }
+        let a = talk.asked.remove(i) ?? break
+        // The file must still be the one the owner saw.
+        let kept = choice == "thread_read" && a.key != "" && read_key(cwd, a.title, a.args) == a.key
+        if kept { s.reads.push(a.key.clone()) }
+        settle_ask(mut s, a.frame, a.options, kept || choice == "once", cancel)?
+        some = true
+    }
+    some
+}
+
+priv fn end_prompt(talk: AgyTalk, result: std.json.Value, emit: |StreamEvent| -> ()) fails { ModelError } {
+    if talk.running.len() > 0 { fail claude_error("Antigravity ended the turn with unfinished tools") }
+    let why = nako_agent.tools.arg_opt(result, "stopReason") ?? "undefined"
+    if why != "end_turn" { fail claude_error("Antigravity turn ended: $why") }
+    if nako_agent.text.is_blank(talk.answer) { fail claude_error("Antigravity returned no final answer") }
+    let used = at(result, "usage")
+    if used.is_object() {
+        let cached = count(used, "cachedReadTokens")
+        emit(.Usage { usage: TokenUse { input: count(used, "inputTokens") + cached, output: count(used, "outputTokens"), cache_read: .Some(cached), reasoning: .Some(count(used, "thoughtTokens")) } })
+    }
+    emit(.Done { reason: "stop" })
+}
+
+priv struct SteerWait { id: i64, steer: AgySteer, images: Vec<AgyImage> }
+
+/// Sends a waiting message into the running prompt. Answers the id of one that can't go now, or "".
+priv fn send_steer(mut s: AgySession, live: AgyLive, busy: bool, mut sent: Option<SteerWait>, cancel: std.tasks.CancelToken) -> str
+    needs { std.tasks.Tasks, AgyDesk } fails { ModelError }
+{
+    let m = AgyDesk.take_steer(live.turn) ?? return ""
+    let images = live.images.clone()
+    let parts = agy_prompt([m.message.clone()], mut images)
+    let fits = (try check_agy_size(parts, "")).is_ok()
+    if busy || !fits || (!s.takes_images && parts.any({ p => p.image.is_some() })) { return m.id.clone() }
+    let id = s.next
+    s.next += 1
+    send_agy(mut s, prompt_call(id, s.id, prompt_parts(parts)), cancel)?
+    sent = .Some(SteerWait { id, steer: m, images })
+    ""
+}
+
+priv fn prompt_parts(prompt: Vec<AgyPart>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for p in prompt {
+        out.push(match p.image {
+            .Some(i) => obj([("type", t("image")), ("mimeType", t(i.mime)), ("data", t(i.data))]),
+            .None => obj([("type", t("text")), ("text", t(p.text))]),
+        })
+    }
+    out
+}
+
+priv fn prompt_call(id: i64, session: str, parts: Vec<std.json.Value>) -> Vec<(str, std.json.Value)> {
+    [("id", std.json.Value.from_i64(id)), ("method", t("session/prompt")), ("params", obj([("sessionId", t(session)), ("prompt", list(parts))]))]
+}
+
+priv fn follow_prompt(mut s: AgySession, mut talk: AgyTalk, mut live: AgyLive, mut sent: Option<SteerWait>, id: i64, host: Option<AgyHost>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, AgyDesk } fails { ModelError }
+{
+    let cwd = match host { .Some(h) => h.context.cwd.clone(), .None => "" }
+    let heard_at = std.sys.Clock.now()
+    let steerable = false
+    let result: Option<std.json.Value> = .None
+    while true {
+        if cancel.is_cancelled() { fail stopped_error() }
+        if pass_answers(mut s, mut talk, cwd, cancel)? || talk.asked.len() > 0 || talk.running.len() == 0 { heard_at = std.sys.Clock.now() }
+        // A quiet command is left to think. Only a tool that never finishes ends the turn.
+        if std.sys.Clock.now() - heard_at > TOOL_LIMIT_NS { fail claude_error("Antigravity tool call ran longer than 30 minutes") }
+        if steerable && sent.is_none() {
+            let busy = result.is_some() || talk.asked.len() > 0
+            let refused = send_steer(mut s, live, busy, mut sent, cancel)?
+            if refused != "" { emit(.SteerSent { id: refused, fate: .Refused }) }
+        }
+        let .Some(frame) = hear_agy(mut s, 50_000_000)? else { continue }
+        heard_at = std.sys.Clock.now()
+        let method = field(frame, "method")
+        if method == "session/request_permission" { hear_ask(mut s, mut talk, frame, host, cancel) { e => emit(e) }?; continue }
+        if method == "session/update" {
+            let from = field(at(frame, "params"), "sessionId")
+            if from == "" || from == s.id { hear_update(mut talk, at(at(frame, "params"), "update"), host) { e => emit(e) }? }
+            // Before its first word a failed request may still go to another provider.
+            if talk.begun && !steerable && live.turn != "" { steerable = true; emit(.Steerable { on: true }) }
+            continue
+        }
+        if method != "" { if frame.get_view("id").is_some() { refuse_frame(mut s, at(frame, "id"), cancel)? }; continue }
+        let failed = frame.get_view("error").is_some()
+        let answers = count_opt(frame, "id")
+        let steer_reply = match sent { .Some(w) => answers == .Some(w.id), .None => false }
+        if steer_reply {
+            let .Some(w) = sent.clone() else { continue }
+            sent = .None
+            let fate: SteerFate = if failed { .Refused } else if field(at(frame, "result"), "stopReason") == "end_turn" { .Sent } else { .Unsure }
+            if fate == .Sent { live.images = w.images.clone(); live.steers.push(agy_print(w.steer.message)) }
+            emit(.SteerSent { id: w.steer.id.clone(), fate })
+        } else if failed { fail agy_refused(frame) } else if answers == .Some(id) { result = .Some(at(frame, "result")) }
+        if sent.is_none() && result is .Some(r) { return end_prompt(talk, r) { e => emit(e) }? }
+    }
+}
+
+/// Asks once in the conversation. After a failure the session must be closed: it may still be working.
+pub fn prompt_agy(mut s: AgySession, prompt: Vec<AgyPart>, host: Option<AgyHost>, mut live: AgyLive, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk } fails { ModelError }
+{
+    if !s.takes_images && prompt.any({ p => p.image.is_some() }) { fail claude_error("Antigravity CLI lacks image support") }
+    let parts: Vec<std.json.Value> = []
+    if s.system != "" { parts.push(obj([("type", t("text")), ("text", t("${std.mem.take(mut s.system)}\n\n"))])) }
+    parts.append_move(prompt_parts(prompt))
+    if !s.lively { live.turn = "" }
+    // One left from an earlier prompt was already queued again.
+    if live.turn != "" { let _ = AgyDesk.take_steer(live.turn) }
+    // Tools started here must end with the prompt, even when the turn itself goes on.
+    let key = "agy-${nako_agent.tools.random_name()}"
+    let bridge = if s.token == "" { Option<AgyBridge>.None } else { AgyDesk.bridge(s.token) }
+    if host is .Some(h) && bridge is .Some(b) {
+        let c = h.context.clone()
+        c.turn = key.clone()
+        AgyDesk.set_bridge(s.token, AgyBridge { tools: b.tools.clone(), turn: .Some(AgyTurn { tools: h.tools.clone(), context: c }) })
+    }
+    let talk = AgyTalk { seen: Set.new() }
+    let sent: Option<SteerWait> = .None
+    let id = s.next
+    s.next += 1
+    let failed: Option<ModelError> = try {
+        send_agy(mut s, prompt_call(id, s.id, parts), cancel)?
+        follow_prompt(mut s, mut talk, mut live, mut sent, id, host, cancel) { e => emit(e) }?
+        .None
+    } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
+    nako_agent.tools.ToolState.stop(key)
+    if bridge is .Some(b) { AgyDesk.set_bridge(s.token, AgyBridge { tools: b.tools.clone() }) }
+    for a in talk.asked { let _ = AgyDesk.take_answer(a.ask); emit(.AskClosed { id: a.ask.clone() }) }
+    if sent is .Some(w) { emit(.SteerSent { id: w.steer.id.clone(), fate: .Unsure }) }
+    if failed is .Some(e) {
+        for r in talk.running { emit(.ToolEnd { call: r.call.clone(), content: e.message.clone(), failed: true }) }
+        fail e.clone()
+    }
+}

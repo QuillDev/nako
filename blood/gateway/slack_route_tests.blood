@@ -1,0 +1,113 @@
+namespace nako_gateway
+
+priv fn said_in(channel: str, ts: str, thread: Option<str>, text: str) -> SlackMessage {
+    SlackMessage { kind: "message", channel: channel.clone(), channel_type: if channel.starts_with("D") { "im" } else { "channel" }, user: "UMATE", text: text.clone(), ts: ts.clone(), thread: thread.clone(), parent_user: "", files: [] }
+}
+
+/// The chat a message lands in, or "" when Nako stays out.
+priv fn lands(m: SlackMessage, suffix: str, turns: Map<str, SlackTurn>, posted: bool) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    match slack_route(get_config()?, test_self(), m, suffix, turns, posted)? { .Chat { base } => base.clone(), .Skip { .. } => "" }
+}
+
+test "a channel message is heard when tagged, named, in a joined thread or in a free channel" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv("config:default", r#"{"slack":{"free_response_channels":"CFREE, C9"}}"#)?
+        let none: Map<str, SlackTurn> = Map.new()
+        let s = ":guest:team:UMATE"
+        assert lands(said_in("C1", "5.0", .None, "anyone around?"), s, none, false)? == ""
+        assert lands(said_in("C1", "5.0", .None, "<@UBOT> hi"), s, none, false)? == "C1:5.0"
+        assert lands(said_in("C1", "5.0", .None, "Nako, hi"), s, none, false)? == "C1:5.0"
+        assert lands(said_in("C1", "5.1", .Some("5.0"), "and this?"), s, none, false)? == ""
+        assert lands(said_in("C1", "5.1", .Some("5.0"), "and this?"), s, none, true)? == "C1:5.0"
+        assert lands(SlackMessage { parent_user: "UBOT", ..said_in("C1", "5.1", .Some("5.0"), "and this?") }, s, none, false)? == "C1:5.0"
+        assert lands(said_in("CFREE", "6.0", .None, "chatter"), s, none, false)? == "CFREE"
+        assert lands(said_in("CFREE", "6.2", .Some("6.1"), "chatter"), s, none, false)? == "CFREE:6.1"
+        assert lands(said_in("D1", "7.1", .Some("7.0"), "hi"), s, none, false)? == "D1"
+        let _ = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some("C1:8.0$s") })?
+        assert lands(said_in("C1", "8.1", .Some("8.0"), "more"), s, none, false)? == "C1:8.0"
+        assert lands(said_in("C1", "8.1", .Some("8.0"), "more"), ":guest:team:UOTHER", none, false)? == ""
+    }
+}
+
+test "a reply under Nako's own post continues the chat that post answered, unless that chat is busy elsewhere" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv(reply_key("C1", "1.5"), "C1:1.0")?
+        let turns: Map<str, SlackTurn> = Map.new()
+        let m = said_in("C1", "6.0", .Some("1.5"), "follow-up")
+        assert lands(m, ":guest:team:UMATE", turns, false)? == "C1:1.0"
+        assert lands(m, ":owner-channel:UMATE", turns, false)? == "C1:1.5"
+        turns.insert("C1:1.0:guest:team:UMATE", SlackTurn { user: "UMATE", root: "1.0", threaded: true, sheets: false })
+        assert lands(m, ":guest:team:UMATE", turns, false)? == "C1:1.5"
+    }
+}
+
+test "apps, webhooks, the bot itself and mismatched channels are never heard" {
+    let me = test_self()
+    assert slack_message(me, parse_json(r#"{"type":"message","channel":"C1","user":"UA","ts":"1.0","text":"hi"}"#)?) is .Some(_)
+    for raw in [
+        r#"{"type":"message","channel":"C1","user":"UA","ts":"1.0","bot_id":"B1"}"#, r#"{"type":"message","channel":"C1","user":"UA","ts":"1.0","app_id":null}"#,
+        r#"{"type":"message","channel":"C1","user":"UBOT","ts":"1.0"}"#, r#"{"type":"message","channel":"C1","user":"UA","ts":"1.0","subtype":"channel_join"}"#,
+        r#"{"type":"message","channel":"C1","channel_type":"im","user":"UA","ts":"1.0"}"#, r#"{"type":"message","channel":"D1","channel_type":"channel","user":"UA","ts":"1.0"}"#,
+    ] { assert slack_message(me, parse_json(raw)?) is .None }
+}
+
+/// What Slack adds to a message someone had ChatGPT send as them.
+priv const BY_CHATGPT: str = r#""team":"TEAM","app_id":"A097V82EGG2","app_attribution":{"type":"mcp","id":"A097V82EGG2","team_id":"TEAM"},"mcp_app":{"id":"A097V82EGG2","team_id":"TEAM"}"#
+
+test "a message sent with ChatGPT is its sender's own, unless any of Slack's marks is missing, wrong or a bot's" {
+    let me = test_self()
+    let event = "{\"type\":\"message\",\"channel\":\"C1\",\"user\":\"UA\",\"ts\":\"1.0\",\"text\":\"<@UBOT> hi\",$BY_CHATGPT}"
+    let m = slack_message(me, parse_json(event)?) ?? fail Refused { why: "not heard" }
+    assert m.user == "UA" && m.mentions(me)
+    assert slack_message(me, parse_json(event.replace("\"UA\"", "\"UBOT\""))?) is .None
+    let changes: Vec<(str, str)> = [
+        ("\"team\":\"TEAM\",", ""), ("\"team\":\"TEAM\"", "\"team\":\"TOTHER\""),
+        ("\"app_id\":\"A097V82EGG2\",", ""), ("\"app_id\":\"A097V82EGG2\"", "\"app_id\":\"AOTHER\""), ("\"type\":\"mcp\"", "\"type\":\"bot\""),
+        ("\"mcp\",\"id\":\"A097V82EGG2\"", "\"mcp\",\"id\":\"AOTHER\""), ("\"mcp_app\":{\"id\":\"A097V82EGG2\"", "\"mcp_app\":{\"id\":\"AOTHER\""),
+        ("\"TEAM\"},\"mcp_app\"", "\"TOTHER\"},\"mcp_app\""), ("\"TEAM\"}}", "\"TOTHER\"}}"), ("\"mcp_app\"", "\"other\""), ("\"app_attribution\"", "\"other\""),
+        ("\"ts\"", "\"bot_id\":\"B1\",\"ts\""), ("\"ts\"", "\"bot_profile\":{},\"ts\""), ("\"ts\"", "\"webhook_id\":\"W1\",\"ts\""), ("\"ts\"", "\"subtype\":\"bot_message\",\"ts\""),
+    ]
+    for c in changes {
+        let changed = event.replace(c.0, c.1)
+        assert changed != event && slack_message(me, parse_json(changed)?) is .None
+    }
+}
+
+test "a message sent with ChatGPT is only heard from this workspace's own events" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, SlackAgent.Idle } {
+        seed_access()?
+        let event = parse_json("{\"type\":\"message\",\"channel\":\"C1\",\"channel_type\":\"channel\",\"user\":\"UMATE\",\"ts\":\"1.0\",\"text\":\"<@UBOT> hi\",$BY_CHATGPT}")?
+        let s = SlackState.new(test_self(), "BSELF")
+        assert answer_slack(mut s, .Begin { team: "TOTHER", event: event.clone() })? is .No
+        assert answer_slack(mut s, .Begin { team: "TEAM", event })? is .Message { .. }
+    }
+}
+
+test "a link request has to be typed by hand" {
+    let event = r#"{"type":"message","channel":"D1","channel_type":"im","user":"UA","ts":"1.0","text":"!link"}"#
+    assert is_link_request(parse_json(event)?)
+    assert !is_link_request(parse_json(event.replace("\"ts\"", "$BY_CHATGPT,\"ts\""))?)
+}
+
+test "only the owner's commands run, and a joint tag keeps both people" {
+    let me = test_self()
+    let w = slack_words(said_in("C1", "1.0", .None, "<@UBOT> !model  fast"), me)
+    assert w.said == "/model  fast" && slack_command(w.said, true) is .Allowed && slack_command(w.said, false) is .Denied
+    assert slack_command("/handoff", true) is .NotOne && slack_command("/handoff", false) is .Denied && slack_command("/etc is full", false) is .NotOne
+    let both = slack_words(said_in("C1", "1.0", .None, "<@UBOT> and <@UB> look"), me)
+    assert both.body == "<@UBOT> and <@UB> look"
+}
+
+test "only the same conversation can cancel or join work, and a message to someone else is left alone" {
+    let work: Option<SlackTurn> = .Some(SlackTurn { user: "UMATE", root: "5.0", threaded: true, sheets: false })
+    let here = said_in("C1", "5.2", .Some("5.0"), "")
+    let elsewhere = said_in("C1", "9.2", .Some("9.0"), "")
+    assert slack_followup(here, "never mind.", false, false, false, work) is .Cancel
+    assert slack_followup(here, "use the blue one", false, false, false, work) is .Join
+    assert slack_followup(here, "hey <@UB> thoughts?", false, false, false, work) is .Ignore
+    assert slack_followup(elsewhere, "stop", false, false, false, work) is .Ignore
+    assert slack_followup(elsewhere, "stop", false, false, true, work) is .New
+    assert slack_followup(here, "stop", false, false, false, .None) is .New
+}

@@ -1,0 +1,90 @@
+/// Full-text search over messages.
+namespace nako_agent.db
+
+pub struct SearchFilter {
+    pub limit: i64 = 20,
+    pub include_archived: bool = true,
+    pub account_id: str = "default",
+    pub source: str = "",
+    /// Only prompts and replies.
+    pub spoken_only: bool = false,
+    pub exclude_machines: bool = false,
+    /// A temporary chat can only be found by itself.
+    pub chat_id: str = "",
+}
+
+pub struct SearchHit {
+    pub session_id: str, pub title: Option<str>, pub source: str, pub archived: bool,
+    pub role: str, pub snippet: str, pub timestamp: f64,
+}
+
+@derive(std.Json)
+pub struct ChatHit { pub id: str, pub title: str, pub snippet: str, pub archived: bool, pub snoozed_until: Option<f64>, pub at: f64 }
+
+@derive(sql.Row)
+priv struct HitRow { session_id: str, title: Option<str>, source: str, archived: i64, role: str, content: Option<str>, timestamp: f64 }
+
+/// Up to 280 characters, starting just before the first query word when it sits further in.
+priv fn excerpt(content: str, query: str) -> str {
+    let lower = std.text.lower(content)
+    // Lowercasing can change a text's length, and then its offsets mean nothing here.
+    let first = lower.len()
+    if lower.len() == content.len() {
+        for word in nako_agent.text.words(std.text.lower(query)) {
+            if (try lower.find(word)).ok() is .Some(at) && at < first { first = at }
+        }
+    }
+    if first == lower.len() { first = 0 }
+    let units = nako_agent.text.units(content[..content.floor_char_boundary(first)])
+    if units < 240 { return nako_agent.text.head(content, 280) }
+    let start = nako_agent.text.unit_offset(content, units - 40)
+    // A space exactly at the cut counts too.
+    let space = if content.byte(start) == ' ' { start } else { (try content[..start].rfind(" ")).ok() ?? 0 }
+    if space > nako_agent.text.unit_offset(content, units - 80) { start = space + 1 }
+    "…${nako_agent.text.head(content[start..], 280)}"
+}
+
+/// Each word must appear. Rows come newest first, and private or temporary chats never do.
+pub fn search_messages(query: str, f: SearchFilter) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<SearchHit> = []
+    let quoted: Vec<str> = []
+    for word in nako_agent.text.words(query) { quoted.push("\"${word.replace("\"", "\"\"")}\"") }
+    if quoted.len() == 0 { return out }
+    let limit = std.num.clamp(f.limit, 1, 100)
+    let match_text = std.text.join(quoted, " ")
+    let roles = if f.spoken_only { sql.frag("AND m.role IN ('user', 'assistant')") } else { sql.frag("") }
+    let machines = if f.exclude_machines { sql.frag("AND (s.source <> 'portal' OR coalesce(s.chat_id, '') NOT LIKE 'machine-%')") } else { sql.frag("") }
+    let archived = if f.include_archived { sql.frag("") } else { sql.frag("AND s.archived = 0") }
+    let google = sql.frag("(s.source <> 'portal' OR (coalesce(s.chat_id, '') NOT LIKE 'google-private-%' AND NOT EXISTS (SELECT 1 FROM kv WHERE key = 'portal:google-history:' || s.account_id || ':' || s.chat_id)))")
+    // Only sessions has these columns, so its shared filters need no prefix. The newest are picked first, so only their text is sorted and read out.
+    for row in sql"SELECT m.session_id AS session_id, s.title AS title, s.source AS source, s.archived AS archived, m.role AS role, m.content AS content, m.timestamp AS timestamp FROM (SELECT m.id AS id, m.timestamp AS at FROM messages_fts f JOIN messages m ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH $match_text AND ${sql.frag(LISTED)} AND $google AND ${in_account(f.account_id)} AND ${from_source(f.source)} AND (s.temporary = 0 OR s.chat_id = ${f.chat_id}) $archived $machines $roles ORDER BY m.timestamp DESC LIMIT $limit) p JOIN messages m ON m.id = p.id JOIN sessions s ON s.id = m.session_id ORDER BY p.at DESC, p.id".query_as<HitRow>()? {
+        out.push(SearchHit {
+            session_id: row.session_id.clone(), title: row.title.clone(), source: row.source.clone(), archived: row.archived != 0,
+            role: row.role.clone(), snippet: excerpt(row.content ?? "", query), timestamp: row.timestamp,
+        })
+    }
+    out
+}
+
+/// Portal chats that match, each once, on its live thread.
+pub fn search_portal_sessions(query: str, account: str, limit: u64) -> Vec<ChatHit> needs { sql.Db } fails { sql.Error } {
+    let trimmed = nako_agent.text.trim(query)
+    let out: Vec<ChatHit> = []
+    if nako_agent.text.count_chars(trimmed) < 2 { return out }
+    let hits = search_messages(trimmed, SearchFilter { limit: 100, account_id: account.clone(), source: "portal", spoken_only: true })?
+    let ids: Vec<str> = []
+    for hit in hits { ids.push(hit.session_id.clone()) }
+    let live = live_sessions_of(ids, "portal", account)?
+    let seen: Set<str> = Set.new()
+    for hit in hits {
+        if out.len() == limit { break }
+        let .Some(id) = live.lookup(hit.session_id) else { continue }
+        if !seen.insert(id.clone()) { continue }
+        let .Some(s) = get_session(id)? else { continue }
+        out.push(ChatHit {
+            id: id.clone(), title: display_title(s)?, snippet: nako_agent.text.squash(hit.snippet),
+            archived: s.archived != 0, snoozed_until: s.snoozed_until, at: hit.timestamp,
+        })
+    }
+    out
+}

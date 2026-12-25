@@ -1,0 +1,57 @@
+/// Which connected servers' tools each kind of sender's turn can find.
+namespace nako_gateway
+
+priv fn connect_made(server: str) needs { nako_agent.tools.ToolState } {
+    nako_agent.tools.ToolState.set_connected("mcp:$server", [nako_agent.tools.ToolSpec { name: "mcp__${server}__look", description: "Look in $server", schema: "{\"type\":\"object\"}", deferred: true, source: "mcp:$server" }])
+}
+
+/// Whether this turn's own tool_describe knows the server's tool.
+priv fn sees(job: nako_agent.turn.Job, server: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools } fails { Refused }
+{
+    nako_agent.tools.call_tool("tool_describe", parse_json("{\"names\":[\"mcp__${server}__look\"]}")?, job.context).encode().contains("Look in $server")
+}
+
+test "the owner and teammates find connected tools, except those a teammate's own login replaces, and a draft-only sender finds none" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.tools.CodeWorkers.Memory, nako_agent.tools.Servers.None, nako_agent.tools.HostTools.None } {
+        seed_agent()?
+        nako_agent.db.set_kv("config:default", json_with(get_config()?.root, "mcp_servers", parse_json("{\"notes\":{\"command\":\"notes\"},\"github\":{\"command\":\"gh\"}}")?).encode())?
+        connect_made("notes")
+        connect_made("github")
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let _ = SlackAgent.accept(agent_task("UOWNER", "t1", "hi")?)?
+            let owner = next_job(jobs) ?? fail Refused { why: "no owner turn" }
+            assert sees(owner, "notes")? && sees(owner, "github")?
+
+            let _ = SlackAgent.accept(agent_task("UMATE", "t2", "hi")?)?
+            let plain = next_job(jobs) ?? fail Refused { why: "no teammate turn" }
+            assert sees(plain, "notes")? && sees(plain, "github")?
+
+            nako_agent.db.set_kv("portal:role:ann", "user")?
+            nako_agent.db.set_kv("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6")?
+            nako_agent.db.set_kv("portal:chat-bindings", "{\"revision\":1,\"links\":[{\"platform\":\"slack\",\"user_id\":\"UMATE\",\"account_id\":\"ann\",\"token\":\"${"a".repeat(32)}\"}],\"codes\":[],\"failures\":[]}")?
+            let c = get_config()?
+            let scope = profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .None }), .Some("UMATE"))
+            let chat = "C1:17.2:${work_identity(c, "slack", "UMATE")?.token ?? ""}$scope:team:UMATE"
+            let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: "thread", user_id: .Some("UMATE") })?.id
+            let _ = SlackAgent.accept(SlackTask { session, chat, ..agent_task("UMATE", "t3", "hi")? })?
+            let linked = next_job(jobs) ?? fail Refused { why: "no linked turn" }
+            assert sees(linked, "notes")? && !sees(linked, "github")?
+
+            let target = json_get(json_get(c.slack(), "draft_channels"), "C1").encode()
+            let place = "C1:17.3:draft:team:UDRAFT"
+            let guest = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(place.clone()), chat_type: "channel", user_id: .Some("UDRAFT") })?.id
+            let event = ChatEvent { team: "TEAM", internal: true, workspace: .None, draft: .Some(EventDraft { channel: "C1", target, text: "fix the typo" }) }
+            let _ = SlackAgent.accept(SlackTask { session: guest, chat: place, user: "UDRAFT", owner: false, event, ..agent_task("UMATE", "t4", "fix the typo")? })?
+            let drafter = next_job(jobs) ?? fail Refused { why: "no draft-only turn" }
+            let .Reply { request, .. } = drafter.work else { fail Refused { why: "not a model call" } }
+            assert !drafter.context.connected && !sees(drafter, "notes")? && [t.name.clone() for t in request.tools] == [DRAFT_TOOL.clone()]
+        }
+    }
+}

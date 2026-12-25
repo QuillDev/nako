@@ -1,0 +1,307 @@
+/// The chat menu, and the dialogs for search, renaming, snoozing and deleting.
+namespace nako_desktop
+
+pub fn menu_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
+    let st = v.style(ui.Style { focus_look: .Fill, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06) })
+    v.row(key, ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        icon_in(s, mut v, "icon", icon, 14.0, 0.6)
+        line_in(mut v, "label", label, 13.0, SANS, rgb)
+    }
+}
+
+/// One line of a menu opened from the chat list.
+pub fn context_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        icon_in(s, mut v, "icon", icon, 14.0, 1.0)
+        line_in(mut v, "label", label, 13.0, SANS, rgb)
+    }
+}
+
+/// Splits a chat list menu in two.
+pub fn context_line(mut v: ui.View<Msg>) needs { Theme } {
+    v.col("split", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) }) }
+}
+
+/// A panel over the window, filled with `fill`.
+@inline
+pub fn overlay(mut v: ui.View<Msg>, key: str, fill: u32, dim: f32, x: f32, y: f32, w: f32, move close: Msg, edge: f32 = 1.0, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    let cover = v.style(ui.Style { overlay: true, bg: scrim(dim) })
+    v.stack(key, ui.Box { h: .Fill, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { w: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, bg: ink(fill), radius: 12.0, border_w: edge, border: veil(0.14)
+                shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4
+            })
+            v.col("panel", ui.Box { w: .Fixed(w), style: panel }) { mut v =>
+                // A panel that fills the window blocks the shortcut declared behind it.
+                v.key(.Escape, ui.Mods {}, close.clone())
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn float_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        icon_in(s, mut v, "icon", icon, 14.0, if rgb == DANGER { 1.0 } else { 0.6 })
+        line_in(mut v, "label", label, 13.0, SANS_MEDIUM, rgb)
+    }
+}
+
+/// Hangs from the button at `s.menu`, lined up with its right edge.
+priv fn draw_desktop_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let name = s.menu.desk.clone()
+    let found = [d.clone() for d in s.desks.rows ?? [] if d.name == name]
+    if found.len() == 0 { return }
+    let d = found[0].clone()
+    let main = primary_of(d)
+    let above: u64 = (if main is .Some(_) { 1 } else { 0 }) + (if d.state != "stopped" { 1 } else { 0 })
+    let tall = above.to_f32() * 28.0 + 7.0 + 1.0 + 35.0 + 2.0
+    overlay(mut v, "menu", FLOAT, 0.0, s.menu.x - 128.0, std.num.min(s.menu.y, v.height() - tall - 8.0), 128.0, .CloseMenu) { mut v =>
+        if above > 0 {
+            v.col("items", ui.Box { pad: ui.Insets { left: 4.0, top: 3.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+                if main is .Some(does) { float_item(s, mut v, "main", if d.state == "running" { "expand" } else { "monitor" }, does.0, TEXT, does.1.clone()) }
+                if d.state != "stopped" { float_item(s, mut v, "stop", "stop_square", "Stop", TEXT, .DoDesktop { name: name.clone(), verb: "stop" }) }
+            }
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
+        }
+        v.col("last", ui.Box { pad: ui.Insets { left: 4.0, top: 3.0, right: 4.0, bottom: 4.0 } }) { mut v => float_item(s, mut v, "delete", "trash_red", "Delete", DANGER, .PurgeDesktop(name.clone())) }
+    }
+}
+
+pub fn draw_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.menu.desk.len() > 0 { draw_desktop_menu(s, mut v); return }
+    if s.menu.group.len() > 0 { draw_group_menu(s, mut v); return }
+    if s.menu.session.len() == 0 { return }
+    let id = s.menu.session.clone()
+    let pinned = s.chats.any({ c => c.id == id && c.pinned })
+    let group = group_of(s, id)
+    let own = !has_connections(s)
+    let tall = 116.0 + (if own { 61.0 } else { 0.0 }) + (if group is .Some(_) { 28.0 } else { 0.0 })
+    overlay(mut v, "menu", CARD, 0.0, s.menu.x, std.num.min(s.menu.y, v.height() - tall - 8.0), 160.0, .CloseMenu, 0.0) { mut v =>
+        v.col("items", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+            context_item(s, mut v, "pin", "pin", if pinned { "Unpin" } else { "Pin" }, TEXT, .Pin { session: id.clone(), pinned: !pinned })
+            context_item(s, mut v, "rename", "pencil", "Rename", TEXT, .StartRename(id.clone()))
+            if own { context_item(s, mut v, "move", "folder", "Move to group…", TEXT, .StartMove(id.clone())) }
+            if group is .Some(g) {
+                let main = (g.lead_session ?? "") == id
+                context_item(s, mut v, "main", if main { "arrow_down" } else { "arrow_up" }, if main { "Clear main chat" } else { "Set as main chat" }, TEXT, .GroupLead { group: g.id.clone(), lead: if main { Option<str>.None } else { .Some(id.clone()) } })
+            }
+            if own {
+                context_line(mut v)
+                context_item(s, mut v, "snooze", "clock", "Snooze…", TEXT, .StartSnooze(id.clone()))
+            }
+            context_item(s, mut v, "archive", "archive", "Archive", TEXT, .Archive(id.clone()))
+            context_item(s, mut v, "delete", "trash_red", "Delete", DANGER, .StartDelete(id.clone()))
+        }
+    }
+}
+
+priv fn draw_buttons(s: State, mut v: ui.View<Msg>, label: str, enabled: bool) needs { Theme } {
+    bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
+    big_button(mut v, "confirm", label, PRIMARY, enabled, .Confirm)
+}
+
+/// A dialog that asks for one line of text.
+priv fn typed_dialog(s: State, mut v: ui.View<Msg>, title: str, w: f32, hint: str, label: str, enabled: bool) needs { Theme } {
+    module_frame(s, mut v, title, "", w, false, true, { mut v =>
+        field_in(mut v, "typed", hint, s.typed) { move text => Msg.Typed(move text) }
+        v.on_key(.Enter, ui.Mods {}, .Confirm)
+    }) { mut v => draw_buttons(s, mut v, label, enabled) }
+}
+
+priv fn draw_new_desktop(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    module_frame(s, mut v, "New desktop", "", 380.0, false, true, { mut v =>
+        let edge = if s.wrong.len() > 0 { ink(DANGER) } else { field_edge() }
+        let st = v.style(ui.Style { focus_look: .Fill, pressed_border: if s.wrong.len() > 0 { ink(DANGER) } else { typing_edge() }, radius: 18.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), border_w: 1.0, border: edge, color: ink(if s.typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
+        v.col("all", ui.Box { gap: 6.0 }) { mut v =>
+            v.field("typed", "e.g. billing", s.typed, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move text => Msg.Typed(move text) }
+            v.on_key(.Enter, ui.Mods {}, .Confirm)
+            if s.wrong.len() > 0 { words_in(mut v, "wrong", s.wrong, 11.0, SANS, DANGER) }
+        }
+    }) { mut v => draw_buttons(s, mut v, "Create", s.typed.trim().len() > 0) }
+}
+
+priv fn heads_section(rows: Vec<FoundRow>, i: u64) -> bool { i == 0 || rows[i].section != rows[i - 1].section }
+
+priv fn found_height(rows: Vec<FoundRow>, i: u64) -> f32 {
+    (if heads_section(rows, i) { 24.0 } else { 0.0 }) + if rows[i].snippet.len() > 0 { 51.0 } else { 34.0 }
+}
+
+priv fn hits_room(rows: Vec<FoundRow>, h: f32) -> f32 {
+    let tall: f32 = 8.0
+    for i in 0..rows.len() { tall += found_height(rows, i) }
+    std.num.min(tall, std.num.min(420.0, h * 0.86 - 61.0))
+}
+
+/// Scrolls the results so the marked one is in view.
+pub fn follow_found(s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if s.found_at >= s.found.len() { return false }
+    let id = ui.Id.root().child("all").child("modal").child("place").child("panel").child("hits")
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    let top: f32 = 4.0
+    for i in 0..s.found_at { top += found_height(s.found, i) }
+    let end = top + found_height(s.found, s.found_at)
+    let at = scene.scroll_of(id)
+    let room = hits_room(s.found, scene.vp().h)
+    let to = if top < at { if s.found_at == 0 { 0.0 } else { top } } else if end > at + room { end - room + 4.0 } else { return false }
+    scene.eph.scroll_by(id, to - at, range.most, scene.now_ns)
+}
+
+/// The found text, with the words that were searched for standing out.
+priv fn draw_snippet(mut v: ui.View<Msg>, text: str, query: str) needs { Theme } {
+    let low = lower(text)
+    let wanted = [w.clone() for w in lower(query).split(" ") if w.len() > 0]
+    let at: u64 = 0
+    let part: u64 = 0
+    v.row("snippet", ui.Box { h: .Fixed(16.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        while at < text.len() {
+            let start = text.len()
+            let end = text.len()
+            for w in wanted {
+                let n = cut(low, at, low.len()).find(w) ?? text.len()
+                if at + n < start { start = at + n; end = start + w.len() }
+            }
+            if start > at { words_in(mut v, "plain-$part", cut(text, at, start), 11.0, SANS, MUTED) }
+            if end > start { words_in(mut v, "match-$part", cut(text, start, end), 11.0, SANS_MEDIUM, TEXT) }
+            at = end
+            part += 1
+        }
+    }
+}
+
+priv fn draw_found(s: State, mut v: ui.View<Msg>, rows: Vec<FoundRow>) needs { Theme } {
+    for i in 0..rows.len() {
+        if heads_section(rows, i) {
+            v.row_at("section", i, ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 0.0 } }) { mut v => words_in(mut v, "text", rows[i].section, 11.0, SANS, FAINT) }
+        }
+        let row = rows[i].clone()
+        let st = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 7.0), hover_bg: edge_on(CARD, 0.06), bg: if i == s.found_at { edge_on(CARD, 0.06) } else { .None } })
+        v.row_ix(i, ui.Box { h: .Fixed(if row.snippet.len() > 0 { 51.0 } else { 34.0 }), align: .Center }) { mut v =>
+            v.row("hit", ui.Box { h: .Fill, gap: 10.0, style: st }) { mut v =>
+                v.on_click(.Found(i))
+                v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v => icon_in(s, mut v, "icon", row.icon, 14.0, if row.archived { 0.4 } else { 0.6 }) }
+                v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                    line_in(mut v, "title", if row.title.trim().len() == 0 { "New chat" } else { row.title.replace("\n", " ") }, 13.0, SANS_MEDIUM, if row.archived { MUTED } else { TEXT })
+                    if row.snippet.len() > 0 { draw_snippet(mut v, row.snippet, s.typed.trim()) }
+                }
+                words_in(mut v, "age", row.age, 11.0, SANS, FAINT)
+            }
+            if row.snoozed {
+                v.row("more", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, radius: 12.0, hover_bg: veil(0.06) }) }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
+                v.describe(0, "Actions for ${row.title}")
+                v.on_input { move e => if presses(e) { .Send(.SnoozedMenu { session: row.id.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
+            }
+        }
+    }
+}
+
+/// Hangs from the actions button of a snoozed chat in Find.
+pub fn draw_snoozed_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.menu.snoozed.len() == 0 { return }
+    let id = s.menu.snoozed.clone()
+    overlay(mut v, "menu", FLOAT, 0.0, s.menu.x - 128.0, std.num.min(s.menu.y, v.height() - 163.0), 128.0, .CloseMenu) { mut v =>
+        v.col("items", ui.Box { pad: ui.Insets { left: 4.0, top: 3.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+            float_item(s, mut v, "wake", "bell", "Unsnooze", TEXT, .Wake(id.clone()))
+            float_item(s, mut v, "snooze", "clock", "Snooze…", TEXT, .StartSnooze(id.clone()))
+            float_item(s, mut v, "rename", "pencil", "Rename", TEXT, .StartRename(id.clone()))
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
+        v.col("last", ui.Box { pad: ui.Insets { left: 4.0, top: 3.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+            float_item(s, mut v, "archive", "archive", "Archive", TEXT, .Archive(id.clone()))
+            float_item(s, mut v, "delete", "trash_red", "Delete", DANGER, .StartDelete(id.clone()))
+        }
+    }
+}
+
+priv fn draw_search(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let w = std.num.min(v.width() - 32.0, 520.0)
+    overlay(mut v, "modal", CARD, 0.5, (v.width() - w) / 2.0, v.height() * 0.14, w, .CloseModal) { mut v =>
+        v.key(.Down, ui.Mods {}, .StepFound { up: false })
+        v.key(.Up, ui.Mods {}, .StepFound { up: true })
+        v.row("bar", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            icon_in(s, mut v, "icon", "search", 15.0, 0.6)
+            v.field("typed", "Find", s.typed, ui.FieldSpec { h: .Fixed(36.0), style: v.style(ui.Style { bg: ink(CARD), color: ink(if s.typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.Typed(move text) }
+            v.on_key(.Enter, ui.Mods {}, .Confirm)
+            v.on_key(.Down, ui.Mods {}, .StepFound { up: false })
+            v.on_key(.Up, ui.Mods {}, .StepFound { up: true })
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
+        if s.found.len() == 0 && s.searching {
+            v.col("waiting", ui.Box { pad: ui.Insets.all(4.0) }) { mut v => draw_waiting(mut v, 3, true, w - 8.0) }
+        } else if s.found.len() == 0 {
+            v.row("none", ui.Box { h: .Fixed(72.0), align: .Center, justify: .Center }) { mut v =>
+                words_in(mut v, "text", if s.chats.len() == 0 && s.typed.trim().len() == 0 { "no chats yet" } else { "no chats match" }, 13.0, SANS, MUTED)
+            }
+        } else {
+            let room = hits_room(s.found, v.height())
+            v.scroll("hits", ui.Box { h: .Fixed(room), pad: ui.Insets.all(4.0) }) { mut v => draw_found(s, mut v, s.found) }
+        }
+    }
+}
+
+priv fn draw_snooze(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let marks: [str; 4] = ["clock", "sun", "sunrise", "calendar_days"]
+    module_frame(s, mut v, "Snooze chat", "", 392.0, false, false, { mut v =>
+        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+            v.col("times", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..s.presets.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(38.0), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 10.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                        v.on_click(.SnoozeUntil(s.presets[i].until))
+                        icon_in(s, mut v, "icon", marks[i % 4], 15.0, 0.6)
+                        line_in(mut v, "label", s.presets[i].label, 13.0, SANS, TEXT)
+                        words_in(mut v, "time", s.presets[i].time, 11.0, SANS, MUTED)
+                    }
+                }
+            }
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) })
+            v.col("own", ui.Box { gap: 8.0 }) { mut v =>
+                words_in(mut v, "head", "Pick a time", 11.0, SANS, MUTED)
+                v.row("row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("day", ui.Box {}) { mut v => field_in(mut v, "date", "YYYY-MM-DD", s.wake_date) { move text => Msg.WakeDate(move text) }; v.on_key(.Enter, ui.Mods {}, .SnoozeTyped) }
+                    v.col("hour", ui.Box { w: .Fixed(96.0) }) { mut v => field_in(mut v, "time", "09:00", s.wake_time) { move text => Msg.WakeTime(move text) }; v.on_key(.Enter, ui.Mods {}, .SnoozeTyped) }
+                    big_button(mut v, "go", "Snooze", PRIMARY, true, .SnoozeTyped)
+                }
+                if s.wrong.len() > 0 { words_in(mut v, "wrong", s.wrong, 11.0, SANS, DANGER) }
+            }
+        }
+    }) { mut v => () }
+}
+
+pub fn draw_modal(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.modal is .None { return }
+    if s.modal is .Search { draw_search(s, mut v); return }
+    if s.modal is .Access(d) { draw_access(s, mut v, d); return }
+    if s.modal is .RemoveMachine { id } { draw_remove_machine(s, mut v, id); return }
+    if s.modal is .Service(d) { draw_service_dialog(s, mut v, d); return }
+    if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { draw_module(s, mut v); return }
+    if s.modal is .Secret { name, replacing } { draw_saved_secret(s, mut v, name, replacing); return }
+    if is_provider_dialog(s.modal) { draw_provider_dialog(s, mut v); return }
+    if s.modal is .Presets || s.modal is .EditPreset { draw_preset_dialog(s, mut v); return }
+    if s.modal is .Confirmed { title, wide, message } { draw_confirmed(s, mut v, title, wide, message); return }
+    if s.modal is .Snooze { .. } { draw_snooze(s, mut v); return }
+    if s.modal is .Update { draw_update(s, mut v); return }
+    if s.modal is .Log { draw_log(s, mut v); return }
+    if s.modal is .Preview { file } { draw_preview(s, mut v, file); return }
+    if s.modal is .Player { draw_player(s, mut v); return }
+    if s.modal is .Page { file } { draw_html(s, mut v, file); return }
+    if s.modal is .Picture { files, at } { draw_pictures(s, mut v, files, at); return }
+    match s.modal {
+        .Attach => typed_dialog(s, mut v, "Attach a file", 380.0, "/path/to/file", "Attach", s.typed.trim().len() > 0),
+        .Rename { .. } => typed_dialog(s, mut v, "Rename chat", 380.0, "Chat title", "Save", true),
+        .RenameGroup { .. } => typed_dialog(s, mut v, "Rename group", 360.0, "Group name", "Save", true),
+        .MoveChat { session } => module_frame(s, mut v, "Chat group", "", 380.0, false, false, { mut v => draw_group_picker(s, mut v, session) }) { mut v => () },
+        .NewDesktop => draw_new_desktop(s, mut v),
+        .SwitchModel { message, .. } => module_frame(s, mut v, "Switch model?", "", 420.0, false, true, { mut v => words_in(mut v, "text", message, 14.0, SANS, TEXT) }) { mut v => draw_buttons(s, mut v, "Switch model", true) },
+        .Delete { .. } => draw_warning(s, mut v, 380.0, "Delete this chat?", ["Its messages and files are gone for good."], "Delete", true),
+        .Purge { name } => draw_warning(s, mut v, 380.0, "Delete $name?", ["Its Chrome profile goes with it."], "Delete", true),
+        _ => (),
+    }
+}

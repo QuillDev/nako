@@ -1,0 +1,135 @@
+/// Who may ask for a code change in a Slack draft channel, and the questions Nako still waits on there.
+/// The TypeScript reads and writes the same kv rows and log stamps.
+namespace nako_gateway
+
+pub const DRAFT_TOOL: str = "request_code_change"
+priv const DRAFT_ABOUT: str = "Request a draft PR for the current sender's code change. Uses their actual message, any pending clarification and the thread root. No merge or deployment."
+priv const DRAFT_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+priv const QUESTIONS: str = "module:slack:default:question:"
+priv const HOUR_MS: f64 = 3_600_000.0
+
+priv const OWNER_OFFER: str = r"(?:\A|[.!\n]\s*)(?:(?:do you )?want|would you like) me to ask the owner(?: for help)?\?\z"
+priv const ACCEPTS_OFFER: str = r"\A(?:please|yes(?:,? please)?|yep|sure|please do|go ahead)[.!]*\z"
+
+/// Slack's own proof that someone is a full member of this workspace, in a channel nobody outside it can see.
+priv fn is_inside(f: SlackFacts) -> bool {
+    let internal = match f.person { .Some(p) => p.internal, .None => false }
+    internal && f.member && f.channel_type == "channel"
+}
+
+priv fn channel_target(c: Config, channel: str) -> std.json.Value { json_get(json_get(c.slack(), "draft_channels"), channel) }
+
+/// The settings of the draft channel this turn may ask for a change in, or none. A draft-only guest without one is refused.
+/// `ask.event` holds only what the connector verified about the current message.
+pub fn draft_access(c: Config, ask: TurnAsk, who: Teammate) -> Option<std.json.Value> fails { Refused } {
+    let s = ask.session.clone()
+    let user = s.user_id ?? ""
+    let own_github = match who.accounts { .Some(a) => a.github is .Some(_), .None => false }
+    if s.source != "slack" || who.scope != "team" || user == "" || user != ask.requester || own_github {
+        if who.draft_only { fail Refused { why: "Chat unavailable" } }
+        return .None
+    }
+    if ask.continues && !who.draft_only {
+        // Findings and restarts see the tool but can't use it, because no message of the person's own is behind them.
+        let target = channel_target(c, chat_channel(s.chat_id ?? ""))
+        let team = match who.profile { .Some(p) => p.team.clone(), .None => "" }
+        return if who.team_workspace && target.is_object() && (json_text(target, "team") ?? "") == team && draft_requester(target, user, false) { .Some(target) } else { .None }
+    }
+    let said = match ask.event { .Some(e) => match e.draft { .Some(d) => d.text.clone(), .None => "" }, .None => "" }
+    if !ask.continues && ask.row > 0 && said != "" && ask.text != "" {
+        if draft_target(c, s.chat_id ?? "", ask.event) is .Some(target) && draft_requester(target, user, who.draft_only) { return .Some(target) }
+    }
+    if who.draft_only { fail Refused { why: "Chat unavailable" } }
+    .None
+}
+
+priv fn draft_spec() -> nako_agent.tools.ToolSpec { nako_agent.tools.ToolSpec { name: DRAFT_TOOL.clone(), description: DRAFT_ABOUT.clone(), schema: DRAFT_SCHEMA.clone() } }
+
+priv fn answered_note(c: Config, ask: TurnAsk) -> str { if ask.event is .Some(e) && e.draft is .Some(d) && d.clarification is .Some(_) { c.prompt("draft.clarification") } else { "" } }
+
+/// The plan of someone who may only ask for a draft here. One tool, an isolated turn, and nothing of the owner's or the team's.
+priv fn draft_only_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let preset = team_preset(c, "slack") ?? fail Refused { why: "Chat unavailable" }
+    let actor = "slack:${ask.requester}"
+    let rules = std.text.join([shared_voice(c, home), c.prompt("slack.sender"), slack_reply(c), c.prompt("team.guest_intro")], "\n\n")
+    let work = c.prompt("team.guest_limits", [("actor", actor.clone())])
+    TurnPlan {
+        owner: false, isolated: true, drafts: true, adds: [DRAFT_TOOL.clone()], disabled: COWORKER_DISABLED.split(" "), replaced: [], accounts: WorkAccounts.none(), account_id: .None, actor,
+        preset: .Some(preset), instructions: hide_secrets(home, join_filled([rules, work, answered_note(c, ask), c.prompt("draft.guidance")], "\n"))?, layers: [],
+        ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
+    }
+}
+
+// Questions
+
+/// A question Nako asked someone here, as saved. `raw` is compared when it is claimed, so only one server takes it.
+priv struct PendingQuestion { key: str, raw: str, value: std.json.Value }
+
+priv fn pending_question(me: SlackSelf, m: SlackMessage, suffix: str) -> Option<PendingQuestion> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if m.thread is .None { return .None }
+    let key = "$QUESTIONS${m.home()}$suffix"
+    let raw = nako_agent.db.get_kv(key)? ?? return .None
+    let value = std.json.Value.parse(raw) ?? return .None
+    let live = (json_get(value, "expires").as_f64() ?? 0.0) > now_ms() && json_text(value, "bot") == .Some(me.bot_user.clone()) && ts_value(m.ts) > (json_get(value, "after").as_f64() ?? 0.0)
+    if live && json_get(value, "clarification").len() > 0 { .Some(PendingQuestion { key, raw, value }) } else { .None }
+}
+
+priv fn drop_question(key: str, raw: str) -> bool needs { sql.Db } fails { sql.Error } { sql"DELETE FROM kv WHERE key = $key AND value = $raw".exec()? == 1 }
+
+/// Whether a draft-only guest spoke to Nako: by a tag, or by answering her question. Anything else they say is left alone.
+priv fn addresses_draft(me: SlackSelf, m: SlackMessage) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    m.mentions(me) || pending_question(me, m, ":draft:team:${m.user}")? is .Some(_)
+}
+
+priv fn last_question(clarification: std.json.Value) -> str { nako_agent.text.trim(json_text(clarification.at(std.u64.saturating_sub(clarification.len(), 1)) ?? std.json.Value.Null, "question") ?? "") }
+
+/// What the connector vouches for when this message may ask for a change here. It takes the pending question, so ask once per message.
+priv fn admit_draft(c: Config, me: SlackSelf, team: str, m: SlackMessage, who: SlackIdentity, suffix: str, f: SlackFacts, member: bool, body: str) -> Option<EventDraft>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused }
+{
+    let guest = who is .Draft
+    if who is .Owner || who is .Nobody || (!guest && !member) || !is_inside(f) || m.channel_type == "im" { return .None }
+    let target = channel_target(c, m.channel)
+    if !target.is_object() || (json_text(target, "team") ?? "") != team || team != me.team || !draft_requester(target, m.user, guest) { return .None }
+    if access_list("slack-users")?.contains(m.user) == guest { return .None }
+    let plain = EventDraft { channel: m.channel.clone(), target: target.encode(), text: body.clone() }
+    let tagged = m.mentions(me)
+    if pending_question(me, m, suffix)? is .Some(q) && drop_question(q.key, q.raw)? {
+        let asked = json_get(q.value, "clarification")
+        // An offer to ask the owner only counts for a plain yes.
+        let said = nako_agent.text.trim(m.text.replace("<@${me.bot_user}>", ""))
+        if says(OWNER_OFFER, last_question(asked)) && !says(ACCEPTS_OFFER, said) { return if tagged { .Some(plain) } else { .None } }
+        let chat = nako_agent.db.find_by_chat("slack", "${m.home()}$suffix", "default")?
+        let same = match chat { .Some(row) => json_text(q.value, "session") == .Some(row.id.clone()), .None => false }
+        if same && json_text(q.value, "target") == .Some(plain.target.clone()) { return .Some(EventDraft { root: json_text(q.value, "root"), clarification: .Some(asked), ..plain }) }
+    }
+    if tagged { .Some(plain) } else { .None }
+}
+
+/// Saved with each answer in a draft channel. `question` means the tool ran there and made no proposal.
+priv fn draft_stamp(target: str, question: bool) -> str { json_object(["draft", "question"], [json_str(sha256_hex(target)), .Bool { value: question }]).encode() }
+
+/// Keeps a question Nako just posted for an hour, so its answer needs no tag. Older ones are cleared away.
+priv fn remember_question(me: SlackSelf, job: SlackReplyJob, posted: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let d = job.draft.clone() ?? return
+    let source = job.source ?? return
+    let at = parse_slack_chat(job.chat) ?? return
+    let question = nako_agent.text.trim(job.done.text)
+    if !is_message_id(posted) || !(question.ends_with("?") || question.ends_with("？")) { return }
+    let offers = d.clarification is .Some(_) && says(OWNER_OFFER, question) && !job.chat.contains(":draft:")
+    if !job.done.no_proposal && !offers { return }
+    let all: Vec<std.json.Value> = []
+    if d.clarification is .Some(past) { for i in 0..past.len() { all.push(past.at(i) ?? std.json.Value.Null) } }
+    all.push(json_object(["human", "question"], [json_str(job.said), json_str(job.done.text)]))
+    let clarification = json_list(all)
+    if nako_agent.text.units(clarification.encode()) > 16_000 { return }
+    let names: Vec<str> = ["session", "bot", "target"]
+    let values: Vec<std.json.Value> = [json_str(job.done.session), json_str(me.bot_user), json_str(d.target)]
+    if d.root is .Some(root) { names.push("root"); values.push(json_str(root)) }
+    for key in ["clarification", "after", "expires"] { names.push(key.clone()) }
+    for v in [clarification, json_number(std.num.max(ts_value(source), ts_value(posted))), json_number(now_ms() + HOUR_MS)] { values.push(v.clone()) }
+    nako_agent.db.set_kv("$QUESTIONS${d.channel}:${job.thread ?? source}${at.suffix}", json_object(names, values).encode())?
+    let rows = [(r.key.clone(), r.value.clone(), json_get(std.json.Value.parse(r.value) ?? std.json.Value.Null, "expires").as_f64() ?? 0.0) for r in nako_agent.db.kv_with_prefix(QUESTIONS)? if r.key.starts_with(QUESTIONS)]
+    rows.sort_by { a, b => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { .Equal } }
+    for i in 0..rows.len() { if i >= 256 || rows[i].2 <= now_ms() { let _ = drop_question(rows[i].0, rows[i].1)? } }
+}

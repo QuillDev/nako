@@ -1,0 +1,631 @@
+/// Calls to the Nako server. These run off the UI thread and answer through a channel.
+namespace nako_desktop
+
+@derive(std.Json, Copy)
+priv struct PinBody { pinned: bool }
+
+@derive(std.Json, Copy)
+priv struct ArchiveBody { archived: bool }
+
+@derive(std.Json, Copy)
+priv struct SnoozeBody { until: Option<f64> }
+
+@derive(std.Json)
+priv struct TitleBody { title: str }
+
+@derive(std.Json)
+priv struct SendNowBody { id: str, timestamp: f64 }
+
+@derive(std.Json)
+priv struct WatchBody { watch: Option<str>, looking: bool }
+
+/// A change to one chat that the server only acknowledges.
+pub enum Change {
+    Pin { pinned: bool },
+    Archive { archived: bool },
+    Snooze { until: Option<f64> },
+    Rename { title: str },
+    Delete,
+    Stop,
+}
+
+pub enum Ask {
+    Me,
+    List,
+    Snoozed,
+    Archived,
+    /// `heard` comes back with the page, to tell whether something happened while it was being read.
+    Open { session: str, since: Option<i64>, heard: u64 },
+    /// The thread open in the message box.
+    OpenMini { session: str, since: Option<i64> },
+    Older { session: str, before: i64 },
+    Search { query: str },
+    Send { session: str, id: str, text: str, files: Vec<str> },
+    /// Puts a queued message into the running turn.
+    SendNow { session: str, id: str, timestamp: f64 },
+    Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool },
+    ChatModel { session: str },
+    Load,
+    CacheRates,
+    /// `check` has the server look for a new one first.
+    Release { turn: u64, check: bool },
+    /// Starts installing the server's update.
+    Update { turn: u64 },
+    SetModel { session: str, pick: ModelSelection },
+    Run { session: str, text: str },
+    Jobs { session: str },
+    JobLog { session: str, id: str },
+    Reveal { name: str, copy: bool },
+    Change { session: str, change: Change },
+    Overview { group: str },
+    /// `quiet` drops a refusal. Members have no groups, and the role may not be known yet.
+    Groups { quiet: bool },
+    /// Changes a group, or a chat's place in one. `path` follows /api/.
+    Regroup { path: str, body: str },
+    NewGroup { name: str, session: str },
+    ArchiveGroup { group: str, sessions: Vec<str> },
+    ArchiveIdle { group: str, dry: bool },
+    /// `result` is the JSON the request's method expects.
+    Answer { request: str, result: str },
+    Provider(ProviderAsk),
+    /// One provider's usage limits.
+    Usage { turn: u64, provider: str },
+}
+
+pub enum News {
+    Me { me: Me },
+    Chats { chats: Vec<Chat> },
+    Snoozed { chats: Vec<Chat> },
+    Archived { chats: Vec<Chat> },
+    Opened { page: Page, since: Option<i64>, heard: u64 },
+    MiniOpened { page: Page, since: Option<i64> },
+    MiniNotOpened { session: str, error: str },
+    Older { page: Page, before: i64 },
+    Found { query: str, hits: Vec<SearchHit> },
+    Frame { frame: Frame },
+    Linked { linked: bool },
+    /// The server was just told that this chat is the one on show. It sends a chat's own frames only after that.
+    Watched { session: str },
+    /// An answer to a request that didn't go through.
+    NotAnswered { request: str, error: str },
+    Sent { session: str, id: str, delivery: Delivery },
+    NotSent { session: str, id: str, text: str, files: Vec<str>, error: str },
+    /// `error` is empty when it went through.
+    SentNow { session: str, error: str },
+    Created { delivery: Delivery },
+    NotCreated { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool, error: str },
+    ChatModel { session: str, model: ModelChoice },
+    AskModel { session: str, pick: ModelSelection, said: ModelConfirmation },
+    Printed { session: str, text: str },
+    Jobs { session: str, jobs: Vec<Job> },
+    JobLog { id: str, text: str },
+    Revealed { name: str, value: str, copy: bool },
+    NotRevealed { name: str, error: str },
+    /// `art` is missing when the file couldn't be fetched or decoded.
+    Picture { path: str, art: Option<Pixels> },
+    Full { path: str, art: Pixels },
+    /// How a sound or video stands, and a frame of it.
+    Playing { id: u64, now: Heading },
+    Film { id: u64, art: Pixels },
+    Saved { path: str },
+    /// `page` is missing when the file could not be read.
+    /// A drawn page of a PDF. `no_tool` says this machine can't draw any.
+    Paper { path: str, at: u64, pages: u64, art: Option<Pixels>, no_tool: bool },
+    Previewed { path: str, sheet: u64, page: Option<PreviewPage> },
+    Picked { paths: Vec<str> },
+    /// The first lines of a file about to be sent.
+    Peeked { path: str, text: str },
+    /// How loud a sound is along its length, or nothing when the server can't tell.
+    Wave { path: str, levels: Vec<u8> },
+    Pasted { files: Vec<str>, text: str },
+    NoPicker,
+    Part { part: TabPart, path: str },
+    Provider(ProviderNews),
+    /// A settings change went through.
+    Changed { tab: str },
+    Tested { name: str, result: McpTest },
+    MasterSaved { error: str },
+    LogRead { turn: u64, more: bool, page: Option<LogPage>, error: str },
+    FiltersRead { filters: Option<LogFilters>, error: str },
+    Services { services: Vec<WorkAccount>, error: str },
+    MyLinks { links: Option<Vec<ChatConnection>> },
+    ServiceAnswered { turn: u64, service: str, does: str, reply: str, error: str },
+    ModuleSaved { turn: u64, modules: Vec<ModuleInfo> },
+    ModuleNotSaved { turn: u64, name: str, turning_on: bool, error: str },
+    AccountFound { turn: u64, field: str, account: Option<ModuleAccount>, error: str },
+    PresetsChanged { turn: u64, picks: Option<ModelPicks>, error: str },
+    SecretMade { turn: u64, field: str, name: str },
+    /// `url` lets the person it is sent to sign up.
+    Invited { url: str },
+    Desktops { of: str, rows: Vec<DesktopInfo>, active: str, shots: Vec<Pixels> },
+    NoDesktops { of: str, error: str },
+    /// `error` is empty when the change went through.
+    DesktopDone { name: str, error: str },
+    MachinesRead { rows: Option<Vec<Machine>>, error: str },
+    MachineChanged { id: str, verb: str, error: str },
+    Screen { name: str, shot: Pixels },
+    Viewed { name: str, seen: Seen },
+    /// The viewer lost its desktop and is opening it again.
+    ViewLost { name: str },
+    ViewFailed { name: str, error: str },
+    Overview { data: GroupOverview },
+    /// Without `load` the read failed, for good when `missing`.
+    Load { load: Option<MachineLoad>, missing: bool },
+    CacheRates { rates: CacheRates },
+    Release { release: Option<Release>, turn: u64, check: bool, missing: bool },
+    NotUpdated { error: str },
+    AppUpdated(AppUpdate),
+    /// The new build is in place, so close and start it.
+    Relaunch,
+    Groups { groups: Vec<ChatGroup> },
+    Idle { group: str, result: IdleResult },
+    Speaking { id: u64, secs: u64, level: f32 },
+    Heard { id: u64, text: str },
+    NotHeard { id: u64, error: str },
+    Instructed { inbox: Option<RequestInbox>, error: str },
+    TabFailed { path: str, error: str },
+    SignInUrl { url: str },
+    /// The browser couldn't be opened.
+    NotOpened { url: str },
+    SignedIn { origin: str, cookie: str },
+    SignInFailed { error: str },
+    SignedOut,
+    /// `token` lets the window come forward.
+    AlertClicked { session: str, token: str },
+    TrayPressed { what: u64, token: str },
+    AlertFailed,
+    /// The test alert is up.
+    AlertShown,
+    ResetDone { key: str, usage: Option<Usage>, error: str },
+    UsageRead { turn: u64, provider: str, usage: Option<Usage>, error: str },
+    Failed { error: str },
+}
+
+/// What a read says when the server lacks the page.
+pub const MISSING: str = "Not available on this server"
+
+/// `status` is the server's answer, or zero when it gave none.
+pub struct Refused { message: str, status: u32 = 0 }
+
+/// `cookie` is a browser sign-in as `name=value`. Without one, `token` is used.
+pub struct Server { pub url: str = "", pub token: str = "", pub cookie: str = "", pub turn: u64 = 0, pub test_tls: bool = false }
+
+pub const ONLY_HERE: str = "NAKO_BLOOD_TEST_CA is set, so only this machine can be reached."
+pub const AWAY: str = "Can't reach the server"
+/// How a message about a bad certificate starts.
+pub const UNTRUSTED: str = "Can't trust the server"
+
+/// Whether this app may dial `url`. A test, which trusts a made-up authority, stays on this machine.
+pub fn may_dial(url: str, test_tls: bool) -> bool {
+    let at = (try std.url.parse(url)).ok() ?? return false
+    (at.scheme == "http" || at.scheme == "https") && (!test_tls || at.host == "localhost" || at.host == "127.0.0.1" || at.host == "[::1]")
+}
+
+/// Why `e` stopped a request, for the user.
+pub fn trouble(e: http.ClientError) -> str {
+    let .Request { kind: .Tls { kind, detail }, .. } = e else { return AWAY }
+    match kind {
+        .UnknownCa | .HostnameMismatch | .Expired | .BadCert => "$UNTRUSTED: $detail.",
+        .Handshake => "Couldn't make a secure connection to the server",
+        _ => AWAY,
+    }
+}
+
+priv const BOUNDARY: str = "nako-blood-7c1f0a93d2"
+priv const MAX_UPLOAD: u64 = 134_217_728
+priv const RETRY_NS: u64 = 1_000_000_000
+priv const POLL_NS: u64 = 150_000_000
+priv const PING_NS: u64 = 20_000_000_000
+priv const DROPPED: str = "The connection dropped"
+
+/// The server on `line`, which every worker shares. Its `turn` changes when the login does.
+pub fn server_on(line: std.sync.Shared<std.sync.Mutex<Server>>) -> Server { line.with_mutex { mut now => now.clone() } }
+
+/// Passes on what `server` said, unless the window has moved to another login since.
+pub fn tell(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, move item: News) {
+    line.with_mutex { mut now => if now.turn == server.turn { let _ = news.send(move item) } }
+}
+
+/// The browser's login cookie needs an Origin, or the server takes a write for another site's.
+priv fn login_headers(server: Server) -> Vec<(str, str)> {
+    if server.cookie.len() > 0 { [("Cookie", server.cookie.clone()), ("Origin", server.url.clone())] } else { [("Authorization", "Bearer ${server.token}")] }
+}
+
+pub struct WireReply { pub status: u32, pub body: Vec<u8> }
+
+/// Carries one request to the server, with the login on it. Each platform has its own.
+pub service Wire { fn send(server: Server, move request: http.ClientRequest) -> WireReply fails { Refused }; }
+
+pub layer Wire.Direct: Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    fn send(server: Server, move request: http.ClientRequest) -> WireReply fails { Refused } {
+        try {
+            let signed = move request
+            for header in login_headers(server) { signed.headers.set(header.0, header.1)? }
+            let opened = try nako_tls.open(signed, http.StreamConfig { allow_http: true, allow_private_ips: true })
+            let stream = match move opened { .Ok(stream) => stream, .Err(e) => fail Refused { message: trouble(e) } }
+            defer http.HttpStream.close(move stream)
+            let body = stream.read_all_bytes()?
+            WireReply { status: stream.status().to_u32(), body }
+        } catch {
+            Refused { message, status } => fail Refused { message, status },
+            _ => fail Refused { message: AWAY },
+        }
+    }
+}
+
+/// Sends a request and returns the reply's body, or the server's own words for why it refused.
+pub fn call_bytes(server: Server, move request: http.ClientRequest) -> Vec<u8>
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    if !may_dial(server.url, server.test_tls) { fail Refused { message: ONLY_HERE } }
+    // The login goes only to the server it came from. Redirects are not followed.
+    if !request.url.starts_with("${server.url}/") { fail Refused { message: AWAY } }
+    // A page the server lacks is a missing page. A change it answers 404 to is a refused change.
+    let reading = request.method is .Get
+    let WireReply { status, body } = Wire.send(server, move request)?
+    if status < 200 || status > 299 {
+        let said = (try std.json.decode_bytes<ApiError>(body)).ok()
+        if said is .Some(e) { fail Refused { message: e.error.clone(), status } }
+        if reading && status == 404 { fail Refused { message: MISSING } }
+        // A short plain answer says more than the number does.
+        let plain = std.text.from_utf8_lossy(body).trim().clone()
+        let short = plain.len() > 0 && plain.len() < 160 && !plain.starts_with("<")
+        fail Refused { message: if short { plain } else { "Request failed (HTTP $status)" }, status }
+    }
+    body
+}
+
+pub fn call(server: Server, move request: http.ClientRequest) -> str
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    std.text.from_utf8_lossy(call_bytes(server, move request)?)
+}
+
+pub fn read<T: std.Json>(server: Server, path: str) -> T
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    let body = call(server, http.ClientRequest.get("${server.url}$path"))?
+    try { std.json.decode<T>(body)? } catch {
+        std.json.Bad { field, .. } => fail Refused { message: "The server sent something unexpected (${field ?? path})" },
+    }
+}
+
+priv fn post<B: std.Json>(server: Server, path: str, body: B)
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    let _ = call(server, http.ClientRequest.post("${server.url}$path").with_json(body))?
+}
+
+pub fn segment(id: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, id)
+    out
+}
+
+/// Posts a message as multipart/form-data, with each of `files` read from disk.
+pub fn send_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>) -> str
+    needs { Place, Wire, std.sys.Clock } fails { Refused }
+{
+    let form = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        form.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"${parts[i].0}\"\r\n\r\n")
+        form.push_str(parts[i].1)
+        form.push_str("\r\n")
+    }
+    for file in files {
+        let name = file_name(file).replace("\"", "'").replace("\n", " ").replace("\r", " ")
+        let bytes = Place.read(file, MAX_UPLOAD) ?? fail Refused { message: "Couldn't read $name" }
+        form.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        form.push_bytes(bytes)
+        form.push_str("\r\n")
+    }
+    form.push_str("--$BOUNDARY--\r\n")
+    let request = http.ClientRequest.post("${server.url}$path").with_bytes_body(std.bytes.Bytes.into_vec(move form))
+    let typed = try { request.with_header("Content-Type", "multipart/form-data; boundary=$BOUNDARY")? } catch {
+        _ => fail Refused { message: "Can't build the request" },
+    }
+    call(server, move typed)?
+}
+
+priv fn post_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>) -> Delivery
+    needs { Place, Wire, std.sys.Clock } fails { Refused }
+{
+    let body = send_form(server, path, parts, files)?
+    try { std.json.decode<Delivery>(body)? } catch {
+        std.json.Bad { .. } => fail Refused { message: "The server sent a bad reply" },
+    }
+}
+
+priv fn make_change(server: Server, session: str, change: Change)
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    let base = "/api/sessions/${segment(session)}"
+    match change {
+        .Pin { pinned } => post(server, "$base/pin", PinBody { pinned })?,
+        .Archive { archived } => post(server, "$base/archive", ArchiveBody { archived })?,
+        .Snooze { until } => post(server, "$base/snooze", SnoozeBody { until })?,
+        .Rename { title } => post(server, "$base/title", TitleBody { title: title.clone() })?,
+        .Delete => { let _ = call(server, http.ClientRequest.post("${server.url}$base/delete").with_json_body("{}"))? },
+        .Stop => { let _ = call(server, http.ClientRequest.post("${server.url}$base/stop").with_json_body("{}"))? },
+    }
+}
+
+priv fn answer(server: Server, ask: Ask) -> Option<News>
+    needs { Place, Wire, std.sys.Clock }
+{
+    try {
+        match ask {
+            .Me => .Some(News.Me { me: read<Me>(server, "/api/me")? }),
+            .List => .Some(News.Chats { chats: read<Vec<Chat>>(server, "/api/sessions")? }),
+            .Snoozed => .Some(News.Snoozed { chats: read<Vec<Chat>>(server, "/api/sessions?snoozed=only")? }),
+            .Archived => .Some(News.Archived { chats: read<Vec<Chat>>(server, "/api/sessions?archived=only")? }),
+            .Open { session, since, heard } => {
+                let query = if since is .Some(row) { "?paging=1&since=$row" } else { "?paging=1" }
+                .Some(News.Opened { page: read<Page>(server, "/api/sessions/${segment(session)}$query")?, since, heard })
+            },
+            .OpenMini { session, since } => {
+                let query = if since is .Some(row) { "?paging=1&since=$row" } else { "?paging=1" }
+                let got = try read<Page>(server, "/api/sessions/${segment(session)}$query")
+                match move got {
+                    .Ok(page) => .Some(News.MiniOpened { page, since }),
+                    .Err(e) => .Some(News.MiniNotOpened { session: session.clone(), error: e.message }),
+                }
+            },
+            .Older { session, before } =>
+                .Some(News.Older { page: read<Page>(server, "/api/sessions/${segment(session)}?paging=1&before=$before")?, before }),
+            .Search { query } =>
+                .Some(News.Found { query: query.clone(), hits: read<Vec<SearchHit>>(server, "/api/search?q=${segment(query)}")? }),
+            .Send { session, id, text, files } => {
+                let sent = try post_form(server, "/api/sessions/${segment(session)}/messages", [("text", text.clone()), ("id", id.clone())], files)
+                match move sent {
+                    .Ok(delivery) => .Some(News.Sent { session: session.clone(), id: id.clone(), delivery }),
+                    .Err(e) => .Some(News.NotSent { session: session.clone(), id: id.clone(), text: text.clone(), files: files.clone(), error: e.message }),
+                }
+            },
+            .SendNow { session, id, timestamp } => {
+                let sent = try post(server, "/api/sessions/${segment(session)}/send-now", SendNowBody { id: id.clone(), timestamp })
+                .Some(News.SentNow { session: session.clone(), error: match move sent { .Ok(_) => "", .Err(e) => e.message } })
+            },
+            .ChatModel { session } => {
+                let model = (try read<ModelChoice>(server, "/api/sessions/${segment(session)}/model")).ok()
+                if model is .Some(m) { .Some(News.ChatModel { session: session.clone(), model: m.clone() }) } else { .None }
+            },
+            .SetModel { session, pick } => {
+                let said = call(server, http.ClientRequest.post("${server.url}/api/sessions/${segment(session)}/model").with_json(pick))?
+                if (try std.json.decode<ModelConfirmation>(said)).ok() is .Some(ask) { return .Some(News.AskModel { session: session.clone(), pick: pick.clone(), said: ask.clone() }) }
+                let model = (try std.json.decode<ModelChoice>(said)).ok() ?? { fail Refused { message: "The server sent a bad reply" } }
+                .Some(News.ChatModel { session: session.clone(), model })
+            },
+            .Run { session, text } => {
+                let said = call(server, http.ClientRequest.post("${server.url}/api/sessions/${segment(session)}/command").with_json_body("{\"text\":${std.json.encode<str>(text)}}"))?
+                let result = (try std.json.decode<CommandResult>(said)).ok() ?? { fail Refused { message: "The server sent a bad reply" } }
+                if result.output is .Some(out) && out.len() > 0 { .Some(News.Printed { session: session.clone(), text: out.clone() }) } else { .None }
+            },
+            .Jobs { session } => {
+                let jobs = (try read<Vec<Job>>(server, "/api/sessions/${segment(session)}/processes")).ok()
+                if jobs is .Some(all) { .Some(News.Jobs { session: session.clone(), jobs: all.clone() }) } else { .None }
+            },
+            .JobLog { session, id } => .Some(News.JobLog { id: id.clone(), text: read<JobLog>(server, "/api/sessions/${segment(session)}/processes/${segment(id)}/log")?.lines.clone() }),
+            .Reveal { name, copy } => {
+                let got = try read<SecretValue>(server, "/api/secrets/${segment(name)}")
+                match move got {
+                    .Ok(secret) => .Some(News.Revealed { name: name.clone(), value: secret.value.clone(), copy }),
+                    .Err(e) => .Some(News.NotRevealed { name: name.clone(), error: e.message }),
+                }
+            },
+            .Create { text, files, model, temporary } => {
+                let parts: Vec<(str, str)> = [("text", text.clone())]
+                if model is .Some(m) { parts.push(("model", std.json.encode(m))) }
+                if temporary { parts.push(("temporary", "true")) }
+                let sent = try post_form(server, "/api/sessions", parts, files)
+                match move sent {
+                    .Ok(delivery) => .Some(News.Created { delivery }),
+                    .Err(e) => .Some(News.NotCreated { text: text.clone(), files: files.clone(), model: model.clone(), temporary, error: e.message }),
+                }
+            },
+            .Overview { group } => .Some(News.Overview { data: read<GroupOverview>(server, "/api/groups/${segment(group)}/overview")? }),
+            .Usage { turn, provider } => {
+                let got = try read<Usage>(server, "/api/usage?provider=${segment(provider)}")
+                match move got {
+                    .Ok(usage) => .Some(News.UsageRead { turn, provider: provider.clone(), usage: .Some(usage), error: "" }),
+                    .Err(e) => .Some(News.UsageRead { turn, provider: provider.clone(), usage: .None, error: e.message }),
+                }
+            },
+            .Load => {
+                let got = try read<MachineLoad>(server, "/api/machine-load")
+                match move got {
+                    .Ok(load) => .Some(News.Load { load: .Some(load), missing: false }),
+                    .Err(e) => .Some(News.Load { load: .None, missing: e.message == MISSING }),
+                }
+            },
+            .CacheRates => { let rates = (try read<CacheRates>(server, "/api/model")).ok(); if move rates is .Some(rates) { .Some(News.CacheRates { rates }) } else { .None } },
+            .Release { turn, check } => {
+                let got = try read<Release>(server, if check { "/api/release?check=1" } else { "/api/release" })
+                match move got {
+                    .Ok(release) => .Some(News.Release { release: .Some(release), turn, check, missing: false }),
+                    .Err(e) => .Some(News.Release { release: .None, turn, check, missing: e.message == MISSING }),
+                }
+            },
+            .Update { turn } => {
+                let said = try call(server, http.ClientRequest.post("${server.url}/api/release/update").with_json_body("{}"))
+                match move said {
+                    .Ok(text) => .Some(News.Release { release: (try std.json.decode<Release>(text)).ok(), turn, check: false, missing: false }),
+                    .Err(e) => .Some(News.NotUpdated { error: e.message }),
+                }
+            },
+            .Groups { quiet } => {
+                let got = try read<Vec<ChatGroup>>(server, "/api/groups")
+                match move got {
+                    .Ok(groups) => .Some(News.Groups { groups }),
+                    .Err(e) => if quiet { .None } else { .Some(News.Failed { error: e.message.clone() }) },
+                }
+            },
+            .Regroup { path, body } => {
+                let _ = call(server, http.ClientRequest.post("${server.url}/api/$path").with_json_body(body))?
+                .Some(News.Chats { chats: read<Vec<Chat>>(server, "/api/sessions")? })
+            },
+            .NewGroup { name, session } => {
+                let said = call(server, http.ClientRequest.post("${server.url}/api/groups").with_json_body("{\"name\":${std.json.encode<str>(name)}}"))?
+                let made = (try std.json.decode<ChatGroup>(said)).ok() ?? { fail Refused { message: "The server sent a bad reply" } }
+                let _ = call(server, http.ClientRequest.post("${server.url}/api/sessions/${segment(session)}/group").with_json_body("{\"group\":${std.json.encode<str>(made.id)}}"))?
+                .Some(News.Chats { chats: read<Vec<Chat>>(server, "/api/sessions")? })
+            },
+            .ArchiveGroup { group, sessions } => {
+                for session in sessions { make_change(server, session, .Archive { archived: true })? }
+                let _ = call(server, http.ClientRequest.post("${server.url}/api/groups/${segment(group)}/remove").with_json_body("{}"))?
+                .Some(News.Chats { chats: read<Vec<Chat>>(server, "/api/sessions")? })
+            },
+            .ArchiveIdle { group, dry } => {
+                let said = call(server, http.ClientRequest.post("${server.url}/api/groups/${segment(group)}/archive-idle").with_json_body("{\"dry_run\":$dry}"))?
+                let result = (try std.json.decode<IdleResult>(said)).ok() ?? { fail Refused { message: "The server sent a bad reply" } }
+                .Some(News.Idle { group: group.clone(), result })
+            },
+            .Provider(ask) => answer_provider(server, ask),
+            .Change { session, change } => { make_change(server, session, change)?; .None },
+            .Answer { request, result } => {
+                let sent = try call(server, http.ClientRequest.post("${server.url}/api/requests/${segment(request)}").with_json_body("{\"result\":$result}"))
+                match move sent { .Ok(_) => .None, .Err(e) => .Some(News.NotAnswered { request: request.clone(), error: e.message }) }
+            },
+        }
+    } catch {
+        Refused { message } => .Some(News.Failed { error: message }),
+    }
+}
+
+pub fn answer_asks(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>)
+    needs { Place, Wire, std.sys.Clock }
+{
+    while (try asks.recv()).ok() is .Some(ask) {
+        let server = server_on(line)
+        if answer(server, ask) is .Some(item) { tell(line, server, news, move item) }
+    }
+}
+
+priv fn socket_url(server: Server) -> str {
+    if server.url.starts_with("https://") { return "wss://${cut(server.url, "https://".len(), server.url.len())}/ws" }
+    "ws://${cut(server.url, "http://".len(), server.url.len())}/ws"
+}
+
+/// Tells the server which chat is open, so it can skip alerts for it.
+pub fn watch_text(session: str) -> str {
+    std.json.encode(WatchBody { watch: if session.len() > 0 { .Some(session.clone()) } else { .None }, looking: session.len() > 0 })
+}
+
+/// The live connection. `http` makes the plain ones, and `nako_tls` the secure ones.
+priv linear enum Socket { Plain { conn: http.WsConn }, Secure { conn: nako_tls.Wss } }
+
+priv fn go_live(server: Server) -> Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks } fails { Refused }
+{
+    let url = socket_url(server)
+    if url.starts_with("wss://") {
+        let made = try nako_tls.Wss.open(url, login_headers(server))
+        return match move made { .Ok(conn) => Socket.Secure { conn }, .Err(e) => fail Refused { message: e.why.clone() } }
+    }
+    let made = try http.WsConn.connect(url, login_headers(server), .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })
+    match move made { .Ok(conn) => Socket.Plain { conn }, .Err(_) => fail Refused { message: DROPPED } }
+}
+
+priv fn Socket.say(mut l: Socket, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+    let now: Socket = move l
+    let ok = match move now {
+        .Plain { conn } => { let sent = (try conn.send_text(text, std.sys.Clock.now() + PING_NS)).ok() is .Some(_); l = Socket.Plain { conn }; sent },
+        .Secure { conn } => { let sent = (try conn.say(text)).ok() is .Some(_); l = Socket.Secure { conn }; sent },
+    }
+    if !ok { fail Refused { message: DROPPED } }
+}
+
+priv fn Socket.ping(mut l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+    let now: Socket = move l
+    let ok = match move now {
+        .Plain { conn } => { let sent = (try conn.send_ping(b"", std.sys.Clock.now() + PING_NS)).ok() is .Some(_); l = Socket.Plain { conn }; sent },
+        .Secure { conn } => { let sent = (try conn.ping()).ok() is .Some(_); l = Socket.Secure { conn }; sent },
+    }
+    if !ok { fail Refused { message: DROPPED } }
+}
+
+/// Waits up to `POLL_NS` for a message. `.None` means nothing arrived in time, and an answered ping is empty.
+priv fn Socket.next_soon(mut l: Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+    let until = std.sys.Clock.now() + POLL_NS
+    let now: Socket = move l
+    let got: Option<Option<str>> = match move now {
+        .Secure { conn } => { let heard = (try conn.next(until)).ok(); l = Socket.Secure { conn }; heard },
+        .Plain { conn } => { let heard = hear_plain(mut conn, until); l = Socket.Plain { conn }; heard },
+    }
+    got ?? fail Refused { message: DROPPED }
+}
+
+/// `.None` once the connection has dropped.
+priv fn hear_plain(mut conn: http.WsConn, until: u64) -> Option<Option<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let got = try conn.next_event(until)
+    match got {
+        .Ok(.Some(.Message(.Text(text)))) => .Some(.Some(text.clone())),
+        .Ok(.Some(_)) => .Some(.Some("")),
+        .Ok(.None) => if conn.phase() is .Open { .Some(.None) } else { .None },
+        .Err(.Transport(why)) => if why is .Timeout {} { .Some(.None) } else { .None },
+        .Err(.Protocol(_)) => .None,
+    }
+}
+
+priv fn Socket.end(move l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } {
+    match move l { .Plain { conn } => http.WsConn.abort(move conn), .Secure { conn } => nako_tls.Wss.close(move conn) }
+}
+
+/// Reads one connection until it drops or `stop`.
+priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, watch: std.sync.Channel<str>, stop: std.tasks.CancelToken, mut open: str)
+    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { Refused }
+{
+    let conn = go_live(server)?
+    defer Socket.end(move conn)
+    conn.say(watch_text(open))?
+    tell(line, server, news, News.Linked { linked: true })
+    let heard = std.sys.Clock.now()
+    let pinged = heard
+    while !stop.is_cancelled() && server_on(line).turn == server.turn {
+        while watch.try_recv() is .Ok(session) {
+            open = session.clone()
+            conn.say(watch_text(open))?
+            tell(line, server, news, News.Watched { session: open.clone() })
+        }
+        let now = std.sys.Clock.now()
+        // A dead connection says nothing, so ask: no answer to two pings means reconnect.
+        if now - heard > PING_NS * 5 / 2 { return }
+        if now - pinged > PING_NS {
+            conn.ping()?
+            pinged = now
+        }
+        if conn.next_soon()? is .Some(text) {
+            heard = std.sys.Clock.now()
+            if (try std.json.decode<Frame>(text)).ok() is .Some(frame) { tell(line, server, news, News.Frame { frame }) }
+        }
+    }
+}
+
+/// Follows /ws until `stop`, reconnecting when it drops. `watch` carries the open chat's id.
+pub fn follow_events(line: std.sync.Shared<std.sync.Mutex<Server>>, news: std.sync.Channel<News>, watch: std.sync.Channel<str>, stop: std.tasks.CancelToken)
+    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    let open: str = ""
+    // The bad certificate already reported, and for which login, so it is said once and not at every retry.
+    let said: str = ""
+    let said_turn: u64 = 0
+    while !stop.is_cancelled() {
+        let server = server_on(line)
+        if server.turn != said_turn { said = ""; said_turn = server.turn }
+        if !may_dial(server.url, server.test_tls) { let _ = stop.wait_timeout(POLL_NS); continue }
+        let _ = try follow_once(line, server, news, watch, stop, mut open)
+        if stop.is_cancelled() { return }
+        tell(line, server, news, News.Linked { linked: false })
+        // A socket refused for its login looks like any other drop, so ask.
+        let asked = try read<Me>(server, "/api/me")
+        match move asked {
+            .Ok(me) => { said = ""; if !me.signed_in { tell(line, server, news, News.SignedOut) } },
+            .Err(e) => if e.message.starts_with(UNTRUSTED) && e.message != said {
+                said = e.message.clone()
+                tell(line, server, news, News.Failed { error: said.clone() })
+            },
+        }
+        let _ = stop.wait_timeout(RETRY_NS)
+    }
+}

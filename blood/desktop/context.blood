@@ -1,0 +1,630 @@
+/// The Context page: a search bar with tags over the Slack, Discord, GitHub and portal logs, and the synced documents.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct LogRow {
+    pub key: str,
+    pub platform: str,
+    pub channel: str,
+    pub channel_name: Option<str> = .None,
+    pub user_id: Option<str> = .None,
+    pub user_name: Option<str> = .None,
+    pub text: str,
+    pub at: f64,
+    pub outcome: Option<str> = .None,
+    pub session: Option<str> = .None,
+    /// The time as shown, filled in when it arrives.
+    pub when: str = "",
+}
+
+@derive(std.Json)
+pub struct LogSource { pub id: str, pub label: str }
+
+@derive(std.Json)
+pub struct LogPage { pub rows: Vec<LogRow>, pub before: Option<f64> = .None, pub sources: Vec<LogSource> = [] }
+
+@derive(std.Json)
+pub struct LogChannel { pub platform: str, pub channel: str, pub name: Option<str> = .None }
+
+@derive(std.Json)
+pub struct LogPerson { pub platform: str, pub user: str, pub name: Option<str> = .None }
+
+@derive(std.Json)
+pub struct LogFilters { pub channels: Vec<LogChannel>, pub people: Vec<LogPerson> }
+
+pub struct SearchTag { pub key: str, pub id: str, pub label: str }
+
+/// The unfinished `key:value` word in the search box, at bytes `from` to `to`.
+pub struct TagDraft {
+    pub from: u64,
+    pub to: u64,
+    /// Empty while the key itself is being typed.
+    pub field: str = "",
+    pub needle: str = "",
+    /// The tag it will replace.
+    pub replacing: Option<u64> = .None,
+}
+
+pub struct ContextPage {
+    /// Counts searches, so a late answer to an earlier one is ignored.
+    pub turn: u64 = 0,
+    pub tags: Vec<SearchTag> = [],
+    /// What's in the box, and that without its unfinished tag.
+    pub input: str = "",
+    pub text: str = "",
+    pub draft: Option<TagDraft> = .None,
+    pub active: Option<u64> = .None,
+    /// When to run the search, or zero.
+    pub due: u64 = 0,
+    pub rows: Vec<LogRow> = [],
+    /// The lines of each row, folded and whole, for a page `room` points wide.
+    pub folded: Vec<Vec<Line>> = [],
+    pub whole: Vec<Vec<Line>> = [],
+    pub room: f32 = 0.0,
+    pub before: Option<f64> = .None,
+    pub sources: Vec<LogSource> = [],
+    pub filters: Option<LogFilters> = .None,
+    pub filter_error: str = "",
+    pub loading: bool = false,
+    pub docs_asked: bool = false,
+    pub open: str = "",
+    /// Whether the keyboard is in the box.
+    pub focused: bool = false,
+    pub menu_x: f32 = 0.0,
+    pub menu_y: f32 = 0.0,
+}
+
+pub enum ContextOp {
+    Type(str),
+    /// Starts a tag for a key, or edits the tag at `at`.
+    Begin { key: str, at: Option<u64> },
+    Remove(u64),
+    Clear,
+    Step(bool),
+    Pick(u64),
+    Enter,
+    Cancel,
+    /// Puts the cursor in the box.
+    Focus,
+    Open(str),
+    Older,
+}
+
+priv struct TagOption { id: str, label: str, detail: str = "" }
+priv struct TagField { key: str, options: Vec<TagOption>, many: bool = false }
+
+priv const WAIT_NS: u64 = 220_000_000
+priv const MENU_ROW: f32 = 36.0
+priv const FOLDED_LINES: u64 = 4
+
+priv fn tag_value(c: ContextPage, key: str) -> str {
+    for t in c.tags { if t.key == key { return t.id.clone() } }
+    ""
+}
+
+pub fn docs_only(c: ContextPage) -> bool { tag_value(c, "source") == "docs" }
+priv fn wants_docs(c: ContextPage) -> bool { (c.tags.len() == 0 || docs_only(c)) && c.text.len() > 1 }
+
+priv fn by_label(mut all: Vec<TagOption>) { all.sort_by { a, b => let x = lower(a.label); let y = lower(b.label); if x < y { .Less } else if x > y { .Greater } else { .Equal } } }
+
+priv fn named_source(id: str) -> str { if id.len() == 0 { "" } else { "${upper_first(cut(id, 0, 1))}${cut(id, 1, id.len())}" } }
+
+priv fn upper_first(letter: str) -> str {
+    let c = letter.byte(0)
+    if c < 'a' || c > 'z' { return letter.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(c - 32)
+    out.to_str() ?? letter.clone()
+}
+
+/// The keys the box knows right now, with what each can be.
+priv fn tag_fields(c: ContextPage) -> Vec<TagField> {
+    let source = tag_value(c, "source")
+    let sources: Vec<TagOption> = [TagOption { id: "docs", label: "Docs" }, TagOption { id: "portal", label: "Portal" }]
+    for x in c.sources { if !sources.any({ o => o.id == x.id }) { sources.push(TagOption { id: x.id.clone(), label: x.label.clone() }) } }
+    let channels: Vec<TagOption> = []
+    let people: Vec<TagOption> = [TagOption { id: "nako", label: "Nako" }]
+    if source.len() == 0 || source == "portal" { people.push(TagOption { id: "you", label: "You", detail: "portal" }) }
+    if c.filters is .Some(f) {
+        for x in f.channels {
+            if !sources.any({ o => o.id == x.platform }) { sources.push(TagOption { id: x.platform.clone(), label: named_source(x.platform) }) }
+            if source.len() == 0 || source == x.platform { channels.push(TagOption { id: x.channel.clone(), label: x.name.clone() ?? x.channel.clone(), detail: x.platform.clone() }) }
+        }
+        for p in f.people { if source.len() == 0 || source == p.platform { people.push(TagOption { id: "${p.platform}:${p.user}", label: p.name.clone() ?? p.user.clone(), detail: p.platform.clone() }) } }
+    }
+    by_label(mut channels)
+    by_label(mut people)
+    let out: Vec<TagField> = [TagField { key: "source", options: sources }]
+    if source == "docs" { return out }
+    if source != "portal" { out.push(TagField { key: "channel", options: channels }) }
+    out.push(TagField { key: "from", options: people, many: true })
+    out.push(TagField { key: "to", options: [TagOption { id: "nako", label: "Nako" }] })
+    if source != "portal" { out.push(TagField { key: "outcome", options: [TagOption { id: "replied", label: "Replied" }, TagOption { id: "ignored", label: "Ignored" }] }) }
+    out
+}
+
+priv fn plain_name(text: str) -> str { let t = lower(text); if t.starts_with("#") { cut(t, 1, t.len()) } else { t } }
+
+priv fn put_tag(mut c: ContextPage, f: TagField, o: TagOption, replacing: Option<u64>) {
+    let tag = SearchTag { key: f.key.clone(), id: o.id.clone(), label: o.label.clone() }
+    let at = replacing
+    if at is .None { for i in 0..c.tags.len() { if at is .None && c.tags[i].key == f.key && (!f.many || c.tags[i].id == o.id) { at = .Some(i) } } }
+    if at is .Some(i) && i < c.tags.len() { c.tags[i] = tag } else { c.tags.push(tag) }
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+/// Reads the tags out of `raw`. Finished ones become tags, and the one at `caret` stays in the box as a draft.
+priv fn read_tags(mut c: ContextPage, raw: str, caret: u64) {
+    let fields = tag_fields(c)
+    let prior = std.mem.replace(mut c.draft, .None)
+    c.active = .None
+    let kept: str = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        if is_gap(raw.byte(at)) { at += 1; continue }
+        let start = at
+        let quoted = false
+        while at < raw.len() && (quoted || !is_gap(raw.byte(at))) { if raw.byte(at) == '"' { quoted = !quoted }; at += 1 }
+        let word = cut(raw, start, at)
+        let here = start < caret && caret <= at
+        let from = kept.len() + start - copied
+        let colon = word.find(":") ?? word.len()
+        if colon == word.len() {
+            let needle = lower(word)
+            if here && fields.any({ f => f.key.starts_with(needle) }) { c.draft = .Some(TagDraft { from, to: from + word.len(), needle }) }
+            continue
+        }
+        let key = lower(cut(word, 0, colon))
+        let found: Option<u64> = .None
+        for i in 0..fields.len() { if fields[i].key == key { found = .Some(i) } }
+        let .Some(ix) = found else { continue }
+        let needle = plain_name(cut(word, colon + 1, word.len()).replace("\"", ""))
+        let replacing: Option<u64> = if prior is .Some(p) && p.from == from && p.field == key { p.replacing } else { .None }
+        if here { c.draft = .Some(TagDraft { from, to: from + word.len(), field: key, needle, replacing }); continue }
+        if needle.len() == 0 { continue }
+        for o in fields[ix].options {
+            if plain_name(o.label) != needle && lower(o.id) != needle { continue }
+            put_tag(mut c, fields[ix], o, replacing)
+            kept.push(cut(raw, copied, start))
+            copied = if at < raw.len() { at + 1 } else { at }
+            break
+        }
+    }
+    kept.push(cut(raw, copied, raw.len()))
+    c.input = kept.clone()
+    if c.draft is .Some(d) && d.field.len() > 0 { c.text = "${cut(kept, 0, d.from)}${cut(kept, d.to, kept.len()).trim_start()}".trim().clone() } else { c.text = kept.trim().clone() }
+}
+
+/// What the menu under the box offers: a field, and one of its options unless the key is still being typed.
+priv fn tag_choices(c: ContextPage, fields: Vec<TagField>) -> Vec<(u64, Option<u64>)> {
+    let out: Vec<(u64, Option<u64>)> = []
+    let .Some(d) = c.draft else { return out }
+    for i in 0..fields.len() {
+        if d.field.len() == 0 { if fields[i].key.starts_with(d.needle) { out.push((i, .None)) }; continue }
+        if fields[i].key != d.field { continue }
+        let exact: Option<u64> = .None
+        for j in 0..fields[i].options.len() {
+            let o = fields[i].options[j].clone()
+            let taken = false
+            if fields[i].many { for t in 0..c.tags.len() { if d.replacing != .Some(t) && c.tags[t].key == d.field && c.tags[t].id == o.id { taken = true } } }
+            if taken { continue }
+            let label = plain_name(o.label)
+            let id = lower(o.id)
+            if d.needle.len() > 0 && !label.contains(d.needle) && !id.contains(d.needle) { continue }
+            if exact is .None && d.needle.len() > 0 && (label == d.needle || id == d.needle) { exact = .Some(out.len()) }
+            out.push((i, .Some(j)))
+        }
+        if exact is .Some(e) && e > 0 { let first = out[e]; let _ = out.remove(e) ?? first; out.insert(0, first) ?? () }
+    }
+    out
+}
+
+priv fn marked_choice(c: ContextPage, fields: Vec<TagField>, choices: Vec<(u64, Option<u64>)>) -> Option<u64> {
+    let .Some(d) = c.draft else { return .None }
+    if c.active is .Some(i) && i < choices.len() { return .Some(i) }
+    if d.needle.len() == 0 && d.replacing is .Some(r) && r < c.tags.len() {
+        for i in 0..choices.len() { if choices[i].1 is .Some(j) && fields[choices[i].0].options[j].id == c.tags[r].id { return .Some(i) } }
+        return .None
+    }
+    if d.field.len() > 0 && choices.len() > 0 { .Some(0) } else { .None }
+}
+
+/// Leaves the menu, and drops an unfinished tag from the box.
+pub fn cancel_tag(mut c: ContextPage) {
+    if std.mem.replace(mut c.draft, .None) is .Some(d) && d.field.len() > 0 { c.input = c.text.clone() }
+    c.active = .None
+}
+
+priv fn pick_tag(mut c: ContextPage, at: u64) {
+    let fields = tag_fields(c)
+    let choices = tag_choices(c, fields)
+    if at >= choices.len() { return }
+    let .Some(d) = std.mem.replace(mut c.draft, .None) else { return }
+    let (i, option) = choices[at]
+    c.active = .None
+    if option is .Some(j) { put_tag(mut c, fields[i], fields[i].options[j], d.replacing); c.input = c.text.clone(); return }
+    let head = cut(c.input, 0, d.from)
+    if head.len() > 0 && !is_gap(head.byte(head.len() - 1)) { head.push(" ") }
+    head.push("${fields[i].key}:")
+    let caret = head.len()
+    head.push(cut(c.input, d.to, c.input.len()))
+    read_tags(mut c, head, caret)
+}
+
+/// The tags of another source no longer fit once the source changes.
+priv fn fit_source(mut c: ContextPage) {
+    let source = tag_value(c, "source")
+    if source.len() == 0 { return }
+    let fields = tag_fields(c)
+    let keep: Vec<SearchTag> = []
+    for t in c.tags {
+        let fits = t.key == "source"
+        for f in fields { if f.key == t.key && f.options.any({ o => o.id == t.id }) { fits = true } }
+        if fits { keep.push(t.clone()) }
+    }
+    c.tags = keep
+}
+
+priv fn log_path(c: ContextPage, before: Option<f64>) -> str {
+    let out: str = "/api/gateway/log"
+    let parts: Vec<str> = []
+    for t in c.tags {
+        let name: str = match t.key { "source" => "platform", "channel" => "channel", "from" => "user", "outcome" => "kind", _ => "to" }
+        parts.push("$name=${segment(t.id)}")
+    }
+    if c.text.len() > 0 { parts.push("text=${segment(c.text)}") }
+    if before is .Some(at) { parts.push("before=${std.json.encode(at)}") }
+    if parts.len() > 0 { out.push("?${std.text.join(parts, "&")}") }
+    out
+}
+
+/// Runs the search in the box now.
+pub fn load_context(mut s: State) {
+    s.set.context.due = 0
+    s.set.context.turn += 1
+    s.set.error = ""
+    if s.set.context.filters is .None { s.tab_asks.push(.LogFilters) }
+    if docs_only(s.set.context) {
+        s.set.context.loading = false
+        if s.set.docs is .None && !s.set.context.docs_asked { s.set.context.docs_asked = true; s.tab_asks.push(.Read { part: "docs", path: "/api/docs" }) }
+    } else {
+        clear_log(mut s.set.context)
+        s.tab_asks.push(.Log { turn: s.set.context.turn, path: log_path(s.set.context, .None), more: false })
+    }
+    if wants_docs(s.set.context) { s.tab_asks.push(.Read { part: "doc-hits", path: "/api/docs/search?q=${segment(s.set.context.text)}" }) }
+}
+
+priv fn clear_log(mut c: ContextPage) {
+    c.loading = true
+    c.rows = []
+    c.folded = []
+    c.whole = []
+    c.before = .None
+    c.open = ""
+}
+
+pub fn act_context(mut s: State, move op: ContextOp) needs { std.sys.Clock } {
+    let was = log_path(s.set.context, .None)
+    match move op {
+        .Type(raw) => {
+            // The field doesn't say where the caret is, but the caret follows whatever just changed.
+            let old = s.set.context.input.clone()
+            let same: u64 = 0
+            while same < old.len() && same < raw.len() && old.byte(old.len() - 1 - same) == raw.byte(raw.len() - 1 - same) { same += 1 }
+            read_tags(mut s.set.context, raw, raw.len() - same)
+        },
+        .Begin { key, at } => {
+            cancel_tag(mut s.set.context)
+            let head = s.set.context.text.clone()
+            if head.len() > 0 { head.push(" ") }
+            let from = head.len()
+            head.push("$key:")
+            s.set.context.draft = .Some(TagDraft { from, to: head.len(), field: key, replacing: at })
+            s.set.context.input = head
+        },
+        .Remove(at) => { cancel_tag(mut s.set.context); let left: Vec<SearchTag> = []; for i in 0..s.set.context.tags.len() { if i != at { left.push(s.set.context.tags[i].clone()) } }; s.set.context.tags = left },
+        .Clear => { cancel_tag(mut s.set.context); s.set.context.tags = []; s.set.context.input = ""; s.set.context.text = "" },
+        .Step(up) => {
+            if s.set.context.draft is .None {
+                let end = s.set.context.input.len()
+                s.set.context.draft = .Some(TagDraft { from: end, to: end })
+                s.set.context.active = .Some(0)
+                return
+            }
+            let fields = tag_fields(s.set.context)
+            let choices = tag_choices(s.set.context, fields)
+            let n = choices.len()
+            if n == 0 { return }
+            s.set.context.active = .Some(if marked_choice(s.set.context, fields, choices) is .Some(i) { if up { (i + n - 1) % n } else { (i + 1) % n } } else if up { n - 1 } else { 0 })
+        },
+        .Pick(at) => pick_tag(mut s.set.context, at),
+        .Enter => {
+            if s.set.context.draft is .None { load_context(mut s); return }
+            let fields = tag_fields(s.set.context)
+            let choices = tag_choices(s.set.context, fields)
+            if marked_choice(s.set.context, fields, choices) is .Some(i) { pick_tag(mut s.set.context, i) } else if choices.len() > 0 { cancel_tag(mut s.set.context) }
+        },
+        .Cancel => cancel_tag(mut s.set.context),
+        .Focus => {},
+        .Open(key) => { cancel_tag(mut s.set.context); s.set.context.open = if s.set.context.open == key { "" } else { key } },
+        .Older => {
+            cancel_tag(mut s.set.context)
+            if s.set.context.loading || s.set.context.before is .None { return }
+            s.set.context.loading = true
+            s.set.context.turn += 1
+            s.tab_asks.push(.Log { turn: s.set.context.turn, path: log_path(s.set.context, s.set.context.before), more: true })
+        },
+    }
+    if log_path(s.set.context, .None) == was { return }
+    fit_source(mut s.set.context)
+    s.set.context.turn += 1
+    s.set.error = ""
+    if !docs_only(s.set.context) { clear_log(mut s.set.context) }
+    s.set.context.due = std.sys.Clock.now() + WAIT_NS
+}
+
+/// Runs the search once typing stops. Returns whether it did.
+pub fn poll_context(mut s: State) -> bool needs { std.sys.Clock } {
+    if s.tab != "context" || s.set.context.due == 0 || std.sys.Clock.now() < s.set.context.due { return false }
+    load_context(mut s)
+    true
+}
+
+pub fn log_read(mut s: State, turn: u64, more: bool, page: Option<LogPage>, error: str) needs { std.sys.Clock } {
+    if s.tab != "context" || turn != s.set.context.turn { return }
+    s.set.context.loading = false
+    let .Some(p) = page else { s.set.error = error.clone(); return }
+    let rows: Vec<LogRow> = if more { s.set.context.rows.clone() } else { [] }
+    for r in p.rows { let row = r.clone(); row.when = date_time(r.at); rows.push(row) }
+    s.set.context.rows = rows
+    s.set.context.before = p.before
+    if p.sources.len() > 0 { s.set.context.sources = p.sources.clone() }
+    s.set.context.room = 0.0
+}
+
+pub fn filters_read(mut s: State, filters: Option<LogFilters>, error: str) {
+    if s.tab != "context" { return }
+    if filters is .Some(_) { s.set.context.filters = filters.clone() }
+    s.set.context.filter_error = error.clone()
+}
+
+/// Breaks the rows into lines at the window's width and keeps the menu under the box. Returns whether anything moved.
+pub fn prepare_context(mut s: State, mut w: Widths, sh: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    if s.tab != "context" || s.set.doc.id.len() > 0 { return false }
+    let focused = scene.focused() == context_field_id()
+    let moved = focused != s.set.context.focused
+    s.set.context.focused = focused
+    if s.set.context.draft is .Some(_) && scene.rect_of(context_field_id()) is .Some(r) && (s.set.context.menu_x != r.x || s.set.context.menu_y != r.y + r.h) {
+        s.set.context.menu_x = r.x
+        s.set.context.menu_y = r.y + r.h
+        moved = true
+    }
+    let width = scene.vp().w
+    let room = doc_room(width - side_width(s, width)) - 16.0
+    if s.set.context.room == room || s.set.context.rows.len() == 0 { return moved }
+    let folded: Vec<Vec<Line>> = []
+    let whole: Vec<Vec<Line>> = []
+    for r in s.set.context.rows {
+        let wide = if r.session is .Some(_) { room - 52.0 } else { room }
+        let all: Vec<Line> = []
+        // Blank lines would use up the few lines a folded row gets.
+        let few: Vec<Line> = []
+        for part in r.text.split("\n") {
+            let lines = wrap(mut w, sh, [Run { text: part.clone() }], wide, 13.0, false)
+            if part.trim().len() > 0 { for l in lines { if few.len() < FOLDED_LINES { few.push(l.clone()) } } }
+            all.append_move(lines)
+        }
+        folded.push(few)
+        whole.push(all)
+    }
+    s.set.context.folded = folded
+    s.set.context.whole = whole
+    s.set.context.room = room
+    true
+}
+
+pub fn context_field_id() -> ui.Id { ui.Id.root().child("all").child("root").child("settings").child("body").child("page-context").child("content").child("context").child("bar").child("shell").child("line").child("typed") }
+
+priv fn source_icon(id: str) -> str { match id { "slack" => "source_slack", "discord" => "source_discord", "github" => "source_github", "docs" | "drive" => "file_text", "portal" => "message_square", _ => "" } }
+
+priv fn draw_pills(s: State, mut v: ui.View<Msg>, c: ContextPage, room: f32) needs { Theme } {
+    let small = ui.Font.sized(11.0, SANS)
+    let lines: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..c.tags.len() {
+        let w = v.measure_text("${c.tags[i].key}:", small) + std.num.min(v.measure_text(c.tags[i].label, small), 140.0) + 40.0
+        if used > 0.0 && used + w > room { lines.push([]); used = 0.0 }
+        let last = lines.len() - 1
+        lines[last].push(i)
+        used += w + 6.0
+    }
+    v.col("tags", ui.Box { w: .Hug, gap: 6.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                for i in lines[l] {
+                    let t = c.tags[i].clone()
+                    if i > 0 && c.tags[i - 1].key == t.key { words_in(mut v, "or-$i", "or", 11.0, SANS, MUTED) }
+                    let editing = c.draft is .Some(d) && d.replacing == .Some(i)
+                    v.row("tag-$i", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, bg: ink(if editing { TAG_ON } else { TAG }), hover_bg: ink(TAG_ON) }) }) { mut v =>
+                        v.row("edit", ui.Box { w: .Hug, max_w: 230.0, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.on_click(.Context(.Begin { key: t.key.clone(), at: .Some(i) }))
+                            v.describe(0, "Edit ${t.key}: ${t.label}")
+                            words_in(mut v, "key", "${t.key}:", 11.0, SANS, TAG_KEY)
+                            words_in(mut v, "label", t.label, 11.0, SANS, TEXT)
+                        }
+                        v.row("remove", ui.Box { w: .Fixed(26.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.Context(.Remove(i)))
+                            v.describe(0, "Remove ${t.key}: ${t.label}")
+                            icon_in(s, mut v, "icon", "close", 14.0, 0.6)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_context_bar(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
+    let c = s.set.context.clone()
+    let docs = docs_only(c)
+    v.col("shell", ui.Box { style: v.style(ui.Style { tab_stop: .Skip, bg: ink(CARD), radius: 22.0, border_w: 1.0, border: if c.focused { ink(FAINT) } else { edge_on(CARD, 0.14) }, pad: ui.Insets.all(8.0) }) }) { mut v =>
+        v.on_click(.Context(.Focus))
+        v.decorative()
+        v.row("line", ui.Box { min_h: 28.0, align: .Center }) { mut v =>
+            v.row("lens", ui.Box { w: .Fixed(32.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "icon", "search", 17.0, 0.6) }
+            if c.tags.len() > 0 { draw_pills(s, mut v, c, room - 212.0) }
+            let st = v.style(ui.Style { bg: ink(CARD), color: ink(if c.input.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(14.0, SANS), pad: ui.Insets.xy(8.0, 0.0) })
+            v.field("typed", if docs { "Search docs..." } else { "Search context..." }, c.input, ui.FieldSpec { h: .Fixed(28.0), style: st }) { move text => Msg.Context(.Type(move text)) }
+            v.on_key(.Enter, ui.Mods {}, .Context(.Enter))
+            v.on_key(.Down, ui.Mods {}, .Context(.Step(false)))
+            v.on_key(.Up, ui.Mods {}, .Context(.Step(true)))
+            if c.draft is .Some(_) { v.on_key(.Escape, ui.Mods {}, .Context(.Cancel)); v.on_key(.Tab, ui.Mods {}, .Context(.Enter)) }
+            if c.input.len() == 0 && c.tags.len() > 0 { v.on_key(.Backspace, ui.Mods {}, .Context(.Remove(c.tags.len() - 1))) }
+            if c.tags.len() > 0 || c.input.len() > 0 {
+                v.row("clear", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                    v.on_click(.Context(.Clear))
+                    v.describe(0, "Clear search")
+                    icon_in(s, mut v, "icon", "close", 16.0, 0.6)
+                }
+            }
+        }
+    }
+    v.row("keys", ui.Box { h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        if c.draft is .Some(_) { return }
+        for f in tag_fields(c) {
+            v.row("add-${f.key}", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 13.0, hover_bg: veil(0.06), pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
+                v.on_click(.Context(.Begin { key: f.key.clone(), at: .None }))
+                v.describe(0, "Filter by ${f.key}")
+                words_in(mut v, "text", "${f.key}:", 11.0, SANS, TAG_KEY)
+            }
+        }
+        if docs { v.spacer("space", .Fill, .Fixed(1.0)); draw_sync(s, mut v) }
+    }
+}
+
+/// Grey bars where log rows will be.
+priv fn draw_log_waiting(mut v: ui.View<Msg>, key: str, rows: u64, room: f32) needs { Theme } {
+    v.col(key, ui.Box {}) { mut v =>
+        for i in 0..rows {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                v.row("row", ui.Box { gap: 10.0, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 9.0 } }) { mut v =>
+                    v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v => grey_bar(mut v, "box", 14.0, 14.0, 4.0) }
+                    v.col("bars", ui.Box { gap: 7.0 }) { mut v =>
+                        grey_bar(mut v, "first", (room - 40.0) * if i % 2 == 0 { 0.78 } else { 0.60 }, 12.0, 6.0)
+                        grey_bar(mut v, "second", (room - 40.0) * 0.40, 10.0, 5.0)
+                    }
+                }
+                rule(mut v, "line")
+            }
+        }
+    }
+}
+
+priv fn draw_log_row(s: State, mut v: ui.View<Msg>, i: u64) needs { Theme } {
+    let c = s.set.context
+    let r = c.rows[i].clone()
+    let open = c.open == r.key
+    let who = r.user_name ?? r.user_id ?? "unknown"
+    let channel = r.channel_name ?? r.channel
+    let on = open
+    v.col("log-${r.key}", ui.Box {}) { mut v =>
+        v.row("row", ui.Box { gap: 8.0, style: v.style(ui.Style { radius: 6.0, bg: if on { ink(RAISED) } else { .None }, pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 7.0 } }) }) { mut v =>
+            v.col("body", ui.Box { min_h: 44.0, gap: 3.0 }) { mut v =>
+                v.on_click(.Context(.Open(r.key.clone())))
+                v.describe(0, "$who in $channel")
+                v.row("head", ui.Box { h: .Fixed(if r.outcome is .Some(_) { 16.0 } else { 14.0 }), gap: 6.0, align: .Center }) { mut v =>
+                    v.row("source", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let mark: str = if r.platform == "portal" { "nako" } else { source_icon(r.platform) }
+                        if mark.len() > 0 { icon_in(s, mut v, "mark", mark, 14.0, if mark == "nako" { 1.0 } else { 0.6 }) } else { badge(mut v, "platform", r.platform, MUTED) }
+                        words_in(mut v, "channel", channel, 11.0, SANS_MEDIUM, MUTED)
+                        words_in(mut v, "who", who, 11.0, SANS, TEXT)
+                    }
+                    line_in(mut v, "when", r.when, 11.0, SANS, FAINT)
+                    if r.outcome is .Some(out) { badge(mut v, "outcome", out, MUTED) }
+                }
+                v.col("text", ui.Box {}) { mut v =>
+                    let lines: Vec<Line> = if i >= c.folded.len() { [] } else if open { c.whole[i].clone() } else { c.folded[i].clone() }
+                    for l in 0..lines.len() { draw_line(s, mut v, l, lines[l], 13.0, 20.0, false, TEXT) }
+                }
+            }
+            if r.session is .Some(id) {
+                v.row("chat", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 14.0, hover_bg: veil(0.06) }) }) { mut v =>
+                    v.on_click(.Pick(id.clone()))
+                    v.describe(0, "Open chat")
+                    icon_in(s, mut v, "icon", "message_square", 16.0, 1.0)
+                }
+            }
+        }
+        rule(mut v, "line")
+    }
+}
+
+pub fn draw_context(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.set.doc.id.len() > 0 { draw_reader(s, mut v); return }
+    let c = s.set.context.clone()
+    let width = v.width()
+    let room = doc_room(width - side_width(s, width))
+    v.col("context", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: if s.set.error.len() > 0 { 7.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("bar", ui.Box {}) { mut v => draw_context_bar(s, mut v, room) }
+        if c.filter_error.len() > 0 { words_in(mut v, "filter-error", c.filter_error, 13.0, SANS, DANGER) }
+        let hits: Option<Vec<DocHit>> = if s.set.doc_hits is .Some(f) && f.query.trim() == c.text { .Some(f.results.clone()) } else { .None }
+        if docs_only(c) {
+            v.col("docs", ui.Box { gap: if wants_docs(c) { 4.0 } else { 2.0 } }) { mut v =>
+                if wants_docs(c) {
+                    let .Some(found) = hits else { if s.set.error.len() == 0 { draw_log_waiting(mut v, "wait", 4, room) }; return }
+                    if found.len() == 0 { quiet_in(mut v, "none", "No matching docs.") }
+                    for i in 0..found.len() { draw_hit(s, mut v, i, found[i]) }
+                    return
+                }
+                if s.set.docs is .Some(list) { draw_doc_list(s, mut v, list, lower(c.text)) } else if s.set.error.len() > 0 { quiet_in(mut v, "none", "No synced docs found.") } else { draw_waiting(mut v, 6, false, room) }
+            }
+            return
+        }
+        let searching = wants_docs(c) && hits is .None && s.set.error.len() == 0
+        let found: Vec<DocHit> = if wants_docs(c) { hits ?? [] } else { [] }
+        if c.loading && c.rows.len() == 0 && found.len() == 0 { draw_log_waiting(mut v, "wait", 6, room); return }
+        if c.rows.len() == 0 && found.len() == 0 && !searching {
+            if s.set.error.len() == 0 { quiet(mut v, "none", if c.text.len() == 0 && c.tags.len() == 0 { "No context entries yet." } else { "No matching context found." }) }
+            return
+        }
+        if searching { draw_log_waiting(mut v, "wait-docs", 2, room) }
+        for i in 0..found.len() { draw_hit(s, mut v, i, found[i]) }
+        if c.loading && c.rows.len() == 0 { draw_log_waiting(mut v, "wait-logs", 3, room) }
+        for i in 0..c.rows.len() { draw_log_row(s, mut v, i) }
+        if c.before is .Some(_) { v.row("older", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => small_button(mut v, "button", "Load older", !c.loading, .Context(.Older)) } }
+    }
+}
+
+/// The choices under the search box. Nothing covers the window behind it, so the box keeps the keyboard.
+pub fn draw_context_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let c = s.set.context
+    if s.tab != "context" || c.draft is .None || c.menu_y == 0.0 || !(s.modal is .None) { return }
+    let fields = tag_fields(c)
+    let choices = tag_choices(c, fields)
+    if choices.len() == 0 { return }
+    let marked = marked_choice(c, fields, choices)
+    let editing: str = if c.draft is .Some(d) && d.replacing is .Some(r) && r < c.tags.len() { c.tags[r].id.clone() } else { "" }
+    let tall = std.num.min(choices.len().to_f32(), 6.0) * MENU_ROW
+    v.col("context-menu", ui.Box { w: .Hug, pad: ui.Insets { left: c.menu_x, top: c.menu_y + 14.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let panel = v.style(ui.Style { overlay: true, bg: ink(FLOAT), radius: 22.0, border_w: 1.0, border: edge_on(FLOAT, 0.14), pad: ui.Insets.all(4.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        v.col("panel", ui.Box { w: .Fixed(270.0), style: panel }) { mut v =>
+            v.scroll("rows", ui.Box { h: .Fixed(tall) }) { mut v =>
+                for n in 0..choices.len() {
+                    let f = fields[choices[n].0].clone()
+                    let lit = marked == .Some(n)
+                    v.row_ix(n, ui.Box { h: .Fixed(MENU_ROW), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 18.0, pad: ui.Insets.xy(12.0, 0.0), bg: if lit { ink(TAG_ON) } else { .None }, hover_bg: ink(TAG_ON) }) }) { mut v =>
+                        v.on_click(.Context(.Pick(n)))
+                        let .Some(j) = choices[n].1 else { line_in(mut v, "text", "${f.key}:", 13.0, SANS, TEXT); return }
+                        let o = f.options[j].clone()
+                        let mark = source_icon(if f.key == "source" { o.id } else { o.detail })
+                        if mark.len() > 0 { icon_in(s, mut v, "mark", mark, 15.0, 0.6) }
+                        line_in(mut v, "text", o.label, 13.0, SANS, TEXT)
+                        if editing == o.id { icon_in(s, mut v, "check", "check", 15.0, 0.6) } else if o.detail.len() > 0 { words_in(mut v, "detail", o.detail, 11.0, SANS, MUTED) }
+                    }
+                }
+            }
+        }
+    }
+}

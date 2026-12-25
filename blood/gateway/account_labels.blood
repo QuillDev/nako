@@ -1,0 +1,106 @@
+/// The name behind a Slack or Discord user ID, for picking the owner's own account. Connects nothing and grants no access.
+namespace nako_gateway
+
+/// What a lookup on one platform needs, read beforehand so a worker can run it.
+pub struct AccountKeys { pub platform: str, api: str, token: str, secure: nako_agent.model.Secure }
+
+/// A module's variable: this process's own, else the home's .env.
+pub fn module_setting(home: str, name: str) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } { module_env(home, name) }
+
+pub fn account_keys(home: str, at: ConnectorProxies, platform: str) -> AccountKeys needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let slack = platform == "slack"
+    AccountKeys { platform: platform.clone(), secure: at.secure.clone(), api: if slack { proxy_or(at, at.slack, SLACK_API) } else { proxy_or(at, at.discord, DISCORD_API) }, token: module_env(home, if slack { "SLACK_BOT_TOKEN" } else { "DISCORD_BOT_TOKEN" }) }
+}
+
+pub fn slack_account(id: str) -> str needs { SlackWeb } fails { Refused } {
+    let missing = Refused { why: "Couldn't find an active Slack user with this ID" }
+    let u = slack_user(id)? ?? fail missing
+    let name = json_text(u, "name") ?? ""
+    if name == "" { fail Refused { why: "Couldn't find an active Slack user with this ID" } }
+    let shown = json_text(json_get(u, "profile"), "display_name") ?? ""
+    if shown == "" { shown = json_text(u, "real_name") ?? "" }
+    join_filled([shown, "@$name"], " ")
+}
+
+pub fn discord_account(id: str) -> str needs { DiscordWeb } fails { Refused } {
+    let r = DiscordWeb.send("GET", "/users/$id", "")?
+    let u = r.body.clone()
+    let name = json_text(u, "username") ?? ""
+    let shown = json_get(u, "global_name")
+    let known = r.status >= 200 && r.status < 300 && json_text(u, "id") == Option<str>.Some(id.clone()) && name != "" && (shown.is_null() || shown.is_str())
+        && flag_or_missing(u, "bot") && flag_or_missing(u, "system") && !json_flag(u, "bot") && !json_flag(u, "system")
+    if !known { fail Refused { why: "Couldn't find a Discord user with this ID" } }
+    join_filled([shown.as_str() ?? "", "@$name"], " ")
+}
+
+/// Asks the platform. It blocks, so never from the database thread.
+pub fn account_name(keys: AccountKeys, id: str) -> str needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let slack = keys.platform == "slack"
+    let platform = if slack { "Slack" } else { "Discord" }
+    if keys.token == "" { fail Refused { why: "Set the $platform bot token first" } }
+    if !may_carry(keys.secure, keys.api, if slack { SLACK_API } else { DISCORD_API }) { fail Refused { why: "This server can't look up $platform accounts yet" } }
+    provide { ChatWire.Live(keys.secure.test_ca) } {
+        if slack {
+            provide { SlackWeb.Http(SlackKeys { api: keys.api.clone(), bot: keys.token.clone(), app: "", secure: keys.secure.clone() }) } { slack_account(id)? }
+        } else {
+            provide { DiscordWeb.Http(keys.api, keys.token, "", keys.secure) } { discord_account(id)? }
+        }
+    }
+}
+
+/// A channel's shown name. `person` marks a direct message, which goes by the other person's own name.
+pub struct ChannelName { pub name: str, pub person: bool }
+
+pub fn slack_channel_name(channel: str, people: Map<str, str>) -> Option<ChannelName> needs { SlackWeb } fails { Refused } {
+    let r = SlackWeb.send("conversations.info", one("channel", channel), false)?
+    let c = json_get(r.body, "channel")
+    let readable = json_get(r.body, "ok").is_bool() && (!json_has(r.body, "channel") || (c.is_object() && text_or_missing(c, "name") && text_or_missing(c, "user") && flag_or_missing(c, "is_im")))
+    if !readable { fail Refused { why: "Slack conversations.info answered HTTP ${r.status}" } }
+    let user = json_text(c, "user") ?? ""
+    if json_flag(c, "is_im") && user != "" {
+        let name = people.lookup(user) ?? ""
+        // Someone Slack can't describe now is left unnamed until the next visit.
+        if name == "" { name = match (try slack_user(user)).ok() ?? .None { .Some(u) => slack_name(u), .None => "" } }
+        return if name == "" { .None } else { .Some(ChannelName { name, person: true }) }
+    }
+    let name = json_text(c, "name") ?? ""
+    if name == "" { .None } else { .Some(ChannelName { name: "#$name", person: false }) }
+}
+
+/// Waits out Discord's rate limits, unless `over` says to stop.
+pub fn discord_channel_name(channel: str, over: () -> bool from { over }) -> Option<ChannelName> needs { DiscordWeb, std.sys.Clock } fails { Refused } {
+    for _ in 0..5 {
+        let r = DiscordWeb.send("GET", "/channels/$channel", "")?
+        if r.status == 429 {
+            let until = std.sys.Clock.now() + r.retry_after * 1_000_000
+            while std.sys.Clock.now() < until {
+                if over() { fail Refused { why: "Nako is stopping" } }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            continue
+        }
+        if r.status < 200 || r.status >= 300 { fail Refused { why: "Discord answered HTTP ${r.status}" } }
+        let name = json_get(r.body, "name")
+        let people = json_get(r.body, "recipients")
+        if !r.body.is_object() || !(name.is_null() || name.is_str()) || (json_has(r.body, "recipients") && !people.is_array()) { fail Refused { why: "Discord's answer couldn't be read" } }
+        let shown = name.as_str() ?? ""
+        if shown != "" { return .Some(ChannelName { name: "#$shown", person: false }) }
+        let first: std.json.Value = match people.at_view(0) { .Some(p) => p.to_owned(), .None => .Null }
+        let user = json_text(first, "username") ?? ""
+        return if user == "" { .None } else { .Some(ChannelName { name: user, person: false }) }
+    }
+    fail Refused { why: "Discord stayed rate limited" }
+}
+
+/// Asks the platform. It blocks, so never from the database thread. None when the platform gives no name.
+pub fn channel_name_on(keys: AccountKeys, channel: str, people: Map<str, str>, over: () -> bool from { over }) -> Option<ChannelName> needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let slack = keys.platform == "slack"
+    if keys.token == "" || !may_carry(keys.secure, keys.api, if slack { SLACK_API } else { DISCORD_API }) { fail Refused { why: "This server can't reach it" } }
+    provide { ChatWire.Live(keys.secure.test_ca) } {
+        if slack {
+            provide { SlackWeb.Http(SlackKeys { api: keys.api.clone(), bot: keys.token.clone(), app: "", secure: keys.secure.clone() }) } { slack_channel_name(channel, people)? }
+        } else {
+            provide { DiscordWeb.Http(keys.api, keys.token, "", keys.secure) } { discord_channel_name(channel, over)? }
+        }
+    }
+}

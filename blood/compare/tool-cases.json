@@ -1,0 +1,898 @@
+[
+[
+"read_file",
+{}
+],
+[
+"read_file",
+{
+"path": "",
+"offset": 0
+}
+],
+[
+"read_file",
+{
+"path": 3,
+"limit": 9999
+}
+],
+[
+"read_file",
+{
+"path": "/x",
+"offset": 1.5
+}
+],
+[
+"search_files",
+{
+"pattern": "a",
+"target": "zz"
+}
+],
+[
+"todo_list",
+{
+"todos": [
+{
+"id": "a",
+"status": "bad"
+},
+4
+]
+}
+],
+[
+"tool_call",
+{
+"calls": []
+}
+],
+[
+"tool_describe",
+{
+"names": 4
+}
+],
+[
+"process_manage",
+{}
+],
+[
+"terminal",
+[]
+],
+[
+"process_manage",
+{
+"action": "wait",
+"timeout": -1
+}
+],
+[
+"nope",
+{}
+],
+[
+"read_file",
+{
+"path": "a.txt"
+}
+],
+[
+"read_file",
+{
+"path": "a.txt",
+"offset": "2",
+"limit": "2"
+}
+],
+[
+"read_file",
+{
+"path": "a.txt",
+"offset": 99
+}
+],
+[
+"read_file",
+{
+"path": "b.txt"
+}
+],
+[
+"read_file",
+{
+"path": "long.txt"
+}
+],
+[
+"read_file",
+{
+"path": "big.txt"
+}
+],
+[
+"read_file",
+{
+"path": "."
+}
+],
+[
+"read_file",
+{
+"path": "bin.dat"
+}
+],
+[
+"read_file",
+{
+"path": "pic.png"
+}
+],
+[
+"read_file",
+{
+"path": "db.sqlite"
+}
+],
+[
+"read_file",
+{
+"path": "empty.txt"
+}
+],
+[
+"read_file",
+{
+"path": "crlf.txt"
+}
+],
+[
+"read_file",
+{
+"path": "bad-utf8.txt"
+}
+],
+[
+"read_file",
+{
+"path": "tiny.pdf"
+}
+],
+[
+"write_file",
+{
+"path": "unseen.txt",
+"content": "x"
+}
+],
+[
+"write_file",
+{
+"path": "new/deep/f.txt",
+"content": "héllo 😀\n"
+}
+],
+[
+"write_file",
+{
+"path": "new/deep/f.txt",
+"content": "again\n"
+}
+],
+[
+"write_file",
+{
+"path": "a.txt",
+"content": "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\n"
+}
+],
+[
+"patch",
+{
+"path": "a.txt",
+"old_string": "two",
+"new_string": "TWO"
+}
+],
+[
+"patch",
+{
+"path": "a.txt",
+"old_string": "e",
+"new_string": "E"
+}
+],
+[
+"patch",
+{
+"path": "a.txt",
+"old_string": "even",
+"new_string": "EVEN",
+"replace_all": true
+}
+],
+[
+"patch",
+{
+"path": "code.txt",
+"old_string": "if (a) {\n  b();\n}\n",
+"new_string": "if (c) {\n  d();\n}\n"
+}
+],
+[
+"patch",
+{
+"path": "a.txt",
+"old_string": "zzz",
+"new_string": "y"
+}
+],
+[
+"patch",
+{
+"path": "a.txt",
+"old_string": "y",
+"new_string": "y"
+}
+],
+[
+"patch",
+{
+"path": "none.txt",
+"old_string": "y",
+"new_string": "z"
+}
+],
+[
+"patch",
+{
+"path": "emoji.txt",
+"old_string": "😀",
+"new_string": "界"
+}
+],
+[
+"read_file",
+{
+"path": "emoji.txt"
+}
+],
+[
+"search_files",
+{
+"pattern": "TWO|three"
+}
+],
+[
+"search_files",
+{
+"pattern": "three",
+"context": 1,
+"file_glob": "a.txt"
+}
+],
+[
+"search_files",
+{
+"pattern": "three",
+"output_mode": "files_only",
+"file_glob": "a.txt"
+}
+],
+[
+"search_files",
+{
+"pattern": "e",
+"output_mode": "count",
+"file_glob": "a.txt"
+}
+],
+[
+"search_files",
+{
+"pattern": "*.txt",
+"target": "files"
+}
+],
+[
+"search_files",
+{
+"pattern": "*.txt",
+"target": "files",
+"limit": 2,
+"offset": 1
+}
+],
+[
+"search_files",
+{
+"pattern": "("
+}
+],
+[
+"search_files",
+{
+"pattern": "x",
+"path": "missing"
+}
+],
+[
+"search_files",
+{
+"pattern": "nothing-matches"
+}
+],
+[
+"terminal",
+{
+"command": "echo hi; echo err >&2; exit 3"
+}
+],
+[
+"terminal",
+{
+"command": "cd new && export FOO='a b\nc' && pwd"
+}
+],
+[
+"terminal",
+{
+"command": "pwd; echo \"$FOO\""
+}
+],
+[
+"terminal",
+{
+"command": "pwd",
+"workdir": "deep"
+}
+],
+[
+"terminal",
+{
+"command": "pwd"
+}
+],
+[
+"terminal",
+{
+"command": "pwd",
+"workdir": "/missing"
+}
+],
+[
+"terminal",
+{
+"command": "kill -9 $$"
+}
+],
+[
+"terminal",
+{
+"command": "echo $FOO | wc -l; exit 0"
+}
+],
+[
+"terminal",
+{
+"command": "sleep 5",
+"timeout": 1
+}
+],
+[
+"terminal",
+{
+"command": "sleep 5 & sleep 5",
+"timeout": 1
+}
+],
+[
+"terminal",
+{
+"command": "printf 'x%.0s' $(seq 60000)"
+}
+],
+[
+"terminal",
+{
+"command": "find / -name foo"
+}
+],
+[
+"terminal",
+{
+"command": "find ~ -maxdepth 0 -name foo"
+}
+],
+[
+"terminal",
+{
+"command": "head -c 5 /dev/zero | tr '\\0' z; printf '\\377'"
+}
+],
+[
+"terminal",
+{
+"command": "cat"
+}
+],
+[
+"terminal",
+{
+"command": null
+}
+],
+[
+"process_manage",
+{
+"action": "poll"
+}
+],
+[
+"process_manage",
+{
+"action": "poll",
+"session_id": "proc_9"
+}
+],
+[
+"process_manage",
+{
+"action": "list"
+}
+],
+[
+"terminal",
+{
+"command": "echo start; read x; echo got $x; exit 4",
+"background": true
+}
+],
+[
+"process_manage",
+{
+"action": "write",
+"session_id": "proc_1"
+}
+],
+[
+"process_manage",
+{
+"action": "submit",
+"session_id": "proc_1",
+"data": "hey"
+}
+],
+[
+"process_manage",
+{
+"action": "wait",
+"session_id": "proc_1",
+"timeout": 5
+}
+],
+[
+"process_manage",
+{
+"action": "poll",
+"session_id": "proc_1"
+}
+],
+[
+"process_manage",
+{
+"action": "write",
+"session_id": "proc_1",
+"data": "x"
+}
+],
+[
+"terminal",
+{
+"command": "sleep 30",
+"background": true,
+"notify": true
+}
+],
+[
+"process_manage",
+{
+"action": "wait",
+"session_id": "proc_2",
+"timeout": 1
+}
+],
+[
+"process_manage",
+{
+"action": "kill",
+"session_id": "proc_2"
+}
+],
+[
+"terminal",
+{
+"command": "true",
+"timeout": 900
+}
+],
+[
+"process_manage",
+{
+"action": "wait",
+"session_id": "proc_3"
+}
+],
+[
+"terminal",
+{
+"command": "stty -echo; test -t 1 && echo tty; stty size; read y; echo $y",
+"background": true,
+"pty": true
+}
+],
+[
+"process_manage",
+{
+"action": "submit",
+"session_id": "proc_4",
+"data": "k"
+}
+],
+[
+"process_manage",
+{
+"action": "wait",
+"session_id": "proc_4",
+"timeout": 5
+}
+],
+[
+"process_manage",
+{
+"action": "list"
+}
+],
+[
+"todo_list",
+{
+"todos": [
+{
+"id": "a",
+"content": "A"
+},
+{
+"id": "b",
+"content": "B",
+"status": "in_progress"
+}
+]
+}
+],
+[
+"todo_list",
+{
+"todos": [
+{
+"id": "a",
+"status": "completed"
+},
+{
+"id": "c",
+"content": "C"
+}
+],
+"merge": true
+}
+],
+[
+"todo_list",
+{
+"todos": [
+{
+"id": "z"
+}
+]
+}
+],
+[
+"todo_list",
+{}
+],
+[
+"tool_search",
+{
+"queries": [
+"process list",
+"todo",
+"zebra",
+"manage background jobs"
+]
+}
+],
+[
+"tool_describe",
+{
+"names": "todo_list"
+}
+],
+[
+"tool_describe",
+{
+"names": [
+"terminal",
+"nope"
+]
+}
+],
+[
+"tool_call",
+{
+"calls": [
+{
+"name": "todo_list"
+},
+{
+"name": "tool_call"
+},
+{
+"name": "read_file",
+"arguments": {
+"path": "emoji.txt"
+}
+},
+{
+"name": "nope"
+}
+]
+}
+],
+  [
+    "write_file",
+    {
+      "path": "fresh/dir/notes.txt",
+      "content": "one\ntwo\n"
+    }
+  ],
+  [
+    "read_file",
+    {
+      "path": "fresh/dir/notes.txt"
+    }
+  ],
+  [
+    "write_file",
+    {
+      "path": "fresh/dir/notes.txt",
+      "content": "clobbered"
+    },
+    "s2"
+  ],
+  [
+    "terminal",
+    {
+      "command": "cat fresh/dir/notes.txt; echo 'edited elsewhere' > fresh/dir/notes.txt; touch -d '+5 seconds' fresh/dir/notes.txt"
+    },
+    "s3"
+  ],
+  [
+    "write_file",
+    {
+      "path": "fresh/dir/notes.txt",
+      "content": "mine"
+    }
+  ],
+  [
+    "read_file",
+    {
+      "path": "fresh/dir/notes.txt"
+    },
+    "s2"
+  ],
+  [
+    "write_file",
+    {
+      "path": "fresh/dir/notes.txt",
+      "content": "mine"
+    },
+    "s2"
+  ],
+  [
+    "terminal",
+    {
+      "command": "cat fresh/dir/notes.txt"
+    },
+    "s3"
+  ],
+  [
+    "terminal",
+    {
+      "command": "mkdir sub && cd sub && export GREETING=hi"
+    },
+    "s4"
+  ],
+  [
+    "terminal",
+    {
+      "command": "echo \"$GREETING from $(basename $PWD)\""
+    },
+    "s4"
+  ],
+  [
+    "terminal",
+    {
+      "command": "echo \"[$GREETING] $(basename $PWD)\""
+    },
+    "s5"
+  ],
+  [
+    "terminal",
+    {
+      "command": "seq 1 30000"
+    },
+    "s5"
+  ],
+  [
+    "todo_list",
+    {
+      "todos": [
+        {
+          "id": "1",
+          "content": "write code"
+        },
+        {
+          "id": "2",
+          "content": "run tests"
+        }
+      ]
+    },
+    "s6"
+  ],
+  [
+    "todo_list",
+    {
+      "merge": true,
+      "todos": [
+        {
+          "id": "1",
+          "status": "completed"
+        },
+        {
+          "id": "3",
+          "content": "open PR",
+          "status": "in_progress"
+        }
+      ]
+    },
+    "s6"
+  ],
+  [
+    "todo_list",
+    {},
+    "s7"
+  ],
+  [
+    "todo_list",
+    {
+      "todos": [
+        {
+          "id": "9",
+          "content": "fresh start"
+        }
+      ]
+    },
+    "s6"
+  ],
+  [
+    "terminal",
+    {
+      "command": "mkdir bundle && python3 -c \"open('bundle/bundle.js', 'w').write(('needle' + 'x' * 100000 + chr(10)) * 80)\""
+    },
+    "s8"
+  ],
+  [
+    "search_files",
+    {
+      "pattern": "needle",
+      "path": "bundle",
+      "limit": 80
+    },
+    "s8"
+  ],
+  [
+    "search_files",
+    {
+      "pattern": "needle",
+      "path": "bundle",
+      "offset": 40
+    },
+    "s8"
+  ],
+  ["mcp_signin", {"action": "start", "server": "erp"}],
+  ["mcp_signin", {"action": "finish", "server": "erp"}],
+  ["mcp_signin", {"action": "start", "server": ""}],
+  ["mcp_signin", {"action": "open", "server": "erp"}],
+  ["mcp_signin", {"server": "erp"}],
+  ["tool_describe", {"names": ["mcp_signin"]}],
+  ["tool_search", {"queries": ["sign in oauth"]}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "http://127.0.0.1:8765/mcp/oauth/callback?code=c1&state=s1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "  http://127.0.0.1:8765/cb?state=s&code=a%2Fb+c \n"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?error=access_denied&state=s"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?code=&state=s"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?code=&error=no"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?state=s"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb#code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?a=1#?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?code=c1#frag"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "code=c1&state=s"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "/cb?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "127.0.0.1:8765/cb?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "localhost:8765/cb?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "myapp://cb?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": ""}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "   "}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?Code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?a?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://[bad/cb?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/c b?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "HTTPS://X.example/cb?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb#?code=c1"}],
+  ["mcp_signin", {"action": "finish", "server": "erp", "url": "https://x.example/cb?a=1#&code=c1"}],
+  ["secret_request", {"name": "1BAD"}],
+  ["secret_request", {}],
+  ["secret_request", {"name": "GOOD", "note": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],
+  ["secret_request", {"name": " GOOD ", "note": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé", "reason": "for a test"}],
+  ["tool_describe", {"names": ["secret_request"]}],
+  ["execute_code", {"code": ""}],
+  ["execute_code", {"code": "1", "language": "ruby"}],
+  ["execute_code", {"code": "1", "timeout_s": 0}],
+  ["execute_code", {"code": "1", "timeout_s": 301}],
+  ["execute_code", {"code": "x = 5\nprint('hi', x, 'é😀')"}],
+  ["execute_code", {"code": "print(x + 1)"}],
+  ["execute_code", {"code": "from nako_tools import read_file\nr = read_file(path='b.txt')\nprint(r['content'])\nprint(read_file('b.txt', 1)['content'])"}],
+  ["execute_code", {"code": "from hermes_tools import json_parse, shell_quote, retry\nprint(json_parse('prefix {\"a\": 1}')['a'], shell_quote('a b'), retry(lambda: 7))"}],
+  ["execute_code", {"code": "raise ValueError('nope')"}],
+  ["execute_code", {"code": "def f(:"}],
+  ["execute_code", {"code": "import sys\nsys.exit(3)"}],
+  ["execute_code", {"code": "import sys\nprint('to err', file=sys.stderr)\nprint('to out')"}],
+  ["execute_code", {"code": "r=[call_tool('read_file', path='b.txt') for _ in range(53)]\nprint(sum('error' in i for i in r), r[-1])"}],
+  ["execute_code", {"code": "print(call_tool('execute_code', code='1'))\nprint(call_tool('nope'))\nprint(call_tool('read_file'))\nprint(call_tool('read_file', 1, 2, 3, 4, 5))"}],
+  ["execute_code", {"code": "print('y' * 60000)"}],
+  ["execute_code", {"code": "print('é😀' * 30000)"}],
+  ["execute_code", {"code": "import os\nprint(os.getcwd() == os.path.realpath('.'), os.environ['PYTHONUNBUFFERED'], input is not None)"}],
+  ["execute_code", {"code": "print('x' in globals())", "reset": true}],
+  ["execute_code", {"code": "x = 1"}],
+  ["execute_code", {"code": "import os; os._exit(7)"}],
+  ["execute_code", {"code": "print('x' in globals())"}],
+  ["execute_code", {"code": "x = 1\nimport time; time.sleep(30)", "timeout_s": 1}],
+  ["execute_code", {"code": "print('x' in globals())"}],
+  ["execute_code", {"code": "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"}],
+  ["execute_code", {"code": "print('other chat')\nprint('x' in globals())"}, "other"],
+  ["execute_code", {"code": "state.n = 4; console.log('hi', state.n, {a:[1]}); console.error('err')", "language": "bun"}],
+  ["execute_code", {"code": "console.log(state.n + 1)", "language": "bun"}],
+  ["execute_code", {"code": "const r = await tools.read_file({path:'b.txt'}); console.log(r.content, await call_tool('nope', {}))", "language": "bun"}],
+  ["execute_code", {"code": "const all = await Promise.all([1,2,3,4,5,6].map(n => tools.terminal({command:'sleep 0.2; echo '+n}))); console.log(all.map(r => r.output.trim()).join())", "language": "bun"}],
+  ["execute_code", {"code": "const a = await Promise.all(Array.from({length:55}, () => tools.read_file({path:'b.txt'}))); console.log(a.filter(r => r.error).length)", "language": "bun"}],
+  ["execute_code", {"code": "throw 'plain'", "language": "bun"}],
+  ["execute_code", {"code": "process.exit(4)", "language": "bun"}],
+  ["execute_code", {"code": "console.log(state.n)", "language": "bun"}],
+  ["tool_call", {"calls": [{"name": "execute_code", "arguments": {"code": "print(call_tool('tool_call', calls=[{'name':'read_file','arguments':{'path':'b.txt'}}]))"}}]}],
+  ["computer_use", {"action": ""}],
+  ["computer_use", {"action": "list_tools"}],
+  ["computer_use", {"action": "describe", "args": {"tool": "click"}}],
+  ["computer_use", {"action": "describe"}],
+  ["computer_use", {"action": "describe", "args": {"tool": "bad"}}],
+  ["computer_use", {"action": "screenshot"}],
+  ["computer_use", {"action": "type", "args": {"text": "\u00e9 \"q\"", "n": 1}}],
+  ["computer_use", {"action": "key", "args": {"key": "Return"}}],
+  ["computer_use", {"action": "move", "args": {"x": 1.5, "y": 2}}],
+  ["computer_use", {"action": "click"}],
+  ["computer_use", {"action": "fail"}],
+  ["computer_use", {"action": "silent"}]
+]

@@ -1,0 +1,175 @@
+/// Earlier Slack messages shown to a turn or the judge. Tasks fetch them; the database thread decides which may be shown.
+namespace nako_gateway
+
+pub struct SlackPast { pub ts: str, pub user: str, pub bot: str, pub text: str, pub thread: Option<str>, pub raw: std.json.Value }
+
+/// Slack said no, so the local log must not stand in for the answer.
+pub struct SlackDenied { pub method: str }
+
+pub struct SlackPage { pub messages: Vec<SlackPast>, pub cursor: str }
+
+priv fn past_message(v: std.json.Value) -> Option<SlackPast> {
+    for key in ["user", "bot_id", "text", "thread_ts"] { if !text_or_missing(v, key) { return .None } }
+    let ts = json_text(v, "ts") ?? return .None
+    .Some(SlackPast { ts, user: json_text(v, "user") ?? "", bot: json_text(v, "bot_id") ?? "", text: json_text(v, "text") ?? "", thread: json_text(v, "thread_ts"), raw: v.clone() })
+}
+
+/// Answers to private Google questions carry this block and are never shown again.
+pub fn has_google_answer(v: std.json.Value) -> bool { v.encode().contains("\"block_id\":\"nako_google_answer\"") }
+
+priv fn history_page(method: str, body: std.json.Value) -> SlackPage needs { SlackWeb } fails { Refused, SlackDenied } {
+    let r = SlackWeb.send(method, body, false)?
+    let good = r.status >= 200 && r.status < 300
+    let ok = json_get(r.body, "ok").as_bool()
+    let refused = good && ok == Option<bool>.Some(false) && (json_text(r.body, "error") ?? "") != "ratelimited"
+    if r.status == 401 || r.status == 403 || refused { fail SlackDenied { method: method.clone() } }
+    if ok != Option<bool>.Some(true) { fail Refused { why: "Slack $method failed" } }
+    let messages: Vec<SlackPast> = []
+    let list = json_get(r.body, "messages")
+    if json_has(r.body, "messages") && !list.is_array() { fail Refused { why: "Slack $method failed" } }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let m = past_message(item.to_owned()) ?? fail Refused { why: "Slack $method failed" }
+        if !has_google_answer(m.raw) { messages.push(m) }
+    }
+    SlackPage { messages, cursor: json_text(json_get(r.body, "response_metadata"), "next_cursor") ?? "" }
+}
+
+/// Fetches a channel's top-level messages, or one thread's, from before `until`. All pages share 2.5 seconds.
+pub fn slack_past(channel: str, thread: Option<str>, limit: u64, until: str) -> Vec<SlackPast> needs { SlackWeb, std.sys.Clock } fails { Refused, SlackDenied } {
+    let end = std.sys.Clock.now() + 2_500_000_000
+    let method: str = if thread is .Some(_) { "conversations.replies" } else { "conversations.history" }
+    let out: Vec<SlackPast> = []
+    let cursor: str = ""
+    let seen: Set<str> = Set.new()
+    while true {
+        let names: Vec<str> = ["channel", "limit", "latest"]
+        let values: Vec<std.json.Value> = [json_str(channel), json_str(if thread is .Some(_) { "200" } else { "$limit" }), json_str(until)]
+        if thread is .Some(root) { names.push("ts"); values.push(json_str(root)) }
+        if cursor.len() > 0 { names.push("cursor"); values.push(json_str(cursor)) }
+        let page = history_page(method, json_object(names, values))?
+        for m in page.messages {
+            let own = m.thread ?? ""
+            let fits = match thread { .Some(root) => own.len() == 0 || own == root || m.ts == root, .None => own.len() == 0 || own == m.ts }
+            if fits { out.push(m.clone()) }
+        }
+        cursor = page.cursor.clone()
+        if thread is .None || cursor.len() == 0 { break }
+        if !seen.insert(cursor.clone()) || std.sys.Clock.now() > end { fail Refused { why: "Slack $method took too long" } }
+    }
+    out
+}
+
+/// Slack ids as numbers, the way JavaScript compares them.
+priv fn ts_value(ts: str) -> f64 { std.num.parse_f64(ts) ?? 0.0 }
+
+priv fn by_ts(a: str, b: str) -> Ordering {
+    let x = ts_value(a)
+    let y = ts_value(b)
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// Whether this person's messages may be shown, by Slack's answer about them and the access lists now.
+pub fn slack_admits(c: Config, me: SlackSelf, user: str, person: Option<SlackPerson>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    if person is .None { return false }
+    let who = slack_identity(c, me, user, "")?
+    slack_allowed(c, user, who)?
+}
+
+pub fn mentions_link(v: std.json.Value) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let m = regex.compile_pcre_with(r"!link(?![A-Za-z0-9_])", regex.PcreOptions { case_insensitive: true }) ?? return true
+    m.is_match(v.encode()) || contains_link_code(v)?
+}
+
+/// Which earlier messages count. `dm` limits a direct chat to these admitted message ids.
+pub struct PastRules { pub limit: u64 = 15, pub until: str, pub thread: Option<str> = .None, pub feedback_bot: str = "", pub dm: Option<Vec<str>> = .None, pub dm_user: str = "" }
+
+/// The messages that may be shown, newest first. `people` holds Slack's answer about each author; a missing one hides them.
+pub fn visible_past(c: Config, me: SlackSelf, bot_id: str, all: Vec<SlackPast>, people: Map<str, SlackPerson>, r: PastRules) -> Vec<SlackPast>
+    needs { sql.Db } fails { sql.Error, Refused }
+{
+    let sorted = all.clone()
+    sorted.sort_by { a, b => by_ts(b.ts, a.ts) }
+    let root = r.thread ?? ""
+    let admitted: Map<str, bool> = Map.new()
+    let out: Vec<SlackPast> = []
+    for m in sorted {
+        let ours = me.bot_user.len() > 0 && m.user == me.bot_user
+        if r.dm is .Some(ids) {
+            if !ours && !(m.user == r.dm_user && ids.contains(m.ts)) { continue }
+            if root.len() > 0 && m.ts != root && (m.thread ?? "") != root { continue }
+        }
+        if out.len() >= r.limit && m.ts != root { continue }
+        if ts_value(m.ts) >= ts_value(r.until) || mentions_link(m.raw)? { continue }
+        let feedback = r.feedback_bot.len() > 0 && m.bot == r.feedback_bot && m.ts == root
+        if !feedback && (!ours || (m.bot.len() > 0 && m.bot != bot_id)) {
+            if m.user.len() == 0 || !is_from_person(me, m.raw) { continue }
+            if !admitted.contains(m.user) { admitted.insert(m.user.clone(), (r.dm is .Some(_) && m.user == r.dm_user) || slack_admits(c, me, m.user, people.lookup(m.user))?) }
+            if !(admitted.lookup(m.user) ?? false) { continue }
+        }
+        if out.len() == r.limit { out.truncate(r.limit - 1) }
+        let shown = m.clone()
+        if feedback { shown.user = r.feedback_bot.clone() }
+        out.push(shown)
+    }
+    out
+}
+
+/// One earlier message under its author. Every line is indented, so pasted text can't pose as another author or marker.
+priv fn earlier_entry(author: str, name: str, sent: str, text: str) -> str {
+    let shown = nako_agent.text.trim(replace_matches(name, r"[<>\p{Cc}\x{2028}\x{2029}]", regex.PcreOptions {}, { _ => " " }))
+    let lines = replace_matches(nako_agent.text.trim(text), r"\r\n?|[\x0b\x0c\x{85}\x{2028}\x{2029}]", regex.PcreOptions {}, { _ => "\n" }).split("\n")
+    let said: Vec<str> = [if l.len() > 0 { "  $l" } else { "" } for l in lines]
+    "${if shown.len() > 0 { "$shown " } else { "" }}<@${if author.len() > 0 { author.clone() } else { "unknown" }}>, $sent:\n${std.text.join(said, "\n")}".replace("/skill:", "\\/skill:")
+}
+
+/// The messages oldest first, with times in the reader's `zone`, and the ids of those that fit. The thread's root and the newest are kept when space runs out.
+pub fn format_past(me: SlackSelf, messages: Vec<SlackPast>, names: Map<str, str>, zone: str, root: str, full: bool) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let sorted = messages.clone()
+    sorted.sort_by { a, b =>
+        if (a.ts == root) != (b.ts == root) { if a.ts == root { .Less } else { .Greater } } else { by_ts(b.ts, a.ts) }
+    }
+    let clock = slack_clock(zone)
+    let kept: Vec<(str, str)> = []
+    let room: u64 = 48_000
+    for m in sorted {
+        if kept.any({ k => k.0 == m.ts }) { continue }
+        let author = if m.user.len() > 0 { m.user.clone() } else { m.bot.clone() }
+        let name = if author.len() > 0 && author == me.bot_user { "Nako (you)" } else { names.lookup(author) ?? "" }
+        let line = earlier_entry(author, name, clock.at(m.ts), if full { m.text.clone() } else { nako_agent.text.head(m.text, if m.ts == root { 4000 } else { 800 }) })
+        let size = nako_agent.text.units(line)
+        if size > room { continue }
+        kept.push((m.ts.clone(), line))
+        room = if room > size { room - size - 1 } else { 0 }
+    }
+    kept.sort_by { a, b => by_ts(a.0, b.0) }
+    (std.text.join([k.1.clone() for k in kept], "\n"), [k.0.clone() for k in kept])
+}
+
+pub struct SlackVerdict { pub respond: bool, pub reason: str }
+
+priv fn says(pattern: str, text: str) -> bool {
+    let m = regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: true }) ?? return false
+    m.is_match(text)
+}
+
+/// Local rules for when no judge model can decide. `continuing` means this thread already has a chat.
+pub fn fallback_verdict(me: SlackSelf, m: SlackMessage, past: Vec<SlackPast>, names: Vec<str>, continuing: bool) -> SlackVerdict {
+    let text = nako_agent.text.trim(m.text)
+    let opened = std.text.lower(replace_matches(text, r"^(?:hey|hi)[ ,]+", regex.PcreOptions { case_insensitive: true }, { _ => "" }))
+    let named = names.any({ name => opened.starts_with(name) && (opened.len() == name.len() || !is_word_char(std.text.decode_char(opened, name.len()).c)) })
+    let asks = text.contains("?") || text.contains("？") ||
+        says(r"(?<![A-Za-z0-9_])(?:please|can you|could you|would you|check|find|show|summari[sz]e|explain|help|update|fix|review|look up|try|include|use|instead)(?![A-Za-z0-9_])", text)
+    let thanks = says(r"^(?:ok(?:ay)?|thanks|thank you|got it|great|nice|cool|sounds good|:\w+:)[.! ]*\z", text)
+    let threaded = m.thread is .Some(_)
+    let parent = m.parent_user.clone()
+    let joined = false
+    for p in past {
+        if parent.len() == 0 && p.ts == (m.thread ?? "") { parent = p.user.clone() }
+        if me.bot_user.len() > 0 && (p.user == me.bot_user || p.text.contains("<@${me.bot_user}>")) { joined = true }
+    }
+    let under_ours = threaded && me.bot_user.len() > 0 && parent == me.bot_user
+    let clarifies = continuing && nako_agent.text.units(text) <= 120 && !text.ends_with(".") && !text.ends_with("!")
+    let respond = !thanks && (under_ours || clarifies || ((named || (threaded && joined) || continuing) && asks))
+    SlackVerdict { respond, reason: if respond { "named or thread request" } else { "no clear request" } }
+}

@@ -1,0 +1,524 @@
+/// Watching and driving a personal computer. Its desktop app connects back, sends its screen as JPEGs and carries out input.
+/// A viewer belongs to the sign-in that opened it and ends with that one, the computer's own, or its offer to share.
+///
+/// The watcher can hand the computer to Nako, and the owner to Dive. Any click or key of theirs takes it back.
+namespace nako_server
+
+pub struct MachineViewer {
+    priv machine: str, priv account: str, priv login: str, priv publisher: str, priv grant: str,
+    /// `ticket` is the watcher's secret, and `viewer` the computer's.
+    priv ticket: str, priv viewer: str,
+    /// The computer's connection. Empty or one.
+    priv peer: Vec<Socket>,
+    /// It ends at `until` unless its client is heard from, and when polls or pictures stop.
+    priv until: u64, priv polled_at: u64, priv framed_at: u64,
+    priv hidden: bool = false, priv screen: Option<(u64, u64)> = .None,
+    /// The request streaming it, or 0, with the picture to send next and what is left of the one being sent.
+    priv stream: u64 = 0, priv next: Vec<u8> = [], priv left: Vec<u8> = [], priv at: u64 = 0,
+    /// One request at a time. `asked` is the input sent and what the computer said to it, if anything yet.
+    priv busy: bool = false, priv sequence: u32 = 0, priv asked: Vec<(u32, Option<bool>)> = [], priv message: str = "",
+    /// Set while Nako or Dive has the computer. `mode` is "nako", "direct" or "call", and `status` what is shown of it.
+    priv lease: str = "", priv mode: str = "", priv status: Option<std.json.Value> = .None,
+    /// The newest picture Dive hasn't seen, and when it may get another.
+    priv for_dive: Vec<u8> = [], priv dive_at: u64 = 0,
+}
+
+/// What was known when the request arrived. `shared` is the offer and the sign-in behind it.
+pub struct MachineTicket { priv account: str, priv login: str, priv exists: bool, priv shared: Option<(str, str)>,
+    /// Whether the owner may use Dive on this computer now, and whether they save call logs.
+    priv dive: bool = false, priv logs: bool = false, priv macos: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PublishAsk { key: str, grant: str, viewer: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct InputReceipt { sequence: u32, ok: bool }
+
+@derive(std.Json)
+priv struct MachineView { ticket: str, stream: bool, skydive: std.json.Value, @std.Json(rename: "localDive") local_dive: bool }
+
+pub const MAX_JPEG: u64 = 3_145_728
+priv const ANSWER_NS: u64 = 4_000_000_000
+priv const NO_RECEIPT: str = "The app didn't confirm an action in time"
+priv const NOT_LET_GO: str = "Couldn't release the computer"
+priv const FIRST_INPUT: str = "{\"sequence\":0,\"events\":[]}"
+
+priv fn disconnected() -> Refused { Refused { status: 409, message: "Desktop disconnected" } }
+
+/// Reads a JPEG's size from its own header, before anything decodes it.
+pub fn jpeg_size(b: Vec<u8>) -> Option<(u64, u64)> {
+    let n = b.len()
+    if n < 4 || n > MAX_JPEG || b[0] != 255 || b[1] != 216 || b[n - 2] != 255 || b[n - 1] != 217 { return .None }
+    let i: u64 = 2
+    while i + 10 < n && b[i] == 255 {
+        let mark = b[i + 1]
+        let size = std.bytes.load_u16_be(b.view_of(), i + 2).to_u64()
+        if size < 2 || i + 2 + size > n || mark == 218 { return .None }
+        if mark == 192 || mark == 194 {
+            let h = std.bytes.load_u16_be(b.view_of(), i + 5).to_u64()
+            let w = std.bytes.load_u16_be(b.view_of(), i + 7).to_u64()
+            return if size >= 11 && w >= 2 && w <= 1600 && w % 2 == 0 && h >= 2 && h <= 1600 && h % 2 == 0 { .Some((w, h)) } else { .None }
+        }
+        i += 2 + size
+    }
+    .None
+}
+
+// The computer's connection
+
+/// Hands over the connection of a computer that was told someone is watching. It still has to prove itself.
+pub fn publish_machine(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome fails { Refused } {
+    need_app(req, site)?
+    need_login(by)?
+    if req.header("Origin") != .Some(site.web_origin()) { fail forbidden() }
+    let id = path_param(req)
+    if !realm.with_mutex({ mut r => r.machines.viewers.any({ v => v.machine == id && v.account == by.account.account_id && v.publisher == by.login }) }) { fail no_machine() }
+    let head = try { socket_head(req)? } catch { BadHandshake { why } => return .Reply(http.Response.text(400, why)) }
+    let flight = realm.with_mutex { mut r =>
+        let n = r.signins.next_opening
+        r.signins.next_opening += 1
+        r.machines.opening.insert(n, id.clone())
+        n
+    }
+    .Upgrade { head, flight: http.FlightId.new(flight) }
+}
+
+pub fn machine_socket(move conn: http.DetachedConn) -> Socket {
+    let s = Socket.new(0, SocketLogin { login: "", credential: [], account: "", role: "" }, move conn)
+    s.most = MAX_JPEG + 2
+    s
+}
+
+pub fn MachineDesk.arrive(mut d: MachineDesk, machine: str, socket: Socket) { d.arrivals.push(Arrival { machine: machine.clone(), socket: socket.clone(), until: 0 }) }
+
+priv fn MachineDesk.leave(mut d: MachineDesk, socket: Socket, code: u16) {
+    let s = socket.clone()
+    s.close(code, "")
+    d.leaving.push(Leaving { socket: s, ticks: 40 })
+}
+
+/// Ends a viewer. `why` is only for a Dive call's log.
+pub fn MachineDesk.close_view(mut d: MachineDesk, machine: str, code: u16, why: str) {
+    let i = d.viewers.find_index({ v => v.machine == machine }) ?? return
+    let v = d.viewers.remove(i) ?? return
+    if v.stream != 0 { let _ = d.ended.insert(v.stream) }
+    if v.is_diving() { d.dives_over.push(DiveOver { lease: v.lease.clone(), why: why.clone(), framed_at: v.framed_at, polled_at: v.polled_at, asked_at: v.until - VIEWER_NS, waiting: v.asked.filter({ a => a.1.is_none() }).len() }) }
+    d.let_go(machine, v.lease)
+    for s in v.peer { d.leave(s, code) }
+}
+
+/// Notes a poll. Answers the viewer's id while the offer it was opened for stands, and ends it otherwise.
+pub fn MachineDesk.polled(mut d: MachineDesk, machine: str, login: str, grant: Option<str>, now: u64) -> Option<str> {
+    let i = d.viewers.find_index({ v => v.machine == machine }) ?? return .None
+    if d.viewers[i].publisher != login || grant != .Some(d.viewers[i].grant.clone()) || is_lapsed(d.viewers[i], now) { d.close_view(machine, 1000, if grant.is_none() { "Sharing was turned off" } else { "Sharing restarted" }); return .None }
+    d.viewers[i].polled_at = now
+    .Some(d.viewers[i].viewer.clone())
+}
+
+priv fn is_lapsed(v: MachineViewer, now: u64) -> bool { now >= v.until || now >= v.polled_at + 8_000_000_000 || now >= v.framed_at + 8_000_000_000 }
+
+pub fn MachineViewer.is_diving(v: MachineViewer) -> bool { v.lease != "" && v.mode != "nako" }
+
+/// Sends input to the computer and answers its number, for `answer_to`.
+pub fn MachineViewer.send(mut v: MachineViewer, packed: str) -> u32 {
+    v.sequence += 1
+    // Nobody waits any more for what a lost call had sent.
+    if v.asked.len() >= 8 { if v.asked.find_index({ a => a.1.is_some() }) is .Some(i) { let _ = (try v.asked.remove(i)).ok() } }
+    v.asked.push((v.sequence, Option<bool>.None))
+    v.peer[0].send("{\"sequence\":${v.sequence},\"events\":[$packed]}")
+    v.sequence
+}
+
+/// Whether the computer carried that input out, or none while it hasn't said.
+pub fn MachineViewer.answer_to(v: MachineViewer, sequence: u32) -> Option<bool> {
+    for a in v.asked { if a.0 == sequence { return a.1 } }
+    .None
+}
+
+/// Reads the computer's pictures and receipts. Answers a code to close with and why, or 0.
+priv fn hear_computer(mut v: MachineViewer, now: u64) -> (u16, str) needs { std.sys.Net } {
+    if v.peer.len() == 0 { return (0, "") }
+    let heard: Vec<Heard> = []
+    let open = v.peer[0].take(mut heard)
+    for h in heard {
+        if h.text {
+            let said = (if h.data.len() > 256 { Option<InputReceipt>.None } else { (try std.json.decode_bytes<InputReceipt>(h.data)).ok() }) ?? return (1008, "The app sent an invalid reply")
+            let i = v.asked.find_index({ a => a.0 == said.sequence && a.1.is_none() }) ?? return (1008, "The app sent an unexpected reply")
+            v.asked[i] = (said.sequence, .Some(said.ok))
+            // Taken before the input, so it doesn't show what that did.
+            v.for_dive = []
+            continue
+        }
+        let size = jpeg_size(h.data) ?? return (1008, "The app sent an invalid picture")
+        // The next click would land somewhere else.
+        if v.lease != "" && v.screen != .Some(size) { return (1000, "The screen size changed") }
+        v.screen = .Some(size)
+        v.framed_at = now
+        if !v.hidden && v.stream != 0 { v.next = video_record(h.data) }
+        if v.is_diving() && now >= v.dive_at { v.dive_at = now + 100_000_000; v.for_dive = h.data.clone() }
+    }
+    if !open || !v.peer[0].flush() { (1000, "The app's screen connection dropped") } else { (0, "") }
+}
+
+/// Reads one viewer's connection, and ends it when that is over.
+pub fn MachineDesk.hear_view(mut d: MachineDesk, machine: str, now: u64) needs { std.sys.Net } {
+    let i = d.viewers.find_index({ v => v.machine == machine }) ?? return
+    let (code, why) = hear_computer(mut d.viewers[i], now)
+    if code != 0 { d.close_view(machine, code, why) }
+}
+
+priv fn lapse_reason(v: MachineViewer, now: u64) -> str { if now >= v.until { "The app stopped asking for call updates" } else if now >= v.polled_at + 8_000_000_000 { "The app stopped checking in" } else { "The screen video stopped arriving" } }
+
+/// Whether both sign-ins and the pairing still stand. When that can't be read, they don't.
+priv fn view_allowed(v: MachineViewer) -> bool needs { PortalStore, std.sys.Clock } {
+    let at = nako_agent.db.now()
+    try { PortalStore.has_machine(v.account, v.machine, .None)? && PortalStore.login_active(v.account, v.login, at)? && PortalStore.login_active(v.account, v.publisher, at)? } catch { _ => false }
+}
+
+/// Checks access, reads the computers' connections and lets new ones in. Never waits.
+pub fn tick_machines(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, PortalStore, Gateway, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    for v in realm.with_mutex({ mut r => r.machines.viewers.clone() }) {
+        let good = view_allowed(v)
+        realm.with_mutex { mut r =>
+            // Another one may have been opened in the meantime.
+            if !r.machines.viewers.any({ o => o.ticket == v.ticket }) { return }
+            if !good || is_lapsed(v, now) { r.machines.close_view(v.machine, 1000, if good { lapse_reason(v, now) } else { "The app was signed out" }) } else { r.machines.hear_view(v.machine, now) }
+        }
+    }
+    for a in realm.with_mutex({ mut r => std.mem.replace(mut r.machines.arrivals, []) }) { let_in(realm, a, now) }
+    realm.with_mutex { mut r =>
+        for id in r.machines.live.keys() { if r.machines.live.lookup(id) is .Some(p) { if p.until <= now { r.machines.cancel_chat(p); let _ = r.machines.live.remove(id) } } }
+        let kept: Vec<Leaving> = []
+        for l in std.mem.replace(mut r.machines.leaving, []) {
+            let one = l.clone()
+            one.ticks -= 1
+            if one.socket.flush() && one.ticks > 0 { kept.push(one) } else { one.socket.drop() }
+        }
+        r.machines.leaving = kept
+    }
+    serve_nako(realm)
+    realm.with_mutex { mut r => tie_dives(mut r, now) }
+    serve_dives(realm)
+}
+
+/// The first message has to name the viewer and the offer, and hold the computer's key.
+priv fn let_in(realm: std.sync.Shared<std.sync.Mutex<Realm>>, given: Arrival, now: u64) needs { PortalStore, std.sys.Net, std.sys.Clock } {
+    let a = given.clone()
+    if a.until == 0 { a.until = now + ANSWER_NS }
+    let heard: Vec<Heard> = []
+    if !a.socket.take(mut heard) || now >= a.until { a.socket.drop(); return }
+    if heard.len() == 0 { realm.with_mutex { mut r => r.machines.arrivals.push(a.clone()) }; return }
+    let found: Option<MachineViewer> = realm.with_mutex { mut r =>
+        for v in r.machines.viewers { if v.machine == a.machine { return .Some(v.clone()) } }
+        .None
+    }
+    let good = try { proves(heard, found, a.machine)? } catch { _ => false }
+    realm.with_mutex { mut r =>
+        let ticket = match found { .Some(v) => v.ticket.clone(), .None => "" }
+        let i = r.machines.viewers.find_index({ v => v.ticket == ticket && v.peer.len() == 0 }) ?? r.machines.viewers.len()
+        if !good || i == r.machines.viewers.len() { r.machines.leave(a.socket, 1008); return }
+        a.socket.send(FIRST_INPUT)
+        r.machines.viewers[i].peer.push(a.socket.clone())
+        r.machines.hear_view(a.machine, now)
+    }
+}
+
+priv fn proves(heard: Vec<Heard>, found: Option<MachineViewer>, machine: str) -> bool needs { PortalStore } fails { sql.Error } {
+    let v = found ?? return false
+    if heard.len() != 1 || !heard[0].text || heard[0].data.len() > 1024 { return false }
+    let said = std.json.decode_bytes<PublishAsk>(heard[0].data) ?? return false
+    said.viewer == v.viewer && said.grant == v.grant && PortalStore.has_machine(v.account, machine, .Some(said.key.clone()))?
+}
+
+// The watcher
+
+/// Looks up what only the database thread can, before the request goes to a worker.
+pub fn admit_machine(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, id: str, by: Caller, site: Site) needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    need_login(by)?
+    let account = by.account.account_id.clone()
+    let exists = PortalStore.has_machine(account, id, .None)?
+    let shared: Option<(str, str)> = .None
+    if exists { if present(realm, account, id)? is .Some(p) { if p.grant is .Some(g) { shared = .Some((g.nonce.clone(), p.login.clone())) } } }
+    let ticket = MachineTicket { account, login: by.login.clone(), exists, shared }
+    if exists && ticket.account == "default" && !site.read_only {
+        let (on, logs) = dive_settings()
+        ticket.dive = on && has_dive_programs(site.user_home, nako_agent.tools.ToolState.env())
+        ticket.logs = logs
+        ticket.macos = PortalStore.machines(ticket.account)?.any({ m => m.id == id && m.platform == "macos" })
+    }
+    let prompts = nako_agent.prompts.own_prompts(nako_gateway.prompt_settings().root)
+    realm.with_mutex { mut r => r.dives.reword(prompts); r.machines.tickets.insert(request, ticket.clone()) }
+}
+
+priv fn open_machine(t: MachineTicket, id: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> MachineView needs { std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+    if !t.exists { fail no_machine() }
+    let unshared = Refused { status: 409, message: "This desktop isn't shared" }
+    let (grant, publisher) = t.shared.clone() ?? fail Refused { status: 409, message: "This desktop isn't shared" }
+    let now = std.sys.Clock.now()
+    let v = MachineViewer {
+        machine: id.clone(), account: t.account.clone(), login: t.login.clone(), publisher, grant: grant.clone(), ticket: new_uuid()?, viewer: new_uuid()?, peer: [],
+        until: now + VIEWER_NS, polled_at: now, framed_at: now,
+    }
+    let why: u64 = realm.with_mutex { mut r =>
+        // Sharing may have stopped while the request's body arrived.
+        let held = r.machines.live.lookup(id)
+        let still = match held { .Some(p) => p.account == t.account && p.until > now && (match p.grant { .Some(g) => g.nonce == grant, .None => false }), .None => false }
+        if !still { return 1 }
+        if r.machines.viewers.any({ o => o.machine == id }) { return 2 }
+        r.machines.viewers.push(v.clone())
+        r.machines.last.insert(id.clone(), LastView { account: v.account.clone(), login: v.login.clone(), ticket: v.ticket.clone(), lease: "" })
+        0
+    }
+    if why == 1 { fail unshared }
+    if why == 2 { fail Refused { status: 409, message: "Already viewing this desktop" } }
+    view_of(v, t.dive)
+}
+
+priv fn view_of(v: MachineViewer, dive: bool) -> MachineView { MachineView { ticket: v.ticket.clone(), stream: true, skydive: v.status.clone() ?? nako_gateway.json_object(["active", "message"], [.Bool { value: false }, nako_gateway.json_str(v.message)]), local_dive: dive } }
+
+/// Where the sign-in's own viewer is. Anyone else's reads as missing.
+priv fn MachineDesk.view_at(d: MachineDesk, id: str, account: str, login: str, ticket: str) -> Option<u64> {
+    d.viewers.find_index { v => v.machine == id && v.account == account && v.login == login && v.ticket == ticket }
+}
+
+pub fn answer_machine_view(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let t = realm.with_mutex({ mut r => r.machines.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let id = path_param(req)
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    match read_view(raw) ?? fail refuse("Invalid request body") {
+        .Open { instance } => {
+            if instance != id { fail no_machine() }
+            json_reply(try { open_machine(t, id, realm)? } catch { Refused { status, message } => fail Refused { status, message }, std.os.Errno { .. } => fail Refused { status: 500, message: "" } })
+        }
+        .Close { ticket } => {
+            let found = realm.with_mutex { mut r => let own = r.machines.view_at(id, t.account, t.login, ticket).is_some(); if own { r.machines.close_view(id, 1000, "The app closed the viewer") }; own }
+            if !found { fail no_machine() }
+            json_reply(ViewReply { ticket: ticket.clone() })
+        }
+        .Frame { ticket, .. } => {
+            if realm.with_mutex({ mut r => r.machines.view_at(id, t.account, t.login, ticket) }) is .None { fail no_machine() }
+            fail bad_ask()
+        }
+        .Input { ticket, events, hidden, dive, pcm, .. } => {
+            let why: u16 = realm.with_mutex { mut r =>
+                let i = r.machines.view_at(id, t.account, t.login, ticket) ?? return 404
+                if r.machines.viewers[i].busy { return 409 }
+                r.machines.viewers[i].busy = true
+                0
+            }
+            if why != 0 { fail Refused { status: why, message: "" } }
+            defer realm.with_mutex { mut r => for v in mut r.machines.viewers { if v.ticket == ticket { v.busy = false } } }
+            if given_field(raw, "pointer").is_some() { fail bad_ask() }
+            let text: Option<str> = match nako_gateway.json_text(nako_gateway.json_get(raw, "skydive"), "text") { .Some(s) => .Some(nako_agent.text.trim(s)), .None => .None }
+            json_reply(drive_machine(t, id, ticket, events, hidden, dive, text, pcm, realm)?)
+        }
+    }
+}
+
+priv fn check_events(events: Vec<DeskEvent>) fails { Refused } {
+    let bytes: u64 = 0
+    if events.len() > 256 { fail bad_ask() }
+    for e in events {
+        match e {
+            .Motion { x, y } => if x > 65_535 || y > 65_535 { fail bad_ask() },
+            .Scroll { dx, dy } => if std.f64.abs(dx) > 4096.0 || std.f64.abs(dy) > 4096.0 { fail bad_ask() },
+            .Text { value } => bytes += value.len(),
+            _ => {}
+        }
+    }
+    if bytes > 8192 { fail bad_ask() }
+}
+
+priv fn event_json(e: DeskEvent) -> std.json.Value {
+    let o = std.json.object()
+    let kind = match e { .Motion { .. } => "motion", .Button { .. } => "button", .Scroll { .. } => "scroll", .Key { .. } => "key", .Text { .. } => "text", .Release => "release" }
+    o.push("kind", std.json.Value.Str { value: kind })
+    match e {
+        .Motion { x, y } => { o.push("x", std.json.Value.from_u64(x)); o.push("y", std.json.Value.from_u64(y)) }
+        .Button { right, down } => { o.push("right", std.json.Value.Bool { value: right }); o.push("down", std.json.Value.Bool { value: down }) }
+        .Scroll { dx, dy } => { o.push("dx", std.json.Value.from_f64(dx)); o.push("dy", std.json.Value.from_f64(dy)) }
+        .Key { code, down } => { o.push("code", std.json.Value.from_u64(code)); o.push("down", std.json.Value.Bool { value: down }) }
+        .Text { value } => o.push("value", std.json.Value.Str { value: value.clone() }),
+        .Release => {}
+    }
+    o.finish()
+}
+
+/// Sends input and waits for the computer to say it was carried out. False when it refused. No events at all tell it to drop what it was doing.
+priv fn send_input(id: str, ticket: str, packed: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { std.sys.Net, std.sys.Clock } fails { Refused } {
+    let now = std.sys.Clock.now()
+    let sent: u32 = realm.with_mutex { mut r =>
+        let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return 0
+        if r.machines.viewers[i].peer.len() == 0 { return 0 }
+        let n = r.machines.viewers[i].send(packed)
+        r.machines.hear_view(id, now)
+        n
+    }
+    if sent == 0 { fail disconnected() }
+    while true {
+        let at = std.sys.Clock.now()
+        // Whether the viewer is still there, and its answer.
+        let (open, said) = realm.with_mutex { mut r =>
+            let gone = (false, Option<bool>.None)
+            let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return gone
+            if r.machines.viewers[i].answer_to(sent).is_none() { r.machines.hear_view(id, at) }
+            let j = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return gone
+            if r.machines.viewers[j].answer_to(sent) is .Some(ok) { return (true, Option<bool>.Some(ok)) }
+            if at >= now + ANSWER_NS { r.machines.close_view(id, 1011, NO_RECEIPT); return gone }
+            (true, Option<bool>.None)
+        }
+        if !open { fail disconnected() }
+        if said is .Some(ok) { return ok }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    false
+}
+
+priv fn drive_machine(t: MachineTicket, id: str, ticket: str, events: Vec<DeskEvent>, hidden: bool, dive: str, given: Option<str>, pcm: Option<str>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> MachineView
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    if dive == "guided_call" { fail bad_ask() }
+    let to_dive = dive == "direct" || dive == "call" || dive == "audio"
+    if to_dive && !t.dive { fail forbidden() }
+    check_events(events)?
+    let text = given ?? ""
+    let manual = events.any { e => !(e is .Motion { .. } | .Release) }
+    let now = std.sys.Clock.now()
+    let packed = std.text.join([event_json(e).encode() for e in events], ",")
+    if packed.len() > 131_000 { fail bad_ask() }
+    let takes_back = manual || dive == "stop"
+    await_dive_release(ticket, realm)?
+    let found: Option<(str, str, bool, bool)> = realm.with_mutex { mut r =>
+        let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return .None
+        let v = r.machines.viewers[i].clone()
+        r.machines.viewers[i].hidden = hidden
+        r.machines.viewers[i].until = now + VIEWER_NS
+        if takes_back {
+            r.machines.viewers[i].message = ""
+            r.machines.viewers[i].status = .None
+            if v.is_diving() { r.dives.stop(v.lease, if manual { "The owner used the mouse or keyboard in the viewer" } else { "Stop command from the app" }) }
+            r.machines.viewers[i].free()
+            r.machines.let_go(id, v.lease)
+        }
+        .Some((v.lease.clone(), v.mode.clone(), v.screen.is_some(), v.peer.len() > 0 && (v.stream != 0 || hidden)))
+    }
+    let (lease, mode, seen, watched) = found ?? fail disconnected()
+    if takes_back && lease != "" {
+        // The computer has to drop her last action before it takes anything else.
+        if !send_input(id, ticket, "", realm)? { realm.with_mutex { mut r => r.machines.close_view(id, 1011, NOT_LET_GO) }; fail disconnected() }
+        lease = ""
+        mode = ""
+    }
+    let asks = dive == "nako" && !manual
+    if asks {
+        if !seen || !watched { fail Refused { status: 409, message: "" } }
+        if text == "" || text.len() > 32_000 || is_member_command(text) { fail bad_ask() }
+        if mode != "" && mode != "nako" { fail Refused { status: 409, message: "" } }
+        if lease == "" {
+            if !send_input(id, ticket, "", realm)? { fail disconnected() }
+            lease = new_uuid() ?? fail Refused { status: 500, message: "" }
+            realm.with_mutex { mut r => for v in mut r.machines.viewers { if v.ticket == ticket { v.lease = lease.clone(); v.mode = "nako" } } }
+            mode = "nako"
+        }
+    } else if to_dive && !manual {
+        // Sound for a call that is over is left out.
+        if dive != "audio" || mode == "call" {
+            if !seen || !watched { fail Refused { status: 409, message: "" } }
+            if given.is_some() && (text == "" || text.len() > 32_000 || is_member_command(text)) { fail bad_ask() }
+            if mode != "" && mode != (if dive == "audio" { "call" } else { dive.clone() }) { fail Refused { status: 409, message: "" } }
+            tell_dive_session(t, id, ticket, dive, given, pcm, realm)?
+        }
+        mode = "dive"
+    } else if dive == "cancel_task" && mode != "" && mode != "nako" {
+        realm.with_mutex { mut r => r.dives.cancel(lease, std.sys.Clock.now()) }
+    } else if events.len() > 0 && lease == "" && seen && dive != "cancel_task" {
+        if !send_input(id, ticket, packed, realm)? { realm.with_mutex { mut r => for v in mut r.machines.viewers { if v.ticket == ticket { v.message = "Input blocked on this computer." } } } }
+    }
+    if lease != "" && mode == "nako" {
+        let shown = try { ask_nako(ticket, lease, if asks { text.clone() } else { "" }, dive == "cancel_task", realm)? } catch {
+            Refused { status, message } => { realm.with_mutex { mut r => if r.machines.viewers.any({ v => v.ticket == ticket }) { r.machines.close_view(id, 1000, "A call update failed") } }; fail Refused { status, message } }
+        }
+        realm.with_mutex { mut r => for v in mut r.machines.viewers { if v.ticket == ticket { v.status = .Some(shown.clone()) } } }
+    }
+    let view: Option<MachineView> = realm.with_mutex { mut r =>
+        let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return .None
+        if r.machines.viewers[i].is_diving() && r.dives.at(r.machines.viewers[i].lease) is .Some(at) { r.machines.viewers[i].status = .Some(r.dives.sessions[at].status(std.sys.Clock.now())); r.dives.sessions[at].played = .None }
+        .Some(view_of(r.machines.viewers[i], t.dive))
+    }
+    view ?? fail disconnected()
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReportEvent { ago: u32, text: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReportAsk { @std.Json(omit_empty: true) ticket: Option<str>, version: str, reason: str, events: Vec<ReportEvent> }
+
+/// What the app saw during its last call, sent once by the sign-in that had it. It is kept only in the log of a Dive call that has one.
+priv fn report_machine(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response fails { Refused } {
+    need_app(req, site)?
+    need_login(by)?
+    let ask = read_whole<ReportAsk>(req)?
+    let ticket = ask.ticket.clone() ?? fail refuse("Invalid request body")
+    let id = path_param(req)
+    let last = realm.with_mutex({ mut r => r.machines.last.lookup(id) }) ?? fail no_machine()
+    if last.account != by.account.account_id || last.login != by.login || last.ticket != ticket { fail no_machine() }
+    ask.ticket = .None
+    if ask.events.len() > 500 || std.json.encode(ask).len() > 65_536 { fail bad_ask() }
+    let said = std.json.Value.parse(std.json.encode(ask)) ?? std.json.Value.Null
+    realm.with_mutex { mut r => let _ = r.machines.last.remove(id); r.dives.report(last.lease, said) }
+    ok_reply()
+}
+
+// Streaming
+
+pub fn stream_machine(req: http.Request, request: u64, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Outcome fails { Refused } {
+    need_login(by)?
+    let ticket = read_body<VideoAsk>(req, "Invalid request body")?.ticket
+    let id = path_param(req)
+    let head = video_head()?
+    let why: u16 = realm.with_mutex { mut r =>
+        let i = r.machines.view_at(id, by.account.account_id, by.login, ticket) ?? return 404
+        if r.machines.viewers[i].stream != 0 { return 409 }
+        r.machines.viewers[i].stream = request
+        0
+    }
+    if why != 0 { fail Refused { status: why, message: "" } }
+    .Pull { head }
+}
+
+/// The next piece of a stream, or none when this request isn't one. `tick_machines` ends the viewer once access is gone, and then its stream is over.
+pub fn send_machine_video(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> {
+    realm.with_mutex { mut r =>
+        for v in mut r.machines.viewers {
+            if v.stream != request { continue }
+            if v.at >= v.left.len() {
+                if v.next.len() == 0 { return .Some(http.PullStep.Wait) }
+                v.left = std.mem.replace(mut v.next, [])
+                v.at = 0
+            }
+            let end = std.num.min(v.at + CHUNK, v.left.len())
+            out.push_bytes(v.left.view_of()[v.at..end])
+            v.at = end
+            return .Some(http.PullStep.More)
+        }
+        if r.machines.ended.contains(request) { .Some(http.PullStep.Done) } else { .None }
+    }
+}
+
+/// A client that stops watching closes its viewer, unless it is hidden and shows no video anyway.
+pub fn stop_machine_video(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) {
+    realm.with_mutex { mut r => if r.machines.viewers.find({ v => v.stream == request }) is .Some(v) { 
+            if !v.hidden { r.machines.close_view(v.machine, 1000, "The app closed its video feed") }
+            for o in mut r.machines.viewers { if o.stream == request { o.stream = 0; o.next = []; o.left = []; o.at = 0 } }
+        }
+        let _ = r.machines.ended.remove(request)
+    }
+}

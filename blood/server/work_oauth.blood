@@ -1,0 +1,295 @@
+/// Asks GitHub, the ERP and Google about a member's own login, as work-oauth.ts and google-oauth.ts do.
+/// Nothing a service answers, and nothing sent to it, is ever put in an error.
+namespace nako_server
+
+priv const WORK_MS: u64 = 12_000
+
+/// The service said no, or its answer can't be trusted. The person has to sign in again.
+priv struct LoginRefused {}
+/// The service couldn't be asked. The saved login may still be good.
+priv struct ServiceDown {}
+
+@derive(std.Json)
+priv struct WorkApplication { @std.Json(rename: "clientId") client_id: str, @std.Json(rename: "clientSecret") client_secret: str }
+
+@derive(std.Json)
+priv struct GoogleGrant { products: Vec<str>, @std.Json(omit_empty: true) write: Option<bool>, @std.Json(omit_empty: true) disclosure: Option<i64>, domain: str }
+
+/// Saved in the member's vault in the TypeScript's own shape, since both servers read it. `expires` is in milliseconds.
+@derive(std.Json)
+priv struct WorkLogin {
+    label: str, id: str, @std.Json(rename: "clientId", omit_empty: true) client_id: Option<str> = .None,
+    access: str, expires: Option<i64>, @std.Json(omit_empty: true) refresh: Option<str> = .None,
+    @std.Json(omit_empty: true) application: Option<WorkApplication> = .None, @std.Json(omit_empty: true) google: Option<GoogleGrant> = .None,
+}
+
+priv struct GoogleClient { id: str, secret: str, redirects: Vec<str>, domains: Vec<str> }
+
+/// What is traded for a login: the code a browser brought back, or a renewal token.
+priv enum Exchange { Code { code: str, back: str, verifier: str }, Renewal { token: str } }
+
+priv struct WorkReply { body: std.json.Value, expiration: str }
+
+priv fn work_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn is_bearer(s: str) -> bool { nako_gateway.text_matches("[A-Za-z0-9._~+/-]+=*", s) }
+
+/// Where a service is asked: its own address, or its name on the provider proxy.
+priv fn work_address(reach: nako_agent.model.Reach, url: str) -> str fails { ServiceDown } {
+    let out = url.clone()
+    if reach.proxy != "" {
+        if !nako_agent.model.is_local_proxy(reach.proxy) { fail ServiceDown {} }
+        out = ""
+        for (origin, name) in [("https://api.github.com/", "github"), ("https://oauth2.googleapis.com/", "google-oauth"), ("https://openidconnect.googleapis.com/", "google-openid"), ("https://www.googleapis.com/", "google-apis"), ("https://workspaceevents.googleapis.com/", "google-events"), ("https://pubsub.googleapis.com/", "google-pubsub"), ("https://docs.googleapis.com/", "google-docs"), ("https://sheets.googleapis.com/", "google-sheets"), ("https://docs.google.com/", "google-export")] {
+            if url.starts_with(origin) { out = "${reach.proxy}/$name/${url[origin.len()..]}" }
+        }
+    }
+    if out == "" || !nako_agent.model.may_dial(reach.secure, out) { fail ServiceDown {} }
+    out
+}
+
+/// Where the owner's ERP is, from its module's settings.
+priv struct ErpHome { origin: str, cookie: str }
+
+/// The address of the ERP's own MCP server, which also signs people in.
+priv fn erp_mcp(h: ErpHome) -> str { "${h.origin}/erp-gpt/mcp" }
+
+priv fn erp_home(config: std.json.Value) -> ErpHome fails { ServiceDown } {
+    let s = nako_gateway.json_get(saved_module(config, "erp"), "settings")
+    let h = ErpHome { origin: web_origin_of(nako_gateway.json_text(s, "api_url") ?? ""), cookie: nako_agent.text.trim(nako_gateway.json_text(s, "session_cookie") ?? "") }
+    if h.origin == "" || h.cookie == "" { fail ServiceDown {} }
+    h
+}
+
+/// `work_address` for the ERP, whose address only the settings know.
+priv fn erp_address(reach: nako_agent.model.Reach, origin: str, url: str) -> str fails { ServiceDown } {
+    if origin == "" || !url.starts_with("$origin/") { fail ServiceDown {} }
+    let out = url.clone()
+    if reach.proxy != "" {
+        if !nako_agent.model.is_local_proxy(reach.proxy) { fail ServiceDown {} }
+        out = "${reach.proxy}/erp/${url[origin.len() + 1..]}"
+    }
+    if !nako_agent.model.may_dial(reach.secure, out) { fail ServiceDown {} }
+    out
+}
+
+/// What a service answered, whatever its status. Only a failed connection, or more than `most` bytes, is an error.
+priv struct RawReply { status: i64, text: str, expiration: str, retry_after: str }
+
+priv fn send_work(reach: nako_agent.model.Reach, url: str, headers: Vec<(str, str)>, body: Option<(str, str)>, most: u64) -> RawReply
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ServiceDown }
+{
+    send_to(reach, work_address(reach, url)?, headers, body, most)?
+}
+
+priv fn send_to(reach: nako_agent.model.Reach, at: str, headers: Vec<(str, str)>, body: Option<(str, str)>, most: u64) -> RawReply
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ServiceDown }
+{
+    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
+        try {
+            let q = match body {
+                .Some((kind, text)) => http.ClientRequest.post(at).with_text_body(text).with_header("content-type", kind)?,
+                .None => http.ClientRequest.get(at),
+            }
+            q = q.with_header("accept", "application/json")?.with_header("user-agent", "Nako")?
+            for (name, value) in headers { q = q.with_header(name, value)? }
+            q = q.with_timeout(http.ClientTimeout { connect_ms: WORK_MS, headers_ms: WORK_MS, total_ms: WORK_MS, idle_ms: WORK_MS })
+            let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) })?
+            defer http.HttpStream.close(move s)
+            let text = std.text.from_utf8_lossy(s.read_all_bytes()?)
+            RawReply { status: s.status().to_i64(), text, expiration: s.header("github-authentication-token-expiration") ?? "", retry_after: s.header("retry-after") ?? "" }
+        } catch { _ => fail ServiceDown {} }
+    }
+}
+
+priv fn ask_work(reach: nako_agent.model.Reach, url: str, headers: Vec<(str, str)>, body: Option<(str, str)>) -> WorkReply
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    read_work_reply(send_work(reach, url, headers, body, 1_000_000)?)?
+}
+
+/// The same for the ERP at `h`.
+priv fn ask_erp_login(reach: nako_agent.model.Reach, h: ErpHome, url: str, headers: Vec<(str, str)>, body: Option<(str, str)>) -> WorkReply
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    read_work_reply(send_to(reach, erp_address(reach, h.origin, url)?, headers, body, 1_000_000)?)?
+}
+
+priv fn read_work_reply(said: RawReply) -> WorkReply fails { LoginRefused, ServiceDown } {
+    if said.status == 400 || said.status == 401 { fail LoginRefused {} }
+    if said.status < 200 || said.status > 299 { fail ServiceDown {} }
+    WorkReply { body: std.json.Value.parse(said.text) ?? fail ServiceDown {}, expiration: said.expiration.clone() }
+}
+
+/// A text field that must be there and not be empty.
+priv fn work_text(v: std.json.Value, key: str) -> str fails { ServiceDown } {
+    let s = nako_gateway.json_text(v, key) ?? ""
+    if s == "" { fail ServiceDown {} }
+    s
+}
+
+priv fn work_count(v: std.json.Value, key: str) -> i64 fails { ServiceDown } {
+    let n = nako_gateway.json_get(v, key).as_i64() ?? 0
+    if n <= 0 { fail ServiceDown {} }
+    n
+}
+
+priv fn work_form(pairs: Vec<(str, str)>) -> (str, str) {
+    let out = ""
+    for (key, value) in pairs {
+        if out != "" { out.push("&") }
+        out.push(key)
+        out.push("=")
+        std.url.encode_component(mut out, value)
+    }
+    ("application/x-www-form-urlencoded", out)
+}
+
+priv fn exchange_fields(e: Exchange) -> Vec<(str, str)> {
+    match e {
+        .Code { code, back, verifier } => [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", back.clone()), ("code_verifier", verifier.clone())],
+        .Renewal { token } => [("grant_type", "refresh_token"), ("refresh_token", token.clone())],
+    }
+}
+
+/// GitHub writes `2026-01-31 08:00:00 UTC` or an offset such as `-0800`.
+priv fn github_expiry(raw: str) -> i64 fails { LoginRefused } {
+    let parts = nako_agent.text.trim(raw).split(" ")
+    if parts.len() != 3 { fail LoginRefused {} }
+    let zone: str = parts[2].clone()
+    if zone == "UTC" { zone = "Z" } else if zone.len() == 5 { zone = "${zone[0..3]}:${zone[3..5]}" }
+    let at = std.time.parse_rfc3339("${parts[0]}T${parts[1]}$zone") ?? fail LoginRefused {}
+    at.ns / 1_000_000
+}
+
+priv fn github_login(reach: nako_agent.model.Reach, access: str) -> WorkLogin
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    if access.len() > 255 || !nako_gateway.text_matches("(?:github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)", access) { fail LoginRefused {} }
+    let said = ask_work(reach, "https://api.github.com/user", [("authorization", "Bearer $access")], .None)?
+    let expires: Option<i64> = if said.expiration == "" { .None } else { .Some(github_expiry(said.expiration)?) }
+    WorkLogin { id: "${work_count(said.body, "id")?}", label: "@${work_text(said.body, "login")?}", access: access.clone(), expires }
+}
+
+priv fn register_erp(reach: nako_agent.model.Reach, h: ErpHome, back: str) -> str
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    let body = "{\"client_name\":\"Nako\",\"redirect_uris\":[${std.json.encode(back)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+    let id = nako_agent.text.trim(work_text(ask_erp_login(reach, h, "${erp_mcp(h)}/oauth/register", [], .Some(("application/json", body)))?.body, "client_id")?)
+    if id == "" || id.len() > 4096 { fail ServiceDown {} }
+    id
+}
+
+/// Who an ERP token belongs to. With `personal`, also the ERP's exact rotation time when it gives one.
+priv fn erp_identity(reach: nako_agent.model.Reach, h: ErpHome, access: str, expires: i64, personal: bool) -> (str, str, i64)
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    let said = ask_erp_login(reach, h, "${h.origin}/auth/session", [("cookie", "${h.cookie}=$access")], .None)?.body
+    let user = nako_gateway.json_get(nako_gateway.json_get(said, "application"), "user")
+    let auth = nako_gateway.json_get(said, "auth")
+    let until = expires
+    if personal && nako_gateway.json_text(auth, "refreshAvailableAt") is .Some(from) && nako_gateway.json_text(auth, "expiresAt") is .Some(to) {
+        let refresh = (std.time.parse_rfc3339(from) ?? fail ServiceDown {}).ns / 1_000_000
+        let end = (std.time.parse_rfc3339(to) ?? fail ServiceDown {}).ns / 1_000_000
+        if refresh > work_now() && refresh < end { until = refresh }
+    }
+    (work_text(user, "id")?, work_text(user, "userName")?, until)
+}
+
+priv fn application_login(reach: nako_agent.model.Reach, h: ErpHome, given: WorkApplication) -> WorkLogin
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    let app = WorkApplication { client_id: nako_agent.text.trim(given.client_id), client_secret: nako_agent.text.trim(given.client_secret) }
+    for part in [app.client_id.clone(), app.client_secret.clone()] { if part == "" || nako_agent.text.units(part) > 4096 { fail LoginRefused {} } }
+    let now = work_now()
+    let data = nako_gateway.json_get(ask_erp_login(reach, h, "${h.origin}/auth/token/application", [], .Some(("application/json", std.json.encode(app))))?.body, "data")
+    let access = work_text(data, "token")?
+    if !is_bearer(access) { fail ServiceDown {} }
+    let (id, label, expires) = erp_identity(reach, h, access, now + work_count(data, "sessionTtlSeconds")? * 1000, false)?
+    WorkLogin { id, label, client_id: .Some(app.client_id.clone()), access, expires: .Some(expires), application: .Some(app) }
+}
+
+priv fn erp_login(reach: nako_agent.model.Reach, h: ErpHome, client: str, exchange: Exchange) -> WorkLogin
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    let fields = exchange_fields(exchange)
+    fields.push(("client_id", client.clone()))
+    fields.push(("resource", erp_mcp(h)))
+    let now = work_now()
+    let said = ask_erp_login(reach, h, "${erp_mcp(h)}/oauth/token", [], .Some(work_form(fields)))?.body
+    // The ERP can refuse with a 200.
+    if nako_gateway.json_text(said, "error").is_some() { fail LoginRefused {} }
+    let access = work_text(said, "access_token")?
+    let refresh = nako_gateway.json_text(said, "refresh_token")
+    if !is_bearer(access) || std.text.lower(work_text(said, "token_type")?) != "bearer" { fail ServiceDown {} }
+    if refresh is .Some(r) && !is_bearer(r) { fail ServiceDown {} }
+    let (id, label, expires) = erp_identity(reach, h, access, now + work_count(said, "expires_in")? * 1000, true)?
+    WorkLogin { id, label, client_id: .Some(client.clone()), access, expires: .Some(expires), refresh }
+}
+
+/// New connections may write. The read-only scopes still renew older ones. Gmail is always read-only, so Nako can't send mail as a member.
+priv fn google_scope(product: str, write: bool) -> str {
+    match product {
+        "drive" => if write { "https://www.googleapis.com/auth/drive" } else { "https://www.googleapis.com/auth/drive.readonly" },
+        "gmail" => "https://www.googleapis.com/auth/gmail.readonly",
+        "calendar" => if write { "https://www.googleapis.com/auth/calendar.events" } else { "https://www.googleapis.com/auth/calendar.events.readonly" },
+        _ => "",
+    }
+}
+
+priv fn is_google_product(s: str) -> bool { google_scope(s, false) != "" }
+
+priv fn google_login(reach: nako_agent.model.Reach, client: GoogleClient, products: Vec<str>, write: Option<bool>, disclosure: Option<i64>, exchange: Exchange) -> WorkLogin
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+{
+    let fields = exchange_fields(exchange)
+    fields.push(("client_id", client.id.clone()))
+    fields.push(("client_secret", client.secret.clone()))
+    let now = work_now()
+    let said = ask_work(reach, "https://oauth2.googleapis.com/token", [], .Some(work_form(fields)))?.body
+    let access = nako_gateway.json_text(said, "access_token") ?? ""
+    let seconds = nako_gateway.json_get(said, "expires_in").as_i64() ?? 0
+    let scope = nako_gateway.json_text(said, "scope") ?? fail LoginRefused {}
+    if nako_gateway.json_text(said, "token_type") != Option<str>.Some("Bearer") || !is_bearer(access) || seconds <= 0 { fail LoginRefused {} }
+    let offline = nako_gateway.json_text(said, "refresh_token") ?? (match exchange { .Renewal { token } => token.clone(), .Code { .. } => "" })
+    if !is_bearer(offline) { fail LoginRefused {} }
+    // Exactly what was chosen: never another product's access, and never only part of it.
+    let granted: Set<str> = Set.new()
+    for s in nako_agent.text.squash(scope).split(" ") {
+        if s != "" && s != "openid" && s != "email" && s != "https://www.googleapis.com/auth/userinfo.email" { let _ = granted.insert(s.clone()) }
+    }
+    if granted.len() != products.len() || products.any({ p => !granted.contains(google_scope(p, write ?? false)) }) { fail LoginRefused {} }
+    // Only Google's own answer proves the Workspace domain. An email's ending doesn't.
+    let user = ask_work(reach, "https://openidconnect.googleapis.com/v1/userinfo", [("authorization", "Bearer $access")], .None)?.body
+    let id = nako_gateway.json_text(user, "sub") ?? ""
+    let label = nako_gateway.json_text(user, "email") ?? ""
+    let domain = std.text.lower(nako_agent.text.trim(nako_gateway.json_text(user, "hd") ?? ""))
+    if id == "" || !nako_gateway.is_email(label) || !nako_gateway.json_flag(user, "email_verified") || !client.domains.contains(domain) { fail LoginRefused {} }
+    WorkLogin {
+        id, label, client_id: .Some(client.id.clone()), access, expires: .Some(now + seconds * 1000), refresh: .Some(offline),
+        google: .Some(GoogleGrant { products: products.clone(), write, disclosure, domain }),
+    }
+}
+
+/// The provider's sign-in page, and the verifier that proves this server asked for the code.
+priv fn sign_in_page(base: str, fields: Vec<(str, str)>) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let verifier = random_token(32)?
+    let all = fields.clone()
+    all.push(("response_type", "code"))
+    all.push(("code_challenge_method", "S256"))
+    all.push(("code_challenge", b64url(std.crypto.sha256(std.bytes.of_str(verifier)))))
+    ("$base?${work_form(all).1}", verifier)
+}
+
+priv fn erp_page(h: ErpHome, client: str, back: str, state: str) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    sign_in_page("${erp_mcp(h)}/oauth/authorize", [("client_id", client.clone()), ("redirect_uri", back.clone()), ("state", state.clone()), ("resource", erp_mcp(h))])?
+}
+
+priv fn google_page(client: GoogleClient, back: str, state: str, products: Vec<str>) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let scopes: Vec<str> = ["openid", "email"]
+    for p in products { scopes.push(google_scope(p, true)) }
+    sign_in_page("https://accounts.google.com/o/oauth2/v2/auth", [
+        ("client_id", client.id.clone()), ("redirect_uri", back.clone()), ("state", state.clone()), ("access_type", "offline"), ("prompt", "consent"),
+        ("hd", if client.domains.len() == 1 { client.domains[0].clone() } else { "*" }), ("scope", std.text.join(scopes, " ")),
+    ])?
+}

@@ -1,0 +1,405 @@
+/// What the message box offers: the model picker, temporary chats, and suggestions for `/`, `$` and `@`.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct Command { pub name: str, pub description: str, pub skill: bool }
+
+@derive(std.Json)
+pub struct ModelSelection {
+    @std.Json(rename: "presetId", omit_empty: true) pub preset: Option<str> = .None,
+    @std.Json(omit_empty: true) pub provider: Option<str> = .None,
+    @std.Json(omit_empty: true) pub model: Option<str> = .None,
+    @std.Json(omit_empty: true) pub effort: Option<str> = .None,
+    @std.Json(omit_empty: true) pub speed: Option<str> = .None,
+    @std.Json(omit_empty: true) pub reset: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub confirm: Option<str> = .None,
+}
+
+/// The server's answer when switching a chat's model needs an OK first.
+@derive(std.Json)
+pub struct ModelConfirmation { pub confirmation: str, pub message: str }
+
+/// Text a command printed, shown under the message with row id `after`.
+pub struct Printed { pub session: str, pub key: str, pub after: i64, pub text: str }
+
+pub enum HintKind { Command, Chat { group: str }, Group { color: str } }
+
+/// One suggestion. Taking it puts `insert` over the draft from byte `from` on.
+pub struct Hint { pub kind: HintKind, pub label: str, pub detail: str = "", pub from: u64, pub insert: str }
+
+priv const HINT_PAD: f32 = 4.0
+
+priv fn hint_h(hints: Vec<Hint>) -> f32 { if hints[0].kind is .Command { 28.0 } else { 36.0 } }
+priv const MOST_COMMANDS: u64 = 7
+priv const MENTION_ROWS: u64 = 6
+priv const PICKER_W: f32 = 320.0
+
+priv fn is_owner(s: State) -> bool { s.me.role == "owner" }
+
+/// What the message box needs from the server besides chats.
+pub fn load_offers(mut s: State) {
+    s.tab_asks.push(.Read { part: "model", path: "/api/model" })
+    s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" })
+    s.tab_asks.push(.Read { part: "commands", path: "/api/commands" })
+}
+
+priv fn last_word(text: str) -> u64 {
+    let at = text.len()
+    while at > 0 && kind_at(text, at - 1) != 0 { at -= 1 }
+    at
+}
+
+priv fn command_hints(s: State, sigil: str, query: str, from: u64, skill: bool) -> Vec<Hint> {
+    let out: Vec<Hint> = []
+    for c in s.commands {
+        if out.len() == MOST_COMMANDS { break }
+        if c.skill == skill && lower(c.name).contains(query) { out.push(Hint { kind: .Command, label: "$sigil${c.name}", detail: c.description.replace("\n", " "), from, insert: "$sigil${c.name} " }) }
+    }
+    out
+}
+
+priv fn mention_hints(s: State, query: str, from: u64) -> Vec<Hint> {
+    let chats = [c.clone() for c in s.chats if (!c.notifications && c.id != s.open)]
+    // Ids only count when no name matches.
+    let by_id = !s.groups.any({ g => lower(g.name).contains(query) }) && !chats.any({ c => lower(c.title).contains(query) })
+    let groups = [g.clone() for g in s.groups if lower(if by_id { g.id } else { g.name }).contains(query)]
+    let most = if query.len() == 0 { MENTION_ROWS - std.num.min(groups.len(), MENTION_ROWS / 2) } else { chats.len() }
+    let out: Vec<Hint> = []
+    for c in chats {
+        if out.len() == most { break }
+        if !lower(if by_id { c.id } else { c.title }).contains(query) { continue }
+        out.push(Hint { kind: .Chat { group: if c.group is .Some(g) { g.name.clone() } else { "" } }, label: c.title.replace("\n", " "), from, insert: "@session:${c.id} " })
+    }
+    for g in groups { out.push(Hint { kind: .Group { color: g.color.clone() }, label: g.name.clone(), from, insert: "@group:${g.id} " }) }
+    out
+}
+
+/// Suggestions for the word at the end of the draft.
+pub fn hints_of(s: State) -> Vec<Hint> {
+    if s.draft.len() == 0 || !is_owner(s) { return [] }
+    let from = last_word(s.draft)
+    if from == s.draft.len() { return [] }
+    // A pill is already picked, and its name isn't something typed.
+    if s.edit.pills.any({ p => p.to > from }) { return [] }
+    let sigil = s.draft.byte(from)
+    // The byte after any other character may be inside it.
+    if sigil != '/' && sigil != '$' && sigil != '@' { return [] }
+    let query = lower(cut(s.draft, from + 1, s.draft.len()))
+    if sigil == '/' && from == 0 && s.open.len() > 0 && s.replying.len() == 0 { return command_hints(s, "/", query, from, false) }
+    if sigil == '$' { return command_hints(s, "$", query, from, true) }
+    if sigil == '@' { return mention_hints(s, query, from) }
+    []
+}
+
+pub fn is_command(s: State, text: str) -> bool {
+    if !text.starts_with("/") { return false }
+    let end: u64 = 1
+    while end < text.len() && kind_at(text, end) != 0 { end += 1 }
+    let name = cut(text, 1, end)
+    s.commands.any({ c => c.name == name && !c.skill })
+}
+
+/// The open chat's model, or the one the next chat will start with.
+priv fn choice_of(s: State) -> Option<ModelChoice> {
+    let private = s.replying.len() > 0
+    if !private && s.open.len() > 0 && s.chat_models.lookup(s.open) is .Some(m) { return .Some(m.clone()) }
+    let .Some(base) = s.default_model else { return .None }
+    let .Some(pick) = s.new_model else { return .Some(base.clone()) }
+    if !private && s.open.len() > 0 { return .Some(base.clone()) }
+    .Some(ModelChoice { preset: (pick.preset ?? "").clone(), model: (pick.model ?? base.model).clone(), provider: (pick.provider ?? base.provider).clone(), overridden: true, ..base.clone() })
+}
+
+/// Everyone but the owner has to pick a model before they can write.
+pub fn needs_model(s: State) -> bool {
+    if s.me.role == "owner" || s.me.role == "" { return false }
+    if s.tab.len() == 0 && s.open.len() > 0 { return if s.chat_models.lookup(s.open) is .Some(m) { m.model.len() == 0 } else { true } }
+    let .Some(base) = s.default_model else { return true }
+    if s.tab.len() == 0 && s.new_model is .Some(pick) {
+        // A draft never goes out on the default when the model picked for it has gone.
+        let from = pick.provider ?? ""
+        let model = pick.model ?? ""
+        return !(base.providers ?? []).any({ p => p.provider == from && p.models.contains(model) })
+    }
+    base.model.len() == 0
+}
+
+/// Whether there is no model to pick either, because no provider is connected.
+pub fn needs_provider(s: State) -> bool { needs_model(s) && s.default_model is .Some(m) && !(m.providers ?? []).any({ p => p.models.len() > 0 }) }
+
+priv fn active_preset(s: State) -> Option<ModelPreset> {
+    let .Some(c) = choice_of(s) else { return .None }
+    if c.preset.len() == 0 { return .None }
+    for p in s.model_presets { if p.id == c.preset { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn short_model(raw: str) -> str {
+    let at = raw.len()
+    while at > 0 && raw.byte(at - 1) != '/' { at -= 1 }
+    cut(raw, at, raw.len())
+}
+
+priv fn preset_details(p: ModelPreset) -> str {
+    let out = short_model(p.pick.model)
+    if out.starts_with("claude-") { out = cut(out, "claude-".len(), out.len()) }
+    if p.pick.effort.len() > 0 { out.push(" · ${p.pick.effort}") }
+    if p.pick.speed.len() > 0 { out.push(" · ${p.pick.speed}") }
+    out
+}
+
+/// Older names some presets still use for a provider.
+pub fn provider_key(name: str) -> str {
+    match name {
+        "claude-subscription-directsdk-experimental" | "claude-code" => "claude-subscription",
+        "antigravity-oauth" | "google-antigravity" | "agy-oauth" => "antigravity",
+        "codex" => "openai-codex",
+        _ => name.clone(),
+    }
+}
+
+/// Only Antigravity takes a message in the middle of a turn, and not while it waits for an answer.
+pub fn can_hurry(s: State) -> bool {
+    s.page.running && s.me.role == "owner" && s.linked && s.me.connected && s.page.requests.len() == 0 && choice_of(s) is .Some(c) && provider_key(c.provider) == "antigravity"
+}
+
+/// A chat's own choice comes without the provider list, so nothing can be ruled out there.
+priv fn is_available(choice: Option<ModelChoice>, p: ModelPreset) -> bool {
+    let .Some(c) = choice else { return true }
+    let .Some(providers) = c.providers else { return true }
+    providers.any({ r => provider_key(r.provider) == provider_key(p.pick.provider) && r.models.contains(p.pick.model) })
+}
+
+priv fn matching(s: State) -> Vec<ModelPreset> { matching_presets(s.model_presets, s.preset_query) }
+
+pub fn matching_presets(all: Vec<ModelPreset>, typed: str) -> Vec<ModelPreset> {
+    let query = lower(typed.trim())
+    [p.clone() for p in all if (lower(p.name).contains(query) || lower(p.pick.model).contains(query) || lower(preset_details(p)).contains(query))]
+}
+
+pub fn selection_of(p: ModelPreset) -> ModelSelection {
+    ModelSelection { preset: .Some(p.id.clone()), provider: .Some(p.pick.provider.clone()), model: .Some(p.pick.model.clone()), effort: .Some(p.pick.effort.clone()), speed: .Some(p.pick.speed.clone()) }
+}
+
+pub fn pick_model(mut s: State, move pick: ModelSelection) -> Vec<Ask> {
+    s.picking = false
+    if s.open.len() > 0 && s.replying.len() == 0 { return [Ask.SetModel { session: s.open.clone(), pick }] }
+    s.new_model = if pick.reset ?? false { .None } else { .Some(pick) }
+    []
+}
+
+pub fn pick_preset(mut s: State, id: str) -> Vec<Ask> {
+    for p in s.model_presets {
+        if p.id == id { return pick_model(mut s, selection_of(p)) }
+    }
+    []
+}
+
+priv fn preset_icon(s: State, mut v: ui.View<Msg>, raw: str) needs { Theme } {
+    let glyph = raw.trim()
+    if glyph.len() == 0 { return }
+    v.row("glyph", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), align: .Center, justify: .Center }) { mut v =>
+        if glyph == "*" || glyph == "★" || glyph == "star" { icon_in(s, mut v, "star", "star", 12.0, 1.0) } else { words_in(mut v, "text", glyph, 12.0, SANS, TEXT) }
+    }
+}
+
+/// The button that names the current model and opens the picker. A running turn keeps its model.
+pub fn draw_model_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if needs_provider(s) { connect_button(s, mut v); return }
+    let ready = !box_running(s) && !(s.reply_sending && s.replying.len() > 0)
+    let preset = active_preset(s)
+    let label: str = if needs_model(s) { "Choose model" } else if preset is .Some(p) { p.name.clone() } else if choice_of(s) is .Some(c) { if c.model.len() == 0 { "automatic" } else { short_model(c.model) } } else { "Model" }
+    let st = v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: if ready { veil(0.06) } else { .None }, bg: if s.picking { veil(0.06) } else { .None } })
+    v.row("model", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        if ready { v.on_click(.OpenPicker) }
+        v.describe(0, "Choose preset")
+        if preset is .Some(p) { preset_icon(s, mut v, p.icon) }
+        words_in(mut v, "name", label, 12.0, SANS_MEDIUM, if !ready { FAINT } else if s.picking { TEXT } else { MUTED })
+        icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.4)
+    }
+}
+
+pub fn draw_temporary(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let on = s.new_temporary
+    v.row("temporary", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 15.0, bg: if on { ink(PRIMARY) } else { .None }, hover_bg: if on { ink(PRIMARY) } else { veil(0.06) } }) }) { mut v =>
+        v.on_click(.ToggleTemporary)
+        v.describe(0, if on { "Temporary chat, on" } else { "Temporary chat, off" })
+        if on { white_icon(s, mut v, "icon", "temporary", 15.0) } else { icon_in(s, mut v, "icon", "temporary", 15.0, 0.6) }
+    }
+}
+
+/// The left edge and width of the message box in a window `w` points wide.
+priv fn box_place(s: State, w: f32) -> (f32, f32) {
+    if s.replying.len() > 0 { return (s.reply_at.x, s.reply_at.w) }
+    let side = side_width(s, w)
+    let pane = w - side - files_width(s, w)
+    let wide = std.num.min(pane - 32.0, 780.0)
+    (side + (pane - wide) / 2.0, wide)
+}
+
+/// Where a menu `tall` points high starts: ending at `above`, or from `below` when a reply's box is too near the top for that.
+priv fn menu_top(s: State, above: f32, below: f32, tall: f32, h: f32) -> f32 {
+    if s.replying.len() > 0 && above - tall < 8.0 { return std.num.max(std.num.min(below, h - tall - 8.0), 8.0) }
+    std.num.max(above - tall, 8.0)
+}
+
+/// The models a member may pick, favorites first, split where the presets go between them.
+pub fn member_models(s: State, typed: str) -> (Vec<ModelRoute>, Vec<ModelRoute>) {
+    let query = lower(typed.trim())
+    let starred: Vec<ModelRoute> = []
+    let rest: Vec<ModelRoute> = []
+    if is_owner(s) { return (starred, rest) }
+    let .Some(base) = s.default_model else { return (starred, rest) }
+    for p in base.providers ?? [] {
+        for m in p.models {
+            if !lower(m).contains(query) && !lower(p.label).contains(query) { continue }
+            let route = ModelRoute { provider: p.provider.clone(), model: m.clone() }
+            if is_starred(s, route) { starred.push(move route) } else { rest.push(move route) }
+        }
+    }
+    (starred, rest)
+}
+
+priv fn is_starred(s: State, r: ModelRoute) -> bool { s.favorites.any({ f => f.provider == r.provider && f.model == r.model && f.effort is .None && f.speed is .None }) }
+
+pub fn draw_route(s: State, mut v: ui.View<Msg>, r: ModelRoute, choice: Option<ModelChoice>, move pick: Msg) needs { Theme } {
+    let active = choice is .Some(c) && c.preset.len() == 0 && c.provider == r.provider && c.model == r.model
+    let starred = is_starred(s, r)
+    v.row("route-${r.provider}-${r.model}", ui.Box { h: .Fixed(34.0), gap: 4.0, align: .Center }) { mut v =>
+        v.row("model", ui.Box { h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: if active { edge_on(FLOAT, 0.10) } else { .None }, hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+            v.on_click(move pick)
+            let _ = draw_provider_mark(s, mut v, r.provider, 14.0)
+            line_in(mut v, "name", short_model(r.model), 13.0, SANS, TEXT)
+            if active { icon_in(s, mut v, "check", "check", 13.0, 0.8) }
+        }
+        v.row("star", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+            v.on_click(.Star { provider: r.provider.clone(), model: r.model.clone() })
+            v.describe(0, "${if starred { "Unfavorite" } else { "Favorite" }} ${r.model}")
+            icon_in(s, mut v, "icon", if starred { "star" } else { "star_plain" }, 16.0, if starred { 1.0 } else { 0.4 })
+        }
+    }
+}
+
+pub fn no_picks(s: State, presets: u64) -> str { if !is_owner(s) { "No matching models or presets." } else if presets == 0 { "No presets yet." } else { "No preset matches." } }
+
+pub fn picks_hint(s: State) -> str { if is_owner(s) { "Search presets..." } else { "Search models and presets..." } }
+
+pub fn draw_picker(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !s.picking { return }
+    let choice = choice_of(s)
+    let rows = matching(s)
+    let (starred, rest) = member_models(s, s.preset_query)
+    let many = rows.len() + starred.len() + rest.len()
+    // A chat's own choice comes without the provider list.
+    let offers = if is_owner(s) { choice.clone() } else { s.default_model.clone() }
+    let tall = if many == 0 { 38.0 } else { std.num.min(many.to_f32() * 36.0 - 2.0, 224.0) }
+    let height = 36.0 + 10.0 + tall + 11.0 + 30.0
+    let left = box_place(s, v.width()).0 + if can_attach(s) { 39.0 } else { 10.0 }
+    let end = if s.replying.len() > 0 { s.reply_at.y + s.reply_at.h } else { v.height() - box_rise(s, v.width(), v.height()) + box_height(s, attached_height(s)) }
+    overlay(mut v, "picker", FLOAT, 0.0, left, menu_top(s, end - 42.0, end - 2.0, height, v.height()), PICKER_W, .ClosePicker) { mut v =>
+        v.row("filter-row", ui.Box { h: .Fixed(35.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            icon_in(s, mut v, "icon", "search", 13.0, 0.4)
+            v.field("filter", picks_hint(s), s.preset_query, ui.FieldSpec { h: .Fixed(30.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if s.preset_query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.FilterPresets(move text) }
+            if choice is .Some(c) && c.overridden {
+                v.row("reset", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                    v.on_click(.ResetModel)
+                    words_in(mut v, "text", "use default", 12.0, SANS, MUTED)
+                }
+            }
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
+        v.col("menu", ui.Box { pad: ui.Insets.all(5.0) }) { mut v =>
+            if many == 0 {
+                v.row("none", ui.Box { h: .Fixed(38.0), align: .Center, justify: .Center }) { mut v => words_in(mut v, "text", no_picks(s, s.model_presets.len()), 12.0, SANS, MUTED) }
+            } else {
+                v.scroll("presets", ui.Box { h: .Fixed(tall), gap: 2.0 }) { mut v =>
+                    for r in starred { draw_route(s, mut v, r, choice, .PickRoute { provider: r.provider.clone(), model: r.model.clone() }) }
+                    for i in 0..rows.len() {
+                        let p = rows[i].clone()
+                        let active = choice is .Some(c) && c.preset == p.id
+                        let ok = is_available(offers, p)
+                        let st = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: if active { edge_on(FLOAT, 0.10) } else { .None }, hover_bg: if active { edge_on(FLOAT, 0.10) } else if ok { veil(0.06) } else { .None } })
+                        v.row("preset-${p.id}", ui.Box { h: .Fixed(34.0), gap: 7.0, align: .Center, style: st }) { mut v =>
+                            if ok { v.on_click(.PickPreset(p.id.clone())) }
+                            preset_icon(s, mut v, p.icon)
+                            line_in(mut v, "name", p.name, 13.0, SANS_MEDIUM, if ok { TEXT } else { FAINT })
+                            words_in(mut v, "details", if ok { preset_details(p) } else { "Unavailable" }, 11.0, SANS, if active { MUTED } else { FAINT })
+                            v.row("mark", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v => if active { icon_in(s, mut v, "check", "check", 13.0, 0.8) } }
+                        }
+                    }
+                    for r in rest { draw_route(s, mut v, r, choice, .PickRoute { provider: r.provider.clone(), model: r.model.clone() }) }
+                }
+            }
+            v.row("gap", ui.Box { h: .Fixed(11.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) }) }
+            v.row("manage", ui.Box { h: .Fixed(30.0), gap: 7.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.Tab("models"))
+                icon_in(s, mut v, "icon", "sliders_horizontal", 13.0, 0.6)
+                line_in(mut v, "label", "Manage presets", 12.0, SANS, MUTED)
+            }
+        }
+    }
+}
+
+pub fn hints_id() -> ui.Id { ui.Id.root().child("all").child("hints").child("panel").child("rows") }
+
+/// Where suggestion `i` starts. A line stands between the chats and the groups.
+priv fn hint_top(hints: Vec<Hint>, i: u64) -> f32 {
+    let top: f32 = 0.0
+    for n in 0..std.num.min(i + 1, hints.len()) {
+        if n > 0 && hints[n].kind is .Group { .. } && !(hints[n - 1].kind is .Group { .. }) { top += 10.0 }
+        if n < i { top += hint_h(hints) }
+    }
+    top
+}
+
+priv fn hints_room(hints: Vec<Hint>) -> f32 { std.num.min(hint_top(hints, hints.len()), if hints[0].kind is .Command { 240.0 } else { 226.0 }) }
+
+/// Scrolls the suggestions so the marked one is in view.
+pub fn follow_hint(s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let hints = hints_of(s)
+    if hints.len() == 0 { return false }
+    let id = hints_id()
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    let top = hint_top(hints, std.num.min(s.hint, hints.len() - 1))
+    let at = scene.scroll_of(id)
+    let room = hints_room(hints)
+    let to = if top < at { top } else if top + hint_h(hints) > at + room { top + hint_h(hints) - room } else { return false }
+    scene.eph.scroll_by(id, to - at, range.most, scene.now_ns)
+}
+
+pub fn draw_hints(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.picking || !(s.modal is .None) || (s.replying.len() == 0 && (s.tab.len() > 0 || read_only(s))) { return }
+    let hints = hints_of(s)
+    if hints.len() == 0 { return }
+    let room = hints_room(hints)
+    let (left, wide) = box_place(s, v.width())
+    let top = menu_top(s, v.height() - box_rise(s, v.width(), v.height()) - 7.0, s.reply_at.y + s.reply_at.h + 7.0, room + 2.0 * HINT_PAD, v.height())
+    v.col("hints", ui.Box { w: .Hug, pad: ui.Insets { left: left + 1.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let panel = v.style(ui.Style { overlay: true, bg: ink(FLOAT), radius: 12.0, border_w: 1.0, border: veil(0.14), pad: ui.Insets.all(HINT_PAD), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        v.col("panel", ui.Box { w: .Fixed(std.num.min(wide, 420.0)), style: panel }) { mut v =>
+            v.scroll("rows", ui.Box { h: .Fixed(room) }) { mut v =>
+                for i in 0..hints.len() {
+                    let h = hints[i].clone()
+                    if i > 0 && h.kind is .Group { .. } && !(hints[i - 1].kind is .Group { .. }) {
+                        v.row("between", ui.Box { h: .Fixed(10.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) }) }
+                    }
+                    let st = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), bg: if i == std.num.min(s.hint, hints.len() - 1) { veil(0.08) } else { .None } })
+                    v.row_ix(i, ui.Box { h: .Fixed(hint_h(hints)), gap: 8.0, align: .Center, style: st }) { mut v =>
+                        v.on_click(.Edit(.Take(i)))
+                        match h.kind {
+                            .Command => { words_in(mut v, "name", h.label, 12.0, ui.FACE_MONO, PRIMARY); line_in(mut v, "about", h.detail, 13.0, SANS, MUTED) },
+                            .Chat { group } => {
+                                icon_in(s, mut v, "icon", "message_square", 16.0, 0.6)
+                                line_in(mut v, "name", if h.label.trim().len() == 0 { "New chat" } else { h.label }, 13.0, SANS, TEXT)
+                                if group.len() > 0 { words_in(mut v, "group", group, 12.0, SANS, MUTED) }
+                            },
+                            .Group { color } => {
+                                v.row("icon", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v => v.rect("swatch", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: ink(group_ink(color)), radius: 3.0 }) }) }
+                                line_in(mut v, "name", h.label, 13.0, SANS, TEXT)
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

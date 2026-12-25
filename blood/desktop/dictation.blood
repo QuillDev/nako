@@ -1,0 +1,200 @@
+/// Dictation: records the microphone, sends it to be transcribed and puts the words in the draft.
+namespace nako_desktop
+
+/// `id` names one recording, so what a cancelled one still sends can be told apart.
+pub enum VoiceAsk { Start { id: u64 }, Finish, Cancel }
+
+pub enum Speaking { Idle, Starting, Recording, Transcribing }
+
+pub struct Dictating {
+    pub id: u64 = 0,
+    pub phase: Speaking = .Idle,
+    pub secs: u64 = 0,
+    /// How loud it is now, from 0 to 1.
+    pub level: f32 = 0.0,
+    /// Whether to send the message once the words arrive, and the draft it was asked for.
+    pub send: bool = false,
+    pub draft: str = "",
+}
+
+@derive(std.Json)
+priv struct Transcript { transcript: str }
+
+pub const RATE: u64 = 16_000
+pub const MOST_BYTES: u64 = 19_200_000
+priv const TICK_NS: u64 = 80_000_000
+priv const TRANSCRIBE_MS: u64 = 120_000
+
+priv enum Stopped { Finished, Cancelled }
+
+priv fn microphone() -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in ["pw-record", "--raw", "--rate", "$RATE", "--channels", "1", "--format", "s16", "-"] {
+        let b = std.bytes.Bytes.new()
+        b.push_str(word)
+        argv.push(move b)
+    }
+    std.sys.RawCommand.new(move argv)
+}
+
+/// Gives soft speech more height without moving the -50 dB floor or the -10 dB peak.
+pub fn loudness(pcm: [u8], from: u64) -> f32 {
+    let n = (pcm.len - from) / 2
+    if n == 0 { return 0.0 }
+    let sum = 0.0
+    for i in 0..n {
+        let raw = pcm[from + i * 2].to_i64() + pcm[from + i * 2 + 1].to_i64() * 256
+        let x = (if raw > 32767 { raw - 65536 } else { raw }).to_f64() / 32768.0
+        sum += x * x
+    }
+    let mean = sum / n.to_f64()
+    if mean <= 0.00001 { return 0.0 }
+    std.f64.sqrt(std.num.min((10.0 * std.f64.log10(mean) + 50.0) / 40.0, 1.0)).to_f32()
+}
+
+/// Records into `pcm` until told to stop.
+priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Stopped
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Refused }
+{
+    let mic = std.sys.spawn_stdout_raw(microphone(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    defer std.sys.ReadPipeChild.abort(move mic)
+    let told: u64 = 0
+    let from: u64 = 0
+    loop {
+        match asks.try_recv() {
+            .Ok(ask) => return if ask is .Finish { Stopped.Finished } else { Stopped.Cancelled },
+            .Err(why) => if why is .Closed { return .Cancelled },
+        }
+        let got = try { mic.read_within(mut pcm, TICK_NS)? } catch {
+            e => { if !(e.kind is .TimedOut) { fail e }; continue },
+        }
+        if got == 0 { fail Refused { message: "The microphone stopped" } }
+        // Recording past the limit keeps what came before it.
+        if pcm.len() > MOST_BYTES { pcm.truncate(MOST_BYTES) }
+        let now = std.sys.Clock.now()
+        if now - told < TICK_NS { continue }
+        told = now
+        let _ = news.send(News.Speaking { id, secs: pcm.len() / (RATE * 2), level: loudness(pcm.view_of(), std.num.min(from, pcm.len())) })
+        from = pcm.len()
+    }
+}
+
+priv fn wav_of(pcm: std.bytes.Bytes) -> Vec<u8> {
+    let size = (pcm.len() - pcm.len() % 2).to_u32()
+    let out = std.bytes.Bytes.with_capacity(pcm.len() + 44)
+    out.push_str("RIFF")
+    out.push_u32_le(36 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le(RATE.to_u32() * 2)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    out.push_bytes(pcm.view_of()[0..size.to_u64()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    if pcm.len() < 2 { fail Refused { message: "No speech detected" } }
+    let request = http.ClientRequest.post("${server.url}/api/dictation/transcribe").with_bytes_body(wav_of(pcm))
+        .with_timeout(http.ClientTimeout { headers_ms: TRANSCRIBE_MS, total_ms: TRANSCRIBE_MS, idle_ms: TRANSCRIBE_MS })
+    let typed = try { request.with_header("Content-Type", "audio/wav")? } catch { _ => fail Refused { message: "Can't build the request" } }
+    let said = call(server, move typed)?
+    let heard = try { std.json.decode<Transcript>(said)? } catch { std.json.Bad { .. } => fail Refused { message: "The server sent a bad reply" } }
+    if heard.transcript.trim().len() == 0 { fail Refused { message: "No speech detected" } }
+    heard.transcript.clone()
+}
+
+pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>)
+    needs { Wire, std.sys.Clock, std.sys.Process }
+{
+    while (try asks.recv()).ok() is .Some(ask) {
+        let .Start { id } = ask else { continue }
+        let server = server_on(line)
+        let pcm = std.bytes.Bytes.new()
+        let item = try {
+            if record(id, mut pcm, asks, news)? is .Cancelled { continue }
+            News.Heard { id, text: transcribe(server, pcm)? }
+        } catch {
+            Refused { message } => News.NotHeard { id, error: message },
+            std.sys.IoError { kind, .. } => News.NotHeard { id, error: if kind is .NotFound { "Dictation needs pw-record, which isn't installed" } else { "Could not open microphone" } },
+        }
+        tell(line, server, news, move item)
+    }
+}
+
+pub fn dictation_ready(s: State) -> bool { s.dictation is .Some(d) && d.enabled && d.available }
+
+pub fn dictation_preparing(s: State) -> bool {
+    s.dictation is .Some(d) && (d.status == "downloading" || d.status == "verifying" || d.status == "loading")
+}
+
+pub fn start_dictation(mut s: State) {
+    if !(s.speech.phase is .Idle) || !dictation_ready(s) || dictation_preparing(s) { return }
+    s.error = ""
+    s.speech = Dictating { id: s.speech.id + 1, phase: .Starting }
+    s.voice_asks.push(.Start { id: s.speech.id })
+}
+
+pub fn finish_dictation(mut s: State, send: bool) {
+    if !(s.speech.phase is .Recording) { return }
+    s.speech.phase = .Transcribing
+    s.speech.send = send
+    s.speech.draft = s.draft.clone()
+    s.voice_asks.push(.Finish)
+}
+
+/// Stops listening, and ignores whatever the recording still sends.
+pub fn cancel_dictation(mut s: State) {
+    if s.speech.phase is .Starting || s.speech.phase is .Recording { s.voice_asks.push(.Cancel) }
+    s.speech = Dictating { id: s.speech.id }
+}
+
+/// Adds the words to the draft. Returns whether the message should go out now.
+pub fn take_words(mut s: State, text: str) -> bool {
+    let send = s.speech.send && s.speech.draft == s.draft
+    s.speech = Dictating { id: s.speech.id }
+    set_draft(mut s, "${s.draft}${if s.draft.len() > 0 && !s.draft.ends_with(" ") && !s.draft.ends_with("\n") { " " } else { "" }}${text.trim()}")
+    send
+}
+
+pub fn draw_recording(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.row("recording", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v => recording_row(s, mut v) }
+}
+
+priv fn recording_row(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    icon_button(s, mut v, "cancel", "close", "Cancel dictation", .CancelDictation)
+    dot_in(mut v, "dot", DANGER, 7.0)
+    let rest = s.speech.secs % 60
+    words_in(mut v, "time", "${s.speech.secs / 60}:${if rest < 10 { "0" } else { "" }}$rest", 11.0, SANS_MEDIUM, TEXT)
+    v.row("wave", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 2.0, align: .Center }) { mut v =>
+        let heights: [f32; 18] = [4.0, 9.0, 5.0, 16.0, 26.0, 12.0, 21.0, 7.0, 4.0, 5.0, 12.0, 19.0, 28.0, 16.0, 7.0, 14.0, 5.0, 4.0]
+        for i in 0..18u64 { v.rect("bar-$i", ui.Box { w: .Fixed(2.0), h: .Fixed(2.0 + (s.speech.level * heights[i]).round()), style: v.style(ui.Style { bg: ink(MUTED), radius: 1.0 }) }) }
+    }
+}
+
+priv fn round_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, bg: Option<ui.Color>, hover: Option<ui.Color>, opacity: f32, move msg: Option<Msg>) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 15.0, bg, hover_bg: hover }) }) { mut v =>
+        if move msg is .Some(m) { v.on_click(m); v.describe(0, label) }
+        if s.speech.phase is .Recording { white_icon(s, mut v, "icon", icon, 15.0) } else { icon_in(s, mut v, "icon", icon, 15.0, opacity) }
+    }
+}
+
+/// The microphone button, or the button that ends a recording.
+pub fn draw_microphone(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !dictation_ready(s) { return }
+    match s.speech.phase {
+        .Recording => round_button(s, mut v, "words", "check", "Transcribe to draft", ink(PRIMARY), lit_button(PRIMARY), 1.0, .Some(Msg.FinishDictation)),
+        .Idle => {
+            let ready = s.linked && s.me.connected && !dictation_preparing(s)
+            round_button(s, mut v, "mic", if dictation_preparing(s) { "loader" } else { "mic" }, "Dictate", .None, if ready { veil(0.06) } else { .None }, if ready { 0.6 } else { 0.35 }, if ready { Option<Msg>.Some(Msg.StartDictation) } else { Option<Msg>.None })
+        },
+        _ => round_button(s, mut v, "busy", "loader", "", ink(SECOND), ink(SECOND), 0.6, Option<Msg>.None),
+    }
+}

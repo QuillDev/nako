@@ -1,0 +1,22 @@
+/// Whether providers may be asked over https without the proxy, and where each one is.
+namespace nako_agent.model
+
+/// Off unless the owner turned it on. `test_ca` trusts one more authority, for tests, and then nothing but this machine is dialed.
+pub struct Secure { pub on: bool = false, pub test_ca: str = "" }
+
+priv fn is_this_machine(host: str) -> bool { host == "localhost" || host == "127.0.0.1" }
+
+/// Whether this address may be dialed. Plain http is decided where the address comes from.
+pub fn may_dial(s: Secure, url: str) -> bool {
+    let u = std.url.parse(url) ?? return false
+    if s.test_ca != "" && !is_this_machine(u.host) { return false }
+    u.scheme == "http" || (u.scheme == "https" && s.on)
+}
+
+/// The provider's own https address, or "" for one that has none.
+pub fn provider_home(provider: str) -> str {
+    match provider {
+        "anthropic" => "https://api.anthropic.com", "openai" => "https://api.openai.com/v1", "openrouter" => "https://openrouter.ai/api/v1", "fireworks" => "https://api.fireworks.ai/inference/v1",
+        "openai-codex" => "https://chatgpt.com/backend-api/codex", "gemini" => "https://generativelanguage.googleapis.com", _ => "",
+    }
+}

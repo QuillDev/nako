@@ -1,0 +1,102 @@
+/// The folder on the Files button, with the chat's newest pictures sticking out of it.
+namespace nako_desktop
+
+/// How many pixels the drawing has for each point.
+priv const FINE: u64 = 3
+priv const THUMB: u64 = 48
+
+/// The middle of a picture, as a small square.
+pub fn thumb_of(p: Pixels) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let side = std.num.min(p.w, p.h).to_u64()
+    let left = (p.w.to_u64() - side) / 2
+    let top = (p.h.to_u64() - side) / 2
+    for y in 0..THUMB {
+        for x in 0..THUMB {
+            // Averages every pixel that falls in this one, up to four each way.
+            let sum: [u64; 4] = [0; 4]
+            for i in 0..4u64 { for j in 0..4u64 {
+                let at = ((top + (y * 4 + i) * side / (THUMB * 4)) * p.w.to_u64() + left + (x * 4 + j) * side / (THUMB * 4)) * 4
+                for c in 0..4u64 { sum[c] += p.rgba[at + c].to_u64() }
+            } }
+            for c in 0..4u64 { out.push((sum[c] / 16).to_u8()) }
+        }
+    }
+    out
+}
+
+priv fn lay(mut art: Vec<u8>, at: u64, rgb: (f32, f32, f32), alpha: f32) {
+    if alpha <= 0.0 { return }
+    let under = art[at + 3].to_f32() / 255.0
+    let sum = alpha + under * (1.0 - alpha)
+    let on: [f32; 3] = [rgb.0, rgb.1, rgb.2]
+    for c in 0..3u64 { art[at + c] = ((on[c] * alpha + art[at + c].to_f32() * under * (1.0 - alpha)) / sum).round().to_u8() }
+    art[at + 3] = (sum * 255.0).round().to_u8()
+}
+
+priv fn parts(rgb: u32) -> (f32, f32, f32) { (((rgb >> 16) & 255).to_f32(), ((rgb >> 8) & 255).to_f32(), (rgb & 255).to_f32()) }
+
+/// How much of the pixel at `x`, `y` a rounded square around the origin covers.
+priv fn covers(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+    let dx = std.num.max(x.abs() - half_w + radius, 0.0)
+    let dy = std.num.max(y.abs() - half_h + radius, 0.0)
+    std.num.clamp((radius - (dx * dx + dy * dy).sqrt()) * FINE.to_f32() + 0.5, 0.0, 1.0)
+}
+
+/// One picture on a small card, turned by `angle` around the middle of its place.
+priv fn lay_card(mut art: Vec<u8>, thumb: Vec<u8>, paper: u32, left: f32, top: f32, angle: f32) {
+    let side = 32 * FINE
+    let s = std.f32.sin(angle)
+    let c = std.f32.cos(angle)
+    for i in 0..side { for j in 0..side {
+        let px = (j.to_f32() + 0.5) / FINE.to_f32() - left - 9.0
+        let py = (i.to_f32() + 0.5) / FINE.to_f32() - top - 9.0
+        let x = px * c + py * s
+        let y = py * c - px * s
+        let at = (i * side + j) * 4
+        lay(mut art, at, parts(paper), covers(x, y, 9.0, 9.0, 3.5))
+        let on = covers(x, y, 8.0, 8.0, 2.5)
+        if on <= 0.0 { continue }
+        let n = THUMB.to_f32()
+        let from = (std.num.clamp((y + 8.0) / 16.0 * n, 0.0, n - 1.0).to_u64() * THUMB + std.num.clamp((x + 8.0) / 16.0 * n, 0.0, n - 1.0).to_u64()) * 4
+        lay(mut art, at, (thumb[from].to_f32(), thumb[from + 1].to_f32(), thumb[from + 2].to_f32()), on * thumb[from + 3].to_f32() / 255.0)
+    } }
+}
+
+priv fn lay_front(mut art: Vec<u8>, rgb: u32, left: f32, top: f32, size: f32) {
+    let side = 32 * FINE
+    let wide = (size * FINE.to_f32()).round().to_u64()
+    let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><path d=\"M2 17Q2 15 4 15H12Q13 15 14 16L15 17Q16 18 17 18H28Q30 18 30 20L29 26Q29 29 26 29H6Q3 29 3 26Z\" fill=\"#ffffff\"/></svg>"
+    let .Some(front) = (try svg.render(doc, wide, wide)).ok() else { return }
+    let x0 = (left * FINE.to_f32()).round().to_u64()
+    let y0 = (top * FINE.to_f32()).round().to_u64()
+    for i in 0..wide { for j in 0..wide {
+        if i + y0 < side && j + x0 < side { lay(mut art, ((i + y0) * side + j + x0) * 4, parts(rgb), front.pixels[(i * wide + j) * 4 + 3].to_f32() / 255.0) }
+    } }
+}
+
+priv fn themed(rgb: u32, light: bool) -> u32 { if light { light_of(rgb) } else { rgb } }
+
+/// Draws the folder again when its pictures or the theme changed. Returns whether it did.
+pub fn make_folder(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let shown: Vec<str> = []
+    if s.me.role == "owner" && s.tab.len() == 0 && s.thumbs.len() > 0 {
+        for made in [true, false] { for f in chat_files(s, made, "") { if shown.len() < 2 && s.thumbs.contains(f.path) { shown.push(f.path.clone()) } } }
+    }
+    let light = is_light(s)
+    let mark = if shown.len() == 0 { "" } else { "$light ${std.text.join(shown, "\n")}" }
+    if mark == s.folder_of { return false }
+    s.folder_of = mark
+    if shown.len() == 0 { if s.folder is .Some(id) { sh.release_image(id) }; s.folder = .None; return true }
+    let side = 32 * FINE
+    let art: Vec<u8> = Vec.filled(side * side * 4, 0u8)
+    for i in 0..side { for j in 0..side {
+        lay(mut art, (i * side + j) * 4, parts(themed(MUTED, light)), covers((j.to_f32() + 0.5) / FINE.to_f32() - 16.0, (i.to_f32() + 0.5) / FINE.to_f32() - 18.0, 13.0, 9.0, 4.0))
+    } }
+    if shown.len() > 1 { lay_card(mut art, s.thumbs.lookup(shown[1]) ?? [], themed(BG, light), 11.0, 3.0, 0.19) }
+    lay_card(mut art, s.thumbs.lookup(shown[0]) ?? [], themed(BG, light), 3.0, 5.0, -0.17)
+    lay_front(mut art, themed(TEXT, light), 0.0, 0.0, 32.0)
+    lay_front(mut art, themed(RAISED, light), 1.5, 2.0, 29.0)
+    s.folder = .Some(sh.replace_image(s.folder ?? ui.ImageId.none(), art, side, side))
+    true
+}

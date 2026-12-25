@@ -1,0 +1,125 @@
+namespace nako_gateway
+
+priv fn set_part(key: str, value: str) needs { sql.Db } fails { sql.Error, Refused } {
+    nako_agent.db.set_kv("config:default", json_with(get_config()?.root, key, parse_json(value)?).encode())?
+}
+
+/// The models the judge may use, in order, and its effort.
+priv fn judged_by(chat: str, session: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, nako_agent.vault.BadToken } {
+    let .Some(got) = judge_setup(shared_setup().reach, chat, session, "", false)? else { return "none" }
+    let out: Vec<str> = []
+    for r in got.model.routes { out.push("${r.provider}/${r.model}") }
+    "${std.text.join(out, ",")} ${got.model.effort}"
+}
+
+test "the judge runs on its own preset, else on the chat's or channel's model, and never through a subscription's proxy" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let c = get_config()?
+        nako_agent.db.set_kv("config:default", json_with(c.root, "slack", json_with(c.slack(), "channel_models", parse_json(r#"{"C1":{"provider":"openai","model":"channel-model","effort":"high"}}"#)?)).encode())?
+        let task = agent_task("UMATE", "t1", "hi")?
+        assert judged_by(task.chat, "")? == "openai/channel-model,openai/private-model high"
+        assert judged_by(task.chat, task.session)? == "openai/channel-model,openai/private-model high"
+        let _ = sql"UPDATE sessions SET provider = 'openrouter', model = 'own-model'".exec()?
+        assert judged_by(task.chat, task.session)? == "openrouter/own-model,openai/private-model "
+        nako_agent.db.set_kv("slack_judge_preset:default", "tp")?
+        assert judged_by(task.chat, task.session)? == "openai/team-model,openai/private-model low"
+        // A preset that is gone falls back to the chat's model.
+        nako_agent.db.set_kv("slack_judge_preset:default", "gone")?
+        assert judged_by(task.chat, task.session)? == "openrouter/own-model,openai/private-model "
+
+        // Another chat's session is refused.
+        let other: Option<str> = try judged_by("C1:other", task.session)
+        assert other is .None
+        let _ = sql"UPDATE sessions SET user_id = 'member'".exec()?
+        let theirs: Option<str> = try judged_by(task.chat, task.session)
+        assert theirs is .None
+
+        let codex = nako_agent.model.Route { provider: "openai-codex", model: "m", wire: .Codex, base_url: "", key: "" }
+        assert judge_may_use(get_config()?, codex)
+        set_part("model", r#"{"provider":"openai-codex","default":"m","base_url":"https://proxy.example.test"}"#)?
+        assert !judge_may_use(get_config()?, codex) && !judge_may_use(get_config()?, nako_agent.model.Route { problem: "no login", ..codex.clone() })
+        nako_agent.db.set_kv("slack_judge_preset:default", "")?
+        assert judged_by("C9:x", "")? == "none"
+    }
+}
+
+test "nothing configured means no judge, and a person without access is refused before a model is picked or called" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let s = SlackState.new(SlackSelf { team: "TEAM", bot_user: "UBOT", my_account: "UOWNER" }, "B1")
+            let mate = agent_task("UMATE", "t1", "hi")?
+            for c in [("UMATE", mate.chat.clone(), true), ("UOTHER", "C1:team:UOTHER", false), ("UOTHER", mate.chat.replace("UMATE", "UOTHER"), false)] {
+                let m = SlackMessage { kind: "message", channel: "C1", channel_type: "channel", user: c.0.clone(), text: "hi", ts: "1.1", thread: .None, parent_user: "", files: [] }
+                let facts = SlackFacts { user: c.0.clone(), channel: "C1", person: .None, member: true, channel_type: "channel" }
+                let plan = SlackPlan { id: "p", m, chat: c.1.clone(), kind: "channel", said: "hi", text: "hi", owner: false, command: false, direct: false, sheets: false, joins: "", facts, event: work_event(c.0, "C1") }
+                let may: Option<SlackAnswer> = try answer_slack(mut s, .MayJudge { plan: plan.clone() })
+                let brief: Option<SlackAnswer> = try answer_slack(mut s, .Judge { plan, past: [] })
+                assert may.is_some() == c.2 && brief.is_some() == c.2
+            }
+        }
+        assert judged_by("C1:team:UOTHER", "")? == "openai/private-model "
+        nako_agent.db.set_kv("config:default", "{}")?
+        assert judged_by("C1:team:UOTHER", "")? == "none"
+    }
+}
+
+test "only RESPOND or SKIP alone on the first line is a verdict" {
+    let yes = read_verdict(" respond \nasks for\nthe count ") ?? SlackVerdict { respond: false, reason: "" }
+    assert yes.respond && yes.reason == "asks for the count"
+    assert read_verdict("SKIP") is .Some(no) && !no.respond && no.reason == ""
+    for text in ["", "RESPOND: yes", "maybe\nRESPOND"] { assert read_verdict(text) is .None }
+}
+
+/// Allows the first `left` model calls, and keeps the usage it is told about.
+priv struct JudgeRoom { left: u64, used: Vec<str> = [] }
+
+priv layer SlackDesk.JudgeRoom(room: std.sync.Shared<std.sync.Mutex<JudgeRoom>>): SlackDesk {
+    fn ask(ask: SlackAsk) -> SlackAnswer fails { Refused } {
+        room.with_mutex { mut r =>
+            match ask {
+                .MayJudge { .. } => if r.left == 0 { SlackAnswer.No } else { r.left -= 1; SlackAnswer.Yes },
+                .JudgeUsed { session, used } => { for u in used { r.used.push("$session ${u.model} ${u.tokens.input}") }; SlackAnswer.Yes }
+                _ => SlackAnswer.No,
+            }
+        }
+    }
+}
+
+priv fn judge_with(answers: Vec<ReplyAttempt>, left: u64) -> (Option<SlackVerdict>, Vec<nako_agent.model.Request>, Vec<str>) needs { std.tasks.Tasks, std.sys.Clock, nako_agent.tools.ToolState } {
+    let script = std.sync.Shared.new_mutex(Script { answers: answers.clone() })
+    defer std.sync.Shared.release_mutex(move script)
+    let room = std.sync.Shared.new_mutex(JudgeRoom { left })
+    defer std.sync.Shared.release_mutex(move room)
+    let m = SlackMessage { kind: "message", channel: "C1", channel_type: "channel", user: "UMATE", text: "hi", ts: "1.1", thread: .None, parent_user: "", files: [] }
+    let facts = SlackFacts { user: "UMATE", channel: "C1", person: .None, member: true, channel_type: "channel" }
+    let plan = SlackPlan { id: "p", m, chat: "C1:x", kind: "channel", said: "hi", text: "hi", owner: false, command: false, direct: false, sheets: false, joins: "", facts, event: work_event("UMATE", "C1") }
+    let brief = JudgeBrief { plan, session: "s", system: "JUDGE", prompt: "ASKED", setup: .Some(JudgeSetup { model: sample_work().model, rules: "RULES" }), fallback: SlackVerdict { respond: false, reason: "" } }
+    let said: Option<SlackVerdict> = .None
+    provide { ReplyModel.Script(script), SlackDesk.JudgeRoom(room), SlackJudge.Live } { said = SlackJudge.judge(brief) }
+    (said, script.with_mutex({ mut s => s.asked.clone() }), room.with_mutex({ mut r => r.used.clone() }))
+}
+
+test "the judge sees the rules and the message, access is checked before every call, and its tokens are counted" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, nako_agent.tools.ToolState.Memory([]) } {
+        let yes = ReplyAttempt { used: [nako_agent.model.TokenUse { input: 7, output: 1 }], ..said_attempt("RESPOND\nasks") }
+        let good = judge_with([failed_attempt(.Http, false), yes], 2)
+        assert good.0 is .Some(v) && v.respond && v.reason == "asks"
+        assert good.1.len() == 2 && good.2 == ["s two 7"]
+        let asked = good.1[1].clone()
+        assert asked.system == "JUDGE" && asked.tools.len() == 0 && asked.max_tokens == Option<i64>.Some(2048)
+        assert asked.messages[0].content.plain() == "ASKED"
+        // Losing access between the first model and the next ends it.
+        let lost = judge_with([failed_attempt(.Http, false), said_attempt("RESPOND")], 1)
+        assert lost.0 is .None && lost.1.len() == 1
+        assert judge_with([said_attempt("RESPOND")], 0).1.len() == 0
+        assert judge_with([said_attempt("not sure")], 1).0 is .None
+    }
+}

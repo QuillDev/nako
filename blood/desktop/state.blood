@@ -1,0 +1,1980 @@
+/// What the window knows, and how server news and user actions change it.
+namespace nako_desktop
+
+pub struct Step { pub name: str, pub context: str, pub state: str }
+
+pub enum Body {
+    Day,
+    User { note: str },
+    Reply { thought: str },
+    Tools { steps: Vec<Step> },
+    System,
+    Handoff,
+    /// Someone else took over the shared desktop.
+    Dive,
+    /// What a slash command printed.
+    Printed,
+}
+
+/// One piece of the transcript. `text` is its source, and `laid` is that source broken into lines.
+pub struct Block {
+    pub key: str,
+    pub body: Body,
+    /// The chat it belongs to.
+    pub of: str = "",
+    pub text: str = "",
+    pub label: str = "",
+    pub time: str = "",
+    /// Paths of attached files, and the saved message they came with.
+    pub files: Vec<str> = [],
+    pub secrets: Vec<str> = [],
+    pub row: Option<i64> = .None,
+    /// Who said it in Slack, empty when the message above is theirs too, and what was said there before it.
+    pub speaker: str = "",
+    pub earlier: Vec<EarlierMessage> = [],
+    /// `earlier` in lines `earlier_room` points wide, once unfolded.
+    pub earlier_laid: Vec<Vec<Laid>> = [],
+    pub earlier_room: f32 = 0.0,
+    /// Slack writes links as `[label](address)`.
+    pub slack: bool = false,
+    pub laid: Vec<Laid> = [],
+    pub thought: Vec<Laid> = [],
+    pub room: f32 = 0.0,
+    /// The longest line, and a number that changes whenever the block does.
+    pub wide: f32 = 0.0,
+    pub rev: u64 = 0,
+}
+
+pub struct Outgoing { pub session: str, pub id: str, pub text: str, pub at: f64, pub files: Vec<str> = [], pub row_id: Option<i64> = .None, pub sent: bool = false }
+
+pub enum Modal {
+    None,
+    Search,
+    Rename { session: str },
+    Snooze { session: str },
+    Delete { session: str },
+    Attach,
+    NewDesktop,
+    RenameGroup { group: str },
+    MoveChat { session: str },
+    Purge { name: str },
+    RemoveMachine { id: str },
+    /// Pictures shown together, and which one is up.
+    Picture { files: Vec<FileRef>, at: u64 },
+    Player,
+    Preview { file: FileRef },
+    /// An HTML file or PDF, which the browser shows under a bar of ours.
+    Page { file: FileRef },
+    SwitchModel { session: str, pick: ModelSelection, message: str },
+    Log,
+    Update,
+    Access(AccessDialog),
+    Module,
+    ModuleSetup { label: str, prompt: str },
+    /// Without `field` it is for the Secrets page.
+    ModuleSecret { field: str },
+    Secret { name: str, replacing: bool },
+    Provider { slug: str, replacing: bool },
+    AddProvider,
+    /// A provider at any address, or empty for a new one.
+    CustomProvider(str),
+    ProviderSignIn { slug: str, step: SignInStep },
+    Presets,
+    EditPreset,
+    /// Says a dialog saved, then closes itself.
+    Confirmed { title: str, wide: f32, message: str },
+    Service(ServiceDialog),
+}
+
+/// One line of the search box, under the heading `section`.
+pub struct FoundRow { pub section: str, pub id: str, pub title: str, pub snippet: str = "", pub archived: bool = false, pub icon: str = "message_square", pub age: str = "", pub snoozed: bool = false }
+
+@derive(Copy)
+pub struct Picture { pub id: ui.ImageId, pub w: f32, pub h: f32 }
+
+/// The menu for a chat, a group, the desktop `desk`, or the `snoozed` chat in Find.
+pub struct Menu { pub session: str = "", pub snoozed: str = "", pub group: str = "", pub desk: str = "", pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub struct Preset { pub label: str, pub time: str, pub until: f64 }
+
+pub struct Answer { pub request: str, pub qid: str, pub text: str }
+
+pub enum Msg {
+    Pick(str),
+    NewChat,
+    Edit(EditOp),
+    Select(PickOp),
+    OpenPicker,
+    ClosePicker,
+    FilterPresets(str),
+    PickPreset(str),
+    ResetModel,
+    PickRoute { provider: str, model: str },
+    /// Adds or removes a favorite.
+    Star { provider: str, model: str },
+    ToggleTemporary,
+    ToggleFind,
+    ToggleSide,
+    /// Opens another row of the chat list and leaves the keyboard on it.
+    StepList(ListStep),
+    /// Opens the row of the chat list that starts with what was typed.
+    TypeList(str),
+    FocusRow,
+    StepDivider { which: Divider, by: f32 },
+    ResetDivider(Divider),
+    HoldDivider(Option<Divider>),
+    DragDivider { which: Divider, x: f32 },
+    Bar(BarOp),
+    FindText(str),
+    /// Goes to the next match, or the one before.
+    FindStep(bool),
+    RefreshChat,
+    ShowJobs(bool),
+    OpenLog(str),
+    Reveal { name: str, copy: bool },
+    Conceal(str),
+    /// An edit to the secret while it is hidden.
+    Hidden(ui.FieldChange),
+    ShowSecret,
+    Submit,
+    SendNow(str),
+    Stop,
+    Toggle(str),
+    Copy(str),
+    OpenLink(str),
+    /// Opens an address in the browser, even one of this portal.
+    OpenOutside(str),
+    Older,
+    DismissError,
+    DismissNote,
+    TypeOrigin(str),
+    SubmitOrigin,
+    StartSignIn,
+    CancelSignIn,
+    ChangeServer,
+    EditServer,
+    SaveServer,
+    SignOut,
+    ToggleAlerts,
+    ToggleNest,
+    SetTheme(str),
+    TestAlert,
+    ResetUsage { key: str, body: str },
+    /// Passkeys can only be added in the browser.
+    AddPasskey,
+    Attach,
+    /// Type a path instead, when the desktop has no file picker.
+    TypePath,
+    FocusTyped,
+    /// Files were dropped on the message box.
+    TookDrop,
+    OpenPage(FileRef),
+    FocusDraft,
+    Detach(u64),
+    MoveAttached(bool),
+    /// Moves along the files of a message.
+    MoveFiles { key: str, on: bool },
+    View { files: Vec<FileRef>, at: u64 },
+    Look(LookOp),
+    PlayFile { file: FileRef, reel: Vec<FileRef> },
+    Play(PlayOp),
+    /// Shows a text file or table in a dialog.
+    Preview(FileRef),
+    MovePreview(bool),
+    OpenSheet(u64),
+    /// Closes a preview and goes to the message its file is in.
+    ShowInChat,
+    Save(FileRef),
+    OpenMenu { session: str, x: f32, y: f32 },
+    SnoozedMenu { session: str, x: f32, y: f32 },
+    Window(ui.WindowAct),
+    CloseWindow,
+    /// Where the pointer went down on the titlebar.
+    Grab(Option<(f32, f32)>),
+    CloseMenu,
+    Pin { session: str, pinned: bool },
+    Archive(str),
+    StartRename(str),
+    StartSnooze(str),
+    WakeDate(str),
+    WakeTime(str),
+    /// Snoozes until the typed date and time.
+    SnoozeTyped,
+    StartDelete(str),
+    Typed(str),
+    Tab(str),
+    ReloadTab,
+    Unfold(str),
+    /// Something done in the Users page's dialogs.
+    Access(AccessOp),
+    Module(ModuleOp),
+    Service(ServiceOp),
+    Master(MasterOp),
+    Context(ContextOp),
+    Keep(SecretOp),
+    Provider(ProviderOp),
+    Preset(PresetOp),
+    Foot(FootOp),
+    TypeIn { key: str, text: str },
+    /// Sends a settings change.
+    Post { path: str, body: str },
+    /// Sends one typed value as `{"name": value}`.
+    PostTyped { path: str, name: str, key: str },
+    Read { part: str, path: str },
+    AddMcp,
+    TestMcp(str),
+    /// Turns one tool of a server on or off. `body` is every tool and the ones left on.
+    SetTools { server: str, body: str, tool: str },
+    ShowShell(bool),
+    AllTurns(bool),
+    CloseTurn,
+    /// Shows or hides the thread a request came from.
+    OpenThread(str),
+    /// Opens or closes the message box under a request.
+    ReplyTo(str),
+    DesktopMenu { name: str, x: f32, y: f32 },
+    NewDesktop,
+    PurgeDesktop(str),
+    DismissDesks,
+    DoDesktop { name: str, verb: str },
+    Machine(MachineOp),
+    OpenDesktop { name: str, instance: str },
+    /// Mouse and keyboard events for the open desktop.
+    Remote(str),
+    SizeViewer,
+    CloseViewer,
+    /// Points at an account to sign in with, or picks it. No index is Cancel.
+    Account { index: Option<u64>, pick: bool },
+    Dive(DiveOp),
+    GroupMenu { group: str, x: f32, y: f32 },
+    StartGroupRename(str),
+    StartMove(str),
+    MoveTo { session: str, group: Option<ChatGroup> },
+    GroupColor { group: str, color: str },
+    GroupLead { group: str, lead: Option<str> },
+    Ungroup(str),
+    ArchiveGroup(str),
+    ToggleDock,
+    /// Opens a thread of the group inside the message box.
+    OpenMini(str),
+    CloseMini,
+    CollapseDock,
+    /// Goes back one step: from a thread to the list, then to the bar.
+    StepDock,
+    ToggleArchived,
+    /// `dry` only lists the threads that would go.
+    ArchiveIdle { dry: bool },
+    ForgetIdle,
+    StartDictation,
+    FinishDictation,
+    CancelDictation,
+    ShowFiles(bool),
+    FindFile(str),
+    ShrinkLive,
+    DismissLive,
+    DragLive(LiveOp),
+    OpenDoc { id: str, tab: str },
+    CloseDoc,
+    Confirm,
+    SnoozeUntil(f64),
+    Wake(str),
+    OpenSearch,
+    StepFound { up: bool },
+    Found(u64),
+    CloseModal,
+    Approve { request: str, choice: str },
+    Reply { request: str, qid: str, text: str },
+    SendAnswers(str),
+    Secret(str),
+    SaveSecret { request: str, value: Option<str> },
+}
+
+pub struct State {
+    pub me: Me = Me { signed_in: true, connected: true },
+    pub linked: bool = false,
+    /// The agent's build, when the server says.
+    pub agent: Option<AgentBuild> = .None,
+    pub foot: Foot = Foot {},
+    pub chats: Vec<Chat> = [],
+    pub snoozed: Vec<Chat> = [],
+    pub archived: Vec<Chat> = [],
+    pub rows: Vec<Row> = [],
+    pub open: str = "",
+    /// The settings page on show, or empty while a chat is.
+    pub tab: str = "",
+    /// Coworker requests waiting for an answer.
+    pub pending: i64 = 0,
+    pub set: Settings = Settings {},
+    pub prefs: Prefs = Prefs {},
+    pub window_w: f32 = 1100.0,
+    pub window_h: f32 = 760.0,
+    pub look: Looking = Looking {},
+    pub player: Option<Player> = .None,
+    pub film_px: Option<Pixels> = .None,
+    pub media_asks: Vec<MediaAsk> = [],
+    /// Whether the files panel is open in a narrow window.
+    pub files_docked: bool = false,
+    /// The divider being dragged.
+    pub held: Option<Divider> = .None,
+    /// The scroll bars of the pages in view, and the one being held.
+    pub bars: Vec<Bar> = [],
+    pub bar_held: Option<HeldBar> = .None,
+    /// Unsent text by chat, and "new" for the next chat.
+    pub drafts: Map<str, str> = Map.new(),
+    /// The request the message box answers privately, and what a chat had in the box before.
+    pub replying: str = "",
+    pub aside: SetAside = SetAside {},
+    pub reply_drafts: Map<str, SetAside> = Map.new(),
+    pub reply_sending: bool = false,
+    pub reply_at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    /// The box that files being picked or pasted are for.
+    pub files_for: str = "",
+    pub file_query: str = "",
+    pub live: LivePicture = LivePicture {},
+    /// Small copies of the chat's pictures, and the folder drawn with the newest of them.
+    pub thumbs: Map<str, Vec<u8>> = Map.new(),
+    pub folder: Option<ui.ImageId> = .None,
+    pub folder_of: str = "",
+    pub dock: GroupDock = GroupDock {},
+    /// Threads opened in the message box, by session.
+    pub minis: Map<str, MiniThread> = Map.new(),
+    pub groups: Vec<ChatGroup> = [],
+    pub dictation: Option<Dictation> = .None,
+    pub speech: Dictating = Dictating {},
+    pub voice_asks: Vec<VoiceAsk> = [],
+    pub desks: Desks = Desks {},
+    /// Whether the server runs the desktops module, once known.
+    pub desks_on: Option<bool> = .None,
+    pub modules_failed: bool = false,
+    pub desk_asks: Vec<DeskAsk> = [],
+    pub machines: Machines = Machines {},
+    pub viewer: Option<Viewer> = .None,
+    pub view_asks: Vec<ViewAsk> = [],
+    /// Whether files dragged from another app are over the chat.
+    pub dropping: bool = false,
+    pub window: ui.WindowState = ui.WindowState {},
+    pub window_asks: Vec<ui.WindowAct> = [],
+    pub grabbed: Option<(f32, f32)> = .None,
+    pub closing: bool = false,
+    /// Runs in a browser tab, which has its own window buttons and only ever talks to the server it came from.
+    pub in_tab: bool = false,
+    /// Set when the window should come forward, to the token that allows it.
+    pub raise: Option<str> = .None,
+    pub relaunch: bool = false,
+    /// This app's own update, since when it stands so, and whether its install was asked for.
+    pub app: AppUpdate = .Idle,
+    pub app_at: u64 = 0,
+    pub app_sent: bool = false,
+    pub updates_on: bool = false,
+    pub update_asks: Vec<UpdateAsk> = [],
+    /// The chat beside the viewer's screen, broken into lines.
+    pub dive_lines: Vec<DiveLine> = [],
+    /// Whether those lines or the labels need working out again, and the window size they were made for.
+    pub dive_dirty: bool = false,
+    pub dive_window: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+    pub glass: Vec<Glass> = [],
+    /// The viewer's screen as it last came, for the glass behind labels. A label can arrive long after it.
+    pub screen_px: Option<Pixels> = .None,
+    /// Pictures of desktops by name, and new ones to upload.
+    pub shots: Map<str, Picture> = Map.new(),
+    pub new_shots: Vec<Pixels> = [],
+    pub tab_asks: Vec<TabAsk> = [],
+    pub provider_asks: Vec<ProviderAsk> = [],
+    /// Which provider dialog answers belong to.
+    pub provider_turn: u64 = 0,
+    /// A sign-in's code field is about to be drawn.
+    pub code_shown: bool = false,
+    /// Whether the first chat list has already picked a chat to open.
+    pub started: bool = false,
+    pub loading: bool = false,
+    /// The open chat. Its session is empty until the chat has loaded.
+    pub page: Page = empty_page(),
+    /// Counts what the server said about the open chat, so a page read before the latest of it is read again.
+    pub heard: u64 = 0,
+    /// Requests answered here. A page read before the answer still has them.
+    pub answered: Set<str> = Set.new(),
+    pub loading_older: bool = false,
+    pub outbox: Vec<Outgoing> = [],
+    /// The queued message being put into each chat's running turn.
+    pub hurried: Map<str, str> = Map.new(),
+    pub blocks: Vec<Block> = [],
+    /// The messages of the thread open in the message box.
+    pub mini_blocks: Vec<Block> = [],
+    /// Set when `blocks` no longer match the page, so the window rebuilds them before drawing.
+    pub stale: bool = true,
+    pub expanded: Set<str> = Set.new(),
+    pub draft: str = "",
+    pub edit: Editor = Editor {},
+    pub sel: Selection = Selection {},
+    pub commands: Vec<Command> = [],
+    /// The marked suggestion.
+    pub hint: u64 = 0,
+    pub printed: Vec<Printed> = [],
+    pub model_presets: Vec<ModelPreset> = [],
+    pub favorites: Vec<ModelRoute> = [],
+    pub default_model: Option<ModelChoice> = .None,
+    pub chat_models: Map<str, ModelChoice> = Map.new(),
+    /// The model and the temporary switch for the next new chat.
+    pub new_model: Option<ModelSelection> = .None,
+    pub new_temporary: bool = false,
+    pub picking: bool = false,
+    pub preset_query: str = "",
+    pub origin: str = "",
+    pub server: Server = Server {},
+    pub screen: Screen = .Connect,
+    pub origin_text: str = "",
+    /// Set only by a test, which trusts a made-up authority and stays on this machine.
+    pub test_tls: bool = false,
+    pub signing_in: bool = false,
+    pub auth_error: str = "",
+    pub sign_asks: Vec<SignAsk> = [],
+    /// Whether the window has the keyboard. Alerts are only for when it doesn't.
+    pub focused: bool = false,
+    pub alerts: Vec<Alert> = [],
+    pub refs: Refs = Refs {},
+    pub find: Finder = Finder {},
+    pub jobs: Vec<Job> = [],
+    pub jobs_open: bool = false,
+    pub log: Option<ShownLog> = .None,
+    /// Saved secrets on show in the open chat, by name.
+    pub revealed: Map<str, str> = Map.new(),
+    pub secret_shown: bool = false,
+    pub secret_dots: ui.TextField = ui.TextField {},
+    pub error: str = "",
+    pub follow: bool = true,
+    /// Go to the newest message, wherever the user has scrolled to.
+    pub to_end: bool = false,
+    pub menu: Menu = Menu {},
+    pub modal: Modal = .None,
+    pub typed: str = "",
+    /// What is wrong with the text typed into a dialog.
+    pub wrong: str = "",
+    pub confirmed_at: u64 = 0,
+    pub hits: Vec<SearchHit> = [],
+    pub searching: bool = false,
+    pub found: Vec<FoundRow> = [],
+    /// The marked search result.
+    pub found_at: u64 = 0,
+    /// The result last scrolled into view.
+    pub found_seen: u64 = 0,
+    pub presets: Vec<Preset> = [],
+    /// When to wake a chat, as typed in the snooze dialog.
+    pub wake_date: str = "",
+    pub wake_time: str = "",
+    pub answers: Vec<Answer> = [],
+    pub asked_lines: AskedLines = AskedLines {},
+    pub secret: str = "",
+    pub sends: u64 = 0,
+    /// Files waiting to go out with the next message.
+    pub attached: Vec<str> = [],
+    /// The first attached file in view.
+    pub attached_from: u64 = 0,
+    /// The first lines of attached text files, by path.
+    pub snippets: Map<str, str> = Map.new(),
+    pub waves: Map<str, Vec<u8>> = Map.new(),
+    pub file_asks: Vec<FileAsk> = [],
+    /// Pictures in the open chat. `asked` also holds the ones still loading or broken.
+    pub pictures: Map<str, Picture> = Map.new(),
+    pub asked: Set<str> = Set.new(),
+    pub arrived: Vec<Pixels> = [],
+    /// Pictures that could not be read.
+    pub broken: Set<str> = Set.new(),
+    pub preview: Preview = Preview {},
+    /// The message to scroll to, once it is drawn.
+    pub reveal: str = "",
+    /// Whether the arrow keys just opened another row of the chat list.
+    pub row_moved: bool = false,
+    /// How far the ends of the chat list are faded, up to 15.
+    pub rows_above: f32 = 0.0,
+    pub rows_below: f32 = 0.0,
+    /// The letters typed on the chat list, and when the last one was.
+    pub row_typed: str = "",
+    pub row_typed_at: u64 = 0,
+    /// The first file in view of a message with several, by `files_key`.
+    pub reels: Map<str, u64> = Map.new(),
+    /// Pictures from the last chat, to free.
+    pub dropped: Vec<ui.ImageId> = [],
+    pub note: str = "",
+    pub ask_path: bool = false,
+    /// Set when a chat or group may have a new name.
+    pub names_stale: bool = true,
+    /// Older messages were just added above, so the view must move down by their height.
+    pub keep_place: bool = false,
+    pub near_top: bool = false,
+    /// Messages on show whose saved copy just took their place, by their keys before and after.
+    pub renamed: Vec<(str, str)> = [],
+    pub mini_renamed: Vec<(str, str)> = [],
+    pub dive_renamed: Vec<(str, str)> = [],
+    /// Icons by name. "light" and "white" before a name are its other colors.
+    pub icons: Map<str, ui.ImageId> = Map.new(),
+    /// The theme the icons were drawn for.
+    pub icons_light: bool = false,
+    pub system_light: bool = false,
+    pub revs: u64 = 0,
+    pub part: str = "",
+    pub copied: str = "",
+    pub copied_at: u64 = 0,
+    pub copy: Option<str> = .None,
+    pub link: Option<str> = .None,
+}
+
+pub fn local(at: f64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: (at * 1_000_000_000.0).to_i64() }
+    (try std.time.local(t)).ok() ?? std.time.utc(t)
+}
+
+pub fn now_secs() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64() / 1_000_000_000.0 }
+
+/// "4:05 PM".
+pub fn clock_time(at: f64) -> str needs { std.sys.Clock } {
+    let dt = local(at)
+    let hour = dt.time.hour.to_u64()
+    let twelve = if hour % 12 == 0 { 12u64 } else { hour % 12 }
+    "$twelve${std.time.format_civil(dt, ":%M")} ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+priv fn day_number(at: f64) -> i64 needs { std.sys.Clock } { std.time.days_from_civil(local(at).date) }
+
+priv fn day_label(at: f64) -> str needs { std.sys.Clock } {
+    let ago = day_number(now_secs()) - day_number(at)
+    if ago == 0 { return "Today" }
+    if ago == 1 { return "Yesterday" }
+    let dt = local(at)
+    "${std.time.month_short(dt.date.month)} ${dt.date.day.to_u64()}, ${dt.date.year.to_i64()}"
+}
+
+/// Which heading a chat sits under in the sidebar.
+pub fn age_bucket(at: f64) -> str needs { std.sys.Clock } {
+    let ago = day_number(now_secs()) - day_number(at)
+    if ago <= 0 { "today" } else if ago == 1 { "yesterday" } else if ago < 7 { "this week" } else if ago < 30 { "this month" } else { "older" }
+}
+
+pub fn wake_label(until: f64) -> str needs { std.sys.Clock } {
+    let ahead = day_number(until) - day_number(now_secs())
+    let time = clock_time(until)
+    if ahead <= 0 { return time }
+    let dt = local(until)
+    if ahead < 7 { return "${std.time.weekday_short(std.time.weekday(dt.date))}, $time" }
+    let year = if dt.date.year == local(now_secs()).date.year { "" } else { ", ${dt.date.year.to_i64()}" }
+    "${std.time.month_short(dt.date.month)} ${dt.date.day.to_u64()}$year, $time"
+}
+
+pub fn empty_page() -> Page {
+    Page { session: "", title: "", messages: [], running: false, start: 0, cursor: .None, refresh_from: .None, requests: [], live: .None }
+}
+
+/// The text between two byte offsets, as its own string.
+pub fn cut(text: str, from: u64, to: u64) -> str {
+    let part: str = text[from..to]
+    part.clone()
+}
+
+/// The moment `days` from now at `hour` o'clock local time.
+priv fn at_hour(days: i64, hour: i64) -> f64 needs { std.sys.Clock } {
+    at_minute(day_number(now_secs()) + days, hour * 60)
+}
+
+/// The moment `minutes` past midnight on `day`, local time.
+priv fn at_minute(day: i64, minutes: i64) -> f64 needs { std.sys.Clock } {
+    let zone = (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.time.wall_ns() })).ok() ?? 0
+    let guess = (day * 86400 - zone + minutes * 60).to_f64()
+    // The offset may differ on that day because of daylight saving.
+    let then = (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: guess.to_i64() * 1_000_000_000 })).ok() ?? zone
+    guess + (zone - then).to_f64()
+}
+
+/// Minutes past midnight for "14:05", "9:05" or "2:05 pm".
+priv fn typed_minutes(text: str) -> Option<i64> {
+    let said = lower(text.trim())
+    let half = if said.ends_with("am") || said.ends_with("pm") { cut(said, said.len() - 2, said.len()) } else { "" }
+    let parts = cut(said, 0, said.len() - half.len()).trim().split(":")
+    if parts.len() != 2 || parts.any({ p => p.len() == 0 || p.len() > 2 || !all_of(p, "0123456789") }) { return .None }
+    let hour = std.num.parse_u64(parts[0]) ?? 99
+    let minute = std.num.parse_u64(parts[1]) ?? 99
+    if minute > 59 || hour > (if half.len() > 0 { 12u64 } else { 23 }) || (half.len() > 0 && hour == 0) { return .None }
+    if half.len() > 0 { hour = hour % 12 + if half == "pm" { 12u64 } else { 0 } }
+    .Some((hour * 60 + minute).to_i64())
+}
+
+priv fn typed_wake(date: str, time: str) -> f64 needs { std.sys.Clock } fails { Refused } {
+    let day = (try std.time.parse_date(date.trim())).ok() ?? { fail Refused { message: "Use YYYY-MM-DD for the date." } }
+    let .Some(minutes) = typed_minutes(time) else { fail Refused { message: "Use HH:MM (or 2:00 PM) for the time." } }
+    let until = at_minute(std.time.days_from_civil(day), minutes)
+    if until <= now_secs() { fail Refused { message: "Pick a time in the future." } }
+    until
+}
+
+pub fn snooze_presets() -> Vec<Preset> needs { std.sys.Clock } {
+    let now = now_secs()
+    let dt = local(now)
+    let hour = dt.time.hour.to_u64()
+    let minute = 60.0
+    let round = ((now / minute).to_i64()).to_f64() * minute
+    let later = if hour < 17 { at_hour(0, 18) } else { round + 3.0 * 3600.0 }
+    let since_monday = (day_number(now) + 3) % 7
+    let out: Vec<Preset> = []
+    let add: [(str, f64); 4] = [
+        ("In 1 hour", round + 3600.0),
+        (if hour < 17 { "Later today" } else { "In 3 hours" }, later),
+        ("Tomorrow morning", at_hour(1, 9)),
+        ("Next week", at_hour(7 - since_monday, 9)),
+    ]
+    for i in 0..4u64 { out.push(Preset { label: add[i].0.clone(), time: wake_label(add[i].1), until: add[i].1 }) }
+    out
+}
+
+/// Adds files to the next message and asks for what their tiles show.
+pub fn attach(mut s: State, paths: Vec<str>) {
+    if !can_attach(s) { return }
+    for path in paths {
+        if s.attached.contains(path) { continue }
+        s.attached.push(path.clone())
+        let _ = s.asked.insert(path.clone())
+        s.file_asks.push(.Peek { path: path.clone() })
+    }
+}
+
+/// Draws the messages that show a file again.
+pub fn redraw_file(mut s: State, path: str) {
+    for b in mut s.blocks { if b.files.contains(path) { s.revs += 1; b.rev = s.revs } }
+    for b in mut s.mini_blocks { if b.files.contains(path) { s.revs += 1; b.rev = s.revs } }
+}
+
+priv fn first_line(text: str) -> str {
+    let trimmed = text.trim()
+    let at = trimmed.find("\n") ?? trimmed.len()
+    cut(trimmed, 0, at).trim()
+}
+
+/// Pulls the files a message names out of it and leaves the words. A reply names them with `MEDIA:`, a person's message with the lines the server adds for uploads.
+priv fn words_only(text: str, by_user: bool, mut files: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let fenced = false
+    for line in text.split("\n") {
+        let bare = line.trim()
+        if bare.starts_with("```") { fenced = !fenced }
+        if !by_user && !fenced && bare.starts_with("MEDIA:") { files.push(cut(bare, "MEDIA:".len(), bare.len()).trim()); continue }
+        if by_user && !fenced && line.starts_with("[attached: ") && line.ends_with("]") {
+            files.push(cut(line, "[attached: ".len(), line.len() - 1))
+            continue
+        }
+        if by_user && bare.starts_with("[Image attached at:") && bare.ends_with("]") {
+            let path = cut(bare, "[Image attached at:".len(), bare.len() - 1).trim()
+            if is_picture(path) { files.push(path) }
+            continue
+        }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n").trim()
+}
+
+priv fn flush_steps(mut out: Vec<Block>, mut steps: Vec<Step>, mut key: str) {
+    if steps.len() == 0 { return }
+    out.push(Block { key: "tools-$key", body: .Tools { steps: std.mem.replace(mut steps, []) } })
+}
+
+priv fn add_message(mut out: Vec<Block>, mut steps: Vec<Step>, mut step_key: str, mut day: i64, m: Message, ix: u64)
+    needs { std.sys.Clock }
+{
+    let key = if m.row_id is .Some(row) { "$row" } else { "i$ix" }
+    if m.role == "tool" {
+        steps.push(Step { name: if m.name.len() > 0 { m.name.clone() } else { "tool" }, context: first_line(m.context), state: "done" })
+        step_key = if m.tool_call_id.len() > 0 { m.tool_call_id.clone() } else { key }
+        return
+    }
+    if m.role == "assistant" && m.text.trim().len() == 0 && m.reasoning.trim().len() == 0 { return }
+    flush_steps(mut out, mut steps, mut step_key)
+    let time: str = ""
+    if m.timestamp is .Some(at) {
+        time = clock_time(at)
+        if day_number(at) != day {
+            day = day_number(at)
+            out.push(Block { key: "day-$key", body: .Day, text: day_label(at) })
+        }
+    }
+    let files: Vec<str> = []
+    let secrets: Vec<str> = []
+    let text = words_only(if m.role == "assistant" { take_secrets(m.text, mut secrets) } else { m.text.clone() }, m.role == "user", mut files)
+    for image in m.images { if !files.contains(image) { files.push(image.clone()) } }
+    if m.role == "assistant" {
+        out.push(Block { key: "a-$key", body: .Reply { thought: m.reasoning.trim() }, text, files, secrets, row: m.row_id, label: m.label.clone(), time })
+        return
+    }
+    let origin: str = if m.origin is .Some(o) { o.r#type.clone() } else { "" }
+    if origin == "dive_handoff" {
+        out.push(Block { key: "u-$key", body: .Dive, text: m.text.clone(), time })
+    } else if origin == "handoff" {
+        out.push(Block { key: "h-$key", body: .Handoff, text: m.text.clone() })
+    } else if origin == "process" || origin == "agent" {
+        let clean = m.text.trim_bytes({ c => c == '[' || c == ']' || c == '\n' || c == ' ' })
+        out.push(Block { key: "s-$key", body: .System, label: first_line(clean), text: cut(clean, std.num.min(clean.find("\n") ?? clean.len(), clean.len()), clean.len()).trim().clone(), time })
+    } else if m.sender is .Some(sender) {
+        out.push(Block { key: "u-$key", body: .Reply { thought: "" }, text, files, row: m.row_id, label: sender.title.clone(), time })
+    } else if origin == "cron" {
+        out.push(Block { key: "u-$key", body: .Reply { thought: "" }, text, files, row: m.row_id, label: if m.origin is .Some(o) { o.id.clone() ?? "cron" } else { "cron" }, time })
+    } else {
+        out.push(Block { key: "u-$key", body: .User { note: if m.steered { "steered" } else { "" } }, text, files, row: m.row_id, time })
+    }
+}
+
+/// Names who sent message `i`, with what came before it that the chat doesn't show yet. Each Slack message used to carry the recent history again.
+priv fn add_speaker(mut out: Vec<Block>, mut said: Set<str>, messages: Vec<Message>, i: u64) {
+    let m = messages[i].clone()
+    if m.role == "assistant" { let _ = said.insert("Nako\n${m.text.trim()}"); return }
+    if m.role != "user" { return }
+    let last = out.len() - 1
+    if out.len() > 0 && out[last].body is .User { .. } {
+        let follows = i > 0 && messages[i - 1].role == "user" && messages[i - 1].speaker == m.speaker
+        if !follows { out[last].speaker = m.speaker.clone() }
+        out[last].earlier = [e.clone() for e in m.earlier if !said.contains("${e.name}\n${e.text.trim()}")]
+    }
+    if m.speaker.len() == 0 { return }
+    let _ = said.insert("${m.speaker}\n${m.text.trim()}")
+    for e in m.earlier { let _ = said.insert("${e.name}\n${e.text.trim()}") }
+}
+
+/// The running turn's messages and tools that aren't saved yet, in the order they happened.
+priv fn add_live(mut out: Vec<Block>, page: Page) {
+    let .Some(live) = page.live else { return }
+    let saved: Set<str> = Set.new()
+    let turn: Vec<str> = []
+    for m in page.messages {
+        if m.role == "tool" && m.tool_call_id.len() > 0 { let _ = saved.insert(m.tool_call_id.clone()) }
+        if m.role == "user" && !m.steered { turn.clear() }
+        if m.role == "assistant" { turn.push(m.text.trim()) }
+    }
+    let shown: u64 = 0
+    for i in 0..live.messages.len() + 1 {
+        let last = i == live.messages.len()
+        if !last && (live.messages[i].text.trim().len() == 0 || turn.contains(live.messages[i].text.trim())) { continue }
+        let to = if last { live.tools.len() } else { std.num.min(live.messages[i].after.to_u64(), live.tools.len()) }
+        let steps: Vec<Step> = []
+        for t in shown..std.num.max(shown, to) {
+            let tool = live.tools[t].clone()
+            if saved.contains(tool.id) { continue }
+            steps.push(Step { name: tool.name, context: first_line(tool.context), state: tool.state })
+        }
+        if steps.len() > 0 { out.push(Block { key: "live-tools-$shown", body: .Tools { steps } }) }
+        shown = std.num.max(shown, to)
+        if !last {
+            let files: Vec<str> = []
+            let secrets: Vec<str> = []
+            let text = words_only(take_secrets(live.messages[i].text, mut secrets), false, mut files)
+            out.push(Block { key: "live-${live.messages[i].id}", body: .Reply { thought: "" }, text, files, secrets })
+        }
+    }
+}
+
+/// Whether two versions of a block with the same text also draw the same.
+priv fn same_look(a: Block, b: Block) -> bool {
+    if a.time != b.time || a.label != b.label || a.files.len() != b.files.len() || a.secrets.len() != b.secrets.len() || a.speaker != b.speaker || a.earlier.len() != b.earlier.len() { return false }
+    match a.body {
+        .User { note } => b.body is .User { note: other } && note == other,
+        .Tools { .. } => false,
+        _ => true,
+    }
+}
+
+pub fn part_of_day() -> str needs { std.sys.Clock } {
+    let hour = local(now_secs()).time.hour.to_u64()
+    if hour >= 5 && hour < 12 { "morning" } else if hour >= 12 && hour < 18 { "afternoon" } else { "evening" }
+}
+
+/// Rebuilds the open chat and the thread in the message box.
+pub fn build_blocks(mut s: State) needs { std.sys.Clock } {
+    let was = std.mem.replace(mut s.blocks, [])
+    let had = [(b.key.clone(), b.text.clone()) for b in was]
+    s.blocks = blocks_of(s, s.page, move was)
+    s.renamed = saved_as(had, [(b.key.clone(), b.text.clone()) for b in s.blocks])
+    let mini = std.mem.replace(mut s.mini_blocks, [])
+    let had_mini = [(b.key.clone(), b.text.clone()) for b in mini]
+    s.mini_blocks = blocks_of(s, mini_page(s), move mini)
+    s.mini_renamed = saved_as(had_mini, [(b.key.clone(), b.text.clone()) for b in s.mini_blocks])
+}
+
+/// Pairs the live and sent messages of `was` that are gone with their saved copies in `now`. Both are keys and texts.
+/// The two copies share no id, so identical words decide first, then the order within the turn. One that stays unclear gets no pair.
+pub fn saved_as(was: Vec<(str, str)>, now: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (from, to) in [("live-", "a-"), ("out-", "u-")] {
+        let gone = [w.clone() for w in was if w.0.starts_with(from) && w.1.len() > 0 && !now.any({ n => n.0 == w.0 })]
+        let fresh = [n.clone() for n in now if n.0.starts_with(to) && n.1.len() > 0 && !was.any({ w => w.0 == n.0 })]
+        let found: Vec<Option<u64>> = [.None for _g in gone]
+        for i in 0..gone.len() {
+            let text = gone[i].1.clone()
+            let twins = [k for k in 0..gone.len() if gone[k].1 == text]
+            let copies = [k for k in 0..fresh.len() if fresh[k].1 == text]
+            if twins.len() != copies.len() { continue }
+            for k in 0..twins.len() { if twins[k] == i { found[i] = .Some(copies[k]) } }
+        }
+        // Each one's likely copy, and whether one of the two texts starts with the other.
+        let likely: Vec<Option<(u64, bool)>> = [.None for _g in gone]
+        for i in 0..gone.len() {
+            if found[i] is .Some(_) { continue }
+            // Its copy lies between those of its neighbors.
+            let low: u64 = 0
+            let high = fresh.len()
+            for k in 0..gone.len() { if found[k] is .Some(at) { if k < i { low = std.num.max(low, at + 1) } else { high = std.num.min(high, at) } } }
+            let starts: Vec<u64> = []
+            let close: Vec<u64> = []
+            for k in low..std.num.max(low, high) {
+                if fresh[k].1.starts_with(gone[i].1) || gone[i].1.starts_with(fresh[k].1) { starts.push(k) } else if mostly_same(gone[i].1, fresh[k].1) { close.push(k) }
+            }
+            if starts.len() == 1 { likely[i] = .Some((starts[0], true)) } else if starts.len() == 0 && close.len() == 1 { likely[i] = .Some((close[0], false)) }
+        }
+        // A copy goes to the one it starts like. When two could have it, it is neither's.
+        for i in 0..gone.len() {
+            if likely[i] is .Some((at, sure)) {
+                let claims: u64 = 0
+                for other in likely { if other is .Some((o, starts)) && o == at && (starts || !sure) { claims += 1 } }
+                if claims == 1 { found[i] = .Some(at) }
+            }
+        }
+        for i in 0..gone.len() { if found[i] is .Some(at) { out.push((gone[i].0.clone(), fresh[at].0.clone())) } }
+    }
+    out
+}
+
+/// Whether two texts begin and end alike for at least half of the longer one.
+priv fn mostly_same(a: str, b: str) -> bool {
+    let least = std.num.min(a.len(), b.len())
+    let head: u64 = 0
+    while head < least && a.byte(head) == b.byte(head) { head += 1 }
+    let tail: u64 = 0
+    while tail < least - head && a.byte(a.len() - 1 - tail) == b.byte(b.len() - 1 - tail) { tail += 1 }
+    (head + tail) * 2 >= std.num.max(a.len(), b.len())
+}
+
+/// Turns a page into blocks, reusing the line breaks of the ones in `had` whose text didn't change.
+priv fn blocks_of(s: State, page: Page, move had: Vec<Block>) -> Vec<Block> needs { std.sys.Clock } {
+    let out: Vec<Block> = []
+    if page.session.len() > 0 {
+        let steps: Vec<Step> = []
+        let step_key: str = ""
+        let day: i64 = -1
+        let shown: u64 = 0
+        let said: Set<str> = Set.new()
+        let printed = [p.clone() for p in s.printed if p.session == page.session]
+        for i in 0..page.messages.len() {
+            while shown < printed.len() && page.messages[i].row_id is .Some(row) && row > printed[shown].after {
+                flush_steps(mut out, mut steps, mut step_key)
+                out.push(Block { key: printed[shown].key.clone(), body: .Printed, text: printed[shown].text.clone() })
+                shown += 1
+            }
+            add_message(mut out, mut steps, mut step_key, mut day, page.messages[i], i)
+            add_speaker(mut out, mut said, page.messages, i)
+        }
+        flush_steps(mut out, mut steps, mut step_key)
+        for p in printed[shown..printed.len()] { out.push(Block { key: p.key.clone(), body: .Printed, text: p.text.clone() }) }
+        for item in s.outbox {
+            if item.session == page.session && item.sent { out.push(Block { key: "out-${item.id}", body: .User { note: "" }, text: item.text.clone(), files: item.files.clone(), time: clock_time(item.at) }) }
+        }
+        add_live(mut out, page)
+        for q in page.queued {
+            let files: Vec<str> = []
+            let text = words_only(q.text, true, mut files)
+            out.push(Block { key: "q-${q.id}", body: .User { note: "Queued" }, text, files })
+        }
+        for item in s.outbox {
+            if item.session == page.session && !item.sent { out.push(Block { key: "out-${item.id}", body: .User { note: "Sending" }, text: item.text.clone(), files: item.files.clone() }) }
+        }
+    }
+    let old: Map<str, Block> = Map.new()
+    for b in move had { old.insert(b.key.clone(), b.clone()) }
+    for b in mut out {
+        b.of = page.session.clone()
+        b.slack = page.source == "slack"
+        if old.remove(b.key) is .Some(was) {
+            if was.text == b.text && same_look(was, b) {
+                let Block { laid, thought, room, wide, rev, earlier_laid, earlier_room, .. } = move was
+                b.earlier_laid = move earlier_laid
+                b.earlier_room = earlier_room
+                b.laid = move laid
+                b.thought = move thought
+                b.room = room
+                b.wide = wide
+                b.rev = rev
+            }
+        }
+    }
+    out
+}
+
+priv fn reopen(s: State) -> Vec<Ask> {
+    if s.open.len() == 0 { return [Ask.List] }
+    [Ask.List, refresh(s)]
+}
+
+/// Asks for only the newest part of a chat that is already loaded.
+priv fn refresh(s: State) -> Ask {
+    let known = if s.page.refresh_from is .Some(_) { s.page.refresh_from } else { last_row(s.page.messages) }
+    let since: Option<i64> = if s.page.session == s.open { known } else { .None }
+    Ask.Open { session: s.open.clone(), since, heard: s.heard }
+}
+
+priv fn last_row(messages: Vec<Message>) -> Option<i64> {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].row_id is .Some(row) { return .Some(row) }
+    }
+    .None
+}
+
+priv fn open_chat(mut s: State, move id: str) -> Vec<Ask> {
+    if id == s.open && s.page.session == id { return [] }
+    close_reply(mut s)
+    cancel_dictation(mut s)
+    keep_draft(mut s)
+    if s.dock.mini.len() > 0 { s.dock.mini = ""; s.dock.open = false }
+    s.open = move id
+    s.files_docked = false
+    find_file(mut s, "")
+    s.prefs.last_chat = s.open.clone()
+    s.page = empty_page()
+    s.loading = s.open.len() > 0
+    s.loading_older = false
+    s.to_end = true
+    s.stale = true
+    s.sel = Selection {}
+    s.picking = false
+    s.find = Finder {}
+    s.jobs = []
+    s.jobs_open = false
+    s.log = .None
+    s.revealed = Map.new()
+    s.secret_shown = false
+    s.secret_dots = ui.TextField {}
+    restore_draft(mut s)
+    s.attached = []
+    s.attached_from = 0
+    for p in s.pictures.values_view() { s.dropped.push(p.id) }
+    s.pictures = Map.new()
+    s.thumbs = Map.new()
+    s.asked = Set.new()
+    s.broken = Set.new()
+    s.reels = Map.new()
+    s.keep_place = false
+    s.answers = []
+    s.secret = ""
+    if s.open.len() == 0 { return [] }
+    [Ask.Open { session: s.open.clone(), since: .None, heard: s.heard }, Ask.ChatModel { session: s.open.clone() }, Ask.Jobs { session: s.open.clone() }]
+}
+
+/// Drops sent messages the server has now saved or queued.
+/// The chat a message is in now, which may have moved to a new thread while it was being sent.
+priv fn sent_to(s: State, id: str, asked: str) -> str {
+    for o in s.outbox { if o.id == id { return o.session.clone() } }
+    asked.clone()
+}
+
+priv fn prune_outbox(mut s: State) {
+    prune_for(mut s, s.page.clone())
+    prune_for(mut s, mini_page(s))
+}
+
+priv fn prune_for(mut s: State, page: Page) {
+    if page.session.len() == 0 { return }
+    let queued: Set<str> = Set.new()
+    for q in page.queued { let _ = queued.insert(q.id.clone()) }
+    let rows: Set<i64> = Set.new()
+    let first: Option<i64> = .None
+    for m in page.messages {
+        if m.role == "tool" { continue }
+        if m.row_id is .Some(row) {
+            if first is .None { first = .Some(row) }
+            if m.role == "user" { let _ = rows.insert(row) }
+        }
+    }
+    let session = page.session.clone()
+    s.outbox.retain { item =>
+        if item.session != session { true } else if queued.contains(item.id) { false } else if item.row_id is .Some(row) {
+            !rows.contains(row) && row > (first ?? 0)
+        } else { !item.sent }
+    }
+}
+
+/// A page just read, with the older messages of `had` kept when only the newest part was asked for.
+pub fn joined(had: Page, move page: Page, since: Option<i64>) -> Page {
+    if page.refresh_from is .None { page.refresh_from = last_row(page.messages) }
+    if since is .Some(from) && had.session == page.session {
+        let kept = had.messages.clone()
+        let keep: u64 = 0
+        while keep < kept.len() && (kept[keep].row_id ?? 0) < from { keep += 1 }
+        kept.truncate(keep)
+        kept.append_move(std.mem.replace(mut page.messages, []))
+        page.messages = move kept
+        page.start = had.start
+        page.cursor = had.cursor
+    }
+    page
+}
+
+priv fn take_page(mut s: State, move page: Page, since: Option<i64>, heard: u64) -> Vec<Ask> {
+    // A chat that went on in a new thread opens there, with what was still being sent.
+    if page.moved_to.len() > 0 && page.moved_to != page.session {
+        for item in mut s.outbox { if item.session == page.session { item.session = page.moved_to.clone() } }
+        let asks: Vec<Ask> = if page.session == s.open { open_chat(mut s, page.moved_to.clone()) } else { [] }
+        asks.push(Ask.List)
+        return asks
+    }
+    if page.session != s.open { return [] }
+    s.loading = false
+    s.page = joined(s.page, move page, since)
+    let answered = s.answered.clone()
+    s.page.requests.retain { r => !answered.contains(r.id) }
+    prune_outbox(mut s)
+    s.stale = true
+    if heard != s.heard { [refresh(s)] } else { [] }
+}
+
+/// Whether a page read before this frame would lack what it says. A running reply's text comes whole each time, so a loaded page catches up by itself.
+priv fn outdates_page(s: State, f: Frame) -> bool {
+    if s.open.len() == 0 || f.session != s.open { return false }
+    f.kind == "request" || f.kind == "request.closed" || (f.kind == "event" && (f.r#type != "gateway.message" || s.page.session != s.open))
+}
+
+/// Applies what a running turn just did to a page. Returns whether `kind` was such an event.
+priv fn live_event(mut page: Page, kind: str, p: Payload) -> bool {
+    let live = page.live.clone() ?? Live {}
+    if kind == "message.start" {
+        page.running = true
+        page.live = .Some(Live {})
+    } else if kind == "gateway.message" {
+        let after = live.tools.len().to_u32()
+        let known = false
+        for m in mut live.messages {
+            if m.id == p.id { known = true; if m.text != p.text { m.text = p.text.clone(); m.after = after } }
+        }
+        if !known { live.messages.push(LiveMessage { id: p.id.clone(), text: p.text.clone(), after }) }
+        page.live = .Some(move live)
+    } else if kind == "tool" {
+        let tool = LiveTool { id: p.id.clone(), name: p.name.clone(), context: p.context.clone(), state: p.state.clone() }
+        let known = false
+        for t in mut live.tools { if t.id.len() > 0 && t.id == tool.id { known = true; t = tool.clone() } }
+        if !known { live.tools.push(move tool) }
+        page.live = .Some(move live)
+    } else if kind == "message.queued" {
+        // The reply to the send may have added it already.
+        if !page.queued.any({ q => q.id == p.id }) { page.queued.push(Queued { id: p.id.clone(), text: p.text.clone(), timestamp: p.timestamp }) }
+        page.running = true
+    } else if kind == "message.steered" {
+        page.queued.retain { q => q.id != p.id }
+    } else if kind == "turn.synced" {
+        page.running = true
+        page.live = p.live.clone()
+        page.queued = p.queued.clone()
+    } else if kind == "message.complete" {
+        page.running = false
+        page.queued = []
+    } else { return false }
+    true
+}
+
+priv fn on_event(mut s: State, session: str, kind: str, move p: Payload) -> Vec<Ask> {
+    if kind == "session.title" {
+        for c in mut s.chats { if c.id == session { c.title = p.title.clone() } }
+    }
+    let beside = session.len() > 0 && session == dive_session(s)
+    if beside && s.minis.lookup(session) is .Some(m) {
+        let now = m.clone()
+        if live_event(mut now.page, kind, p) { s.minis.insert(session.clone(), move now); s.stale = true }
+    }
+    let more: Vec<Ask> = if beside && (kind == "message.complete" || kind == "message.steered") { refresh_dive(s) } else { [] }
+    if s.page.session != session { return more }
+    s.stale = true
+    if !live_event(mut s.page, kind, p) {
+        if kind == "session.title" { s.page.title = p.title.clone() } else if kind == "error" { s.error = p.message.clone() }
+    }
+    prune_outbox(mut s)
+    // The live copy stays up until the saved reply arrives, so nothing flashes away.
+    if kind == "message.complete" { more.append_move([refresh(s), Ask.Jobs { session: session.clone() }]) }
+    if kind == "message.steered" { more.push(refresh(s)) }
+    if kind == "message.start" { more.push(Ask.Jobs { session: session.clone() }) }
+    more
+}
+
+priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock } {
+    if outdates_page(s, f) { s.heard += 1 }
+    match f.kind {
+        "event" => {
+            let session = f.session.clone()
+            let kind = f.r#type.clone()
+            return on_event(mut s, session, kind, f.payload ?? Payload { row_id: .None, live: .None })
+        },
+        "status" => {
+            for c in mut s.chats {
+                if c.id == f.session { c.status = f.status.clone(); c.finished = f.unread && f.session != s.open }
+            }
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            if f.session == dive_session(s) { return [read_dive(s, f.session)] }
+            // The server sends a chat's own events only to a window that has it open, so this is how the thread in the box hears of them.
+            if s.dock.mini.len() > 0 && f.session == s.dock.mini { return [read_mini(s), Ask.Overview { group: s.dock.group.clone() }] }
+            // The request itself goes only to windows the server knows are watching, which a new chat's may not be yet.
+            if s.open.len() > 0 && f.session == s.open && (f.status ?? "") == "needs you" && s.page.requests.len() == 0 { return [refresh(s)] }
+            return []
+        },
+        "sessions.changed" => return [Ask.List, Ask.Snoozed],
+        "model.changed" => if f.session == s.open { return [Ask.ChatModel { session: f.session.clone() }] },
+        "secrets.changed" => if s.tab == "secrets" { load_tab(mut s) },
+        "providers.changed" => if s.tab == "providers" { load_tab(mut s) },
+        "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
+        "request" => {
+            if f.request is .Some(request) && s.page.session == f.session && !s.answered.contains(request.id) {
+                s.page.requests.retain { r => r.id != request.id }
+                s.page.requests.push(request.clone())
+            }
+        },
+        "request.closed" => drop_request(mut s, f.id),
+        "alert" => if s.prefs.alerts && !s.focused { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) },
+        "session.moved" => {
+            for item in mut s.outbox { if item.session == f.from { item.session = f.to.clone() } }
+            if s.open == f.from {
+                // What was being typed moves along.
+                close_reply(mut s)
+                s.drafts.insert(f.to.clone(), s.draft.clone())
+                let asks = open_chat(mut s, f.to.clone())
+                asks.push(Ask.List)
+                return asks
+            }
+            return [Ask.List]
+        },
+        "hub.connected" => {
+            s.me.connected = true
+            if f.hermes is .Some(build) { s.agent = .Some(build.clone()) }
+            return reopen(s)
+        },
+        "hub.disconnected" => s.me.connected = false,
+        _ => (),
+    }
+    []
+}
+
+priv fn drop_request(mut s: State, id: str) {
+    s.page.requests.retain { r => r.id != id }
+}
+
+/// Applies one item from the server. Returns what to ask for next.
+pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } {
+    s.names_stale = true
+    match move item {
+        .Me { me } => {
+            // Only an owner may ask for the modules, so wait until the role is known.
+            let new_role = me.role != s.me.role
+            s.me = move me
+            if new_role { load_modules(mut s) }
+        },
+        .Chats { chats } => {
+            s.chats = move chats
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            let last = s.prefs.last_chat.clone()
+            if !s.started {
+                s.started = true
+                if s.open.len() == 0 && s.chats.any({ c => c.id == last }) { return open_chat(mut s, last) }
+            }
+        },
+        .Snoozed { chats } => s.snoozed = move chats,
+        .Archived { chats } => { s.archived = move chats; if s.modal is .Search { find_rows(mut s) } },
+        .Opened { page, since, heard } => return take_page(mut s, move page, since, heard),
+        .Watched { session } => if session.len() > 0 && session == s.open { s.heard += 1; return [refresh(s)] },
+        .NotAnswered { request, error } => {
+            let _ = s.answered.remove(request)
+            s.error = move error
+            if s.open.len() > 0 { return [refresh(s)] }
+        },
+        .MiniOpened { page, since } => { take_mini(mut s, move page, since); prune_outbox(mut s) },
+        .MiniNotOpened { session, error } => { s.minis.insert(session, MiniThread { error }); s.stale = true },
+        .Older { page, before } => {
+            s.loading_older = false
+            if s.page.session == page.session && (s.page.cursor ?? s.page.start) == before {
+                let Page { messages, start, cursor, .. } = move page
+                messages.append_move(std.mem.replace(mut s.page.messages, []))
+                s.page.messages = move messages
+                s.page.start = if start >= before { 0 } else { start }
+                // At the end of the chat, following the newest message already keeps the place.
+                s.keep_place = !s.follow
+                s.page.cursor = if cursor is .Some(c) { if c >= before { .Some(0) } else { .Some(c) } } else { .None }
+                s.stale = true
+            }
+        },
+        .Found { query, hits } => if query == s.typed.trim() { s.hits = move hits; s.searching = false; find_rows(mut s) },
+        .Frame { frame } => return on_frame(mut s, move frame),
+        .Linked { linked } => {
+            let was = s.linked
+            s.linked = linked
+            // Events may have been missed while disconnected.
+            if linked && !was {
+                if s.error.starts_with(UNTRUSTED) { s.error = "" }
+                load_offers(mut s)
+                load_modules(mut s)
+                let asks = reopen(s)
+                asks.append_move([Ask.Me, Ask.Snoozed, Ask.Groups { quiet: true }])
+                return asks
+            }
+        },
+        .Sent { session: asked, id, delivery } => {
+            let session = sent_to(s, id, asked)
+            if delivery.status == "stopped" { s.outbox.retain { o => o.id != id } }
+            for o in mut s.outbox {
+                if o.id == id { o.sent = delivery.status != "queued"; o.row_id = delivery.row_id }
+            }
+            let mini = session == s.dock.mini
+            if s.page.session == session && delivery.status != "stopped" { s.page.running = true }
+            if delivery.status == "queued" {
+                let waiting: Option<Outgoing> = .None
+                for o in s.outbox { if o.id == id { waiting = .Some(o.clone()) } }
+                s.outbox.retain { o => o.id != id }
+                if waiting is .Some(o) && s.page.session == session && !s.page.queued.any({ q => q.id == delivery.id }) {
+                    s.page.queued.push(Queued { id: delivery.id.clone(), text: o.text.clone(), timestamp: delivery.timestamp })
+                }
+            }
+            prune_outbox(mut s)
+            s.stale = true
+            if mini { return [read_mini(s), Ask.Overview { group: s.dock.group.clone() }] }
+        },
+        .NotSent { session: asked, id, text, files, error } => {
+            let session = sent_to(s, id, asked)
+            s.outbox.retain { o => o.id != id }
+            if session == answering(s) { put_back(mut s, move text, move files) }
+            s.error = move error
+            s.stale = true
+        },
+        .SentNow { session, error } => { let _ = s.hurried.remove(session); if error.len() > 0 { s.error = move error } },
+        .Created { delivery } => {
+            if s.open.len() == 0 {
+                let asks = open_chat(mut s, delivery.session.clone())
+                asks.push(Ask.List)
+                return asks
+            }
+            return [Ask.List]
+        },
+        .NotCreated { text, files, model, temporary, error } => {
+            if s.open.len() == 0 { put_back(mut s, move text, move files); if s.replying.len() > 0 { s.aside.model = move model } else { s.new_model = move model }; s.new_temporary = temporary; s.loading = false }
+            s.error = move error
+        },
+        .ChatModel { session, model } => s.chat_models.insert(session, model),
+        .AskModel { session, pick, said } => if session == s.open {
+            s.modal = .SwitchModel { session, pick: ModelSelection { confirm: .Some(said.confirmation.clone()), ..pick.clone() }, message: said.message.clone() }
+        },
+        .Jobs { session, jobs } => if session == s.open { s.jobs = move jobs },
+        .JobLog { id, text } => { s.log = .Some(ShownLog { id, text: if text.len() == 0 { "(no output yet)" } else { text } }); s.modal = .Log },
+        .Revealed { name, value, copy } => {
+            if s.modal is .Secret { .. } { s.set.error = "" }
+            if copy { s.copy = .Some(value); s.set.secret_copied = s.modal is .Secret { name: open, .. } && open == name; return [] }
+            s.revealed.insert(name.clone(), value)
+            touch_secret(mut s, name)
+        },
+        .NotRevealed { name, error } => if s.modal is .Secret { name: open, .. } && open == name { s.set.error = move error } else if !in_settings(s) { s.error = move error },
+        .Printed { session, text } => {
+            let after = if s.page.session == session { last_row(s.page.messages) ?? 0 } else { std.i64.MAX }
+            s.printed.push(Printed { session, key: "printed-${s.printed.len()}", after, text })
+            s.to_end = true
+            s.stale = true
+        },
+        .Picture { path, art } => {
+            // A picture for a chat that's no longer open.
+            if !s.asked.contains(path) { return [] }
+            if move art is .Some(p) { s.arrived.push(move p) } else { redraw_file(mut s, path); let _ = s.broken.insert(path) }
+        },
+        .Full { path, art } => if s.modal is .Picture { files, at } && at < files.len() && files[at].path == path { s.look.full_px = .Some(move art) },
+        .Paper { path, at, pages, art, no_tool } => learn_paper(mut s, path, at, pages, move art, no_tool),
+        .Playing { id, now } => heard_player(mut s, id, now),
+        .Film { id, art } => if s.player is .Some(p) && p.id == id { s.film_px = .Some(move art) },
+        .Previewed { path, sheet, page } => if s.modal is .Preview { file } && file.path == path && s.preview.sheet == sheet { s.preview = Preview { failed: page is .None, page, sheet } },
+        .Saved { path } => s.note = "Saved to $path",
+        .Picked { paths } => if s.files_for == box_name(s) { attach(mut s, paths) },
+        .Wave { path, levels } => { redraw_file(mut s, path); s.waves.insert(path, levels) },
+        .Peeked { path, text } => { redraw_file(mut s, path); s.snippets.insert(path, text) },
+        .Pasted { files, text } => if s.files_for != box_name(s) { () } else if files.len() > 0 { attach(mut s, files) } else if text.len() > 0 { s.edit.ops.push(.Insert(text)) },
+        .Part { part, path } => {
+            if part is .Thread(_) && !path.contains("/${segment(s.set.thread_of)}/") { return [] }
+            let _ = s.set.failed.remove(path)
+            if part is .Prompt(x) { take_prompt(mut s, path, x); return [] }
+            take_part(mut s, move part, path.contains("before="))
+            if path.starts_with("/api/usage") { return missing_usage(s) }
+        },
+        .Provider(item) => learn_provider(mut s, move item),
+        .Changed { tab } => {
+            s.set.busy = false
+            if tab == s.tab && s.set.doing.len() > 0 { let key = s.set.doing.clone(); settle(mut s, key, "") } else { s.set.error = "" }
+            if tab == s.tab { access_changed(mut s); if tab != "environments" { s.set.unfolded = "" }; load_tab(mut s) }
+            if tab == "general" { return [Ask.Me] }
+        },
+        .Invited { url } => {
+            s.set.busy = false
+            if s.modal is .Access(_) { s.modal = .Access(.InviteLink { url }) }
+            if s.tab == "users" { load_tab(mut s) }
+        },
+        .LogRead { turn, more, page, error } => log_read(mut s, turn, more, page, error),
+        .FiltersRead { filters, error } => filters_read(mut s, filters, error),
+        .MasterSaved { error } => master_saved(mut s, error),
+        .Services { services, error } => services_read(mut s, move services, error),
+        .MyLinks { links } => links_read(mut s, links),
+        .ServiceAnswered { turn, service, does, reply, error } => return service_answered(mut s, turn, service, does, reply, error),
+        .ModuleSaved { turn, modules } => { note_modules(mut s, modules); module_saved(mut s, turn, move modules) },
+        .ModuleNotSaved { turn, name, turning_on, error } => module_not_saved(mut s, turn, name, turning_on, error),
+        .AccountFound { turn, field, account, error } => account_found(mut s, turn, field, account, error),
+        .PresetsChanged { turn, picks, error } => presets_changed(mut s, turn, picks, error),
+        .SecretMade { turn, field, name } => secret_made(mut s, turn, field, name),
+        .Tested { name, result } => { s.set.testing = ""; s.set.tests.insert(name, result) },
+        .Desktops { of, rows, active, shots } => {
+            if of != s.desks.of { return [] }
+            s.desks.loading = false
+            if s.desks.busy.len() > 0 { return [] }
+            s.desks.error = ""
+            s.desks.rows = .Some(rows)
+            if active != s.desks.active { s.live = LivePicture {} }
+            s.desks.active = move active
+            s.new_shots.append_move(move shots)
+        },
+        .NoDesktops { of, error } => if of == s.desks.of { s.desks.loading = false; s.desks.error = move error; if of == "*" { load_modules(mut s) } },
+        .DesktopDone { name, error } => {
+            s.desks.busy.retain { n => n != name }
+            s.desks.failed = move error
+            s.desks.loaded_at = 0
+        },
+        .MachinesRead { rows, error } => machines_read(mut s, rows, error),
+        .MachineChanged { id, verb, error } => machine_changed(mut s, id, verb, error),
+        .Screen { name, shot } => if s.viewer is .Some(had) && had.name == name {
+            let w = had.clone()
+            s.viewer = .Some(w.clone())
+            s.new_shots.push(move shot)
+        },
+        .Viewed { name, seen } => return viewed(mut s, name, move seen),
+        .ViewLost { name } => lost_viewer(mut s, name),
+        .ViewFailed { name, error } => {
+            lost_viewer(mut s, name)
+            if s.viewer is .Some(w) && w.name == name { s.viewer = .Some(Viewer { error, ..w.clone() }) }
+        },
+        .Overview { data } => if data.group.id == s.dock.group {
+            s.dock.data = .Some(data)
+            // The thread in the box may have left the group.
+            if s.dock.mini.len() > 0 && mini_thread(s) is .None { show_thread(mut s, "", true) }
+        },
+        .Load { load, missing } => { s.foot.no_load = missing; if missing || load is .Some(_) { s.foot.load = load } },
+        .CacheRates { rates } => s.foot.cache = low_rates(rates),
+        .Release { release, turn, check, missing } => return release_read(mut s, release, turn, check, missing),
+        .NotUpdated { error } => { s.foot.error = move error; s.foot.started = false },
+        .AppUpdated(update) => heard_update(mut s, move update),
+        .Relaunch => { s.relaunch = true; s.closing = true },
+        .Groups { groups } => s.groups = move groups,
+        .Idle { group, result } => {
+            if group != s.dock.group { return [] }
+            s.dock.busy = false
+            if result.dry_run { s.dock.idle = .Some(result); return [] }
+            s.dock.idle = .None
+            return [Ask.List, Ask.Overview { group }]
+        },
+        .Speaking { id, secs, level } => if id == s.speech.id && (s.speech.phase is .Starting || s.speech.phase is .Recording) {
+            s.speech.phase = .Recording
+            s.speech.secs = secs
+            s.speech.level = level
+        },
+        .Heard { id, text } => if id == s.speech.id && s.speech.phase is .Transcribing { if take_words(mut s, text) { return act(mut s, .Submit) } },
+        .NotHeard { id, error } => if id == s.speech.id { s.speech = Dictating { id }; s.error = move error },
+        .Instructed { inbox, error } => {
+            s.reply_sending = false
+            let .Some(x) = inbox else { if s.tab == "requests" { s.set.error = error }; return [] }
+            take_inbox(mut s, x)
+            if s.tab != "requests" { return [] }
+            s.set.error = ""
+            if x.reply_session is .Some(session) { leave_tab(mut s); let asks = open_chat(mut s, session.clone()); asks.push(Ask.List); return asks }
+        },
+        .TabFailed { path, error } => {
+            // The window reads these on its own, so a page that doesn't show them shouldn't show their errors.
+            if path == "/api/owner-requests/count" || path == "/api/commands" || (path == "/api/environments" && s.tab != "environments") || (path == MASTER && error == MISSING) { return [] }
+            if path == "/api/modules" { s.modules_failed = s.desks_on is .None; if s.tab != "modules" { return [] } }
+            if s.tab != "models" && (path == "/api/dictation" || path == "/api/model" || path == "/api/model-picks") { return [] }
+            s.set.busy = false
+            s.set.testing = ""
+            if s.tab == "models" && path.len() > 0 { s.set.failed.insert(path, error); return [] }
+            if path.len() == 0 && s.set.doing.len() > 0 { let key = s.set.doing.clone(); unflip_tool(mut s, key); settle(mut s, key, error) } else { s.set.wrong_at = ""; s.set.error = move error }
+        },
+        .NoPicker => s.ask_path = true,
+        .SignInUrl { url } => if s.signing_in { s.link = .Some(url) },
+        .NotOpened { url } => if sign_in_not_opened(mut s, url) { return [] } else if s.signing_in { s.auth_error = "Open this link in your browser: $url" } else if s.set.accounts.pending is .Some(_) { service_not_opened(mut s) } else { s.error = "Couldn't open $url" },
+        .SignedIn { origin, cookie } => take_login(mut s, move origin, move cookie),
+        .SignInFailed { error } => if s.signing_in { s.signing_in = false; s.auth_error = move error },
+        .SignedOut => signed_out(mut s),
+        .TrayPressed { what, token } => return tray_pressed(mut s, what, move token),
+        .AlertClicked { session, token } => { s.raise = .Some(token); if s.screen == .Main { return open_target(mut s, .Chat(session)) } },
+        // Only the test button waits for an answer.
+        .AlertFailed => if s.tab == "notifications" { settle(mut s, "alert", "Desktop notification was not delivered") },
+        .AlertShown => if s.tab == "notifications" { settle(mut s, "alert", "") },
+        .ResetDone { key, usage, error } => { reset_done(mut s, key, usage, error); return missing_usage(s) },
+        .UsageRead { turn, provider, usage, error } => usage_read(mut s, turn, provider, usage, error),
+        .Failed { error } => { s.dock.busy = false; s.searching = false; s.error = move error; s.loading = false; s.loading_older = false },
+    }
+    []
+}
+
+priv const SECTION_ROWS: u64 = 50
+
+pub fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn add_titles(mut out: Vec<FoundRow>, mut seen: Set<str>, chats: Vec<Chat>, section: str, query: str) needs { std.sys.Clock } {
+    let added: u64 = 0
+    for c in chats {
+        if added == SECTION_ROWS { return }
+        if !lower(c.title).contains(query) || seen.contains(c.id) { continue }
+        let _ = seen.insert(c.id.clone())
+        out.push(FoundRow { section: section.clone(), id: c.id.clone(), title: c.title.clone(), archived: section == "archived"
+            icon: if section == "archived" { "archive" } else if section == "snoozed" { "clock" } else if c.notifications { "bell" } else { "message_square" }
+            age: if section == "snoozed" { wake_label(c.snoozed_until) } else { short_age(c.started_at) }
+            snoozed: section == "snoozed"
+        })
+        added += 1
+    }
+}
+
+/// Titles that match come first, from chats already here, then messages the server found.
+priv fn find_rows(mut s: State) needs { std.sys.Clock } { s.found = found_rows(s) }
+
+/// "5m", "3h", "2d" or "Jun 4".
+priv fn short_age(at: f64) -> str needs { std.sys.Clock } {
+    let minutes = (std.num.max(now_secs() - at, 0.0) / 60.0).to_u64()
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes}m" }
+    if minutes < 1440 { return "${minutes / 60}h" }
+    if minutes < 10080 { return "${minutes / 1440}d" }
+    let dt = local(at)
+    "${std.time.month_short(dt.date.month)} ${dt.date.day.to_u64()}"
+}
+
+priv fn found_rows(s: State) -> Vec<FoundRow> needs { std.sys.Clock } {
+    let query = lower(s.typed.trim())
+    let out: Vec<FoundRow> = []
+    let seen: Set<str> = Set.new()
+    add_titles(mut out, mut seen, s.chats, "chats", query)
+    add_titles(mut out, mut seen, s.snoozed, "snoozed", query)
+    add_titles(mut out, mut seen, s.archived, "archived", query)
+    for hit in s.hits {
+        if seen.contains(hit.id) { continue }
+        let _ = seen.insert(hit.id.clone())
+        out.push(FoundRow { section: "messages", id: hit.id.clone(), title: hit.title.clone(), snippet: hit.snippet.replace("\n", " "), archived: hit.archived, icon: if hit.archived { "archive" } else if hit.snoozed_until is .Some(_) { "clock" } else { "message_square" }, age: if hit.snoozed_until is .Some(until) { wake_label(until) } else { short_age(hit.at) }, snoozed: hit.snoozed_until is .Some(_) })
+    }
+    out
+}
+
+pub fn can_send(s: State) -> bool {
+    if !s.me.connected || !s.linked { return false }
+    if s.replying.len() > 0 { return !s.reply_sending && (s.speech.phase is .Recording || (s.speech.phase is .Idle && (s.draft.trim().len() > 0 || s.attached.len() > 0))) }
+    if s.speech.phase is .Recording { return !read_only(s) }
+    if !(s.speech.phase is .Idle) { return false }
+    (s.draft.trim().len() > 0 || s.attached.len() > 0) && !(s.open.len() == 0 && s.loading) && !read_only(s) && !needs_model(s)
+}
+
+/// Returns an unsent message to the chat's box, unless something else was typed since.
+priv fn put_back(mut s: State, move text: str, move files: Vec<str>) {
+    if s.replying.len() > 0 { if s.aside.text.len() == 0 { s.aside.text = move text; s.aside.files = move files } } else if s.draft.len() == 0 { set_draft(mut s, move text); s.attached = move files }
+}
+
+/// Which message box is showing.
+pub fn box_name(s: State) -> str { if s.replying.len() > 0 { "reply ${s.replying}" } else { answering(s) } }
+
+/// Everyone but the owner needs the server's leave to send files.
+pub fn can_attach(s: State) -> bool { s.me.role == "owner" || (s.me.attachments == .Some(true) && !s.page.source.starts_with("google-private")) }
+
+/// Chats that belong to Slack, Discord or a schedule can be read here but not answered.
+pub fn read_only(s: State) -> bool {
+    !(s.page.source == "" || s.page.source == "portal" || s.page.source == "google-private-active")
+}
+
+pub fn title_of(s: State, id: str) -> str {
+    for c in s.chats { if c.id == id { return c.title.clone() } }
+    for c in s.snoozed { if c.id == id { return c.title.clone() } }
+    if s.page.session == id { return s.page.title.clone() }
+    ""
+}
+
+priv fn change(session: str, move what: Change) -> Ask { Ask.Change { session: session.clone(), change: what } }
+
+/// Goes back to the chat. What the page showed goes with it.
+priv fn leave_tab(mut s: State) { if s.tab.len() > 0 { open_tab(mut s, "") } }
+
+priv fn post_tab(mut s: State, move path: str, move body: str) {
+    if s.set.busy { return }
+    s.set.busy = true
+    s.set.error = ""
+    s.set.wrong_at = ""
+    s.tab_asks.push(.Post { tab: s.tab.clone(), path, body })
+}
+
+/// Whether the form a field belongs to is being saved, so it can't be typed in.
+priv fn is_saving(s: State, key: str) -> bool {
+    if !s.set.busy { return false }
+    if key.starts_with("secret-") { return !(s.modal is .None) }
+    if s.tab == "general" { return key == "name" }
+    s.tab == "mcp" && (key == "mcp-name" || key == "mcp-url" || key == "mcp-command" || key == "mcp-token")
+}
+
+/// Applies one user action. Returns what to ask for next.
+pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
+    // Pressing anything else closes the Context page's tag menu.
+    if s.set.context.draft is .Some(_) && !(msg is .Context(_)) { cancel_tag(mut s.set.context) }
+    match move msg {
+        .Pick(id) => {
+            s.menu = Menu {}
+            for c in mut s.chats { if c.id == id { c.finished = false } }
+            s.modal = .None
+            leave_tab(mut s)
+            return open_chat(mut s, move id)
+        },
+        .NewChat => { leave_tab(mut s); return open_chat(mut s, "") },
+        .Edit(op) => if !s.reply_sending || s.replying.len() == 0 || op is .Focus(_) || op is .Release { s.edit.ops.push(move op) },
+        .Select(op) => s.sel.ops.push(move op),
+        .OpenPicker => { s.picking = true; s.preset_query = ""; s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" }) },
+        .ClosePicker => s.picking = false,
+        .FilterPresets(text) => s.preset_query = move text,
+        .PickPreset(id) => return pick_preset(mut s, id),
+        .PickRoute { provider, model } => return pick_model(mut s, ModelSelection { provider: .Some(provider), model: .Some(model) }),
+        .Star { provider, model } => s.tab_asks.push(.ChangePresets { turn: 0, path: "/api/model-picks/favorites", body: std.json.encode(ModelRoute { provider, model }) }),
+        .ResetModel => return pick_model(mut s, ModelSelection { reset: .Some(true) }),
+        .ToggleTemporary => s.new_temporary = !s.new_temporary,
+        .ToggleSide => toggle_side(mut s),
+        .TypeList(text) => if type_list(mut s, text) is .Some(go) { let asked = act(mut s, move go); s.row_moved = true; return asked },
+        .StepList(step) => { s.row_typed = ""; if step_list(s, step) is .Some(go) { let asked = act(mut s, move go); s.row_moved = true; return asked } },
+        .FocusRow => (),
+        .StepDivider { which, by } => step_divider(mut s, which, by),
+        .ResetDivider(which) => { s.held = .None; if which == .Side { s.prefs.side_width = 256.0 } else { s.prefs.files_width = 314.0 } },
+        .HoldDivider(which) => s.held = which,
+        .DragDivider { which, x } => drag_divider(mut s, which, x),
+        .Bar(op) => act_bar(mut s, op),
+        .ToggleFind => if s.open.len() > 0 && s.tab.len() == 0 { s.find = Finder { open: !s.find.open } },
+        .FindText(text) => s.find = Finder { open: true, text, go: true },
+        .FindStep(back) => step_find(mut s, back),
+        .RefreshChat => {
+            let asks: Vec<Ask> = [refresh(s), Ask.Jobs { session: s.open.clone() }]
+            if s.dock.group.len() > 0 { asks.push(Ask.Overview { group: s.dock.group.clone() }) }
+            return asks
+        },
+        .ShowJobs(open) => s.jobs_open = open,
+        .OpenLog(id) => { s.jobs_open = false; return [Ask.JobLog { session: s.open.clone(), id }] },
+        .Reveal { name, copy } => return [Ask.Reveal { name, copy }],
+        .Conceal(name) => { let _ = s.revealed.remove(name); touch_secret(mut s, name) },
+        .Hidden(change) => if !is_saving(s, "secret-value") { edit_dots(mut s.secret, mut s.secret_dots, change) },
+        .Context(op) => act_context(mut s, move op),
+        .Keep(op) => return act_secret(mut s, move op),
+        .Provider(op) => act_provider(mut s, move op),
+        .Preset(op) => act_preset(mut s, move op),
+        .Foot(op) => return act_foot(mut s, move op),
+        .Master(op) => act_master(mut s, move op),
+        .ShowSecret => { s.secret_shown = !s.secret_shown; show_dots(mut s) },
+        .Submit => {
+            if s.speech.phase is .Recording { finish_dictation(mut s, true); return [] }
+            if s.replying.len() > 0 { send_reply(mut s); return [] }
+            if needs_model(s) && s.speech.phase is .Idle && (s.draft.trim().len() > 0 || s.attached.len() > 0) {
+                if needs_provider(s) { open_tab(mut s, "providers"); return [] }
+                return act(mut s, .OpenPicker)
+            }
+            if !can_send(s) { return [] }
+            let text = s.draft.trim()
+            set_draft(mut s, "")
+            let files = std.mem.replace(mut s.attached, [])
+            s.attached_from = 0
+            s.to_end = true
+            if s.open.len() == 0 {
+                s.loading = true
+                return [Ask.Create { text, files, model: std.mem.replace(mut s.new_model, .None), temporary: std.mem.replace(mut s.new_temporary, false) }]
+            }
+            let to = answering(s)
+            if to == s.open && files.len() == 0 && is_command(s, text) { return [Ask.Run { session: s.open.clone(), text }] }
+            s.sends += 1
+            let at = now_secs()
+            let id = "blood-${(at * 1000.0).to_u64()}-${s.sends}"
+            s.outbox.push(Outgoing { session: to.clone(), id: id.clone(), text: text.clone(), at, files: files.clone() })
+            s.stale = true
+            return [Ask.Send { session: to, id, text, files }]
+        },
+        .SendNow(id) => {
+            if s.hurried.contains(s.page.session) { return [] }
+            for q in s.page.queued {
+                if q.id != id { continue }
+                s.hurried.insert(s.page.session.clone(), id.clone())
+                return [Ask.SendNow { session: s.page.session.clone(), id, timestamp: q.timestamp }]
+            }
+        },
+        .Stop => return [change(answering(s), .Stop)],
+        .Toggle(key) => if s.expanded.contains(key) { let _ = s.expanded.remove(key) } else { let _ = s.expanded.insert(move key) },
+        .Copy(text) => s.copy = .Some(text),
+        .OpenOutside(url) => s.link = .Some(url),
+        .OpenLink(url) => {
+            if target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) }
+            s.link = .Some(url)
+        },
+        .Older => {
+            if s.loading_older { return [] }
+            let before = s.page.cursor ?? s.page.start
+            if before > 0 { s.loading_older = true; return [Ask.Older { session: s.page.session.clone(), before }] }
+        },
+        .DismissError => s.error = "",
+        .DismissNote => s.note = "",
+        .TypeOrigin(text) => s.origin_text = move text,
+        .SubmitOrigin => submit_origin(mut s),
+        .StartSignIn => start_sign_in(mut s),
+        .CancelSignIn => cancel_sign_in(mut s),
+        .ChangeServer => change_server(mut s),
+        .EditServer => { s.set.typed.insert("server", s.origin.clone()); s.set.unfolded = "server" },
+        .SaveServer => save_server(mut s),
+        .SignOut => sign_out(mut s),
+        .ToggleAlerts => s.prefs.alerts = !s.prefs.alerts,
+        .SetTheme(theme) => { s.prefs.theme = theme },
+        .ToggleNest => { s.prefs.nest_chats = !s.prefs.nest_chats; s.rows = build_rows(s.chats, s.prefs.nest_chats) },
+        .TestAlert => { s.set.error = ""; s.alerts.push(Alert { session: "", title: "Nako Desktop", body: "Native notifications are working." }) },
+        .ResetUsage { key, body } => {
+            if s.set.busy { return [] }
+            s.set.busy = true
+            s.set.error = ""
+            s.set.wrong_at = ""
+            s.tab_asks.push(.Reset { key, body })
+        },
+        .AddPasskey => s.link = .Some("${s.origin}/#/settings/account"),
+        .Attach => { s.files_for = box_name(s); s.file_asks.push(.Pick) },
+        .OpenPage(file) => s.modal = .Page { file },
+        .FocusTyped | .TookDrop | .FocusDraft => (),
+        .TypePath => { s.ask_path = false; s.typed = ""; s.modal = .Attach },
+        .Detach(i) => if !(s.reply_sending && s.replying.len() > 0) { let _ = try s.attached.remove(i); s.attached_from -= std.num.min(s.attached_from, 1) },
+        .MoveAttached(on) => if !on { s.attached_from -= std.num.min(s.attached_from, 1) } else if s.attached_from + 1 < s.attached.len() { s.attached_from += 1 },
+        .MoveFiles { key, on } => {
+            let at = s.reels.lookup(key) ?? 0
+            s.reels.insert(key, if on { at + 1 } else { at - std.num.min(at, 1) })
+        },
+        .View { files, at } => open_pictures(mut s, move files, at),
+        .Look(op) => act_look(mut s, move op),
+        .PlayFile { file, reel } => open_player(mut s, move file, move reel),
+        .Play(op) => act_player(mut s, op),
+        .Preview(file) => {
+            s.preview = Preview {}
+            s.file_asks.push(.Open { file: file.clone(), sheet: 0 })
+            s.modal = .Preview { file }
+        },
+        .MovePreview(on) => if s.preview.page is .Some(p) { s.preview.from = if on { std.num.min(s.preview.from + 1, columns_of(p.rows).len()) } else { s.preview.from - std.num.min(s.preview.from, 1) } },
+        .OpenSheet(sheet) => if s.modal is .Preview { file } { s.preview.sheet = sheet; s.file_asks.push(.Open { file: file.clone(), sheet }) },
+        .ShowInChat => show_in_chat(mut s),
+        .Save(file) => { s.modal = .None; s.file_asks.push(.Save { file }) },
+        .Window(what) => { s.grabbed = .None; s.window_asks.push(what) },
+        .CloseWindow => s.closing = true,
+        .Grab(at) => s.grabbed = at,
+        .SnoozedMenu { session, x, y } => s.menu = Menu { snoozed: session, x, y },
+        .OpenMenu { session, x, y } => s.menu = Menu { session, x, y },
+        .CloseMenu => s.menu = Menu {},
+        .Pin { session, pinned } => {
+            s.menu = Menu {}
+            for c in mut s.chats { if c.id == session { c.pinned = pinned } }
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            return [change(session, .Pin { pinned })]
+        },
+        .Archive(session) => {
+            s.menu = Menu {}
+            s.chats.retain { c => c.id != session }
+            s.snoozed.retain { c => c.id != session }
+            s.hits.retain { hit => hit.id != session }
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            if s.modal is .Search { find_rows(mut s) }
+            return [change(session, .Archive { archived: true })]
+        },
+        .StartRename(session) => { s.menu = Menu {}; s.typed = title_of(s, session); s.modal = .Rename { session } },
+        .StartSnooze(session) => { s.menu = Menu {}; s.presets = snooze_presets()
+            s.wake_date = std.time.format_date(std.time.add_days(local(now_secs()).date, 1))
+            s.wake_time = "09:00"
+            s.wrong = ""
+            s.modal = .Snooze { session }
+        },
+        .WakeDate(text) => { s.wake_date = move text; s.wrong = "" },
+        .WakeTime(text) => { s.wake_time = move text; s.wrong = "" },
+        .SnoozeTyped => {
+            let until = try { typed_wake(s.wake_date, s.wake_time)? } catch { Refused { message } => { s.wrong = message; return [] } }
+            return act(mut s, .SnoozeUntil(until))
+        },
+        .StartDelete(session) => { s.menu = Menu {}; s.modal = .Delete { session } },
+        .Typed(text) => {
+            s.typed = move text
+            s.wrong = ""
+            if s.modal is .Search {
+                let query = s.typed.trim()
+                s.found_at = 0
+                let ask = s.me.role == "owner" && std.text.char_count(query) >= 2
+                if !ask { s.hits = [] }
+                s.searching = ask
+                find_rows(mut s)
+                if !ask { return [] }
+                return [Ask.Search { query }]
+            }
+        },
+        .Tab(tab) => { s.menu = Menu {}; s.picking = false; open_tab(mut s, move tab) },
+        .ReloadTab => { if s.tab == "requests" { load_tab(mut s); return [] }; if s.tab == "desktops" && s.desks_on != .Some(true) { load_modules(mut s) }; s.desks.loaded_at = 0; s.machines.due = 0; let tab = s.tab.clone(); open_tab(mut s, move tab) },
+        .Access(op) => act_access(mut s, move op),
+        .Service(op) => act_service(mut s, move op),
+        .Module(op) => return act_module(mut s, move op),
+        .Unfold(key) => {
+            s.set.unfolded = if s.set.unfolded == key { "" } else { key }
+            let _ = s.set.typed.remove("menu-filter")
+            s.set.menu_x = 0.0
+            if s.set.unfolded == "speech-model" && s.dictation is .Some(d) && d.models is .None { s.tab_asks.push(.Read { part: "dictation", path: "/api/dictation?models=1" }) }
+        },
+        .TypeIn { key, text } => {
+            if is_saving(s, key) { return [] }
+            if key == s.set.wrong_at { s.set.wrong_at = ""; s.set.error = "" }
+            s.set.typed.insert(key, text)
+        },
+        .DesktopMenu { name, x, y } => s.menu = Menu { desk: name, x, y },
+        .NewDesktop => { s.typed = ""; s.wrong = ""; s.modal = .NewDesktop },
+        .PurgeDesktop(name) => { s.menu = Menu {}; s.modal = .Purge { name } },
+        .DoDesktop { name, verb } => { s.menu = Menu {}; act_desktop(mut s, move name, move verb) },
+        .DismissDesks => { s.desks.error = ""; s.desks.failed = "" },
+        .Machine(op) => act_machine(mut s, move op),
+        .OpenDesktop { name, instance } => {
+            s.menu = Menu {}
+            if s.desks.active == name { let _ = s.prefs.dismissed.remove(s.open) }
+            open_viewer(mut s, name, instance, "")
+        },
+        .Remote(events) => send_input(mut s, events),
+        .Account { index, pick } => point_account(mut s, index, pick),
+        .Dive(op) => return act_dive(mut s, move op),
+        .SizeViewer => if s.viewer is .Some(w) { s.viewer = .Some(Viewer { full: !w.full, zoom: LookAt {}, ..w.clone() }); s.dive_dirty = true },
+        .CloseViewer => return close_viewer(mut s),
+        .GroupMenu { group, x, y } => s.menu = Menu { group, x, y },
+        .StartGroupRename(group) => {
+            s.menu = Menu {}
+            for c in s.chats { if c.group is .Some(g) && g.id == group { s.typed = g.name.clone() } }
+            s.modal = .RenameGroup { group }
+        },
+        .StartMove(session) => { s.menu = Menu {}; s.typed = ""; s.modal = .MoveChat { session }; return [Ask.Groups { quiet: false }] },
+        .MoveTo { session, group } => {
+            s.modal = .None
+            for c in mut s.chats { if c.id == session { c.group = group.clone() } }
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            let id = if group is .Some(g) { std.json.encode<str>(g.id) } else { "null" }
+            return [Ask.Regroup { path: "sessions/${segment(session)}/group", body: "{\"group\":$id}" }]
+        },
+        .GroupColor { group, color } => {
+            s.menu = Menu {}
+            edit_group(mut s, group) { mut g => g.color = color.clone() }
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            return [Ask.Regroup { path: "groups/${segment(group)}", body: "{\"color\":${std.json.encode<str>(color)}}" }, Ask.Overview { group }]
+        },
+        .GroupLead { group, lead } => {
+            s.menu = Menu {}
+            edit_group(mut s, group) { mut g => g.lead_session = lead.clone() }
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            let id = if lead is .Some(l) { std.json.encode<str>(l) } else { "null" }
+            return [Ask.Regroup { path: "groups/${segment(group)}", body: "{\"lead_session\":$id}" }]
+        },
+        .Ungroup(group) => {
+            s.menu = Menu {}
+            leave_group(mut s, group)
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            return [Ask.Regroup { path: "groups/${segment(group)}/remove", body: "{}" }]
+        },
+        .ArchiveGroup(group) => {
+            s.menu = Menu {}
+            let sessions = members_of(s, group)
+            s.chats.retain { c => !sessions.contains(c.id) }
+            s.rows = build_rows(s.chats, s.prefs.nest_chats)
+            return [Ask.ArchiveGroup { group, sessions }]
+        },
+        .ToggleDock => {
+            s.dock.open = !s.dock.open
+            s.dock.idle = .None
+            if s.dock.open { return [Ask.Overview { group: s.dock.group.clone() }] }
+        },
+        .OpenMini(id) => { show_thread(mut s, id, true); return [read_mini(s)] },
+        .CloseMini => show_thread(mut s, "", true),
+        .CollapseDock => show_thread(mut s, "", false),
+        .StepDock => show_thread(mut s, "", s.dock.mini.len() > 0),
+        .ToggleArchived => s.dock.archived = !s.dock.archived,
+        .ArchiveIdle { dry } => {
+            if s.dock.busy { return [] }
+            s.dock.busy = true
+            return [Ask.ArchiveIdle { group: s.dock.group.clone(), dry }]
+        },
+        .ForgetIdle => s.dock.idle = .None,
+        .StartDictation => start_dictation(mut s),
+        .FinishDictation => finish_dictation(mut s, false),
+        .CancelDictation => cancel_dictation(mut s),
+        .ShowFiles(open) => show_files(mut s, open),
+        .FindFile(text) => find_file(mut s, move text),
+        .ShrinkLive => { s.live.small = !s.live.small; s.desks.loaded_at = 0 },
+        .DismissLive => if live_desk(s) is .Some(d) { s.prefs.dismissed.insert(s.open.clone(), run_of(d)) },
+        .DragLive(op) => act_live(mut s, move op),
+        .OpenDoc { id, tab } => {
+            s.set.error = ""
+            // Switching a sheet's tab keeps the old rows up until the new ones come.
+            if s.set.doc.id != id { s.set.doc = OpenDoc { id: id.clone() } }
+            s.tab_asks.push(.Read { part: "doc", path: doc_path(id, tab) })
+        },
+        .CloseDoc => { s.set.doc = OpenDoc {}; s.set.error = "" },
+        .Post { path, body } => {
+            if s.tab == "models" && is_model_menu(s.set.unfolded) { s.set.unfolded = "" }
+            post_tab(mut s, move path, move body)
+        },
+        .PostTyped { path, name, key } => {
+            let value = typed_in(s, key).trim()
+            if value.len() == 0 { return [] }
+            post_tab(mut s, move path, "{${std.json.encode<str>(name)}:${std.json.encode<str>(value)}}")
+            if s.tab == "general" { s.set.doing = move key } else { let _ = s.set.typed.remove(key) }
+        },
+        .Read { part, path } => s.tab_asks.push(.Read { part, path }),
+        .AddMcp => {
+            let name = typed_in(s, "mcp-name").trim()
+            if name.len() == 0 { s.set.error = "Enter a server name."; return [] }
+            let body = "{\"name\":${std.json.encode<str>(name)}"
+            let url = typed_in(s, "mcp-url").trim()
+            if url.len() > 0 { body.push(",\"url\":${std.json.encode<str>(url)}") }
+            let words = [w.clone() for w in typed_in(s, "mcp-command").split(" ") if w.len() > 0]
+            if words.len() > 0 { body.push(",\"command\":${std.json.encode<str>(words[0])},\"args\":${std.json.encode(words.slice(1, words.len()))}") }
+            let token = typed_in(s, "mcp-token").trim()
+            if token.len() > 0 { body.push(",\"token\":${std.json.encode<str>(token)}") }
+            body.push("}")
+            post_tab(mut s, "/api/mcp/servers", body)
+            s.set.typed = Map.new()
+        },
+        .TestMcp(name) => { s.set.testing = name.clone(); s.tab_asks.push(.Test { name }) },
+        .SetTools { server, body, tool } => {
+            if s.set.busy || s.set.testing == server { return [] }
+            flip_tool(mut s, server, tool)
+            s.set.wrong_at = ""
+            s.set.doing = tool_key(server, tool)
+            post_tab(mut s, "/api/mcp/servers/${segment(server)}/tools", move body)
+        },
+        .ShowShell(on) => { s.set.shell = on; s.set.errors = .None; load_tab(mut s) },
+        .AllTurns(on) => { s.set.all_turns = on; s.set.turns = .None; load_tab(mut s) },
+        .OpenThread(id) => {
+            s.set.thread = .None
+            s.set.thread_of = if s.set.thread_of == id { "" } else { id }
+            if s.set.thread_of.len() > 0 { s.tab_asks.push(.Read { part: "thread", path: "/api/owner-requests/${segment(s.set.thread_of)}/conversation" }) }
+        },
+        .ReplyTo(id) => toggle_reply(mut s, move id),
+        .CloseTurn => s.set.timeline = .None,
+        .Confirm => {
+            let modal = std.mem.replace(mut s.modal, .None)
+            match move modal {
+                .Rename { session } => {
+                    let title = s.typed.trim()
+                    if title.len() == 0 { return [] }
+                    for c in mut s.snoozed { if c.id == session { c.title = title.clone() } }
+                    for c in mut s.chats { if c.id == session { c.title = title.clone() } }
+                    if s.page.session == session { s.page.title = title.clone() }
+                    return [change(session, .Rename { title })]
+                },
+                .Delete { session } => {
+                    s.chats.retain { c => c.id != session }
+                    s.snoozed.retain { c => c.id != session }
+                    s.archived.retain { c => c.id != session }
+                    s.rows = build_rows(s.chats, s.prefs.nest_chats)
+                    let asks: Vec<Ask> = if s.open == session { open_chat(mut s, "") } else { [] }
+                    let _ = s.drafts.remove(session)
+                    asks.push(change(session, .Delete))
+                    return asks
+                },
+                .Attach => {
+                    let path = s.typed.trim()
+                    if path.len() > 0 { attach(mut s, [path]) }
+                },
+                .NewDesktop => {
+                    let name = lower(s.typed.trim())
+                    let taken = (s.desks.rows ?? []).any({ d => d.name == name })
+                    if !valid_desktop_name(name) || taken {
+                        s.wrong = if taken { "Desktop \"$name\" already exists." } else { "Use lowercase letters, numbers, and dashes." }
+                        s.modal = .NewDesktop
+                        return []
+                    }
+                    let rows: Vec<DesktopInfo> = (s.desks.rows ?? []).clone()
+                    rows.push(DesktopInfo { name: name.clone(), state: "starting", since: .None, owner_chat: .None })
+                    s.desks.rows = .Some(rows)
+                    act_desktop(mut s, move name, "")
+                },
+                .RenameGroup { group } => {
+                    let name = s.typed.trim()
+                    if name.len() == 0 { return [] }
+                    edit_group(mut s, group) { mut g => g.name = name.clone() }
+                    s.rows = build_rows(s.chats, s.prefs.nest_chats)
+                    return [Ask.Regroup { path: "groups/${segment(group)}", body: "{\"name\":${std.json.encode<str>(name)}}" }, Ask.Overview { group }]
+                },
+                .MoveChat { session } => {
+                    let name = s.typed.trim()
+                    if name.len() == 0 { s.modal = .MoveChat { session }; return [] }
+                    return [Ask.NewGroup { name, session }]
+                },
+                .RemoveMachine { id } => change_machine(mut s, id, "forget"),
+                .Purge { name } => act_desktop(mut s, move name, "purge"),
+                .SwitchModel { session, pick, .. } => return [Ask.SetModel { session, pick }],
+                .Search => return act(mut s, .Found(s.found_at)),
+                _ => (),
+            }
+        },
+        .SnoozeUntil(until) => {
+            let modal = std.mem.replace(mut s.modal, .None)
+            if move modal is .Snooze { session } {
+                s.chats.retain { c => c.id != session }
+                for c in mut s.snoozed { if c.id == session { c.snoozed_until = until } }
+                s.rows = build_rows(s.chats, s.prefs.nest_chats)
+                let asks: Vec<Ask> = if s.open == session { open_chat(mut s, "") } else { [] }
+                asks.append_move([change(session, .Snooze { until: .Some(until) }), Ask.Snoozed])
+                return asks
+            }
+        },
+        .Wake(session) => {
+            s.menu = Menu {}
+            s.snoozed.retain { c => c.id != session }
+            for hit in mut s.hits { if hit.id == session { hit.snoozed_until = .None } }
+            if s.modal is .Search { find_rows(mut s) }
+            return [change(session, .Snooze { until: .None }), Ask.List]
+        },
+        .OpenSearch => { s.menu = Menu {}; s.typed = ""; s.hits = []; s.searching = false; s.found_at = 0; s.modal = .Search; find_rows(mut s); return [Ask.Archived] },
+        .StepFound { up } => s.found_at = if up { if s.found_at > 0 { s.found_at - 1 } else { 0 } } else { std.num.min(s.found_at + 1, std.num.max(s.found.len(), 1) - 1) },
+        .Found(i) => {
+            let rows = s.found.clone()
+            if i >= rows.len() { return [] }
+            let hit = rows[i].clone()
+            leave_tab(mut s)
+            s.modal = .None
+            if hit.archived { s.archived.retain { c => c.id != hit.id } }
+            let asks: Vec<Ask> = if hit.archived { [change(hit.id, .Archive { archived: false })] } else { [] }
+            asks.append_move(open_chat(mut s, hit.id.clone()))
+            return asks
+        },
+        .CloseModal => if s.modal is .Access(_) { close_access(mut s) } else if s.modal is .Service(_) { close_service(mut s) } else if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { close_module(mut s) } else if s.modal is .Secret { .. } { close_secret(mut s) } else if is_provider_dialog(s.modal) { close_provider(mut s) } else if s.modal is .EditPreset || (s.modal is .Confirmed { .. } && s.set.preset.saved) { open_presets(mut s) } else { s.modal = .None },
+        .Approve { request, choice } => {
+            let _ = s.answered.insert(request.clone())
+            drop_request(mut s, request)
+            return [Ask.Answer { request, result: "{\"choice\":${std.json.encode<str>(choice)}}" }]
+        },
+        .Reply { request, qid, text } => {
+            s.answers.retain { a => !(a.request == request && a.qid == qid) }
+            s.answers.push(Answer { request, qid, text })
+        },
+        .SendAnswers(request) => {
+            let said: str = ""
+            for a in s.answers {
+                if a.request != request || a.text.trim().len() == 0 { continue }
+                if said.len() > 0 { said.push(",") }
+                said.push("${std.json.encode<str>(a.qid)}:${std.json.encode<str>(a.text.trim())}")
+            }
+            if said.len() == 0 { return [] }
+            let _ = s.answered.insert(request.clone())
+            drop_request(mut s, request)
+            s.answers.retain { a => a.request != request }
+            return [Ask.Answer { request, result: "{\"answers\":{$said}}" }]
+        },
+        .Secret(text) => if !is_saving(s, "secret-value") { s.secret = move text },
+        .SaveSecret { request, value } => {
+            let _ = s.answered.insert(request.clone())
+            drop_request(mut s, request)
+            std.text.zeroize(mut s.secret)
+            s.secret = ""
+            s.secret_shown = false
+            s.secret_dots = ui.TextField {}
+            if value is .Some(v) { return [Ask.Answer { request, result: "{\"value\":${std.json.encode<str>(v)}}" }] }
+            return [Ask.Answer { request, result: "{\"declined\":true}" }]
+        },
+    }
+    []
+}

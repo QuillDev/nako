@@ -1,0 +1,21 @@
+namespace nako_agent.db
+
+priv fn found(word: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM messages_fts WHERE messages_fts MATCH $word".scalar<i64>()? }
+
+test "messages saved without the search triggers are found, given a sender, and can be deleted" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        migrate()?
+        let s = create_session(NewSession { source: "portal", chat_id: .Some("c") })?
+        for name in ["messages_ai", "messages_au", "messages_ad"] { let _ = sql.exec("DROP TRIGGER $name", [])? }
+        let _ = sql"INSERT INTO messages(session_id, role, content, timestamp) VALUES(${s.id}, 'user', 'zebra', 1), (${s.id}, 'user', NULL, 2), (${s.id}, 'assistant', 'giraffe', 3)".exec()?
+        delete_kv(SENDERS_DONE)?
+        migrate()?
+        assert found("zebra")? == 1 && found("giraffe")? == 1
+        let rows = get_messages(s.id, false)?
+        assert rows.len() == 3 && rows[0].sender_id == .Some("owner") && rows[2].sender_id.is_none()
+        migrate()?
+        assert found("zebra")? == 1
+        let _ = delete_chat(s, "/home")?
+        assert get_messages(s.id, false)?.len() == 0 && found("zebra")? == 0
+    }
+}

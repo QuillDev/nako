@@ -1,0 +1,723 @@
+/// The gateway's own tools for every chat: `send_message`, `slack_message`, `message_log`, `cronjob_manage` and `session_search`. A tool worker asks the database thread, which checks the
+/// sender, and Slack's or Discord's own workers do the posting.
+namespace nako_gateway
+
+pub const SEND_MESSAGE_ABOUT: str = "Send a message to a connected platform or chat target: 'portal:new' (posts into a new portal chat but starts no agent turn; for a working thread use spawn_thread), 'portal:inbox', 'portal:<chat_id>' or 'portal:<session_id>' for an existing portal thread, 'discord', 'discord:<channel_id>', 'slack', 'slack:<channel_id>', 'slack:<channel_id>:<thread_ts>', or 'origin'. Write markdown; the connector converts it (Slack tables become table blocks). Optional media_files attaches local image/file paths. Slack returns the posted message ts values for slack_message edits. For Slack, if no message is warranted, skip the call or pass only NO_REPLY without attachments."
+pub const MESSAGE_LOG_ABOUT: str = "Read the log of everything seen and done on Slack and Discord: every message in channels the bot is in (answered or not), what the bot decided about each and why, every message it posted (replies, cron, send_message), edits, deletes, and every reaction. Use this instead of fetching Slack history. Filter by platform, channel, thread (a thread's ts), user, kinds, text (substring), since/until (unix seconds); newest first, page back with before=<last id>. Pass message_id with platform and channel to get one message with its edits, decisions, replies and reactions. Rows marked backfilled were rebuilt from Slack history: their time is the message's own and their reactions are as they stood then, with no removals. When the log has nothing for a Slack channel or thread (history from before logging started), it reads Slack instead and says so with source: \"slack\"."
+pub const SLACK_MESSAGE_ABOUT: str = "Edit or delete a message the bot already posted in Slack, through the connector. action 'edit' replaces its text with new markdown (converted like send_message, tables included; optional blocks), 'delete' removes it. Use edit to fix or extend a sent message instead of posting a second one."
+pub const SLACK_FILE_ABOUT: str = "Download a file someone posted in Slack (its file id like F0123, or its url_private_download) with the bot's access. Returns the local path; open images with vision_analyze."
+priv const SLACK_FILE_SCHEMA: str = r#"{"type":"object","properties":{"file":{"type":"string","minLength":1}},"required":["file"]}"#
+pub const SESSION_SEARCH_ABOUT: str = "Search past conversations by full-text query, or read one conversation's messages by session_id (paged with offset/limit)."
+priv const SESSION_SEARCH_SCHEMA: str = r#"{"type":"object","properties":{"query":{"type":"string"},"session_id":{"type":"string"},"limit":{"default":20,"type":"integer","minimum":1,"maximum":100},"offset":{"default":0,"type":"integer","minimum":0,"maximum":9007199254740991},"include_archived":{"default":true,"type":"boolean"}}}"#
+priv const SLACK_MESSAGE_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["edit","delete"]},"target":{"type":"string","minLength":1,"description":"slack:<channel_id>"},"ts":{"type":"string","minLength":1,"description":"The message's ts, from send_message or the channel history"},"message":{"type":"string"},"blocks":{"description":"Slack only: Block Kit blocks to post as one message (e.g. a data_visualization chart); `message` becomes the notification fallback. Markdown tables need no blocks.","type":"array","items":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}}},"required":["action","target","ts"]}"#
+priv const SEND_MESSAGE_SCHEMA: str = r#"{"type":"object","properties":{"target":{"type":"string","minLength":1},"message":{"type":"string"},"media_files":{"type":"array","items":{"type":"string"}},"blocks":{"description":"Slack only: Block Kit blocks to post as one message (e.g. a data_visualization chart); `message` becomes the notification fallback. Markdown tables need no blocks.","type":"array","items":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}}},"required":["target","message"]}"#
+priv const MESSAGE_LOG_SCHEMA: str = r#"{"type":"object","properties":{"platform":{"type":"string","enum":["slack","discord"]},"channel":{"type":"string"},"thread":{"description":"Slack thread ts: the thread's parent and its replies","type":"string"},"message_id":{"description":"With platform and channel: everything about this one message","type":"string"},"user":{"type":"string"},"kinds":{"type":"array","items":{"type":"string","enum":["message","edited","deleted","decision","sent","reaction_added","reaction_removed"]}},"text":{"type":"string"},"since":{"type":"number"},"until":{"type":"number"},"before":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"limit":{"default":50,"type":"integer","minimum":1,"maximum":200}}}"#
+
+/// One message for a platform's workers to post.
+pub struct HostSend {
+    pub id: str, pub turn: str, pub from_chat: str,
+    /// A channel, or a whole chat key whose person is checked before the post. Empty when it goes to the owner's own DM.
+    pub chat: str, pub thread: Option<str>, pub text: str, pub blocks: Vec<std.json.Value>,
+    /// "edit" or "delete" for a Slack message already posted, named by `ts`. "download" saves the Slack file `text` names, and "links" looks for `text` in the messages `links` allows. Empty posts a new one.
+    pub action: str = "", pub ts: str = "",
+    pub links: Option<EventLinks> = .None,
+    taken: bool = false, result: Option<std.json.Value> = .None,
+}
+
+pub enum HostAsk {
+    Call { name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext },
+    Result { platform: str, id: str },
+    /// A message of the server's own for the owner, to a target from its settings.
+    Notify { target: str, text: str },
+    /// Nobody is waiting any more, so a message that hasn't gone out stays unsent.
+    Drop { platform: str, id: str },
+    /// Saves who a thread works for, once its message is in.
+    Origin { session: str, origin: TaskOrigin },
+    /// Whether the turn's sender may use their connected accounts, and whether they may change something with them.
+    MayWork { ctx: nako_agent.tools.ToolContext },
+    MayWrite { ctx: nako_agent.tools.ToolContext },
+    /// Whether the call comes from the owner's own turn.
+    IsOwner { ctx: nako_agent.tools.ToolContext },
+    /// Claims an ERP change before it is sent, and saves or drops the claim after.
+    HoldWrite { key: str, value: str, event: str },
+    EndWrite { key: str, value: str, next: Option<str> },
+    /// Whether a code change may still be drafted for this turn's sender, by the settings, and with Slack's fresh word too.
+    MayDraft { ctx: nako_agent.tools.ToolContext },
+    ConfirmDraft { ctx: nako_agent.tools.ToolContext },
+    /// Takes a thread's only draft, and saves its PR.
+    ClaimDraft { ctx: nako_agent.tools.ToolContext, key: str, value: str },
+    SaveDraft { key: str, value: str },
+    EndDraft { ctx: nako_agent.tools.ToolContext, result: DraftResult },
+}
+
+/// `Read` and `Search` let the worker read the database itself, since a search can take seconds. `Portal` and `Spawn` let it call this server's own port.
+pub enum HostAnswer { Done { value: std.json.Value }, Wait { platform: str, id: str }, Read, Search { reader: ContextReader }, Portal, Spawn { plan: SpawnPlan }, Draft { job: DraftJob } }
+
+pub linear struct HostCall { ask: HostAsk, back: std.sync.Sink<Option<HostAnswer>> }
+
+/// A secret a Portal turn waits for the owner to type. `params` is what the card shows. The typed value is never kept here.
+pub struct SecretAsk { pub id: str, pub turn: str, pub session: str, pub params: str, pub shown: bool = false, pub result: Option<std.json.Value> = .None }
+
+/// A member's `spawn_thread`, waiting for the thread that runs their turn.
+pub struct WorkerAsk { pub id: str, pub turn: str, pub session: str, pub args: std.json.Value, pub result: Option<std.json.Value> = .None }
+
+/// A call to a tool that only its turn has, made through tool_call or running code. The thread that runs the turn decides and answers.
+pub struct OwnAsk { pub id: str, pub turn: str, pub session: str, pub name: str, pub args: std.json.Value, pub taken: bool = false, pub result: Option<std.json.Value> = .None }
+
+/// Something running that a restart would cut off. `name` is set when it has no chat to take a title from.
+pub struct BusyWork { pub session: str = "", pub turn: str = "", pub name: str = "", pub status: str }
+
+/// What the tools leave for others: Portal messages the server still has to show in open windows, secrets to ask for, and jobs to run.
+pub struct HostNews { pub posted: Vec<PortalPost> = [], pub secrets: Vec<SecretAsk> = [], pub workers: Vec<WorkerAsk> = [], pub own: Vec<OwnAsk> = [],
+    /// Background commands of Slack and Discord chats that ended.
+    pub ended: Vec<nako_agent.tools.JobNotice> = [], chats: Vec<BusyWork> = [], count: u64 = 0, cron: CronRoom = CronRoom {} }
+
+pub linear struct HostLine { calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>> }
+
+pub fn HostLine.new() -> HostLine { HostLine { calls: std.sync.Channel.unbounded(), news: std.sync.Shared.new_mutex(HostNews {}) } }
+
+/// What Slack and Discord chats run, and the scheduled jobs.
+pub fn busy_elsewhere(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> Vec<BusyWork> {
+    news.with_mutex { mut n =>
+        let out = n.chats.clone()
+        for id in n.cron.running { out.push(BusyWork { name: "Scheduled job $id", status: "Running" }) }
+        out
+    }
+}
+
+priv fn busy_chats(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> Vec<BusyWork> {
+    turns.with_mutex { mut t =>
+        let out: Vec<BusyWork> = []
+        for key in t.live.keys() { if t.live.get_view(key) is .Some(l) { out.push(BusyWork { session: l.session.clone(), turn: l.turn.options.key.clone(), status: "Running" }) } }
+        for q in t.queue { out.push(BusyWork { session: q.session.clone(), status: "Waiting to start" }) }
+        out
+    }
+}
+
+/// Noted right after both have started what was due.
+priv fn note_busy(news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) {
+    let all = busy_chats(slack)
+    all.append_move(busy_chats(discord))
+    news.with_mutex { mut n => n.chats = all.clone() }
+}
+
+priv fn drop_host_call(move c: HostCall) {
+    let HostCall { ask: _, back } = move c
+    std.sync.Sink.release(move back)
+}
+
+pub fn HostLine.release(move l: HostLine) {
+    let HostLine { calls, news } = move l
+    calls.close_drain({ move c => drop_host_call(move c) })
+    std.sync.Shared.release_mutex(move news)
+}
+
+/// Stops the tools from the database thread. A worker still waiting is refused, because no answer is coming.
+pub fn close_host(calls: std.sync.Channel<HostCall>) {
+    calls.close()
+    while calls.try_recv() is .Ok(c) { drop_host_call(move c) }
+}
+
+priv fn ask_host(calls: std.sync.Channel<HostCall>, ask: HostAsk) -> Option<HostAnswer> {
+    let back: std.sync.Channel<Option<HostAnswer>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move back)
+    match move calls.send(HostCall { ask: ask.clone(), back: back.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_host_call(move item),
+        .Err(.Closed { item }) => drop_host_call(move item),
+    }
+    (try back.recv()).ok() ?? .None
+}
+
+priv const NO_WORKER: str = "This turn ended before the worker could start."
+priv const NOT_ANSWERED: str = "Stopped waiting for the secret."
+priv const UNSURE_OWN: str = "Stopped waiting for an answer. Check before trying again."
+priv const UNSURE_RUN: str = "Stopped waiting for the job. It may still be running."
+priv const UNSURE: str = "Couldn't confirm the message was sent. Check before sending it again."
+
+pub layer nako_agent.tools.HostTools.Gateway(calls: std.sync.Channel<HostCall>, db: str, docs: str, reach: nako_agent.model.Reach, door: PortalDoor): nako_agent.tools.HostTools
+    needs { nako_tls.C, nako_sqlite.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    fn open(links: Vec<nako_agent.tools.LinkAsk>, turn: str) -> Vec<nako_agent.tools.LinkReply> { nako_agent.tools.open_links(reach.secure, links, turn) }
+    // The server puts its browser in front of these.
+    fn browse(_ask: nako_agent.tools.BrowserAsk) -> nako_agent.tools.BrowserSaid { nako_agent.tools.no_browser() }
+    fn desktop(_name: str, _ctx: nako_agent.tools.ToolContext) -> nako_agent.tools.DesktopClaim { nako_agent.tools.no_desktop() }
+    fn let_go(move hold: nako_agent.tools.DesktopHold) { nako_agent.tools.drop_hold(move hold) }
+    fn specs() -> Vec<nako_agent.tools.ToolSpec> {
+        let all = [
+            nako_agent.tools.ToolSpec { name: "send_message", description: SEND_MESSAGE_ABOUT.clone(), schema: SEND_MESSAGE_SCHEMA.clone(), deferred: true },
+            nako_agent.tools.ToolSpec { name: "slack_message", description: SLACK_MESSAGE_ABOUT.clone(), schema: SLACK_MESSAGE_SCHEMA.clone(), deferred: true },
+            nako_agent.tools.ToolSpec { name: "slack_file_download", description: SLACK_FILE_ABOUT.clone(), schema: SLACK_FILE_SCHEMA.clone(), deferred: true },
+            nako_agent.tools.ToolSpec { name: "message_log", description: MESSAGE_LOG_ABOUT.clone(), schema: MESSAGE_LOG_SCHEMA.clone(), deferred: true },
+            nako_agent.tools.ToolSpec { name: "cronjob_manage", description: CRON_TOOL_ABOUT.clone(), schema: CRON_TOOL_SCHEMA.clone(), deferred: true },
+            nako_agent.tools.ToolSpec { name: "session_search", description: SESSION_SEARCH_ABOUT.clone(), schema: SESSION_SEARCH_SCHEMA.clone(), deferred: true },
+        ]
+        all.append_move(portal_specs())
+        all
+    }
+    fn call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value {
+        let next = ask_host(calls, .Call { name: name.clone(), args: args.clone(), ctx: ctx.clone() })
+        while next is .Some(.Wait { platform, id }) {
+            if nako_agent.tools.call_over(ctx) {
+                let _ = ask_host(calls, .Drop { platform: platform.clone(), id: id.clone() })
+                return tool_error(if platform == "cron" { UNSURE_RUN } else if platform == "secret" { NOT_ANSWERED } else if platform == "worker" { NO_WORKER } else if platform == "draft" { DRAFT_BUSY } else if platform == "own" { UNSURE_OWN } else { UNSURE })
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+            next = ask_host(calls, .Result { platform: platform.clone(), id: id.clone() })
+        }
+        if next is .Some(.Read) {
+            // Coworkers search the owner's chats too, as in the TypeScript.
+            return try { provide { nako_sqlite.OpenAs(db, true) } { nako_agent.tools.session_search(args, "default", ctx.chat_id)? } } catch { _ => tool_error("The database failed.") }
+        }
+        if next is .Some(.Search { reader }) { return try { search_context(args, db, docs, ctx.chat_id, reader)? } catch { Refused { why } => tool_error(why) } }
+        if next is .Some(.Portal) { return try { run_portal_tool(door, name, args, ctx.session)? } catch { Refused { why } => tool_error(why) } }
+        if next is .Some(.Spawn { plan }) {
+            let session = try { run_spawn(door, plan)? } catch { Refused { why } => return tool_error(why) }
+            if plan.origin is .Some(origin) {
+                let kept = ask_host(calls, .Origin { session: session.clone(), origin: origin.clone() })
+                if !(kept is .Some(.Done { value }) && value.is_null()) { return tool_error("Thread $session started, but the chat it works for couldn't be saved.") }
+            }
+            return json_object(["session_id"], [json_str(session)])
+        }
+        if next is .Some(.Draft { job }) {
+            let result = provide { ChatWire.Live(reach.secure.test_ca), ReplyModel.Live, DraftGate.Desk(calls, ctx, job.key) } { provide { DraftHub.Live(reach) } { write_draft(reach.home, job, ctx.turn) } }
+            let _ = ask_host(calls, .EndDraft { ctx: ctx.clone(), result: result.clone() })
+            return result.value
+        }
+        match next { .Some(.Done { value }) => value.clone(), _ => tool_error("Nako is stopping") }
+    }
+}
+
+/// The turn behind a call, when it is one of these. None when it isn't, else whether its sender may still go on.
+priv fn turn_allowed(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> Option<bool> needs { sql.Db } {
+    let plan: Option<TurnPlan> = turns.with_mutex { mut t =>
+        let found: Option<TurnPlan> = .None
+        for l in t.live.values_view() { if l.turn.options.key == key { found = .Some(l.plan.clone()) } }
+        found
+    }
+    match plan { .Some(p) => .Some(may_go_on(p)), .None => .None }
+}
+
+priv fn owner_turn(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> bool {
+    turns.with_mutex { mut t =>
+        let found = false
+        for l in t.live.values_view() { if l.turn.options.key == key && l.plan.owner { found = true } }
+        found
+    }
+}
+
+/// Whether the owner's own turn made this call. A teammate's, a turn on someone's connected accounts and one that may run only a few tools never count.
+priv fn owner_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool needs { sql.Db } fails { sql.Error } {
+    if ctx.coworker || ctx.work is .Some(_) || ctx.own.len() > 0 || !may_call(ctx, slack, discord, news)? { return false }
+    if ctx.platform == "slack" || ctx.platform == "discord" { return !from_teammate(ctx, slack, discord) }
+    if ctx.platform == "cron" { return true }
+    match nako_agent.db.get_session(ctx.session)? { .Some(s) => is_owner_session(s), .None => false }
+}
+
+/// The same, asked from a worker.
+pub fn is_owner_turn(calls: std.sync.Channel<HostCall>, ctx: nako_agent.tools.ToolContext) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    !nako_agent.tools.call_over(ctx) && ask_yes(calls, .IsOwner { ctx: ctx.clone() })
+}
+
+/// Whether a call comes from a teammate's Slack or Discord turn.
+priv fn from_teammate(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool {
+    if ctx.platform != "slack" && ctx.platform != "discord" { return false }
+    !(if ctx.platform == "slack" { owner_turn(slack, ctx.turn) } else { owner_turn(discord, ctx.turn) })
+}
+
+/// A teammate searches what the owner's Portal does, but their own logins replace the shared copies.
+priv fn context_reader(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> ContextReader {
+    if ctx.platform != "slack" && ctx.platform != "discord" { return ContextReader { members: ctx.platform == "portal", erp: ctx.work is .Some(w) && w.erp != "", github: ctx.work is .Some(o) && o.github != "" } }
+    if ctx.platform == "slack" { slack.with_mutex { mut t => find_reader(t, ctx.turn) } } else { discord.with_mutex { mut t => find_reader(t, ctx.turn) } }
+}
+
+priv fn find_reader(t: SlackTurns, key: str) -> ContextReader {
+    let found = ContextReader { members: false }
+    for l in t.live.values_view() {
+        if l.turn.options.key == key && !l.plan.owner { found = ContextReader { members: true, erp: l.plan.accounts.erp is .Some(_), github: l.plan.accounts.github is .Some(_) } }
+    }
+    found
+}
+
+/// Asked before every call. A Slack or Discord call must come from a turn whose sender still has access, a scheduled job's from its own running turn, and any other from the owner's Portal.
+priv fn may_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool needs { sql.Db } fails { sql.Error } {
+    if ctx.platform == "slack" { return turn_allowed(slack, ctx.turn) ?? false }
+    if ctx.platform == "discord" { return turn_allowed(discord, ctx.turn) ?? false }
+    if ctx.platform == "cron" { return news.with_mutex { mut n => n.cron.turns.contains(ctx.turn) } }
+    let s = nako_agent.db.get_session(ctx.session)? ?? return false
+    if ctx.platform == "portal" && s.account_id != "default" { return member_may_call(s) }
+    ctx.platform == "portal" && s.source == "portal" && is_owner_session(s) && s.hidden == 0 && s.ended_at is .None
+}
+
+pub enum SendPlan { Done { value: std.json.Value }, Portal { chat: str, text: str }, Post { platform: str, send: HostSend } }
+
+priv fn block_args(args: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let given = json_get(args, "blocks")
+    for i in 0..given.len() { if given.at_view(i) is .Some(b) { out.push(b.to_owned()) } }
+    out
+}
+
+priv fn names_file(text: str) -> bool { text.split("\n").any({ l => nako_agent.text.trim(l).starts_with("MEDIA:") }) }
+
+/// An edit or removal of one Slack message. Slack itself refuses any message the bot didn't post.
+priv fn plan_edit(args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> SendPlan fails { Refused } {
+    let parts = nako_agent.text.trim(json_text(args, "target") ?? "").split(":")
+    if parts[0] != "slack" || parts.len() < 2 || parts[1].len() == 0 { fail Refused { why: "target must be slack:<channel_id>" } }
+    let action = json_text(args, "action") ?? ""
+    let send = HostSend { id: "", turn: ctx.turn.clone(), from_chat: ctx.chat_id.clone(), chat: parts[1].clone(), thread: .None, text: "", blocks: [], action: action.clone(), ts: json_text(args, "ts") ?? "" }
+    if action == "delete" { return .Post { platform: "slack", send } }
+    if action != "edit" { fail Refused { why: "action must be edit or delete" } }
+    send.text = json_text(args, "message") ?? ""
+    send.blocks = block_args(args)
+    if nako_agent.text.is_blank(send.text) && send.blocks.len() == 0 { return .Done { value: tool_error("edit needs a message") } }
+    if names_file(send.text) { fail Refused { why: "An edit can't add files. Nothing changed." } }
+    .Post { platform: "slack", send }
+}
+
+priv fn plan_download(args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> SendPlan fails { Refused } {
+    let file = nako_agent.text.trim(json_text(args, "file") ?? "")
+    if file == "" { fail Refused { why: "Name a Slack file" } }
+    .Post { platform: "slack", send: HostSend { id: "", turn: ctx.turn.clone(), from_chat: ctx.chat_id.clone(), chat: "", thread: .None, text: file, blocks: [], action: "download" } }
+}
+
+/// Decides where a message goes.
+priv fn plan_send(args: std.json.Value, ctx: nako_agent.tools.ToolContext, up: HostUp) -> SendPlan needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+    let files = string_list(json_get(args, "media_files")) ?? []
+    let lines: Vec<str> = [json_text(args, "message") ?? ""]
+    for f in files { lines.push("MEDIA:$f") }
+    let text = join_filled(lines, "\n")
+    let blocks = block_args(args)
+    let raw = nako_agent.text.trim(json_text(args, "target") ?? "")
+    let platform: str = if raw == "origin" { ctx.platform.clone() } else { before(raw, ":").clone() }
+    if platform == "slack" && slack_silence(text) is .Some(_) { return .Done { value: json_object(["ok", "skipped"], [.Bool { value: true }, .Bool { value: true }]) } }
+    if nako_agent.text.is_blank(text) && blocks.len() == 0 { return .Done { value: tool_error("Message and media_files are both empty") } }
+    if blocks.len() > 0 && platform != "slack" { return .Done { value: tool_error("blocks only work for Slack targets") } }
+    let to = message_target(raw, ctx.platform, ctx.chat_id)?
+    if to.platform == "portal" { return .Portal { chat: to.chat ?? "inbox", text } }
+    if to.platform != "slack" && to.platform != "discord" { fail Refused { why: "${to.platform} isn't connected" } }
+    let send = HostSend { id: "", turn: ctx.turn.clone(), from_chat: ctx.chat_id.clone(), chat: "", thread: .None, text: nako_agent.text.trim(text), blocks }
+    .Post { platform: to.platform.clone(), send: place_send(send, to, up)? }
+}
+
+/// Fills in the channel and thread of a Slack or Discord target, its home channel when it names none.
+priv fn place_send(send: HostSend, to: MessageTarget, up: HostUp) -> HostSend needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+    let slack = to.platform == "slack"
+    let chat: str = (to.chat ?? "").clone()
+    let thread = to.thread.clone()
+    if chat.starts_with("legacy-") { fail Refused { why: "Cannot send to an imported chat" } }
+    if chat == "me" {
+        if (if slack { up.slack_account.len() } else { up.discord_account.len() }) == 0 { fail Refused { why: "Set My account in ${to.platform} first" } }
+        chat = ""
+        thread = .None
+    } else if chat.len() == 0 {
+        let name = if slack { "SLACK_HOME_CHANNEL" } else { "DISCORD_HOME_CHANNEL" }
+        let at = module_env(up.home, name)
+        if at.len() == 0 { fail Refused { why: "Set $name to deliver there" } }
+        chat = at.clone()
+        if slack {
+            let where_to = message_target("slack:$at", "", "")?
+            chat = (where_to.chat ?? "").clone()
+            thread = if where_to.thread is .Some(_) { where_to.thread.clone() } else { some_text(module_env(up.home, "SLACK_HOME_CHANNEL_THREAD_ID")) }
+        }
+    }
+    if !slack && chat.contains(":") && parse_discord_chat(chat) is .None { fail Refused { why: "Discord chat unavailable" } }
+    HostSend { chat, thread, ..send.clone() }
+}
+
+/// Queues a message for its platform's workers. Answers the id to ask about.
+priv fn queue_send(send: HostSend, platform: str, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> str {
+    let id = news.with_mutex { mut n => n.count += 1; "send-${n.count}" }
+    let next = HostSend { id: id.clone(), ..send.clone() }
+    if platform == "slack" { slack.with_mutex { mut t => t.sends.push(next.clone()) } } else { discord.with_mutex { mut t => t.sends.push(next.clone()) } }
+    id
+}
+
+/// What the tick needs to answer: whether each platform is up, who the owner is there, and its turns.
+pub struct HostUp { pub slack: bool, pub discord: bool, pub slack_account: str, pub discord_account: str, pub home: str, pub background: bool = true, pub reach: nako_agent.model.Reach = nako_agent.model.Reach { home: "" } }
+
+priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, up: HostUp, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> HostAnswer
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    if !may_call(ctx, slack, discord, news)? { fail Refused { why: "Chat unavailable" } }
+    if name == DRAFT_TOOL { return start_draft(ctx, up, slack)? }
+    if name == LINKS_TOOL { return start_links(args, ctx, up, news, slack, discord)? }
+    if ctx.added.any({ s => s.name == name }) { return .Wait { platform: "own", id: ask_own(name, args, ctx, slack, discord, news) } }
+    if name == "session_search" { return .Read }
+    if name == "search_context" { return .Search { reader: context_reader(ctx, slack, discord) } }
+    if name == "spawn_thread" {
+        if (nako_agent.db.get_session(ctx.session)? ?? fail Refused { why: "Chat unavailable" }).account_id != "default" {
+            let id = random_hex(16) ?? fail Refused { why: "No random numbers are available" }
+            news.with_mutex { mut n => n.workers.push(WorkerAsk { id: id.clone(), turn: ctx.turn.clone(), session: ctx.session.clone(), args: args.clone() }) }
+            return .Wait { platform: "worker", id }
+        }
+        if from_teammate(ctx, slack, discord) {
+            return .Done { value: if ctx.platform == "slack" { slack.with_mutex({ mut t => call_spawn(mut t, ctx.turn, args) }) } else { discord.with_mutex({ mut t => call_spawn(mut t, ctx.turn, args) }) } }
+        }
+        return .Spawn { plan: plan_spawn(args, ctx)? }
+    }
+    if is_portal_tool(name) { return .Portal }
+    if name == "secret_request" {
+        if ctx.platform != "portal" { fail Refused { why: "Nobody is here to answer that" } }
+        let id = random_hex(16) ?? fail Refused { why: "No random numbers are available" }
+        news.with_mutex { mut n => n.secrets.push(SecretAsk { id: id.clone(), turn: ctx.turn.clone(), session: ctx.session.clone(), params: args.encode() }) }
+        return .Wait { platform: "secret", id }
+    }
+    if name == "message_log" {
+        return .Done { value: match read_message_log(args)? {
+            .Rows { value } => value.clone(),
+            .Slack { empty, .. } => json_with(empty, "note", json_str("The log has nothing for this place, and this server can't read Slack's own history yet.")),
+        } }
+    }
+    if name == "cronjob_manage" {
+        // The Nako that runs the jobs rewrites the whole file without a lock, so an edit made here could vanish.
+        if !up.background && json_text(args, "action") != Option<str>.Some("list") { fail Refused { why: "Your main Nako runs the scheduled jobs, so this server can only list them. Nothing changed." } }
+        let said = try { manage_cron(up.home, args, ctx, now_ms().to_i64(), news.with_mutex({ mut n => n.cron.on }))? } catch {
+            std.sys.IoError { kind, path } => fail Refused { why: "$kind: $path" }
+            std.os.Errno { .. } => fail Refused { why: "No random numbers are available" }
+            Refused { why } => fail Refused { why }
+            e => fail e
+        }
+        return match said { .Done { value } => .Done { value: value.clone() }, .Run { job } => .Wait { platform: "cron", id: ask_run(news, job)? } }
+    }
+    let plan = match name {
+        "slack_message" => plan_edit(args, ctx)?,
+        "slack_file_download" => plan_download(args, ctx)?,
+        "send_message" => plan_send(args, ctx, up)?,
+        _ => fail Refused { why: "Unknown tool \"$name\"" },
+    }
+    match plan {
+        .Done { value } => .Done { value: value.clone() },
+        .Portal { chat, text } => {
+            let post = post_portal(chat, text)?
+            let at: str = post.chat.clone()
+            news.with_mutex { mut n => n.posted.push(post.clone()) }
+            .Done { value: json_object(["ok", "platform", "chat_id"], [.Bool { value: true }, json_str("portal"), json_str(at)]) }
+        }
+        .Post { platform, send } => {
+            if !(if platform == "slack" { up.slack } else { up.discord }) { fail Refused { why: "$platform isn't connected" } }
+            .Wait { platform: platform.clone(), id: queue_send(send, platform, news, slack, discord) }
+        }
+    }
+}
+
+priv fn start_notice(target: str, text: str, up: HostUp, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> HostAnswer
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let to = message_target(target, "", "")?
+    match deliver_cron(Target { platform: to.platform.clone(), chat_id: to.chat.clone(), thread_id: to.thread.clone() }, text, up, news, slack, discord)? {
+        .Wait { platform, id } => .Wait { platform: platform.clone(), id: id.clone() },
+        _ => .Done { value: .Null },
+    }
+}
+
+/// Sends the owner a message and waits until it is out. Answers why it isn't, or "".
+pub fn notify_owner(calls: std.sync.Channel<HostCall>, target: str, text: str, over: str) -> str needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    let next = ask_host(calls, .Notify { target: target.clone(), text: text.clone() })
+    while next is .Some(.Wait { platform, id }) {
+        if nako_agent.tools.ToolState.stopped(over) { return UNSURE.clone() }
+        std.sys.Clock.sleep(std.time.millis(25))
+        next = ask_host(calls, .Result { platform: platform.clone(), id: id.clone() })
+    }
+    match next { .Some(.Done { value }) => json_text(value, "error") ?? "", _ => "Nako is stopping" }
+}
+
+/// How far a message to the owner's Slack or Discord came. `NotSent` is certain, so it may be tried again. `Unsure` may not.
+pub enum OwnerPost { Sent, Waiting { platform: str, id: str }, NotSent { why: str }, Unsure { why: str } }
+
+/// Hands over one message. An answer other than `Waiting` is final.
+pub fn start_owner_post(calls: std.sync.Channel<HostCall>, target: str, text: str) -> OwnerPost {
+    match ask_host(calls, .Notify { target: target.clone(), text: text.clone() }) {
+        .Some(.Wait { platform, id }) => .Waiting { platform: platform.clone(), id: id.clone() },
+        // Refused before it was queued.
+        .Some(.Done { value }) => match json_text(value, "error") { .Some(why) => .NotSent { why }, .None => .Sent },
+        _ => .NotSent { why: "Nako is stopping" },
+    }
+}
+
+/// Asks about one that waits. It was handed to the platform, so any trouble leaves it open whether it arrived.
+pub fn check_owner_post(calls: std.sync.Channel<HostCall>, platform: str, id: str) -> OwnerPost {
+    match ask_host(calls, .Result { platform: platform.clone(), id: id.clone() }) {
+        .Some(.Wait { platform: p, id: i }) => .Waiting { platform: p.clone(), id: i.clone() },
+        .Some(.Done { value }) => match json_text(value, "error") { .Some(why) => .Unsure { why }, .None => .Sent },
+        _ => .Unsure { why: "Nako is stopping" },
+    }
+}
+
+/// Queues a job someone asked to run now.
+priv fn ask_run(news: std.sync.Shared<std.sync.Mutex<HostNews>>, job: std.json.Value) -> str fails { Refused } {
+    let id: Option<str> = news.with_mutex { mut n =>
+        // A job's own turn may ask, so waiting for a free runner could last forever.
+        let busy = n.cron.asked.filter({ r => r.result is .None }).len()
+        if busy >= n.cron.runners || n.cron.running.contains(job_id(job)) { Option<str>.None } else {
+            n.count += 1
+            n.cron.asked.push(CronRun { id: "run-${n.count}", job: job.clone() })
+            Option<str>.Some("run-${n.count}")
+        }
+    }
+    id ?? fail Refused { why: "That job is already running, or too many jobs are. Nothing ran." }
+}
+
+/// Hands over a worker's session id once. A dropped one that hasn't started never does.
+priv fn take_worker(news: std.sync.Shared<std.sync.Mutex<HostNews>>, id: str, drop: bool) -> HostAnswer {
+    news.with_mutex { mut n =>
+        let at = n.workers.find_index({ a => a.id == id }) ?? return HostAnswer.Done { value: tool_error(NO_WORKER) }
+        let result = n.workers[at].result.clone()
+        if result.is_none() && !drop { return HostAnswer.Wait { platform: "worker", id: id.clone() } }
+        let _ = (try n.workers.remove(at)).ok()
+        HostAnswer.Done { value: result ?? tool_error(NO_WORKER) }
+    }
+}
+
+priv fn ask_own(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> str {
+    let id = news.with_mutex { mut n => n.count += 1; "own-${n.count}" }
+    let ask = OwnAsk { id: id.clone(), turn: ctx.turn.clone(), session: ctx.session.clone(), name: name.clone(), args: args.clone() }
+    if ctx.platform == "slack" { slack.with_mutex { mut t => t.own.push(ask.clone()) } }
+    else if ctx.platform == "discord" { discord.with_mutex { mut t => t.own.push(ask.clone()) } }
+    else { news.with_mutex { mut n => n.own.push(ask.clone()) } }
+    id
+}
+
+/// Hands over an answer once. One nobody waits for any more is dropped, and then never runs if it hadn't started.
+priv fn take_own(mut all: Vec<OwnAsk>, id: str, drop: bool) -> Option<HostAnswer> {
+    let at = all.find_index({ a => a.id == id }) ?? return .None
+    let result = all[at].result.clone()
+    if result.is_none() && !drop { return .Some(HostAnswer.Wait { platform: "own", id: id.clone() }) }
+    let _ = (try all.remove(at)).ok()
+    .Some(HostAnswer.Done { value: result ?? tool_error(UNSURE_OWN) })
+}
+
+priv fn find_own(slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, id: str, drop: bool) -> HostAnswer {
+    if slack.with_mutex({ mut t => take_own(mut t.own, id, drop) }) is .Some(said) { return said }
+    if discord.with_mutex({ mut t => take_own(mut t.own, id, drop) }) is .Some(said) { return said }
+    if news.with_mutex({ mut n => take_own(mut n.own, id, drop) }) is .Some(said) { return said }
+    .Done { value: tool_error(UNSURE_OWN) }
+}
+
+/// Hands over a secret's outcome once.
+priv fn take_secret(news: std.sync.Shared<std.sync.Mutex<HostNews>>, id: str, drop: bool) -> HostAnswer {
+    news.with_mutex { mut n =>
+        let at = n.secrets.find_index({ a => a.id == id }) ?? return HostAnswer.Done { value: tool_error(NOT_ANSWERED) }
+        let result = n.secrets[at].result.clone()
+        if result.is_none() && !drop { return HostAnswer.Wait { platform: "secret", id: id.clone() } }
+        let _ = (try n.secrets.remove(at)).ok()
+        HostAnswer.Done { value: result ?? tool_error(NOT_ANSWERED) }
+    }
+}
+
+/// Hands over a finished run once. A run nobody waits for any more goes on without them.
+priv fn take_run(news: std.sync.Shared<std.sync.Mutex<HostNews>>, id: str, drop: bool) -> HostAnswer {
+    news.with_mutex { mut n =>
+        let at = n.cron.asked.find_index({ r => r.id == id }) ?? return HostAnswer.Done { value: tool_error(UNSURE_RUN) }
+        let run = n.cron.asked[at].clone()
+        if run.result is .Some(value) { let _ = (try n.cron.asked.remove(at)).ok(); return HostAnswer.Done { value: value.clone() } }
+        if drop { if run.taken { n.cron.asked[at].dropped = true } else { let _ = (try n.cron.asked.remove(at)).ok() } }
+        if drop || n.cron.stopping { HostAnswer.Done { value: tool_error(UNSURE_RUN) } } else { HostAnswer.Wait { platform: "cron", id: id.clone() } }
+    }
+}
+
+/// Hands over a finished send once. One that can't finish because its platform stopped is reported as unsure.
+priv fn take_result(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, platform: str, id: str, up: bool, drop: bool) -> HostAnswer {
+    turns.with_mutex { mut t =>
+        let out = HostAnswer.Wait { platform: platform.clone(), id: id.clone() }
+        let at = t.sends.find_index({ s => s.id == id })
+        match at {
+            .None => out = HostAnswer.Done { value: tool_error(UNSURE) },
+            .Some(i) => {
+                let held = t.sends[i].clone()
+                if held.result is .Some(value) { out = HostAnswer.Done { value: value.clone() } } else if drop || !up { out = HostAnswer.Done { value: tool_error(UNSURE) } }
+                if !(out is .Wait { .. }) { let _ = (try t.sends.remove(i)).ok() }
+            }
+        }
+        out
+    }
+}
+
+/// Answers the tools' questions on the database thread. Never blocks.
+pub fn tick_host(calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, up: HostUp)
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
+{
+    while calls.try_recv() is .Ok(c) {
+        let HostCall { ask, back } = move c
+        let said: HostAnswer = match ask {
+            .Result { platform, id } => if platform == "own" { find_own(slack, discord, news, id, false) } else if platform == "draft" { take_draft(slack, id) } else if platform == "write" { take_write(slack, id, false) } else if platform == "secret" { take_secret(news, id, false) } else if platform == "worker" { take_worker(news, id, false) } else if platform == "cron" { take_run(news, id, false) } else if platform == "slack" { take_result(slack, platform, id, up.slack, false) } else { take_result(discord, platform, id, up.discord, false) },
+            .Drop { platform, id } => if platform == "own" { find_own(slack, discord, news, id, true) } else if platform == "draft" { .Done { value: .Null } } else if platform == "write" { take_write(slack, id, true) } else if platform == "secret" { take_secret(news, id, true) } else if platform == "worker" { take_worker(news, id, true) } else if platform == "cron" { take_run(news, id, true) } else if platform == "slack" { take_result(slack, platform, id, up.slack, true) } else { take_result(discord, platform, id, up.discord, true) },
+            .MayWork { .. } | .MayWrite { .. } | .HoldWrite { .. } | .EndWrite { .. } => answer_work_ask(ask, slack, discord),
+            .MayDraft { .. } | .ConfirmDraft { .. } | .ClaimDraft { .. } | .SaveDraft { .. } | .EndDraft { .. } => answer_draft_ask(ask, slack),
+            .IsOwner { ctx } => .Done { value: .Bool { value: owner_call(ctx, slack, discord, news) ?? false } },
+            .Notify { target, text } => try { start_notice(target, text, up, slack, discord, news)? } catch { Refused { why } => .Done { value: tool_error(why) }, _ => .Done { value: tool_error("The database failed.") } },
+            .Origin { session, origin } => try { write_task_origin(session, origin)?; .Done { value: .Null } } catch { _ => .Done { value: tool_error("The database failed.") } },
+            .Call { name, args, ctx } => try { start_call(name, args, ctx, up, slack, discord, news)? } catch {
+                Refused { why } => .Done { value: tool_error(why) }
+                _ => { std.sys.Stdio.eprintln("tools: the database failed"); .Done { value: tool_error("The database failed.") } }
+            },
+        }
+        let _ = back.send(.Some(said))
+        std.sync.Sink.release(move back)
+    }
+}
+
+/// The owner's notices from Slack and Discord that no window has shown yet.
+priv fn take_told(slack: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, discord: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>) -> Vec<PortalPost> {
+    let out: Vec<PortalPost> = []
+    slack.with_mutex { mut h => if h is .Some(s) && s.posted.len() > 0 { out.append_cloned(s.posted); h = .Some(SlackState { posted: [], ..s.clone() }) } }
+    discord.with_mutex { mut h => if h is .Some(s) && s.posted.len() > 0 { out.append_cloned(s.posted); h = .Some(DiscordState { posted: [], ..s.clone() }) } }
+    out
+}
+
+/// Adds the tools' work to a server's own tick.
+pub layer HostTick(calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, slack_stop: std.tasks.CancelSource, discord_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, discord_stop: std.tasks.CancelSource, reach: nako_agent.model.Reach, background: bool): http.Ticker
+    needs { http.Ticker, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        for post in take_told(slack_state, discord_state) { news.with_mutex { mut n => n.posted.push(post.clone()) } }
+        for note in news.with_mutex({ mut n => std.mem.take(mut n.ended) }) {
+            if note.platform == "slack" { slack_turns.with_mutex { mut t => t.ended.push(note.clone()) } } else { discord_turns.with_mutex { mut t => t.ended.push(note.clone()) } }
+        }
+        tick_host(calls, news, slack_turns, discord_turns, read_up(slack_state, slack_stop, discord_state, discord_stop, reach, background))
+        http.Ticker.on_tick(now_ms)
+    }
+}
+
+pub fn read_up(slack_state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, slack_stop: std.tasks.CancelSource, discord_state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, discord_stop: std.tasks.CancelSource, reach: nako_agent.model.Reach, background: bool) -> HostUp needs { std.tasks.Tasks } {
+    let mine: Option<str> = slack_state.with_mutex { mut h => match h { .Some(s) => Option<str>.Some(s.me.my_account.clone()), .None => Option<str>.None } }
+    let theirs: Option<str> = discord_state.with_mutex { mut h => match h { .Some(s) => Option<str>.Some(s.my_account.clone()), .None => Option<str>.None } }
+    HostUp { slack: mine is .Some(_) && !slack_stop.token().is_cancelled(), discord: theirs is .Some(_) && !discord_stop.token().is_cancelled(), slack_account: mine ?? "", discord_account: theirs ?? "", home: reach.home.clone(), background, reach: reach.clone() }
+}
+
+/// Portal messages sent since the last call, for the server to show.
+pub fn take_posts(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> Vec<PortalPost> { news.with_mutex { mut n => std.mem.take(mut n.posted) } }
+
+priv fn sent_result(platform: str, send: HostSend, ids: Vec<str>) -> std.json.Value {
+    let at: std.json.Value = if send.chat.len() > 0 { json_str(send.chat) } else { json_str("me") }
+    if platform == "slack" { json_object(["ok", "platform", "chat_id", "ts"], [.Bool { value: true }, json_str(platform), at, json_strings(ids)]) } else { json_object(["ok", "platform", "chat_id"], [.Bool { value: true }, json_str(platform), at]) }
+}
+
+priv fn host_posts(send: HostSend, names: Map<str, str>) -> Vec<SlackPost> {
+    let text = slack_mentions(send.text, names)
+    if send.blocks.len() > 0 { [SlackPost { text: nako_agent.text.head(slack_mrkdwn(text), SLACK_LIMIT), blocks: send.blocks.clone() }] } else { slack_posts(text) }
+}
+
+/// The files a message names. One that can't be sent stops a tool's whole message, so the turn can put it right. Nobody waits for a job's output or a notice, so that goes out and says a file is missing.
+priv fn sendable(send: HostSend, with: Attached) -> Attached fails { Refused } {
+    if send.turn == "" { return Attached { text: without_media(with.text), ..with.clone() } }
+    if with.missing { fail Refused { why: "A file in this message can't be sent. Check that it exists, and that Slack uploads are set up on this server (NAKO_BLOOD_SLACK_FILES). Nothing sent." } }
+    with.clone()
+}
+
+priv fn may_host_post(me: SlackSelf, send: HostSend) -> bool needs { SlackWeb, SlackDesk } {
+    (SlackDesk.ask(.HostMay { id: send.id.clone() }) ?? SlackAnswer.No) is .Yes && (parse_slack_chat(send.chat) is .None || may_reply(me, send.chat))
+}
+
+/// Posts one message to Slack. The send is checked again before every part and every retry.
+priv fn post_host_slack(me: SlackSelf, send: HostSend, names: Map<str, str>) -> Vec<str> needs { SlackWeb, SlackDesk, std.sys.Clock } fails { Refused } {
+    // Only a scheduled job's output is sent to a person's own chat key.
+    let scoped = parse_slack_chat(send.chat) is .Some(_)
+    let channel = if scoped { chat_channel(send.chat).clone() } else if send.chat.len() > 0 { send.chat.clone() } else { slack_dm(me.my_account)? }
+    // A job's output for a teammate's chat goes out as text only, as their person is checked but the job's files aren't theirs.
+    let with = if scoped && !send.chat.contains(":owner") { Attached { text: without_media(send.text) } } else { sendable(send, SlackWeb.attached(send.text))? }
+    let posts = if with.text.len() == 0 && send.blocks.len() == 0 { [] } else { host_posts(HostSend { text: with.text.clone(), ..send.clone() }, names) }
+    let comment: str = if with.files.len() > 0 && posts.len() == 1 && posts[0].blocks.len() == 0 { posts[0].text.clone() } else { "" }
+    if comment != "" { posts = [] }
+    let ids: Vec<str> = []
+    for post in posts {
+        let keys: Vec<str> = ["channel", "text"]
+        let values: Vec<std.json.Value> = [json_str(channel), json_str(post.text)]
+        if post.blocks.len() > 0 { keys.push("blocks"); values.push(json_list(post.blocks)) }
+        if send.thread is .Some(t) { keys.push("thread_ts"); values.push(json_str(t)) }
+        let sent = slack_write("chat.postMessage", json_object(keys, values), { => may_host_post(me, send) })?
+        let ts = json_text(sent, "ts") ?? fail Refused { why: "Slack returned no message id" }
+        ids.push(ts.clone())
+        let _ = SlackDesk.ask(.Posted { chat: channel.clone(), thread: send.thread.clone(), ts, text: post.text.clone() })?
+    }
+    if with.files.len() > 0 {
+        let ts = share_files(channel, send.thread, comment, with.files, { => may_host_post(me, send) })?
+        if ts != "" { ids.push(ts.clone()); let _ = SlackDesk.ask(.Posted { chat: channel.clone(), thread: send.thread.clone(), ts, text: join_filled([comment, file_lines(with.files)], "\n") })? }
+    }
+    ids
+}
+
+/// Changes or removes one message Nako posted, and logs it.
+priv fn edit_host_slack(send: HostSend, names: Map<str, str>) -> std.json.Value needs { SlackWeb, SlackDesk, std.sys.Clock } fails { Refused } {
+    let keys: Vec<str> = ["channel", "ts"]
+    let values: Vec<std.json.Value> = [json_str(send.chat), json_str(send.ts)]
+    let text: Option<str> = .None
+    if send.action == "edit" {
+        let posts = host_posts(send, names)
+        if posts.len() != 1 { fail Refused { why: "That text needs more than one Slack message, so it can't replace a single message" } }
+        // Without empty blocks, an edited table message would keep the old table under the new text.
+        for k in ["text", "blocks"] { keys.push(k.clone()) }
+        values.push(json_str(posts[0].text))
+        values.push(json_list(posts[0].blocks))
+        text = .Some(send.text.clone())
+    }
+    let _ = slack_write(if send.action == "edit" { "chat.update" } else { "chat.delete" }, json_object(keys, values), { => (SlackDesk.ask(.HostMay { id: send.id.clone() }) ?? SlackAnswer.No) is .Yes })?
+    let _ = SlackDesk.ask(.HostEdited { channel: send.chat.clone(), ts: send.ts.clone(), text })?
+    json_object(["ok", if send.action == "edit" { "edited" } else { "deleted" }], [.Bool { value: true }, json_str(send.ts)])
+}
+
+/// Saves a file Slack holds, named by its id or its own address.
+priv fn download_slack(send: HostSend) -> std.json.Value needs { SlackWeb, SlackDesk, ChatImages } fails { Refused } {
+    let url = send.text.clone()
+    let bare: str = before(url, "#").clone()
+    let path: str = before(bare, "?").clone()
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let gone = Refused { why: "Chat unavailable" }
+    if !(SlackDesk.ask(.HostMay { id: send.id.clone() })? is .Yes) { fail gone }
+    if !text_matches("https?:[\\s\\S]*", url) {
+        let info = json_get(slack_read("files.info", one("file", url))? ?? fail Refused { why: "Slack is rate limiting" }, "file")
+        url = json_text(info, "url_private_download") ?? fail Refused { why: "Slack files.info failed: no download url" }
+        name = json_text(info, "name") ?? name
+    }
+    if !url.starts_with(SLACK_FILES) { fail Refused { why: "Slack files only download from https://files.slack.com" } }
+    // Access may have changed while Slack answered.
+    if !(SlackDesk.ask(.HostMay { id: send.id.clone() })? is .Yes) { fail gone }
+    let got = SlackWeb.get_file(url, OWNER_BYTES, OWNER_MS)?
+    // Slack answers a bad token or a missing scope with its sign-in page, not an error status.
+    if got.kind.starts_with("text/html") { fail Refused { why: "Slack file download failed: it answered with a web page" } }
+    if !(SlackDesk.ask(.HostMay { id: send.id.clone() })? is .Yes) { fail gone }
+    json_object(["ok", "path"], [.Bool { value: true }, json_str(ChatImages.keep(name, got.data)?)])
+}
+
+pub fn send_host_slack(me: SlackSelf, send: HostSend, names: Map<str, str>) needs { SlackWeb, SlackDesk, ChatImages, std.sys.Clock } fails { Refused } {
+    let value = try { if send.action == "download" { download_slack(send)? } else if send.action == "links" { links_for_host(me, send)? } else if send.action.len() > 0 { edit_host_slack(send, names)? } else { sent_result("slack", send, post_host_slack(me, send, names)?) } } catch { Refused { why } => tool_error(why) }
+    let _ = SlackDesk.ask(.HostDone { send: send.clone(), value })?
+}
+
+/// Posts one message to Discord without pinging anyone.
+priv fn post_host_discord(send: HostSend) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    let scoped = send.chat.contains(":")
+    let channel: str = chat_channel(send.chat).clone()
+    if channel.len() == 0 {
+        let DiscordAnswer.Account { id } = DiscordDesk.ask(.HostAccount)? else { fail Refused { why: "Discord recipient unavailable" } }
+        let dm = DiscordWeb.send("POST", "/users/@me/channels", json_object(["recipient_id"], [json_str(id)]).encode())?
+        channel = json_text(dm.body, "id") ?? ""
+        if dm.status < 200 || dm.status >= 300 || channel.len() == 0 || json_get(dm.body, "type").as_i64() != Option<i64>.Some(1) { fail Refused { why: "Discord opened no DM" } }
+    }
+    let with = sendable(send, DiscordWeb.attached(send.text))?
+    let parts: Vec<str> = chunk_text(with.text, DISCORD_LIMIT)
+    if parts.len() == 0 { parts.push("") }
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let files = if i + 1 == parts.len() { with.files.clone() } else { [] }
+        let body = json_object(["content", "allowed_mentions"], [json_str(part), json_object(["parse"], [json_list([])])]).encode()
+        let posted = false
+        for _ in 0..5 {
+            if !(DiscordDesk.ask(.HostMay { id: send.id.clone() })? is .Yes) || (scoped && !(DiscordDesk.ask(.Current { chat: send.chat.clone() })? is .Yes)) { fail Refused { why: "Discord chat unavailable" } }
+            let r = if files.len() > 0 { DiscordWeb.send_files("/channels/$channel/messages", body, files)? } else { DiscordWeb.send("POST", "/channels/$channel/messages", body)? }
+            if r.status == 429 { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(r.retry_after, 60_000).to_i64())); continue }
+            if r.status < 200 || r.status >= 300 { fail Refused { why: "Discord answered HTTP ${r.status}" } }
+            let id = json_text(r.body, "id") ?? fail Refused { why: "Discord returned no message id" }
+            let _ = DiscordDesk.ask(.Sent { chat: channel.clone(), id, text: join_filled([part, file_lines(files)], "\n") })?
+            posted = true
+            break
+        }
+        if !posted { fail Refused { why: "Discord stayed rate limited" } }
+    }
+}
+
+pub fn send_host_discord(send: HostSend) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    let value = try { post_host_discord(send)?; sent_result("discord", send, []) } catch { Refused { why } => tool_error(why) }
+    let _ = DiscordDesk.ask(.HostDone { send: send.clone(), value })?
+}

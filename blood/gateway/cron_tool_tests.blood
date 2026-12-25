@@ -1,0 +1,44 @@
+namespace nako_gateway
+
+/// What `cronjob_manage` says to this context.
+priv fn ask_cron(args: str, ctx: nako_agent.tools.ToolContext) -> str
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let slack = std.sync.Shared.new_mutex(SlackTurns {})
+    defer std.sync.Shared.release_mutex(move slack)
+    let discord = std.sync.Shared.new_mutex(SlackTurns {})
+    defer std.sync.Shared.release_mutex(move discord)
+    let news = std.sync.Shared.new_mutex(HostNews {})
+    defer std.sync.Shared.release_mutex(move news)
+    let up = HostUp { slack: true, discord: true, slack_account: "UOWNER", discord_account: "99999999999999999", home: ctx.root_home.clone() }
+    try { match start_call("cronjob_manage", parse_json(args)?, ctx, up, slack, discord, news)? { .Done { value } => value.encode(), _ => "waiting" } } catch { Refused { why } => why, e => fail e }
+}
+
+test "only a chat that may still act can touch scheduled jobs, and a refused call saves nothing" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Fs = std.sys.SystemFs, std.sys.Process = std.sys.SystemProcess, std.sys.Env = std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, nako_agent.tools.ToolState.Memory(["TZ=UTC"]) } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv("portal:model_presets", r#"[{"id":"p1","name":"Daily","pick":{"provider":"openai","model":"m"}}]"#)?
+        let tmp = std.r#test.TempDir.with_prefix("nako-cron-tool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path().clone()
+        let mine = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("mine"), user_id: .Some("owner") })?.id
+        let theirs = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("theirs"), user_id: .Some("member"), account_id: "ann" })?.id
+        let ctx = nako_agent.tools.ToolContext { session: mine, root_home: home.clone(), cwd: "/", platform: "portal", chat_id: "mine", turn: "k" }
+        let create = r#"{"action":"create","name":"standup","prompt":"post it","preset":"daily","schedule":"every 2h"}"#
+        for stranger in [nako_agent.tools.ToolContext { session: theirs.clone(), ..ctx.clone() }, nako_agent.tools.ToolContext { platform: "slack", ..ctx.clone() }, nako_agent.tools.ToolContext { platform: "discord", ..ctx.clone() }] {
+            assert ask_cron(create, stranger)? == "Chat unavailable" && ask_cron(r#"{"action":"list"}"#, stranger)? == "Chat unavailable"
+        }
+        assert ask_cron(r#"{"action":"create","prompt":"x","preset":"nope","schedule":"1h"}"#, ctx)? == "Unknown preset \"nope\". Available presets: Daily"
+        assert !std.sys.Fs.exists(jobs_path(home))?
+
+        assert ask_cron(create, ctx)?.contains("\"schedule\":\"every 2h\"")
+        let job = find_job(home, "standup")? ?? fail Refused { why: "the scheduler can't read the saved job" }
+        assert json_text(json_get(job, "origin"), "chat_id") == .Some("mine") && next_run_after(job, 0)? == .Some(7_200_000)
+
+        let saved = std.sys.Fs.read_text(jobs_path(home))?
+        assert ask_cron(r#"{"action":"run","job_id":"standup"}"#, ctx)?.contains("Nothing ran")
+        assert ask_cron(r#"{"action":"edit","job_id":"standup","name":"other","schedule":"never"}"#, ctx)?.contains("Unrecognized schedule")
+        assert std.sys.Fs.read_text(jobs_path(home))? == saved
+        assert ask_cron(r#"{"action":"remove","job_id":"standup"}"#, ctx)?.starts_with("{\"removed\"") && list_jobs(home)?.len() == 0
+    }
+}

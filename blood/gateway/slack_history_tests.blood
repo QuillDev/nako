@@ -1,0 +1,105 @@
+namespace nako_gateway
+
+priv fn past(ts: str, user: str, text: str, thread: Option<str>) -> SlackPast {
+    let names: Vec<str> = ["ts", "user", "text"]
+    let values: Vec<std.json.Value> = [json_str(ts), json_str(user), json_str(text)]
+    if thread is .Some(t) { names.push("thread_ts"); values.push(json_str(t)) }
+    SlackPast { ts: ts.clone(), user: user.clone(), bot: "", text: text.clone(), thread: thread.clone(), raw: json_object(names, values) }
+}
+
+priv fn known_people() -> Map<str, SlackPerson> {
+    let out: Map<str, SlackPerson> = Map.new()
+    for id in ["UMATE", "UDENIED"] { out.insert(id.clone(), SlackPerson { internal: true, name: "", email: "" }) }
+    out
+}
+
+priv fn past_texts(all: Vec<SlackPast>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in all { out.push(m.text.clone()) }
+    out
+}
+
+test "earlier messages leave out unadmitted people, link requests, bots and anything later" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        let _ = access_add("slack-users", ["UGONE"])?
+        let app = SlackPast { raw: parse_json(r#"{"ts":"3.5","user":"UMATE","bot_id":"B9"}"#)?, bot: "B9", ..past("3.5", "UMATE", "from an app", .None) }
+        let sent = SlackPast { raw: parse_json("{\"ts\":\"3.7\",\"user\":\"UMATE\",$BY_CHATGPT}")?, ..past("3.7", "UMATE", "with ChatGPT", .None) }
+        let all: Vec<SlackPast> = [
+            past("1.0", "UMATE", "total 42", .None), past("2.0", "UMATE", "!link private", .None), past("3.0", "UDENIED", "not admitted", .None),
+            app, sent, past("4.0", "UGONE", "unknown to Slack", .None), past("5.0", "UBOT", "my answer", .None), past("9.0", "UMATE", "later", .None),
+        ]
+        let shown = visible_past(get_config()?, test_self(), "BSELF", all, known_people(), PastRules { until: "9.0" })?
+        assert past_texts(shown) == ["my answer", "with ChatGPT", "total 42"]
+    }
+}
+
+test "a full page keeps the newest messages and the thread's first one" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        let all: Vec<SlackPast> = [past("1.0", "UMATE", "root", .None)]
+        for i in 2..8 { all.push(past("$i.0", "UMATE", "reply $i", .Some("1.0"))) }
+        let shown = visible_past(get_config()?, test_self(), "", all, known_people(), PastRules { limit: 3, until: "9.0", thread: .Some("1.0") })?
+        assert past_texts(shown) == ["reply 7", "reply 6", "root"]
+    }
+}
+
+test "a DM shows only the bot's messages and the ones already admitted" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        let all: Vec<SlackPast> = [past("1.0", "UMATE", "before access", .None), past("2.0", "UMATE", "admitted", .None), past("3.0", "UBOT", "answer", .None)]
+        let shown = visible_past(get_config()?, test_self(), "", all, known_people(), PastRules { until: "9.0", dm: .Some(["2.0"]), dm_user: "UMATE" })?
+        assert past_texts(shown) == ["answer", "admitted"]
+    }
+}
+
+test "the excerpt reads oldest first, names the bot and shortens only the compact form" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        let long = "x".repeat(1000)
+        let all: Vec<SlackPast> = [past("2.0", "UBOT", "/skill:x", .None), past("1.0", "UMATE", long, .None), past("3.0", "", "", .None)]
+        let names: Map<str, str> = Map.new()
+        names.insert("UMATE", "Al\u{2028}ex <@UOWNER>")
+        let at = "Thu, Jan 1, 1970, 12:00 AM UTC"
+        let (short, shown) = format_past(test_self(), all, names, "", "", false)
+        assert short == "Al ex  @UOWNER <@UMATE>, $at:\n  ${"x".repeat(800)}\nNako (you) <@UBOT>, $at:\n  \\/skill:x\n<@unknown>, $at:\n" && shown == ["1.0", "2.0", "3.0"]
+        assert format_past(test_self(), all, names, "", "", true).0.contains(long)
+    }
+}
+
+test "without a judge only clear requests to Nako get an answer" {
+    let me = test_self()
+    let names: Vec<str> = ["nako"]
+    let top = said_in("C1", "5.0", .None, "Hey Nako, is prod up?")
+    assert fallback_verdict(me, top, [], names, false).respond
+    assert !fallback_verdict(me, SlackMessage { text: "nakotoba, is prod up?", ..top.clone() }, [], names, false).respond
+    assert !fallback_verdict(me, SlackMessage { text: "is prod up?", ..top.clone() }, [], names, false).respond
+    let reply = SlackMessage { parent_user: "UBOT", ..said_in("C1", "5.1", .Some("5.0"), "do we need a new count") }
+    assert fallback_verdict(me, reply, [], names, false).respond
+    assert !fallback_verdict(me, SlackMessage { text: "thanks!", ..reply.clone() }, [], names, false).respond
+    let elsewhere = SlackMessage { parent_user: "UOWNER", text: "off to lunch.", ..reply.clone() }
+    assert !fallback_verdict(me, elsewhere, [], names, true).respond
+    assert fallback_verdict(me, SlackMessage { text: "blue ones", ..elsewhere.clone() }, [], names, true).respond
+}
+
+priv layer SlackWeb.Says(status: u16, raw: str): SlackWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn send(_method: str, _body: std.json.Value, _as_app: bool) -> SlackReply fails { Refused } { SlackReply { status, retry_after: 1, body: parse_json(raw)? } }
+}
+
+priv fn history_outcome(status: u16, raw: str) -> str needs { std.sys.Clock } {
+    provide { SlackWeb.Says(status, raw) } {
+        try { "read ${slack_past("C1", .None, 15, "9.0")?.len()}" } catch { SlackDenied { .. } => "denied", Refused { .. } => "unavailable" }
+    }
+}
+
+test "Slack refusing history is told apart from Slack being unavailable" {
+    provide { std.sys.Clock.Fixed } {
+        assert history_outcome(200, r#"{"ok":false,"error":"channel_not_found"}"#) == "denied"
+        assert history_outcome(403, "{}") == "denied"
+        assert history_outcome(200, r#"{"ok":false,"error":"ratelimited"}"#) == "unavailable"
+        assert history_outcome(500, "null") == "unavailable"
+        assert history_outcome(200, r#"{"ok":true,"messages":[{"ts":"1.0","text":"a"},{"ts":"2.0","thread_ts":"1.0","text":"b"},{"ts":"3.0","blocks":[{"block_id":"nako_google_answer"}]}]}"#) == "read 1"
+    }
+}

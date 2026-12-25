@@ -1,0 +1,134 @@
+/// The processes behind execute_code and browser_exec, and the calls waiting for each.
+namespace nako_agent.tools
+
+pub linear struct CodeWorker { child: std.sys.IoChild, pipe: Pipe, runs: i64 }
+
+priv fn end_worker(move w: Option<CodeWorker>) needs { std.sys.Process } {
+    match move w {
+        .Some(held) => {
+            let CodeWorker { child, pipe: _, runs: _ } = move held
+            std.sys.IoChild.abort(move child)
+        }
+        .None => {}
+    }
+}
+
+/// `worker` holds one process, or none while a call uses it and before the first call started it.
+priv linear struct CodeLine { id: u64, key: str, mark: str, worker: Vec<CodeWorker>, waiting: Vec<u64>, busy: bool }
+
+priv linear struct CodeLines { all: Vec<CodeLine>, count: u64 }
+
+pub linear enum CodeClaim { Wait, Gone, Yours { worker: Option<CodeWorker> } }
+
+/// A place in line. `old` is a process the caller must end.
+pub linear struct CodeSeat { line: u64, seat: u64, old: Option<CodeWorker> }
+
+/// A line that is gone took its process with it: its waiting calls fail, and the next call starts a new line.
+pub shareable service CodeWorkers {
+    /// `reset` gives up the present process first, and so does another `mark`: its logins are no longer the right ones.
+    fn join(key: str, mark: str, reset: bool) -> CodeSeat;
+    /// The process, once it is this call's turn. None in `Yours` means it has to be started.
+    fn take(line: u64, seat: u64) -> CodeClaim;
+    /// Hands the process to the next call. Answers it back when the line is gone.
+    fn give(line: u64, move worker: CodeWorker) -> Option<CodeWorker>;
+    /// Stops waiting.
+    fn leave(line: u64, seat: u64);
+    fn is_open(line: u64) -> bool;
+    fn close(line: u64) -> Option<CodeWorker>;
+    /// Closes the line of this key, if there is one.
+    fn drop_key(key: str) -> Option<CodeWorker>;
+}
+
+priv fn line_at(l: CodeLines, id: u64) -> Option<u64> {
+    for i in 0..l.all.len() { if l.all[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn drop_line(move l: CodeLine) -> Option<CodeWorker> needs { std.sys.Process } {
+    let CodeLine { id: _, key: _, mark: _, worker, waiting: _, busy: _ } = move l
+    let held = pull_worker(mut worker)
+    // Empty now, but a list of processes has to be used up.
+    Vec.drain_with(move worker, { move w => end_worker(.Some(move w)) })
+    move held
+}
+
+priv fn close_line(mut l: CodeLines, id: u64) -> Option<CodeWorker> needs { std.sys.Process } {
+    let i = line_at(l, id) ?? return .None
+    match move (try l.all.swap_remove(i)) { .Ok(gone) => drop_line(move gone), .Err(_) => .None }
+}
+
+priv fn close_key(mut l: CodeLines, key: str) -> Option<CodeWorker> needs { std.sys.Process } {
+    let id: u64 = 0
+    for i in 0..l.all.len() { if l.all[i].key == key { id = l.all[i].id } }
+    close_line(mut l, id)
+}
+
+/// Whether the process ended while nobody used it.
+priv fn has_left(mut worker: Vec<CodeWorker>) -> bool {
+    if worker.len() == 0 { return false }
+    let gone: Option<std.sys.Exit> = worker[0].child.try_wait() ?? .None
+    gone.is_some()
+}
+
+/// Takes the process out of a line.
+priv fn pull_worker(mut worker: Vec<CodeWorker>) -> Option<CodeWorker> {
+    match move (try worker.swap_remove(0)) { .Ok(w) => .Some(move w), .Err(_) => .None }
+}
+
+priv fn drop_seat(mut waiting: Vec<u64>, seat: u64) { waiting.retain { s => s != seat } }
+
+priv fn join_line(mut l: CodeLines, key: str, mark: str, reset: bool) -> CodeSeat needs { std.sys.Process } {
+    l.count += 1
+    let seat = l.count
+    let ended: u64 = 0
+    for i in 0..l.all.len() {
+        if l.all[i].key != key { continue }
+        if !reset && l.all[i].mark == mark && !has_left(mut l.all[i].worker) {
+            l.all[i].waiting.push(seat)
+            return CodeSeat { line: l.all[i].id, seat, old: .None }
+        }
+        ended = l.all[i].id
+    }
+    let old = close_line(mut l, ended)
+    l.all.push_linear(CodeLine { id: seat, key: key.clone(), mark: mark.clone(), worker: Vec.new_linear(), waiting: [seat], busy: false })
+    CodeSeat { line: seat, seat, old: move old }
+}
+
+priv fn take_seat(mut l: CodeLines, line: u64, seat: u64) -> CodeClaim {
+    let i = line_at(l, line) ?? return .Gone
+    if l.all[i].busy || l.all[i].waiting.len() == 0 || l.all[i].waiting[0] != seat { return .Wait }
+    drop_seat(mut l.all[i].waiting, seat)
+    l.all[i].busy = true
+    .Yours { worker: pull_worker(mut l.all[i].worker) }
+}
+
+priv fn give_worker(mut l: CodeLines, line: u64, move worker: CodeWorker) -> Option<CodeWorker> {
+    let i = line_at(l, line) ?? return .Some(move worker)
+    l.all[i].busy = false
+    l.all[i].worker.push_linear(move worker)
+    .None
+}
+
+priv fn leave_line(mut l: CodeLines, line: u64, seat: u64) {
+    let i = line_at(l, line) ?? return
+    drop_seat(mut l.all[i].waiting, seat)
+}
+
+priv fn drop_lines(move held: std.sync.Mutex<CodeLines>) needs { std.sys.Process } {
+    let CodeLines { all, count: _ } = std.sync.Mutex.into_inner(move held)
+    Vec.drain_with(move all, { move l => end_worker(drop_line(move l)) })
+}
+
+/// Its processes end with it.
+pub layer CodeWorkers.Memory: CodeWorkers needs { std.sys.Process } {
+    let held: std.sync.Mutex<CodeLines> = std.sync.Mutex.new(CodeLines { all: Vec.new_linear(), count: 0 })
+    defer drop_lines(move held)
+
+    fn join(key: str, mark: str, reset: bool) -> CodeSeat { held.with { mut l => join_line(mut l, key, mark, reset) } }
+    fn take(line: u64, seat: u64) -> CodeClaim { held.with { mut l => take_seat(mut l, line, seat) } }
+    fn give(line: u64, move worker: CodeWorker) -> Option<CodeWorker> { held.with { mut l => give_worker(mut l, line, move worker) } }
+    fn leave(line: u64, seat: u64) { held.with { mut l => leave_line(mut l, line, seat) } }
+    fn is_open(line: u64) -> bool { held.with { mut l => line_at(l, line).is_some() } }
+    fn close(line: u64) -> Option<CodeWorker> { held.with { mut l => close_line(mut l, line) } }
+    fn drop_key(key: str) -> Option<CodeWorker> { held.with { mut l => close_key(mut l, key) } }
+}

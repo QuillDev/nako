@@ -1,0 +1,142 @@
+/// The owner's approvals that wait on another server of a shared home. Nothing is stored: once a second the servers holding a claim
+/// on one of the owner's Portal chats are asked. The database thread plans and shows, and `keep_asks` makes the calls.
+namespace nako_server
+
+priv const LOOK_GAP_MS: u64 = 1000
+priv const ASKS_MS: u64 = 2000
+
+@derive(std.Json)
+pub struct PeerAskRow { pub session: str, pub id: str, pub method: str, pub params: std.json.Value }
+
+/// `look` is there from when a look is planned until it is over, so there is never more than one.
+pub struct AskBoard { look: Option<Vec<Peer>> = .None, fresh: bool = false, next_ms: u64 = 0, shown: Map<str, Vec<PeerAskRow>>, sent: str = "[]" }
+
+pub fn AskBoard.new() -> AskBoard { AskBoard { shown: Map.new() } }
+
+/// What waits for the owner here. Members' chats stay out.
+priv fn open_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let out: Vec<std.json.Value> = []
+    for held in realm.with_mutex({ mut r => r.hub.requests_here() }) {
+        if chat_of(held.session)? is .None { continue }
+        let o = std.json.object()
+        o.push("session", nako_agent.tools.text(held.session))
+        o.push("id", nako_agent.tools.text(held.request.id))
+        o.push("method", nako_agent.tools.text(held.request.method))
+        o.push("params", std.json.Value.parse(held.request.params) ?? std.json.object().finish())
+        out.push(o.finish())
+    }
+    nako_gateway.json_list(out)
+}
+
+/// None when there was no clear answer. That isn't an empty list, so what is shown stays.
+priv fn asks_in(answer: PeerAnswer) -> Option<Vec<PeerAskRow>> {
+    match answer {
+        .Said { value } => (try std.json.decode<Vec<PeerAskRow>>(value.encode())).ok(),
+        .Gone => .Some([]),
+        // A server from before approvals were shared has none to show.
+        .Refused { why } => if why == "Unknown control call" { .Some([]) } else { .None },
+        .Unsure => .None,
+    }
+}
+
+/// Makes the calls the database thread plans, until the server stops. It also starts web pushes, provider sign-ins, Dive calls, checks of Drive comments and pull requests, document syncs, the owner's own modules and passes over idle desktops, on spare threads
+/// that are taken only while one runs, and writes the logs of Dive calls.
+pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { std.os.Libc, nako_sqlite.C, nako_tls.C, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
+    let logs: Vec<(str, DiveLog)> = []
+    let reap_at = std.sys.Clock.now() + REAP_NS
+    let docs = DocTimer {}
+    let going: Option<(str, str)> = .None
+    realm.with_mutex { mut r => r.review.door = .Some(door.clone()) }
+    let erp = DocTimer { module: "erp" }
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        let checks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move checks, { move w => w.join_ok() })
+        let syncs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move syncs, { move w => w.join_ok() })
+        let alerts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move alerts, { move w => w.join_ok() })
+        let reviews: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move reviews, { move w => w.join_ok() })
+        while !is_closing(realm) {
+            if may_run_signins(realm) { crew.push_linear(fork { run_signins(realm) }) }
+            for _ in 0..plan_own(realm, site) { crew.push_linear(fork { run_own(realm, site) }) }
+            carry_posts(realm, calls, mut going)
+            while may_run_dive(realm) { crew.push_linear(fork { run_dive(realm, site) }) }
+            // These start all day, so finished ones are let go here.
+            if checks.len() > 0 && comments_rest(realm) { while (try checks.pop_linear()).ok() is .Some(w) { w.join_ok() } }
+            if alerts.len() > 0 && pushes_rest(realm) { while (try alerts.pop_linear()).ok() is .Some(w) { w.join_ok() } }
+            if may_send_pushes(realm) { alerts.push_linear(fork { send_pushes(realm, site) }) }
+            if reviews.len() > 0 && reviews_rest(realm) { while (try reviews.pop_linear()).ok() is .Some(w) { w.join_ok() } }
+            if plan_reviews(realm, site) { reviews.push_linear(fork { run_reviews(realm, site) }) }
+            let (pass, hear) = plan_comments(realm, site)
+            if pass { checks.push_linear(fork { run_comments(realm, site, door) }) }
+            if hear { checks.push_linear(fork { hear_comments(realm, site, door) }) }
+            if syncs.len() > 0 && !realm.with_mutex({ mut r => r.nakopass.syncing }) { while (try syncs.pop_linear()).ok() is .Some(w) { w.join_ok() } }
+            if docs.is_due(realm, site) { syncs.push_linear(fork { run_documents(realm, site, calls) }) }
+            // Both write one store, so they take turns.
+            if erp.is_due(realm, site) { syncs.push_linear(fork { run_erp_documents(realm, site, calls, hub) }) }
+            if may_run_reaper(realm, site, mut reap_at) { crew.push_linear(fork { run_reaper(realm, site) }) }
+            write_dive_notes(realm, site.home, mut logs)
+            ask_servers(realm, shared)
+        }
+        stop_dives(realm)
+    }
+    write_dive_notes(realm, site.home, mut logs)
+}
+
+/// Asks the servers that are due, or rests a moment.
+priv fn ask_servers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let (fresh, planned) = realm.with_mutex { mut r => (r.asks.fresh, r.asks.look.clone()) }
+    let look: Option<Vec<Peer>> = if fresh || !shared { .None } else { planned }
+    let .Some(peers) = look else { std.sys.Clock.sleep(std.time.millis(25)); return }
+    for p in peers {
+        if asks_in(call_peer(p, "asks", [], ASKS_MS)) is .Some(rows) { realm.with_mutex { mut r => r.asks.shown.insert(p.server.clone(), rows.clone()) } }
+    }
+    realm.with_mutex { mut r => r.asks.fresh = true }
+}
+
+/// The listed approvals that count: only for the owner's Portal chats, and only from the server whose claim is on that chat.
+priv fn held_elsewhere(shown: Map<str, Vec<PeerAskRow>>, holders: Map<str, str>) -> Vec<Held> needs { sql.Db } fails { sql.Error } {
+    let open: Vec<Held> = []
+    for server in shown.keys() {
+        for a in shown.lookup(server) ?? [] {
+            if chat_of(a.session)? is .None { continue }
+            let row = nako_agent.db.get_session(a.session)? ?? continue
+            if holders.lookup(nako_agent.db.claim_key(row)) != .Some(server.clone()) { continue }
+            open.push(Held { session: a.session.clone(), elsewhere: true, request: PortalRequest { id: a.id.clone(), method: a.method.clone(), params: a.params.encode(), answerable: ["approval", "clarify", "secret"].any({ m => m == a.method }) } })
+        }
+    }
+    open
+}
+
+/// Plans the next look and shows what the last one found. Never blocks.
+pub fn show_peer_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    if site.server == "" || site.read_only { return }
+    let (fresh, due) = realm.with_mutex { mut r => (r.asks.fresh, r.asks.next_ms <= now_ms) }
+    if !fresh && !due { return }
+    let holders: Map<str, str> = Map.new()
+    for c in nako_agent.db.owner_claims(site.server)? { holders.insert(c.key.clone(), c.value.clone()) }
+    let shown = realm.with_mutex { mut r =>
+        if fresh { r.asks.fresh = false; r.asks.look = .None }
+        r.asks.shown.retain { server, _ => holders.values().contains(server) }
+        r.asks.shown.clone()
+    }
+    let open = held_elsewhere(shown, holders)?
+    let ids: Vec<str> = [h.request.id.clone() for h in open]
+    let text = std.json.encode(ids)
+    realm.with_mutex { mut r => if r.asks.sent != text { r.asks.sent = text.clone(); r.hub.peer_requests(open) } }
+    if !due { return }
+    let peers: Vec<Peer> = []
+    if holders.len() > 0 { peers = other_servers(site.home, site.server) }
+    peers.retain { p => holders.values().contains(p.server) }
+    realm.with_mutex { mut r =>
+        r.asks.next_ms = now_ms + LOOK_GAP_MS
+        if r.asks.look.is_none() {
+            // One that is gone has nothing open, and nobody to ask.
+            r.asks.shown.retain { server, _ => peers.any({ p => p.server == server }) }
+            if peers.len() > 0 { r.asks.look = .Some(peers.clone()) }
+        }
+    }
+}

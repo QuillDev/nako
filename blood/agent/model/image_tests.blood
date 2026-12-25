@@ -1,0 +1,6 @@
+namespace nako_agent.model
+
+test "a picture's file name comes from its prompt and never leads out of the folder" {
+    assert image_slug("A Red  Square!") == "a-red-square" && image_slug("../../etc/passwd") == "etc-passwd"
+    assert image_slug("é😀") == "image" && image_slug("x".repeat(60)) == "x".repeat(40)
+}

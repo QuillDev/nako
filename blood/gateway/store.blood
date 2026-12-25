@@ -1,0 +1,45 @@
+/// Settings and access lists in the shared kv table.
+namespace nako_gateway
+
+/// Writes `value` only while the row still holds `previous`. False means someone else got there first.
+pub fn swap_kv(key: str, previous: Option<str>, value: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = match previous {
+        .Some(old) => sql"UPDATE kv SET value = $value WHERE key = $key AND value = $old".exec()?,
+        .None => sql"INSERT INTO kv(key, value) VALUES($key, $value) ON CONFLICT(key) DO NOTHING".exec()?,
+    }
+    n == 1
+}
+
+pub fn get_config() -> Config needs { sql.Db } fails { sql.Error, Refused } {
+    match nako_agent.db.get_kv("config:default")? {
+        .Some(raw) => read_config(raw)?,
+        .None => read_config("{}")?,
+    }
+}
+
+pub fn put_config(root: std.json.Value) needs { sql.Db } fails { sql.Error, Refused } {
+    let checked = read_config(root.encode())?
+    nako_agent.db.set_kv("config:default", checked.root.encode())?
+}
+
+pub fn access_list(name: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    match nako_agent.db.get_kv("access:default:$name")? {
+        .Some(raw) if raw.len() > 0 => string_list(parse_json(raw)?)?,
+        _ => [],
+    }
+}
+
+pub fn access_add(name: str, ids: Vec<str>) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let next: Vec<str> = []
+    for id in access_list(name)? { if !next.contains(id) { next.push(id.clone()) } }
+    for id in ids { if !next.contains(id) { next.push(id.clone()) } }
+    nako_agent.db.set_kv("access:default:$name", json_strings(next).encode())?
+    next
+}
+
+pub fn access_remove(name: str, ids: Vec<str>) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let next: Vec<str> = []
+    for id in access_list(name)? { if !ids.contains(id) { next.push(id.clone()) } }
+    nako_agent.db.set_kv("access:default:$name", json_strings(next).encode())?
+    next
+}

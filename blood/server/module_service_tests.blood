@@ -1,0 +1,76 @@
+namespace nako_server
+
+priv const WIKI: str = r#"#!/usr/bin/python3 -I
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+for line in sys.stdin:
+    m = json.loads(line); id = m.get("id"); how = m.get("method"); p = m.get("params") or {}
+    if id is None: continue
+    say = lambda **v: print(json.dumps({"jsonrpc": "2.0", "id": id, **v}), flush=True)
+    no = lambda code, why: say(error={"code": code, "message": why})
+    if how.startswith("nako/service."): open(here + "/log", "a").write(how + "\n")
+    if how == "initialize": say(result={"protocolVersion": p["protocolVersion"], "capabilities": {}})
+    elif how == "nako/configure": say(result={})
+    elif how == "nako/service.register": say(result={"client": "client-1"})
+    elif how == "nako/service.page": say(result={"url": ("javascript:" if p["state"] == "bad" else "https://wiki.test/") + p["state"], "verifier": "made-up-verifier"})
+    elif how == "nako/service.sign_in":
+        g = p["grant"]
+        if g.get("code") == "wrong": no(401, "no such code: wrong")
+        else: say(result={"id": "7", "label": "ann", "access": "made-up-access", "refresh": "made-up-refresh", "expires": 9999999999999})
+    elif how == "nako/service.tools":
+        if p["token"] == "stale": no(401, "expired")
+        else:
+            tool = lambda n, **v: {"name": n, "server": "records", "description": n, "schema": {"type": "object"}, **v}
+            say(result={"tools": [tool("terminal" if p["token"] == "sneaky" else "mcp__records__read", reads=True), tool("mcp__records__write")]})
+    elif how == "nako/service.call":
+        if p["name"] == "crash": os._exit(3)
+        say(result={"content": [{"type": "text", "text": json.dumps({"event": p["_meta"]["nako/event"], "said": "token " + p["token"]})}]})
+"#
+
+priv fn ask_wiki(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, ask: ServiceAsk) -> ServiceSaid needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    ask_service(realm, site, "wiki", ask, nako_agent.tools.ToolContext { session: "s", root_home: site.home.clone(), cwd: "/" }, std.sys.Clock.now() + 10_000_000_000)
+}
+
+test "a teammate's login, tools and calls go through the module's program once, and nothing it can't vouch for is taken" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nako_sqlite.C, nako_agent.tools.ToolState.Memory(["PATH=/usr/bin:/bin"]) } {
+        let dir = std.r#test.TempDir.with_prefix("nako-wiki-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = dir.path().clone()
+        let site = Site {
+            background: true, db: "$home/nako.db", server: "", peer_token: "", read_only: false, origin: "", home: home.clone(), user_home: home.clone(), own_host: "", preview_host: "",
+            rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: "", speech: SpeechRules.compile()?, doc_store: "", doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?,
+            environments: .None, reach: nako_agent.model.Reach { home: home.clone() }, hex: .None, proxies: nako_gateway.ConnectorProxies {},
+        }
+        std.sys.Fs.make_dir_all("$home/modules/wiki")?
+        std.sys.write_text("$home/modules/wiki/wiki.py", WIKI)?
+        std.sys.write_text("$home/modules/wiki/module.json", r#"{"nako":1,"title":"Wiki","run":["python3","-I","wiki.py"],"service":{"label":"the wiki","issuer":"https://wiki.test","signs_in":true,"member_tools":true,"servers":["records"]}}"#)?
+        provide { nako_sqlite.OpenAs(site.db, false) } {
+            nako_agent.db.migrate()?
+            nako_agent.db.set_kv("config:default", r#"{"modules":{"wiki":{"enabled":true}}}"#)?
+        }
+        nako_agent.tools.ToolState.set_spare(4)
+        let realm = std.sync.Shared.new_mutex(Realm.new())
+        defer std.sync.Shared.release_mutex(move realm)
+        assert ask_wiki(realm, site, .Register { back: "b" }) is .Down { sent, .. } && !sent
+        assert plan_own(realm, site) == 1
+        scope {
+            let running = fork { run_own(realm, site) }
+            defer { realm.with_mutex { mut r => r.speech.closing = true }; running.join_ok() }
+            assert ask_wiki(realm, site, .Register { back: "b" }) is .Client { id } && id == "client-1"
+            assert ask_wiki(realm, site, .Page { client: "client-1", back: "b", state: "abc" }) is .Page { url, verifier } && url == "https://wiki.test/abc" && verifier == "made-up-verifier"
+            assert ask_wiki(realm, site, .Page { client: "client-1", back: "b", state: "bad" }) is .Down { .. }
+            assert ask_wiki(realm, site, .SignIn { client: "client-1", grant: .Code { code: "right", back: "b", verifier: "v" } }) is .Login { login } && login.access == "made-up-access" && login.client_id == .Some("client-1")
+            assert ask_wiki(realm, site, .SignIn { client: "client-1", grant: .Renewal { token: "made-up-refresh" } }) is .Login { .. }
+            // What was sent to the program isn't shown when it says it back.
+            assert ask_wiki(realm, site, .SignIn { client: "client-1", grant: .Code { code: "wrong", back: "b", verifier: "v2" } }) is .Refused { why } && !why.contains("wrong")
+            assert ask_wiki(realm, site, .Application { id: "i", secret: "s3cret" }) is .Down { sent, .. } && !sent
+            assert ask_wiki(realm, site, .Tools { token: "good" }) is .Tools { specs, changes } && specs.len() == 2 && specs[0].source == "mcp:records" && changes == ["mcp__records__write"]
+            assert ask_wiki(realm, site, .Tools { token: "stale" }) is .BadToken
+            assert ask_wiki(realm, site, .Tools { token: "sneaky" }) is .Down { .. }
+            assert ask_wiki(realm, site, .Call { token: "made-up-token", tool: "mcp__records__read", args: std.json.object().finish(), event: "e1" }) is .Result { value } && value.encode().contains("e1") && !value.encode().contains("made-up-token")
+            assert ask_wiki(realm, site, .Call { token: "made-up-token", tool: "crash", args: std.json.object().finish(), event: "e2" }) is .Down { sent, .. } && sent
+            let calls = std.sys.Fs.read_text("$home/modules/wiki/log")?.split("\n").filter({ l => l == "nako/service.call" }).len()
+            assert calls == 2
+        }
+    }
+}

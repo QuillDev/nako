@@ -1,0 +1,145 @@
+/// Light and dark: which one to draw in, and each dark color's light counterpart.
+namespace nako_desktop
+
+/// Tells the drawing code whether to use the light colors.
+pub service Theme { fn light() -> bool }
+pub layer Theme.Of(on: bool): Theme { fn light() -> bool { on } }
+
+pub fn is_light(s: State) -> bool { match s.prefs.theme { "light" => true, "dark" => false, _ => s.system_light } }
+
+/// `rgb` as the light theme draws it. Colors that look the same in both themes come back unchanged.
+pub fn light_of(rgb: u32) -> u32 {
+    match rgb {
+        BG => 0xfbfbfc,
+        CARD | FLOAT => 0xffffff,
+        SECOND => 0xf1f1f4,
+        RAISED => 0xededf0,
+        BUBBLE => 0xf0f0f4,
+        TEXT => 0x18181b,
+        MUTED => 0x6b6b76,
+        FAINT => 0x9494a0,
+        DANGER => 0xdc2626,
+        WARNING => 0xd97706,
+        SUCCESS => 0x059669,
+        INFO => 0x0284c7,
+        BUTTON => 0xf4f4f8,
+        BUTTON_HOVER => 0xe4e4e8,
+        STOP_HOVER => 0xf8dfe2,
+        TAG => 0xededf0,
+        TAG_ON => 0xe5e5e9,
+        TAG_KEY => 0x53535e,
+        DOCK => 0xf8f8f9,
+        DOCK_EDGE => 0xefeff0,
+        KEYWORD => 0x76529d,
+        STRING => 0x327837,
+        COMMENT => 0x7b7b86,
+        NUMBER => 0x975200,
+        TYPE => 0x007a7b,
+        FUNCTION => 0x3167a9,
+        PROPERTY => 0x9f4550,
+        OPERATOR => 0x4f4f57,
+        VARIABLE => 0x747474,
+        _ => rgb,
+    }
+}
+
+/// Hovers and picked rows are a little fainter in the light theme.
+pub fn light_alpha(alpha: f32) -> f32 { if alpha == 0.06 { 0.05 } else if alpha == 0.10 || alpha == 0.11 { 0.08 } else if alpha == 0.17 { 0.13 } else { alpha } }
+
+/// What the desktop prefers, as `true` for light, or nothing when `text` doesn't say.
+priv fn portal_answer(text: str) -> Option<bool> { if text.contains("uint32 ") { .Some(!text.contains("uint32 1")) } else { .None } }
+
+priv fn dark_name(name: str) -> bool { let n = lower(name.trim().replace("'", "")); n == "dark" || n.ends_with("-dark") || n.ends_with(":dark") }
+
+/// The value of `key` under `[section]` in an ini file.
+priv fn ini_value(text: str, section: str, key: str) -> Option<str> {
+    let here = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") { here = line == "[$section]"; continue }
+        let at = line.find("=") ?? continue
+        if here && cut(line, 0, at).trim() == key { return .Some(cut(line, at + 1, line.len()).trim().clone()) }
+    }
+    .None
+}
+
+priv fn run_text(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let ran = (try std.sys.run_bytes(std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 3_000_000_000 }, 0)).ok()
+    if ran is .Some(out) && out.status is .Code { code: 0 } { std.text.from_utf8_lossy(out.stdout) } else { "" }
+}
+
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PLACE: str = "/org/freedesktop/portal/desktop"
+
+priv fn ask_portal(method: str) -> Option<bool> needs { std.sys.Process } {
+    portal_answer(run_text("gdbus", ["call", "--session", "--timeout", "2", "--dest", PORTAL, "--object-path", PORTAL_PLACE, "--method", "org.freedesktop.portal.Settings.$method", "org.freedesktop.appearance", "color-scheme"]))
+}
+
+priv fn gnome_light() -> Option<bool> needs { std.sys.Process } {
+    let scheme = run_text("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"])
+    if scheme.contains("prefer-dark") { return .Some(false) }
+    if scheme.contains("prefer-light") { return .Some(true) }
+    let dark = dark_name(run_text("gsettings", ["get", "org.gnome.desktop.interface", "gtk-theme"]))
+    if dark { .Some(false) } else if scheme.contains("default") { .Some(true) } else { .None }
+}
+
+priv fn gtk_light(config: str) -> Option<bool> needs { std.sys.Fs } {
+    for dir in ["gtk-4.0", "gtk-3.0"] {
+        let .Some(text) = (try std.sys.Fs.read_text("$config/$dir/settings.ini")).ok() else { continue }
+        let said = lower(ini_value(text, "Settings", "gtk-application-prefer-dark-theme") ?? "")
+        if said == "1" || said == "true" || said == "yes" { return .Some(false) }
+        if said == "0" || said == "false" || said == "no" { return .Some(true) }
+        if dark_name(ini_value(text, "Settings", "gtk-theme-name") ?? "") { return .Some(false) }
+    }
+    .None
+}
+
+priv fn kde_light(config: str) -> Option<bool> needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text("$config/kdeglobals")).ok() else { return .None }
+    let name = lower(ini_value(text, "General", "ColorScheme") ?? "")
+    if name.contains("dark") { .Some(false) } else if name.contains("light") { .Some(true) } else { .None }
+}
+
+/// Where this desktop keeps its preferences.
+pub struct Desktop { on_bus: bool, kde: bool, config: str }
+
+pub fn this_desktop() -> Desktop needs { std.sys.Env } {
+    let given = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    Desktop {
+        // Without a session bus, gdbus would start one of its own.
+        on_bus: (std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "").len() > 0 || (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "").len() > 0
+        kde: lower(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("kde")
+        config: if given.len() > 0 { given } else { std.path.join(std.sys.Env.var("HOME") ?? ".", ".config") }
+    }
+}
+
+/// Asks the desktop's settings service first, then reads the settings files. Dark when nothing says.
+priv fn system_light(from: Desktop) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if from.on_bus {
+        if ask_portal("ReadOne") is .Some(light) { return light }
+        if ask_portal("Read") is .Some(light) { return light }
+    }
+    if from.kde { return kde_light(from.config) ?? gtk_light(from.config) ?? false }
+    gnome_light() ?? gtk_light(from.config) ?? kde_light(from.config) ?? false
+}
+
+/// Reports the desktop's preference now and whenever it changes.
+pub fn follow_system(from: Desktop, looks: std.sync.Channel<bool>, stop: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    let _ = looks.send(system_light(from))
+    if !from.on_bus { return }
+    let _ = try {
+        let ear = std.sys.spawn_stdout_raw(bus_listener(PORTAL, PORTAL_PLACE), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer std.sys.ReadPipeChild.abort(move ear)
+        let heard = std.bytes.Bytes.new()
+        while !stop.is_cancelled() {
+            let got = try { ear.read_within(mut heard, 200_000_000)? } catch { e => { if !(e.kind is .TimedOut) { fail e }; continue } }
+            if got == 0 { break }
+            let text = std.text.from_utf8_lossy(heard.view_of())
+            if !text.ends_with("\n") { continue }
+            for line in text.split("\n") {
+                if line.contains(".SettingChanged (") && line.contains("'org.freedesktop.appearance', 'color-scheme'") && portal_answer(line) is .Some(light) { let _ = looks.send(light) }
+            }
+            heard.clear()
+        }
+    }
+}

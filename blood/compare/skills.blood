@@ -1,0 +1,25 @@
+/// Runs the skill calls in skills.py with the Blood tools, printing what skills.ts prints.
+namespace nako_compare
+
+fn run_skills(cases: str, home: str, cwd: str)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let specs: Vec<std.json.Value> = []
+    for spec in nako_agent.tools.request_specs(false) {
+        if !spec.name.starts_with("skill") { continue }
+        let o = std.json.object()
+        o.push("name", t(spec.name))
+        o.push("description", t(spec.description))
+        o.push("inputSchema", std.json.Value.parse(spec.schema)?)
+        specs.push(o.finish())
+    }
+    line(specs)?
+    std.sys.Stdio.write_out("${t(nako_agent.skills.build_prompt(std.json.Value.Null, home, "The end.")?).encode()}\n")?
+    let all = std.json.Value.parse(std.sys.Fs.read_text(cases)?)?
+    let ctx = nako_agent.tools.ToolContext { session: "s", root_home: home.clone(), cwd: cwd.clone() }
+    for i in 0..all.len() {
+        let one = all.at(i) ?? std.json.Value.Null
+        std.sys.Stdio.write_out("${nako_agent.tools.call_tool((one.at(0) ?? std.json.Value.Null).as_str() ?? "", one.at(1) ?? std.json.Value.Null, ctx).encode()}\n")?
+    }
+}

@@ -1,0 +1,177 @@
+/// Replies from Antigravity, through the owner's own `agy` command. Each chat keeps its conversation warm between turns.
+namespace nako_agent.model
+
+/// With `member`, `home` is a member's folder and only the login in it is used.
+pub struct AgyPlan { pub command: str, pub home: str, pub member: bool = false,
+    /// The owner's own prompt wording, from `own_prompts`.
+    pub prompts: std.json.Value = std.json.Value.Null }
+
+/// A warm process holds about 300 MB, so idle ones go.
+priv const AGY_IDLE_NS: u64 = 900_000_000_000
+
+priv fn agy_folder(home: str, r: Request, host: Option<AgyHost>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if host is .Some(h) && h.rules.native { return h.context.cwd.clone() }
+    if home == "" || r.session == "" { return "" }
+    let root = "$home/cache/agy-workspaces"
+    std.sys.Fs.make_dir_all(root)?
+    let dir = "$root/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(r.session)))}"
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    dir
+}
+
+/// Anything fixed when a conversation opens must match, or the chat starts a new one.
+priv fn agy_key(o: AgyOpen, native: bool) -> str {
+    let names: Vec<str> = []
+    for s in o.tools { names.push(s.name.clone()) }
+    names.sort()
+    let parts: Vec<str> = [o.model.clone(), o.system.clone(), o.cwd.clone(), "$native"]
+    parts.append_move(move names)
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(parts))))
+}
+
+/// Without a chat to keep it for, or while the chat's own is busy, a conversation answers once.
+priv fn ask_agy_once(o: AgyOpen, messages: Vec<ChatMessage>, host: Option<AgyHost>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk } fails { ModelError, std.sys.IoError }
+{
+    let live = AgyLive {}
+    let prompt = agy_prompt(messages, mut live.images)
+    check_agy_size(prompt, o.system)?
+    let open = o.clone()
+    let scratch = ""
+    if open.cwd == "" {
+        scratch = "${temp_root()}/nako-agy-${nako_agent.tools.random_name()}"
+        std.sys.Fs.create_dir_mode(scratch, 0o700)?
+        open.cwd = scratch.clone()
+    }
+    defer { if scratch != "" { let _ = (try std.sys.Fs.remove_tree(scratch)).ok() } }
+    let s = open_agy(open, cancel)?
+    let failed: Option<ModelError> = try { prompt_agy(mut s, prompt, host, mut live, cancel) { e => emit(e) }?; .None } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
+    }
+    close_agy(move s)
+    if failed is .Some(e) { fail e.clone() }
+}
+
+/// Sends what the conversation hasn't read, and remembers what it holds afterwards.
+priv fn go_on_agy(mut w: AgyWarm, messages: Vec<ChatMessage>, prints: Vec<str>, host: Option<AgyHost>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk } fails { ModelError }
+{
+    let live = AgyLive { images: w.images.clone() }
+    if host is .Some(h) && h.rules.steerable { live.turn = h.context.turn.clone() }
+    let prompt = agy_prompt(messages, mut live.images)
+    if w.seen.prints.len() > 0 { check_agy_size(prompt, "")? }
+    let next = AgySeen { prints: prints.clone() }
+    prompt_agy(mut w.session, prompt, host, mut live, cancel) { e =>
+        if e is .ToolStart { call } { next.own_calls.push(call.id.clone()); next.own_answer = "" }
+        if e is .Text { text } { next.own_answer.push(text) }
+        emit(e)
+    }?
+    next.steers = live.steers.clone()
+    w.images = live.images.clone()
+    w.seen = next
+    w.until = std.sys.Clock.now() + AGY_IDLE_NS
+}
+
+priv fn agy_alive(mut s: AgySession) -> bool { !s.lines.ended && (s.child.try_wait() ?? .None).is_none() }
+
+/// The chat's conversation when it can go on, with what it hasn't read. Otherwise a new one that is sent everything.
+priv linear struct AgyReady { warm: AgyWarm, messages: Vec<ChatMessage> }
+
+priv fn ready_agy(move held: Option<AgyWarm>, o: AgyOpen, key: str, messages: Vec<ChatMessage>, prints: Vec<str>, cancel: std.tasks.CancelToken) -> AgyReady
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk } fails { ModelError }
+{
+    match move held {
+        .Some(w) => {
+            let rest: Vec<ChatMessage> = if w.key == key && agy_alive(mut w.session) { agy_unseen(w.seen, messages, prints) ?? [] } else { [] }
+            if rest.len() > 0 { return AgyReady { warm: move w, messages: rest } }
+            close_warm(move w)
+        }
+        .None => {}
+    }
+    let none: Vec<AgyImage> = []
+    check_agy_size(agy_prompt(messages, mut none), o.system)?
+    AgyReady { warm: AgyWarm { key: key.clone(), session: open_agy(o, cancel)?, seen: AgySeen {}, images: [], until: 0 }, messages: messages.clone() }
+}
+
+/// One reply from a member's own login, in its own folder and without any tool. The folder stays in place until the program has left.
+priv fn stream_member_agy(route: Route, plan: AgyPlan, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk, ClaudePool } fails { ModelError }
+{
+    let gone = claude_error("Antigravity login unavailable")
+    let folder = "${plan.home}/antigravity"
+    if !ClaudePool.hold(folder) { fail gone }
+    defer ClaudePool.let_go(folder)
+    let lock = lock_login_use(folder, ClaudePool.shared_logins()) ?? fail gone
+    defer LoginLock.release(move lock)
+    if (agy_saved(plan.home) ?? []).len() == 0 { fail gone }
+    if std.sys.Fs.exists("/etc/antigravity/admin_settings.json") ?? true { fail claude_error("Cannot isolate system-wide Antigravity settings.") }
+    let env = member_agy_env(folder)
+    let version = run_quick(plan.command, ["--version"], env, folder, 3_000, false, cancel) ?? fail claude_error("agy couldn't be run")
+    if version.code != 0 || !is_member_agy(version.out) { fail claude_error("Personal Antigravity requires agy 1.5.32 or newer on Linux.") }
+    // agy silently uses its coding agent when the one asked for can't be found.
+    let config = "$folder/.gemini/config"
+    let agents = run_quick(plan.command, ["agents"], env, folder, 3_000, false, cancel) ?? fail claude_error("agy couldn't be run")
+    if (std.sys.Fs.read_text("$config/agents/nako.md") ?? "") != AGY_AGENT || (std.sys.Fs.read_text("$config/hooks.json") ?? "") != AGY_HOOKS || agents.code != 0 || nako_agent.text.trim(agents.out) != "nako" {
+        fail claude_error("Antigravity chat agent unavailable")
+    }
+    let cwd = "$folder/workspace-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(cwd, 0o700) ?? fail claude_error("The Antigravity folder can't be made")
+    defer { let _ = (try std.sys.Fs.remove_tree(cwd)).ok() }
+    let o = AgyOpen { command: plan.command.clone(), model: route.model.clone(), system: r.system.clone(), cwd: cwd.clone(), member_env: .Some(env) }
+    try { ask_agy_once(o, r.messages, .None, cancel) { e => emit(e) }? } catch {
+        std.sys.IoError { kind, .. } => fail claude_error("Antigravity couldn't be run: $kind"),
+        err => fail err,
+    }
+}
+
+/// Streams one reply. `context` is where Nako's tools run for this turn.
+pub fn stream_agy(route: Route, plan: AgyPlan, r: Request, context: nako_agent.tools.ToolContext, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, AgyDesk, ClaudePool } fails { ModelError }
+{
+    if plan.member { stream_member_agy(route, plan, r, cancel) { e => emit(e) }?; return }
+    let host: Option<AgyHost> = .None
+    if r.rules is .Some(rules) {
+        let c = context.clone()
+        let tools = r.tools.clone()
+        if rules.native {
+            tools = nako_agent.tools.without_local(tools, c.connected, c.replaced)
+            for name in nako_agent.tools.LOCAL_TOOLS { c.disabled.push(name.clone()) }
+        }
+        host = .Some(AgyHost { context: c, tools, rules: rules.clone() })
+    } else if r.tools.len() > 0 { fail claude_error("Antigravity tools require an MCP executor") }
+    let native = match r.rules { .Some(rules) => rules.native, .None => false }
+    let rule = nako_agent.prompts.prompt(plan.prompts, if native { "antigravity.native_tools" } else { "antigravity.nako_tools" })
+    let o = AgyOpen {
+        command: plan.command.clone(), model: route.model.clone(), system: if r.system == "" { rule } else { "${r.system}\n$rule" },
+        cwd: agy_folder(plan.home, r, host) ?? fail claude_error("The Antigravity folder can't be made"),
+        tools: match host { .Some(h) => h.tools.clone(), .None => [] },
+    }
+    let claimed: AgyClaim = if o.cwd == "" || r.session == "" { .Busy } else { AgyDesk.claim(r.session) }
+    match move claimed {
+        .Busy => {
+            try { ask_agy_once(o, r.messages, host, cancel) { e => emit(e) }? } catch {
+                std.sys.IoError { kind, .. } => fail claude_error("Antigravity couldn't be run: $kind"),
+                err => fail err,
+            }
+        }
+        .Free { warm } => {
+            let prints: Vec<str> = []
+            for m in r.messages { prints.push(agy_print(m)) }
+            let found = try ready_agy(move warm, o, agy_key(o, native), r.messages, prints, cancel)
+            match move found {
+                .Err(e) => { AgyDesk.give_back(r.session, .None); fail e }
+                .Ok(ready) => {
+                    let AgyReady { warm: w, messages } = move ready
+                    let failed: Option<ModelError> = try { go_on_agy(mut w, messages, prints, host, cancel) { e => emit(e) }?; .None } catch {
+                        ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
+                    }
+                    let .Some(e) = failed else { AgyDesk.give_back(r.session, .Some(move w)); return }
+                    // The chat is free before the old process has left.
+                    AgyDesk.give_back(r.session, .None)
+                    close_warm(move w)
+                    fail e.clone()
+                }
+            }
+        }
+    }
+}

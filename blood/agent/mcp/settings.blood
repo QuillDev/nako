@@ -1,0 +1,103 @@
+/// Changes to the owner's MCP servers, as edits to the settings, and the list the settings page shows.
+namespace nako_agent.mcp
+
+pub struct BadServer { pub why: str }
+
+@derive(std.Json)
+pub struct ServerRow {
+    pub name: str, pub url: str, pub command: str, pub args: Vec<str>, pub env: Vec<str>, pub auth: str, pub enabled: bool, pub plugin: str,
+    pub status: str, pub error: str, pub signed_in: bool, pub picked: bool, pub codex: str, pub installing: bool,
+}
+
+@derive(std.Json)
+pub struct TestedTool { pub name: str, pub description: str, pub on: bool }
+
+@derive(std.Json)
+pub struct Tested { pub ok: bool, pub error: str, pub tools: Vec<TestedTool> }
+
+/// `v` with `key` set, or left out when `value` is none. Other keys keep their order.
+pub fn put(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    let done = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { o.push(keys.get(i), values.get(i).clone()); continue }
+            done = true
+            if value is .Some(next) { o.push(key, next.clone()) }
+        }
+    }
+    if !done && value is .Some(next) { o.push(key, next.clone()) }
+    o.finish()
+}
+
+priv fn server_at(config: std.json.Value, name: str) -> std.json.Value fails { BadServer } {
+    let found = part(part(config, "mcp_servers"), name)
+    if !found.is_object() { fail BadServer { why: "No MCP server named \"$name\"" } }
+    found
+}
+
+priv fn put_server(config: std.json.Value, name: str, server: Option<std.json.Value>) -> std.json.Value {
+    put(config, "mcp_servers", .Some(put(part(config, "mcp_servers"), name, server)))
+}
+
+priv fn is_server_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 || b.len() > 64 || !std.text.is_ascii_alnum(b[0]) { return false }
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false } }
+    true
+}
+
+/// Adds a server from the settings form, replacing one with the same name. Answers the new settings and its name.
+pub fn add_server(config: std.json.Value, form: std.json.Value) -> (std.json.Value, str) fails { BadServer } {
+    let name = nako_agent.text.trim(nako_agent.tools.arg_text(form, "name"))
+    if !is_server_name(name) { fail BadServer { why: "MCP server names may only use letters, digits, dots, hyphens, and underscores" } }
+    let url = nako_agent.tools.arg_text(form, "url")
+    let command = nako_agent.tools.arg_text(form, "command")
+    if url == "" && command == "" { fail BadServer { why: "Provide either a URL or a command for the MCP server" } }
+    let o = std.json.object()
+    o.push("enabled", nako_agent.tools.yes_no(true))
+    if url != "" { o.push("url", nako_agent.tools.text(nako_agent.text.trim(url))) }
+    if command != "" { o.push("command", nako_agent.tools.text(nako_agent.text.trim(command))) }
+    if part(form, "args").len() > 0 { o.push("args", part(form, "args")) }
+    if pairs(part(form, "env")).len() > 0 { o.push("env", part(form, "env")) }
+    let auth = part(form, "auth")
+    if auth.is_object() || (auth.as_str() ?? "") != "" { o.push("auth", auth) }
+    let token = nako_agent.tools.arg_text(form, "token")
+    if token != "" {
+        let h = std.json.object()
+        h.push("Authorization", nako_agent.tools.text("Bearer $token"))
+        o.push("headers", h.finish())
+    }
+    (put_server(config, name, .Some(o.finish())), name)
+}
+
+pub fn remove_server(config: std.json.Value, name: str) -> std.json.Value fails { BadServer } {
+    let _ = server_at(config, name)?
+    put_server(config, name, .None)
+}
+
+pub fn enable_server(config: std.json.Value, name: str, on: bool) -> std.json.Value fails { BadServer } {
+    put_server(config, name, .Some(put(server_at(config, name)?, "enabled", .Some(nako_agent.tools.yes_no(on)))))
+}
+
+/// Turns off every one of `tools` that isn't in `on`.
+pub fn choose_tools(config: std.json.Value, name: str, tools: Vec<str>, on: Vec<str>) -> std.json.Value fails { BadServer } {
+    let off: Vec<str> = []
+    for t in tools { if !on.contains(t) { off.push(t.clone()) } }
+    put_server(config, name, .Some(put(server_at(config, name)?, "disabled_tools", if off.len() > 0 { .Some(nako_agent.tools.text_list(off)) } else { .None })))
+}
+
+/// One server for the settings page. Values of its variables and headers are left out.
+priv fn server_row(s: Status, home: str) -> ServerRow needs { std.sys.Fs } {
+    let c = s.config.clone()
+    // Like the TypeScript, any sign-in settings at all show as a browser sign-in.
+    let auth = if c.oauth == .Some(true) { "oauth" } else if c.headers.len() > 0 { "header" } else { "none" }
+    let names: Vec<str> = []
+    for e in c.env { names.push(e.0.clone()) }
+    ServerRow {
+        name: c.name.clone(), url: c.url.clone(), command: c.command.clone(), args: c.args.clone(), env: names, auth: auth.clone(), enabled: c.enabled, plugin: "",
+        status: match s.state { .Connected => "connected", .Connecting => "connecting", .Disabled => "disabled", .Failed | .NeedsAuth => "failed", .Stopped => "configured" },
+        error: s.error.clone(), signed_in: auth != "oauth" || s.state == .Connected || (std.sys.Fs.exists(token_file(home, c.name, "")) ?? false),
+        picked: c.tools.len() > 0 || c.disabled_tools.len() > 0, codex: "", installing: false,
+    }
+}

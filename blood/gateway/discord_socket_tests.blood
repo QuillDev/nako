@@ -1,0 +1,158 @@
+namespace nako_gateway
+
+test "a dropped Discord session resumes where it stopped, and an ended one starts fresh" {
+    let s = DiscordSession {}
+    let hello = r#"{"op":10,"d":{"heartbeat_interval":41250}}"#
+    let .Greet { frame, every } = read_discord_frame(mut s, "t", hello) else { fail Refused { why: "no greeting" } }
+    assert every == 41250 && frame.starts_with("{\"op\":2,")
+    // Nothing counts before Discord names the bot.
+    assert read_discord_frame(mut s, "t", r#"{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{}}"#) is .Nothing
+    assert read_discord_frame(mut s, "t", r#"{"op":0,"s":2,"t":"READY","d":{"session_id":"S1","resume_gateway_url":"wss://gateway-1.discord.gg","user":{"id":"900"}}}"#) is .Welcome
+    let .Tell { event, edit } = read_discord_frame(mut s, "t", r#"{"op":0,"s":7,"t":"MESSAGE_UPDATE","d":{"id":"5"}}"#) else { fail Refused { why: "no event" } }
+    assert edit && json_text(event, "id") == Option<str>.Some("5") && heartbeat_frame(s) == r#"{"op":1,"d":7}"#
+    let .Greet { frame: again, .. } = read_discord_frame(mut s, "t", hello) else { fail Refused { why: "no greeting" } }
+    assert again == r#"{"op":6,"d":{"token":"t","session_id":"S1","seq":7}}"#
+    // The token never goes straight to Discord's own address in clear text.
+    assert discord_address(nako_agent.model.Secure {}, "ws://127.0.0.1:4011/", s) == "ws://127.0.0.1:4011/"
+    assert read_discord_frame(mut s, "t", r#"{"op":9,"d":true}"#) is .Leave { .. } && s.id == "S1"
+    assert read_discord_frame(mut s, "t", r#"{"op":9,"d":false}"#) is .Leave { .. } && s.id == "" && heartbeat_frame(s) == r#"{"op":1,"d":null}"#
+}
+
+test "a live Discord connection identifies, keeps its heartbeat and passes messages on" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.TlsNone, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let frames: Vec<str> = [
+            r#"{"op":10,"d":{"heartbeat_interval":300}}"#,
+            r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"S1","resume_gateway_url":"wss://x","user":{"id":"900"}}}"#,
+            r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"content":"hi"}}"#,
+        ]
+        let news: std.sync.Channel<DiscordNews> = std.sync.Channel.new(16)
+        defer std.sync.Channel.release(move news)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let dl = http.read_deadline(std.sys.Clock.now(), 15_000)
+        let heard: Vec<str> = scope {
+            let discord = fork { fake_slack(listener, frames, 2, dl) }
+            let client = fork { run_discord_socket(nako_agent.model.Secure {}, url, "t", news, stop.token()) }
+            let said = discord.join_ok()
+            stop.cancel()
+            client.join_ok()
+            said
+        }
+        assert heard.len() == 2 && heard[0].contains("\"intents\":46593") && heard[1] == r#"{"op":1,"d":2}"#
+        assert news.try_recv() is .Ok(.Ready { .. })
+        let .Ok(.Event { event, .. }) = news.try_recv() else { fail Refused { why: "no message" } }
+        assert json_text(event, "content") == Option<str>.Some("hi")
+    }
+}
+
+test "a refused bot stops for good, while a timed out session tries again" {
+    assert is_final_close(4004) && is_final_close(4014) && !is_final_close(4009) && !is_final_close(1006)
+}
+
+/// Greets one connection, returns the first thing the client says, then closes with `code`.
+priv fn greet_and_close(listener: std.os.Fd, code: u16, dl: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let sock = http.Socket.from_fd(accept_before(listener, dl)?)?
+        defer sock.close_before(0)
+        let key: str = ""
+        while sock.read_line_str(4096, dl)? is .Some(line) {
+            if line.len() == 0 { break }
+            if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+        for f in [r#"{"op":10,"d":{"heartbeat_interval":60000}}"#, r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"S1","resume_gateway_url":"wss://x","user":{"id":"900"}}}"#] {
+            http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(f), .None)
+        }
+        sock.write_all(out.view_of(), dl)?
+        let rx = std.bytes.Bytes.new()
+        let said: str = ""
+        while said.len() == 0 {
+            if sock.read(mut rx, 4096, dl)? == 0 { break }
+            if http.ws_decode_frame(rx.view_of(), 65_536) is .Frame { frame, .. } { said = std.text.from_utf8_lossy(frame.payload) }
+        }
+        out.clear()
+        http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_CLOSE, [(code / 256).to_u8(), (code % 256).to_u8()], .None)
+        sock.write_all(out.view_of(), dl)?
+        std.sys.Clock.sleep(std.time.millis(200))
+        said
+    } catch { _ => "nothing" }
+}
+
+priv fn close_each(listener: std.os.Fd, codes: Vec<u16>, dl: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<str> = []
+    for code in codes { out.push(greet_and_close(listener, code, dl)) }
+    out
+}
+
+test "an expired Discord session starts fresh, a dropped one resumes, and a refused bot stops" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.TlsNone, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let news: std.sync.Channel<DiscordNews> = std.sync.Channel.new(32)
+        defer std.sync.Channel.release(move news)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let dl = http.read_deadline(std.sys.Clock.now(), 15_000)
+        let heard: Vec<str> = scope {
+            // The fourth connection must never come, so it ends at a short deadline.
+            let discord = fork { close_each(listener, [4000, 4009, 4004], dl) }
+            let client = fork { run_discord_socket(nako_agent.model.Secure {}, url, "t", news, stop.token()) }
+            let said = discord.join_ok()
+            let more = greet_and_close(listener, 1000, http.read_deadline(std.sys.Clock.now(), 2500))
+            said.push(more)
+            stop.cancel()
+            client.join_ok()
+            said
+        }
+        assert heard.len() == 4 && heard[0].starts_with("{\"op\":2,") && heard[1].starts_with("{\"op\":6,") && heard[2].starts_with("{\"op\":2,") && heard[3] == "nothing"
+        let refused: u16 = 0
+        while news.try_recv() is .Ok(item) { if item is .Refused { code } { refused = code } }
+        assert refused == 4004
+    }
+}
+
+test "a Discord connection that stops answering heartbeats is dropped" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.TlsNone, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let news: std.sync.Channel<DiscordNews> = std.sync.Channel.new(32)
+        defer std.sync.Channel.release(move news)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let dl = http.read_deadline(std.sys.Clock.now(), 6000)
+        let why: str = ""
+        scope {
+            let discord = fork { fake_slack(listener, [r#"{"op":10,"d":{"heartbeat_interval":300}}"#], 99, dl) }
+            let client = fork { run_discord_socket(nako_agent.model.Secure {}, url, "t", news, stop.token()) }
+            let _ = discord.join_ok()
+            // The fake sees the hang-up before the client reports it, and a stopped client reports nothing.
+            while why.len() == 0 && std.sys.Clock.now() < dl {
+                if news.try_recv() is .Ok(item) && item is .Down { why: said } { why = said.clone() }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            stop.cancel()
+            client.join_ok()
+        }
+        assert why == "Discord missed a heartbeat"
+    }
+}
+
+test "the bot's token is never sent to an address off this machine" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.TlsNone, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let news: std.sync.Channel<DiscordNews> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move news)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        // Already stopped, so a missing check would end quietly instead of dialing out.
+        stop.cancel()
+        run_discord_socket(nako_agent.model.Secure {}, "ws://192.0.2.1:80/", "t", news, stop.token())
+        let .Ok(.Down { why }) = news.try_recv() else { fail Refused { why: "it would have connected" } }
+        assert why.contains("proxy on this machine")
+    }
+}

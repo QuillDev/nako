@@ -1,0 +1,183 @@
+/// Writes the change for a draft PR in a private transcript of its own. Nothing the model reads or says here goes back to the chat.
+namespace nako_gateway
+
+/// A request the database thread has checked. `task` is the sender's own current message.
+pub struct DraftJob { pub rules: str, pub key: str, pub target: std.json.Value, pub task: str, pub root: Option<str>, pub clarification: Option<std.json.Value>, pub retry: Option<std.json.Value>,
+    pub actor: str, pub session: str, pub routes: Vec<nako_agent.model.Route>, pub effort: str }
+
+/// `no_proposal` means the author looked and had nothing to propose, so a question may help.
+pub struct DraftResult { pub value: std.json.Value, pub no_proposal: bool = false }
+
+pub const DRAFT_BUSY: str = "A draft may already be in progress. Check GitHub before retrying."
+priv const DRAFT_NONE: str = "No draft. Clarify the change or check for an existing PR."
+priv const DRAFT_FAILED: str = "Action unavailable. Check access before trying again."
+pub const DRAFT_NO_MESSAGE: str = "A current human message is required to request a code change."
+priv const DRAFT_NS: u64 = 240_000_000_000
+priv const DRAFT_ROUNDS: u64 = 24
+priv const DRAFT_READS: u64 = 16
+priv const PAGE_UNITS: u64 = 40_000
+
+priv const FIND_SCHEMA: str = r#"{"type":"object","properties":{"contains":{"type":"string","maxLength":120}},"required":["contains"],"additionalProperties":false}"#
+priv const READ_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","maxLength":240},"offset":{"type":"integer","minimum":0}},"required":["path"],"additionalProperties":false}"#
+priv const EDIT_SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":100},"edits":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"path":{"type":"string","maxLength":240},"before":{"type":"string","minLength":1,"maxLength":8192},"after":{"type":"string","maxLength":16384}},"required":["path","before","after"],"additionalProperties":false}}},"required":["title","edits"],"additionalProperties":false}"#
+
+priv fn author_specs() -> Vec<nako_agent.tools.ToolSpec> {
+    [
+        nako_agent.tools.ToolSpec { name: "find_source", description: "List allowed paths containing a substring (case insensitive).", schema: FIND_SCHEMA.clone() },
+        nako_agent.tools.ToolSpec { name: "read_source", description: "Read an existing allowed source file, following nextOffset for long files.", schema: READ_SCHEMA.clone() },
+        nako_agent.tools.ToolSpec { name: "propose_edits", description: "Replace unique literal snippets in files you read, in order. Include all changes and a short plain PR title.", schema: EDIT_SCHEMA.clone() },
+    ]
+}
+
+/// What the author has read and proposed so far.
+priv struct Desk { home: str, repo: Repo, source: Source, read: Map<str, str>, tried: Vec<str> = [], proposal: Option<Proposal> = .None }
+
+priv fn find_source(d: Desk, part: str) -> std.json.Value {
+    let wanted = std.text.lower(part)
+    let found = [p.clone() for p in d.source.names if std.text.lower(p).contains(wanted)]
+    let more = found.len() > 150
+    found.truncate(150)
+    json_object(["paths", "more"], [json_strings(found), .Bool { value: more }])
+}
+
+priv fn read_source(mut d: Desk, path: str, offset: u64) -> std.json.Value needs { DraftHub, DraftGate, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let blob = d.source.files.lookup(path) ?? return tool_error("Unavailable or 16-file limit reached")
+    if !d.tried.contains(path) {
+        if d.tried.len() >= DRAFT_READS { return tool_error("Unavailable or 16-file limit reached") }
+        d.tried.push(path.clone())
+        d.read.insert(path.clone(), read_blob(d.home, d.repo, blob)?)
+    }
+    let text = d.read.lookup(path) ?? return tool_error("Unavailable or 16-file limit reached")
+    let rest: str = text[nako_agent.text.unit_offset(text, offset)..].clone()
+    let page = nako_agent.text.head(rest, PAGE_UNITS)
+    let out = json_object(["path", "content"], [json_str(path), json_str(page)])
+    if page.len() < rest.len() { out = json_with(out, "nextOffset", std.json.Value.from_u64(offset + nako_agent.text.units(page))) }
+    out
+}
+
+/// The files after the edits. Each snippet must be in a file the author read, exactly once.
+priv fn apply_edits(home: str, read: Map<str, str>, args: std.json.Value) -> Proposal needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let title = nako_agent.text.trim(json_text(args, "title") ?? "")
+    if nako_agent.text.units(title) > 100 || !text_matches(r"[A-Za-z0-9_ .,():+/-]+", title) || is_bad_source(home, title)? { fail no_draft() }
+    let edits = json_get(args, "edits")
+    if edits.len() == 0 || edits.len() > 20 { fail no_draft() }
+    let files: Vec<DraftFile> = []
+    for i in 0..edits.len() {
+        let e = edits.at(i) ?? fail no_draft()
+        let path = json_text(e, "path") ?? fail no_draft()
+        let old = json_text(e, "before") ?? fail no_draft()
+        let new = json_text(e, "after") ?? fail no_draft()
+        let at = files.find_index({ f => f.path == path })
+        let text: str = match at { .Some(n) => files[n].content.clone(), .None => read.lookup(path) ?? fail no_draft() }
+        if old == "" || old == new { fail no_draft() }
+        let from = text.find(old) ?? fail no_draft()
+        // The next place it could start, so that two overlapping ones count as two.
+        let next: str = text[from + nako_agent.text.head_chars(old, 1).len()..].clone()
+        if next.contains(old) { fail no_draft() }
+        let content = "${text[..from]}$new${text[from + old.len()..]}"
+        if nako_agent.text.is_blank(content) || is_bad_source(home, content)? { fail no_draft() }
+        if at is .Some(n) { files[n].content = content } else { files.push(DraftFile { path, content }) }
+    }
+    if files.len() > 8 || files.any({ f => read.lookup(f.path) == Option<str>.Some(f.content.clone()) }) { fail no_draft() }
+    Proposal { title, files }
+}
+
+priv fn use_author_tool(mut d: Desk, call: nako_agent.db.ToolCall) -> std.json.Value needs { DraftHub, DraftGate, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let spec = author_specs().find({ s => s.name == call.name }) ?? return tool_error("Unknown tool \"${call.name}\"")
+    let read = nako_agent.tools.check_args(call.name, call.arguments, std.json.Value.parse(spec.schema) ?? fail no_draft())
+    if read.problem is .Some(why) { return tool_error(why) }
+    let args = read.value.clone()
+    match call.name {
+        "find_source" => find_source(d, json_text(args, "contains") ?? ""),
+        "read_source" => read_source(mut d, json_text(args, "path") ?? "", json_get(args, "offset").as_u64() ?? 0)?,
+        _ => {
+            if d.proposal is .Some(_) { return tool_error("Already proposed. Stop here.") }
+            d.proposal = .Some(apply_edits(d.home, d.read, args)?)
+            json_object(["proposed"], [.Bool { value: true }])
+        }
+    }
+}
+
+/// One model step. Slack and the settings are asked right before every call, retries included.
+priv fn author_step(route: nako_agent.model.Route, request: nako_agent.model.Request, cancel: std.tasks.CancelToken) -> ReplyAttempt needs { ReplyModel, DraftGate, std.tasks.Tasks } fails { Refused } {
+    let waits: [u64; 2] = [1_000_000_000, 3_000_000_000]
+    for attempt in 0..3 {
+        if cancel.is_cancelled() || !DraftGate.confirmed() { fail no_draft() }
+        let got = ReplyModel.call(route, request, cancel)
+        if cancel.is_cancelled() { fail no_draft() }
+        let .Some(e) = got.error else { return got }
+        if got.started || !(e.kind == .Connection || e.server_failed()) || attempt == 2 { fail no_draft() }
+        if cancel.wait_timeout(waits[attempt]) { fail no_draft() }
+    }
+    fail no_draft()
+}
+
+/// Talks to the model until it stops by itself. Its words are thrown away.
+priv fn run_author(mut d: Desk, job: DraftJob, pulls: std.json.Value, cancel: std.tasks.CancelToken) needs { ReplyModel, DraftHub, DraftGate, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Refused } {
+    let names: Vec<str> = ["current"]
+    let values: Vec<std.json.Value> = [json_str(job.task)]
+    if job.retry is .Some(v) { names.push("retry"); values.push(v.clone()) }
+    if job.clarification is .Some(v) { names.push("clarification"); values.push(v.clone()) }
+    if job.root is .Some(v) { names.push("root"); values.push(json_str(v)) }
+    names.push("openPulls"); values.push(pulls.clone())
+    let messages: Vec<nako_agent.model.ChatMessage> = [nako_agent.model.ChatMessage { role: "user", content: .Text { text: json_object(names, values).encode() } }]
+    for _ in 0..DRAFT_ROUNDS {
+        let request = nako_agent.model.Request { session: "draft-${sha256_hex(job.key)[..16]}", source: "slack", system: job.rules.clone(), messages: messages.clone(), tools: author_specs(), effort: job.effort.clone() }
+        let got = author_step(job.routes[0], request, cancel)?
+        if got.calls.len() == 0 { return }
+        messages.push(nako_agent.model.ChatMessage { role: "assistant", content: .Text { text: got.text.clone() }, tool_calls: got.calls.clone(), reasoning: got.reasoning.clone(), signature: got.signature.clone() })
+        for call in got.calls {
+            if cancel.is_cancelled() || !DraftGate.allowed() { fail no_draft() }
+            let said = try { use_author_tool(mut d, call)? } catch { Refused { .. } => tool_error("Tool unavailable") }
+            messages.push(nako_agent.model.ChatMessage { role: "tool", content: .Text { text: said.encode() }, tool_call_id: call.id.clone(), tool_name: call.name.clone() })
+        }
+    }
+    fail no_draft()
+}
+
+/// The number of the draft PR, or none when the author proposed nothing. Write access is asked for only once there is a proposal.
+priv fn make_draft(home: str, job: DraftJob, mut claimed: bool, cancel: std.tasks.CancelToken) -> Option<i64>
+    needs { ReplyModel, DraftHub, DraftGate, nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Refused }
+{
+    if job.routes.len() != 1 || job.routes[0].provider.starts_with("custom-") { fail no_draft() }
+    let repo = open_repo(home, job.target, "read")?
+    let source = read_tree(repo, string_list(json_get(job.target, "roots"))?)?
+    let open = repo.ask_hub("/pulls?state=open&per_page=100", .None)?
+    if !open.is_array() { fail no_draft() }
+    let titles = [json_text(open.at(i) ?? std.json.Value.Null, "title") ?? "" for i in 0..open.len()]
+    let desk = Desk { home: home.clone(), repo, source, read: Map.new() }
+    run_author(mut desk, job, json_object(["titles", "possiblyIncomplete"], [json_strings(titles), .Bool { value: titles.len() == 100 }]), cancel)?
+    let p = desk.proposal.clone() ?? return .None
+    if cancel.is_cancelled() || !DraftGate.confirmed() { fail no_draft() }
+    let write = open_repo(home, job.target, "write")?
+    if cancel.is_cancelled() { fail no_draft() }
+    .Some(publish_draft(write, desk.source, p, job.actor, job.session, mut claimed)?)
+}
+
+/// Runs one request on a worker. `turn` is stopped along with it.
+pub fn write_draft(home: str, job: DraftJob, turn: str) -> DraftResult
+    needs { ReplyModel, DraftHub, DraftGate, nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(turn, call, std.sys.Clock.now() + DRAFT_NS)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    let claimed = false
+    try {
+        match make_draft(home, job, mut claimed, call.token())? {
+            .Some(number) => DraftResult { value: json_object(["url"], [json_str(draft_url(job.target, number))]) },
+            .None => DraftResult { value: tool_error(DRAFT_NONE), no_proposal: true },
+        }
+    } catch { Refused { .. } => DraftResult { value: tool_error(if claimed { DRAFT_BUSY } else { DRAFT_FAILED }) } }
+}
+
+pub fn draft_url(target: std.json.Value, number: i64) -> str { "https://github.com/${json_text(target, "repo") ?? ""}/pull/$number" }
+
+/// What this thread's earlier draft came to, or none when there wasn't one.
+pub fn earlier_draft(target: std.json.Value, saved: Option<str>) -> Option<std.json.Value> {
+    let raw = saved ?? return .None
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let number = json_get(v, "pr").as_i64() ?? 0
+    let same = json_has(v, "repo") && json_text(v, "repo") == json_text(target, "repo") && json_get(v, "id").as_i64() == json_get(target, "id").as_i64()
+    if number > 0 && same { .Some(json_object(["existing", "url"], [.Bool { value: true }, json_str(draft_url(target, number))])) } else { .Some(tool_error(DRAFT_BUSY)) }
+}

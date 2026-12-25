@@ -1,0 +1,10 @@
+/// Client https and wss on the system's OpenSSL. Building needs its headers (libssl-dev).
+Package {
+    name: "nako_tls"
+    version: "0.1.0"
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["nako_tls_*"]
+        linux: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["ssl", "crypto"] }
+    }
+}

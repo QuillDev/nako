@@ -1,0 +1,343 @@
+/// Pull request reviews: GitHub's webhook starts a review thread, and the thread hears what happens on the pull request after.
+/// Ported from review/index.ts, webhook.ts, watches.ts and tools.ts. A review itself is posted by the thread, never from here.
+namespace nako_server
+
+priv const REVIEW_SWEEP: u64 = 900 * SECOND
+/// Events are looked at this often, so those that come together are one check.
+priv const REVIEW_TICK: u64 = 10 * SECOND
+/// The least time between two checks an event asks for on one pull request.
+priv const REVIEW_GAP: u64 = 60 * SECOND
+priv const REVIEW_LOOK: u64 = 5 * SECOND
+/// Failed checks in a row before the owner hears of it.
+priv const READ_FAILS: i64 = 3
+
+/// Times are the monotonic clock's. `wanted` is the settings it runs with, none while it is off.
+pub struct ReviewBoard {
+    priv login: str = "", priv pages: Vec<GitHubPage> = [], priv door: Option<nako_gateway.PortalDoor> = .None,
+    priv count: u64 = 0, priv asks: Vec<(u64, ReviewAsk)> = [], priv answers: Map<u64, ReviewAnswer> = Map.new(),
+    priv wanted: Option<ReviewSettings> = .None, priv running: bool = false, priv look: u64 = 0, priv flush: u64 = 0, priv sweep: u64 = 0, priv tick: u64 = 0,
+    priv checked: Map<str, u64> = Map.new(), priv due: Map<str, u64> = Map.new(),
+}
+
+/// None while the module is off or its settings don't work.
+priv fn review_settings(site: Site) -> Option<ReviewSettings> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let config = module_config(site, REVIEW_MODULE) ?? return .None
+    let one = listed_modules(site.home).find({ l => l.spec.name == REVIEW_MODULE }) ?? return .None
+    if settings_problem(one, config, vault_names(site.home) ?? [], site.home).is_some() { return .None }
+    .Some(ReviewSettings { prompts: nako_agent.prompts.own_prompts(config).encode(), ..read_review_settings(read_settings(one.spec, nako_gateway.json_get(saved_module(config, REVIEW_MODULE), "settings")) ?? return .None) })
+}
+
+priv fn has_waiting_reviews(site: Site) -> bool needs { nako_sqlite.C, std.sys.Clock } {
+    try { provide { nako_sqlite.OpenAs(site.db, true) } { nako_agent.db.kv_with_prefix(OUTBOX)?.any({ row => nako_gateway.json_text(std.json.Value.parse(row.value) ?? std.json.Value.Null, "module") == .Some(REVIEW_MODULE.clone()) }) } } catch { _ => false }
+}
+
+/// Whether to start a pass now. A thread was taken for it.
+pub fn plan_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> bool needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    if !site.background { return false }
+    let now = std.sys.Clock.now()
+    if realm.with_mutex({ mut r => now >= r.review.look }) {
+        let wanted = review_settings(site)
+        realm.with_mutex { mut r =>
+            r.review.look = now + REVIEW_LOOK
+            if wanted != r.review.wanted {
+                r.review.wanted = wanted.clone()
+                r.review.sweep = now + REVIEW_SWEEP
+                r.review.checked = Map.new()
+                r.review.due = Map.new()
+            }
+        }
+    }
+    let (idle, checks, sends) = realm.with_mutex { mut r =>
+        let looks = !r.review.running && now >= r.review.tick
+        if looks { r.review.tick = now + REVIEW_TICK }
+        (!r.review.running, r.review.wanted.is_some() && (now >= r.review.sweep || (looks && r.review.due.values().any({ at => now >= at }))), now >= r.review.flush)
+    }
+    if !idle || (!checks && !sends) { return false }
+    // What was queued goes out even after the module was turned off.
+    if !checks && !has_waiting_reviews(site) { realm.with_mutex { mut r => r.review.flush = now + 60 * SECOND }; return false }
+    if !nako_agent.tools.ToolState.take_thread() { return false }
+    realm.with_mutex { mut r => r.review.running = true }
+    true
+}
+
+pub fn reviews_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => !r.review.running } }
+
+/// Does what is due, on the thread `plan_reviews` took. Only one pass runs at a time, so two can't report the same thing.
+pub fn run_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let now = std.sys.Clock.now()
+    let (wanted, all, ready, sends) = realm.with_mutex { mut r =>
+        let sweep = now >= r.review.sweep
+        let sends = now >= r.review.flush
+        if sweep { r.review.sweep = now + REVIEW_SWEEP }
+        if sends { r.review.flush = now + 60 * SECOND }
+        let ready: Vec<str> = []
+        for key in r.review.due.keys() { if now >= (r.review.due.lookup(key) ?? now) { ready.push(key.clone()) } }
+        // Noted as checked already now, so an event that comes in meanwhile waits for its turn.
+        for key in ready { let _ = r.review.due.remove(key); r.review.checked.insert(key.clone(), now) }
+        (r.review.wanted.clone(), sweep, ready, sends)
+    }
+    provide { ReviewWeb.Live(realm, site), ReviewDesk.Remote(realm) } {
+        if sends { if (try send_reviews()) is .Err(f) { std.sys.Stdio.eprintln("reviews: sending failed: ${f.why}") } }
+        if wanted is .Some(s) && (all || ready.len() > 0) { if (try check_reviews(realm, s, if all { .None } else { .Some(ready) })) is .Err(f) { std.sys.Stdio.eprintln("reviews: checking failed: ${f.why}") } }
+    }
+    realm.with_mutex { mut r => r.review.running = false }
+    nako_agent.tools.ToolState.give_thread()
+}
+
+priv fn send_reviews() needs { ReviewWeb, ReviewDesk } fails { ReviewFault } { if ReviewDesk.ask(.Waiting)? is .Ids { ids } { for id in ids { send_review(id)? } } }
+
+/// Hands one queued message to its thread. A failure leaves it queued for the next try.
+priv fn send_review(id: str) needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
+    let .Turn { session, text } = ReviewDesk.ask(.Send { id: id.clone() })? else { return }
+    let why = ""
+    try { let _ = ReviewWeb.portal("/sessions/${url_part(session)}/messages", js_object([("text", js_text(text))]))? } catch { nako_gateway.Refused { why: said } => why = said }
+    let _ = ReviewDesk.ask(.Sent { id: id.clone(), why })?
+}
+
+/// Checks the pull requests in `only`, or every watched one.
+priv fn check_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, only: Option<Vec<str>>) needs { ReviewWeb, ReviewDesk, std.sys.Clock, std.sys.Stdio } fails { ReviewFault } {
+    let .Watches { all } = ReviewDesk.ask(.Watches)? else { return }
+    let unread: Vec<str> = []
+    for listed in all {
+        let key = pr_key(listed.repo, listed.pr)
+        if only is .Some(keys) && !keys.contains(key) { continue }
+        // Changed settings start over with their own pass.
+        if is_closing(realm) || realm.with_mutex({ mut r => r.review.wanted != Option<ReviewSettings>.Some(s.clone()) }) { return }
+        let .Watch { watch: .Some(watch) } = ReviewDesk.ask(.Watch { repo: listed.repo.clone(), pr: listed.pr })? else { continue }
+        realm.with_mutex { mut r => r.review.checked.insert(key.clone(), std.sys.Clock.now()) }
+        let problem = ""
+        let limited = false
+        // One that can't be read must not stop the others.
+        try { problem = check_watch(realm, s, watch, work_now())? } catch { ReviewFault { why, limited: too_many } => { problem = why; limited = too_many } }
+        let fails = if problem == "" { 0 } else { watch.fails + 1 }
+        if fails != watch.fails { let _ = ReviewDesk.ask(.Update { watch: watch.clone(), seen: [], checks: [], session: "", fails: .Some(fails) })? }
+        if fails == READ_FAILS { unread.push("$key: ${tail_of(problem, 160)}") }
+        if limited { break }
+    }
+    if unread.len() > 0 { let _ = ReviewDesk.ask(.Notify { text: "Review follow-ups: couldn't read ${if unread.len() == 1 { "a PR" } else { "${unread.len()} PRs" }} $READ_FAILS times in a row, still retrying. ${unread[0]}" })? }
+}
+
+priv fn tail_of(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    text[text.floor_char_boundary(text.len() - most)..].clone()
+}
+
+/// Everything new on one pull request. The last part is why Slack couldn't be read, or "".
+priv fn review_news(s: ReviewSettings, w: ReviewWatch, p: ReviewPull) -> (Vec<ReviewNews>, bool, str) needs { ReviewWeb } fails { ReviewFault } {
+    let closed = p.merged || p.state == "closed"
+    let author = stranger(p.user, p.association)
+    let news: Vec<ReviewNews> = []
+    if closed { news.push(ReviewNews { key: "closed", line: "the PR is now ${if p.merged { "merged" } else { "closed" }}." }) }
+    if p.sha != w.head { news.push(ReviewNews { key: "head:${p.sha}", stranger: author.clone(), line: "new head ${short_sha(p.sha)} (reviewed ${short_sha(w.head)})." }) }
+    if w.draft && !p.draft { news.push(ReviewNews { key: "ready", stranger: author.clone(), line: "the PR is out of draft." }) }
+    let reviews = github_items(w.repo, "pulls/${w.pr}/reviews")?
+    let landed = reviews.any({ r => r.commit == p.sha && is_ours(s, r.user) && match r.user { .Some(u) => u.kind == "Bot", .None => false } })
+    for item in github_items(w.repo, "issues/${w.pr}/comments")? { if item_news("comment", item, w.since, s) is .Some(n) { news.push(n.clone()) } }
+    for item in github_items(w.repo, "pulls/${w.pr}/comments")? { if item_news("reply", item, w.since, s) is .Some(n) { news.push(n.clone()) } }
+    for item in reviews { if item_news("review", item, w.since, s) is .Some(n) { news.push(n.clone()) } }
+    if !closed && ci_news(p, github_checks(w.repo, w.pr)?, w.checks, s) is .Some(n) { news.push(ReviewNews { stranger: author, ..n.clone() }) }
+    let problem = ""
+    // A Slack outage must not hide what happened on GitHub.
+    if s.slack_replies && w.slack_channel != "" && w.slack_user != "" && w.slack_ts != "" {
+        try { for at in ReviewWeb.slack(w.slack_channel, w.slack_user, w.slack_ts)? { news.push(ReviewNews { key: "slack:$at", line: "Slack DM reply (see Slack)" }) } } catch { nako_gateway.Refused { why } => problem = why }
+    }
+    (news, landed, problem)
+}
+
+/// Tells the thread what is new, and asks it to review a new commit when its author may have one. Answers why Slack couldn't be read, or "".
+priv fn check_watch(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, w: ReviewWatch, now_ms: i64) -> str needs { ReviewWeb, ReviewDesk, std.sys.Stdio } fails { ReviewFault } {
+    let key = pr_key(w.repo, w.pr)
+    let p = github_pull(w.repo, w.pr)?
+    let (news, landed, problem) = review_news(s, w, p)?
+    let unseen = [n.clone() for n in news if !w.seen.contains(n.key)]
+    for n in unseen { if n.stranger != "" { std.sys.Stdio.eprintln("reviews: ignored ${n.key} on $key: ${n.stranger} isn't trusted on that repo") } }
+    let fresh = [n.clone() for n in unseen if n.stranger == "" && (!n.green || w.wait_ci)]
+    let closed = fresh.any({ n => n.key == "closed" })
+    let checks: Vec<str> = []
+    for n in news { if checks.len() == 0 { checks = n.checks.clone() } }
+    let expired = now_ms.to_f64() - w.added * 1000.0 > s.max_age_days * 86_400_000.0
+    if expired && fresh.len() == 0 { fresh.push(ReviewNews { key: "expired", line: "it's been watched for ${nako_gateway.js_number(s.max_age_days)} days, so it won't be any more. tell the owner." }) }
+    let seen = [n.key.clone() for n in unseen]
+    let to = w.session.clone()
+    if !expired {
+        if ask_again(realm, s, w, p, landed)? is .Some(asked) {
+            to = asked.0.clone()
+            seen.push(asked.1.clone())
+            // The request already tells of the new commit. Other news is only posted.
+            fresh.retain { n => !n.key.starts_with("head:") && n.key != "ready" }
+        }
+    }
+    if fresh.any({ n => n.key != "closed" || w.notify_close }) {
+        let keys = [n.key.clone() for n in fresh]
+        keys.sort()
+        let lines: Vec<str> = ["Review update for $key (notification only):"]
+        for n in fresh { lines.push(n.line.clone()) }
+        let message = DriveMessage { key: "$key:${nako_gateway.js_number(w.added)}:${std.text.join(keys, ",")}", text: std.text.join(lines, "\n"), notice: true, give_up_ms: s.give_up_ms }
+        if ReviewDesk.ask(.Queue { session: to, message })? is .Text { text: id } { send_review(id)? }
+    }
+    if expired || closed { let _ = ReviewDesk.ask(.End { watch: w.clone() })?; return problem }
+    if seen.len() > 0 || checks.len() > 0 { let _ = ReviewDesk.ask(.Update { watch: w.clone(), seen, checks, session: "", fails: .None })? }
+    problem
+}
+
+/// Asks for a review of a commit that has none yet. Answers the thread that was asked and what to note as told.
+priv fn ask_again(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, w: ReviewWatch, p: ReviewPull, landed: bool) -> Option<(str, str)> needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
+    if (w.head == p.sha && !w.draft) || p.number != w.pr || !is_eligible(s, w.repo, p) { return .None }
+    match ReviewDesk.ask(.Request { watch: w.clone(), sha: p.sha.clone(), reviewed: landed, give_up_ms: s.give_up_ms })? {
+        .Asked { session, attempt, id } => { send_review(id)?; .Some((session.clone(), attempt.clone())) }
+        .Fresh { previous, attempt } => {
+            let session = start_review(realm, s, w.repo, p, previous)?
+            let _ = ReviewDesk.ask(.Update { watch: w.clone(), seen: [], checks: [], session: session.clone(), fails: .None })?
+            .Some((session, attempt.clone()))
+        }
+        _ => .None,
+    }
+}
+
+priv fn brief_value(values: Vec<(str, str)>, name: str) -> Option<str> {
+    for (key, value) in values { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// Starts a thread for a review, once however often it is asked for. Nothing a stranger wrote goes into its first message.
+priv fn start_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, repo: str, p: ReviewPull, previous: str) -> str needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
+    let key = pr_key(repo, p.number)
+    let author = match p.user { .Some(u) => u.login.clone(), .None => "" }
+    let values: Vec<(str, str)> = [("repo", repo.clone()), ("number", "${p.number}"), ("url", "https://github.com/$repo/pull/${p.number}"), ("head", p.sha.clone()), ("author", author.clone()), ("title", "(see GitHub)"), ("base", "(see GitHub)")]
+    let brief = nako_gateway.replace_matches(s.brief, r"\{([A-Za-z0-9_]+)\}", regex.PcreOptions {}, { g => brief_value(values, g[1]) ?? g[0].clone() })
+    let id = message_id(REVIEW_MODULE, if previous == "" { "first:$key" } else { "replace:$key:$previous" })
+    let claim = "review:$id"
+    while !claim_drive(realm, claim) { if !ReviewWeb.rest(20) { fail ReviewFault { why: "Nako is stopping" } } }
+    defer free_drive(realm, claim)
+    let .Text { text: session } = ReviewDesk.ask(.Start { id: id.clone() })? else { fail unreadable("thread") }
+    if session == "" {
+        let body = js_object([
+            ("text", js_text("${nako_agent.prompts.prompt(std.json.Value.parse(s.prompts) ?? std.json.Value.Null, "review.start", [("brief", brief)])}\n\n($REVIEW_MARK:$id)")), ("title", js_text("auto review $key ($author)")), ("preset", js_text(s.preset)),
+            ("archived", .Bool { value: true }), ("yolo", .Bool { value: true }),
+        ])
+        let made = try { ReviewWeb.portal("/sessions", body)? } catch { nako_gateway.Refused { why } => fail ReviewFault { why } }
+        session = nako_gateway.json_text(made, "session") ?? ""
+        if session == "" { fail ReviewFault { why: "Portal returned no session id" } }
+    }
+    let _ = ReviewDesk.ask(.Started { id, key, head: p.sha.clone(), session: session.clone() })?
+    session
+}
+
+// The webhook
+
+priv fn first_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, repo: str, p: ReviewPull) needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
+    if !is_eligible(s, repo, p) { return }
+    if ReviewDesk.ask(.IsReviewed { key: pr_key(repo, p.number) })? is .Yes { yes: false } { let _ = start_review(realm, s, repo, p, "")? }
+}
+
+/// A pull request is reviewed when its own author or the owner opens it or marks it ready, and the owner can tag for one.
+priv fn handle_delivery(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, event: str, d: GitHubEvent) -> Vec<Touched> needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
+    if d.repo == "" || (s.repos.len() > 0 && !s.repos.contains(d.repo)) { return [] }
+    let touched = touched_by(event, d)
+    if is_skipped_repo(s, d.repo) { return touched }
+    if event == "pull_request" && (d.action == "opened" || d.action == "reopened" || d.action == "ready_for_review") {
+        let p = read_review_pull(d.pull)?
+        let sender = d.sender ?? return touched
+        let author: i64 = match p.user { .Some(u) => u.id, .None => 0 }
+        if sender.kind != "User" || sender.id <= 0 || (sender.id != author && !is_review_owner(s, d.sender)) { return touched }
+        // The event can hide a private membership, so GitHub is asked about the same author.
+        let live = if stranger(p.user, p.association) != "" && !is_review_owner(s, p.user) { github_pull(d.repo, p.number)? } else { p.clone() }
+        if live.number == p.number && match live.user { .Some(u) => u.id, .None => 0 } == author { first_review(realm, s, d.repo, live)? }
+    } else if is_review_owner(s, d.sender) && (event == "issue_comment" || event == "pull_request_review_comment") && touched.len() > 0 {
+        let by = match d.comment { .Some(c) => c.user.clone(), .None => Option<GitHubUser>.None }
+        if touched[0].pr > 0 && is_review_owner(s, by) && is_mentioned(s, d.action, d.comment) { first_review(realm, s, d.repo, github_pull(d.repo, touched[0].pr)?)? }
+    }
+    touched
+}
+
+/// Acts on one signed delivery and logs it. The row comes last, so it knows the review thread of a pull request that just opened.
+priv fn take_delivery(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, event: str, delivery: str, body: [u8]) -> http.Response needs { ReviewWeb, ReviewDesk, std.sys.Clock, std.sys.Stdio } {
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(body)) ?? return http.Response.text(500, "Failed")
+    let done = try { handle_delivery(realm, s, event, read_delivery(v)?)? }
+    // An event with no row to show, or one in a shape we don't know, isn't logged.
+    if (try log_row(s, event, delivery, v)) is .Ok(found) && found is .Some(row) {
+        if (try ReviewDesk.ask(.Log { pr: row.0, event: row.1.clone() })) is .Err(f) { std.sys.Stdio.eprintln("reviews: couldn't log a GitHub event: ${f.why}") }
+    }
+    let marked = try {
+        let touched = done?
+        if touched.len() > 0 && ReviewDesk.ask(.Watches)? is .Watches { all } {
+            let now = std.sys.Clock.now()
+            for w in all {
+                if !touched.any({ t => t.repo == w.repo && ((t.pr > 0 && t.pr == w.pr) || (t.head != "" && t.head == w.head)) }) { continue }
+                let key = pr_key(w.repo, w.pr)
+                realm.with_mutex { mut r => if !r.review.due.contains(key) { r.review.due.insert(key.clone(), match r.review.checked.lookup(key) { .Some(at) => std.num.max(now, at + REVIEW_GAP), .None => now }) } }
+            }
+        }
+    }
+    if marked is .Err(f) { std.sys.Stdio.eprintln("reviews: GitHub's webhook failed: ${f.why}"); return http.Response.text(500, "Failed") }
+    http.Response.text(200, "ok")
+}
+
+/// Anyone can reach this, so nothing is read before the signature only GitHub can make is checked.
+pub fn answer_review_event(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let s = realm.with_mutex({ mut r => r.review.wanted.clone() }) ?? return http.Response.text(404, "Not found")
+    let secret = (nako_agent.vault.read_secret(site.home, s.secret) ?? Option<str>.None) ?? ""
+    if secret == "" || !is_signed_by(secret, req.body_bytes(), req.header("X-Hub-Signature-256") ?? "") { return http.Response.text(401, "Bad signature") }
+    let id = req.header("X-GitHub-Delivery") ?? new_id()
+    provide { ReviewWeb.Live(realm, site), ReviewDesk.Remote(realm) } { take_delivery(realm, s, req.header("X-GitHub-Event") ?? "", id, req.body_bytes()) }
+}
+
+// The tools
+
+priv const REVIEW_WATCH_ABOUT: str = "Watch a PR this thread has reviewed. Automatic reviews re-review eligible new heads. Other watches, replies, change requests, dismissals and CI problems only post notifications. Approvals stay silent. The watch ends at merge or close. Call it again after every review or new ask. Pass the slack fields to be notified of Slack DM replies too."
+priv const REVIEW_WATCH_SCHEMA: str = r#"{"type":"object","properties":{"repo":{"type":"string","pattern":"^[\\w.-]+\\/[\\w.-]+$","description":"owner/name"},"pr":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991},"ask":{"type":"string","minLength":1,"description":"What you're waiting for and what you'll do when it arrives"},"session":{"description":"Portal thread that owns the review; defaults to this chat","type":"string"},"since":{"description":"ISO time of the posted review; defaults to now","type":"string"},"wait_ci":{"description":"Also report green CI and the current result if already finished. Only for an explicit CI wait.","type":"boolean"},"notify_close":{"description":"Report merge or closure only if someone needs a follow-up then","type":"boolean"},"slack_channel":{"type":"string"},"slack_user":{"type":"string"},"slack_ts":{"type":"string"}},"required":["repo","pr","ask"]}"#
+priv const REVIEW_DONE_SCHEMA: str = r#"{"type":"object","properties":{"repo":{"type":"string","pattern":"^[\\w.-]+\\/[\\w.-]+$","description":"owner/name"},"pr":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991}},"required":["repo","pr"]}"#
+
+pub fn review_specs() -> Vec<nako_agent.tools.ToolSpec> {
+    [
+        nako_agent.tools.ToolSpec { name: "review_watch", description: REVIEW_WATCH_ABOUT.clone(), schema: REVIEW_WATCH_SCHEMA.clone(), deferred: true },
+        nako_agent.tools.ToolSpec { name: "review_done", description: "Stop watching a PR. Only for a PR someone else took over; a merged or closed one stops by itself.", schema: REVIEW_DONE_SCHEMA.clone(), deferred: true },
+        nako_agent.tools.ToolSpec { name: "review_list", description: "List the PRs being watched, the thread that owns each one, and what it's waiting for.", schema: "{\"type\":\"object\",\"properties\":{}}", deferred: true },
+    ]
+}
+
+pub fn use_reviews(site: Site, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let s = review_settings(site) ?? return nako_agent.tools.error("Pull request reviews are off")
+    provide { ReviewWeb.Live(realm, site), ReviewDesk.Remote(realm) } { review_tool(s, name, args, ctx) }
+}
+
+priv fn review_tool(s: ReviewSettings, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { ReviewWeb, ReviewDesk, std.sys.Clock } {
+    try {
+        let repo = nako_agent.tools.arg_text(args, "repo")
+        let pr = nako_gateway.json_get(args, "pr").as_i64() ?? 0
+        if name == "review_list" {
+            let .Watches { all } = ReviewDesk.ask(.Watches)? else { fail unreadable("watches") }
+            return js_object([("watching", nako_gateway.json_list([js_object([("pr", js_text(pr_key(w.repo, w.pr))), ("session", js_text(w.session)), ("head", js_text(w.head)), ("ask", js_text(w.ask))]) for w in all]))])
+        }
+        if !is_repo(repo) || pr <= 0 { return nako_agent.tools.error("Name the repository as owner/name, and the pull request by its number") }
+        if name == "review_done" { return js_object([("removed", .Bool { value: ReviewDesk.ask(.Drop { repo, pr })? is .Yes { yes: true } })]) }
+        watch_review(s, repo, pr, args, ctx)?
+    } catch { ReviewFault { why, .. } => nako_agent.tools.error(why) }
+}
+
+priv fn watch_review(s: ReviewSettings, repo: str, pr: i64, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { ReviewWeb, ReviewDesk, std.sys.Clock } fails { ReviewFault } {
+    // A watch reads with the shared login, which may see more than this person's own.
+    if ctx.work is .Some(w) && w.github != "" { return nako_agent.tools.error("This watch uses the shared GitHub login. Use gh in a background terminal instead.") }
+    let given = nako_agent.tools.arg_text(args, "session")
+    let session = if given == "" { ctx.session.clone() } else { given }
+    if !(ReviewDesk.ask(.IsThread { session: session.clone() })? is .Yes { yes: true }) { return nako_agent.tools.error("$session isn't a portal thread, so it can't take messages. Pass `session` with the portal thread that owns the review.") }
+    let wait_ci = nako_gateway.json_flag(args, "wait_ci")
+    let p = github_pull(repo, pr)?
+    let seen = dismissed_keys(github_items(repo, "pulls/$pr/reviews")?, s)
+    if !wait_ci && ci_news(p, github_checks(repo, pr)?, [], s) is .Some(n) { seen.push(n.key.clone()) }
+    let since = nako_agent.tools.arg_text(args, "since")
+    let now = work_now()
+    if since == "" { since = "${nako_agent.text.head(nako_gateway.iso_time(now), 19)}Z" }
+    let _ = ReviewDesk.ask(.Put { watch: ReviewWatch {
+        repo: repo.clone(), pr, session, ask: nako_agent.tools.arg_text(args, "ask"), head: p.sha.clone(), draft: p.draft, added: now.to_f64() / 1000.0, since,
+        slack_channel: nako_agent.tools.arg_text(args, "slack_channel"), slack_user: nako_agent.tools.arg_text(args, "slack_user"), slack_ts: nako_agent.tools.arg_text(args, "slack_ts"),
+        wait_ci, notify_close: nako_gateway.json_flag(args, "notify_close"), seen,
+    } })?
+    js_object([("watching", js_text(pr_key(repo, pr))), ("head", js_text(p.sha))])
+}

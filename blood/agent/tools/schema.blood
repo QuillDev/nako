@@ -1,0 +1,229 @@
+/// Checks tool arguments against a JSON schema, fills in defaults, and words problems as zod does.
+namespace nako_agent.tools
+
+/// A `soft` problem leaves the value's shape readable, as zod's length and pattern checks do.
+priv struct Issue { depth: u64, path: str, message: str, soft: bool = false }
+
+priv const SUPPORT_PATH: str = r"^(references|templates|scripts|assets)\/"
+
+pub struct Checked { pub value: std.json.Value, pub problem: Option<str> }
+
+priv fn kind_name(value: Option<std.json.Value>) -> str {
+    match value {
+        .None => "undefined",
+        .Some(v) => match v { .Null => "null", .Bool { .. } => "boolean", .Number { .. } => "number", .Str { .. } => "string", .List { .. } => "array", .Object { .. } => "object" },
+    }
+}
+
+priv fn number_text(schema: std.json.Value, key: str) -> Option<str> {
+    match schema.get_view(key) { .Some(v) => match v { .Number { value } => .Some(value.text.clone()), _ => .None }, .None => .None }
+}
+
+/// The value with defaults filled in. Problems are added to `issues`, and the value is then unused.
+priv fn conform(value: Option<std.json.Value>, schema: std.json.Value, path: str, depth: u64, mut issues: Vec<Issue>) -> std.json.Value {
+    let given = value.clone() ?? std.json.Value.Null
+    if schema.get_view("anyOf") is .Some(branches) {
+        // A value that may also be null has only its own shape's problems.
+        if branches.len() == 2 && arg_text(branches.at(1) ?? std.json.Value.Null, "type") == "null" {
+            return if value.is_some() && given.is_null() { given } else { conform(value, branches.at(0) ?? std.json.Value.Null, path, depth, mut issues) }
+        }
+        let near: Vec<Vec<Issue>> = []
+        for i in 0..branches.len() {
+            let tried: Vec<Issue> = []
+            let branch = branches.at(i) ?? std.json.Value.Null
+            let out = conform(value, branch, path, depth, mut tried)
+            if tried.len() == 0 { return out }
+            if tried.all({ t => t.soft }) { near.push(tried) }
+        }
+        // When only one shape fits, its own problems say more.
+        if near.len() == 1 { issues.append_cloned(near[0]); return given }
+        issues.push(Issue { depth, path: path.clone(), message: "Invalid input" })
+        return given
+    }
+    if schema.get_view("enum") is .Some(options) {
+        let names: Vec<str> = []
+        let found = false
+        for i in 0..options.len() {
+            let option = options.at(i) ?? std.json.Value.Null
+            if value.is_some() && option == given { found = true }
+            names.push(option.encode())
+        }
+        if !found { issues.push(Issue { depth, path: path.clone(), message: "Invalid option: expected one of ${std.text.join(names, "|")}" }) }
+        return given
+    }
+    if schema.get_view("const") is .Some(only) {
+        if value.is_none() || given != only.to_owned() { issues.push(Issue { depth, path: path.clone(), message: "Invalid input: expected ${only.encode()}" }) }
+        return given
+    }
+    let want = arg_text(schema, "type")
+    if schema.get_view("type") is .Some(kinds) && kinds.is_array() {
+        if value.is_some() && given.is_null() { return given }
+        if kinds.len() > 2 {
+            // One of several plain kinds.
+            let fits = false
+            for i in 0..kinds.len() { if value.is_some() && (kinds.at(i) ?? std.json.Value.Null).as_str() == .Some(kind_name(value)) { fits = true } }
+            if !fits { issues.push(Issue { depth, path: path.clone(), message: "Invalid input" }) }
+            return given
+        }
+        want = (kinds.at(0) ?? std.json.Value.Null).as_str() ?? ""
+    }
+    let base = if want == "integer" { "number" } else { want.clone() }
+    if want == "" { return given }
+    if value.is_none() || kind_name(value) != base {
+        let shape = if schema.get_view("prefixItems").is_some() { "tuple" } else if schema.get_view("propertyNames").is_some() { "record" } else { base.clone() }
+        issues.push(Issue { depth, path: path.clone(), message: "Invalid input: expected $shape, received ${kind_name(value)}" })
+        return given
+    }
+    if base == "number" {
+        let n = given.as_f64() ?? 0.0
+        if want == "integer" && n != n.to_i64().to_f64() {
+            issues.push(Issue { depth, path: path.clone(), message: "Invalid input: expected int, received number" })
+            return given
+        }
+        if number_text(schema, "minimum") is .Some(low) && n < (std.num.parse_f64(low) ?? n) {
+            issues.push(Issue { depth, path: path.clone(), message: "Too small: expected number to be >=$low", soft: true })
+        }
+        if number_text(schema, "maximum") is .Some(high) && n > (std.num.parse_f64(high) ?? n) {
+            issues.push(Issue { depth, path: path.clone(), message: "Too big: expected number to be <=$high", soft: true })
+        }
+        if number_text(schema, "multipleOf") is .Some(step) {
+            let times = n / (std.num.parse_f64(step) ?? 1.0)
+            if times != std.f64.floor(times) { issues.push(Issue { depth, path: path.clone(), message: "Invalid number: must be a multiple of $step", soft: true }) }
+        }
+        return if want == "integer" { int(n.to_i64()) } else { given }
+    }
+    if base == "string" {
+        if number_text(schema, "minLength") is .Some(least) && nako_agent.text.units(given.as_str() ?? "") < (std.num.parse_u64(least) ?? 0) {
+            issues.push(Issue { depth, path: path.clone(), message: "Too small: expected string to have >=$least characters", soft: true })
+        }
+        if number_text(schema, "maxLength") is .Some(most) && nako_agent.text.units(given.as_str() ?? "") > (std.num.parse_u64(most) ?? u64.MAX) {
+            issues.push(Issue { depth, path: path.clone(), message: "Too big: expected string to have <=$most characters", soft: true })
+        }
+        if arg_opt(schema, "pattern") is .Some(pattern) && !matches(pattern, given.as_str() ?? "") {
+            let why = if pattern == SUPPORT_PATH { "file_path must start with references/, templates/, scripts/ or assets/" } else { "Invalid string: must match pattern /$pattern/" }
+            issues.push(Issue { depth, path: path.clone(), message: why, soft: true })
+        }
+        if arg_text(schema, "format") == "uri" {
+            let url = nako_agent.text.trim(given.as_str() ?? "")
+            if (try std.url.parse(url)).ok() is .Some(_) { return text(url.replace("\t", "").replace("\n", "").replace("\r", "")) }
+            issues.push(Issue { depth, path: path.clone(), message: "Invalid URL", soft: true })
+        }
+        return given
+    }
+    if base == "array" {
+        let out: buf<std.json.Value> = std.buf.new()
+        // A list of a fixed length, with a rule for each place. A wrong length is the only problem named.
+        if schema.get_view("prefixItems") is .Some(places) {
+            if given.len() != places.len() {
+                let size = if given.len() < places.len() { "Too small: expected array to have >=" } else { "Too big: expected array to have <=" }
+                issues.push(Issue { depth, path: path.clone(), message: "$size${places.len()} items", soft: true })
+                return given
+            }
+            for i in 0..given.len() { out.push(conform((try given.at(i)).ok(), places.at(i) ?? std.json.Value.Null, "$path[$i]", depth + 1, mut issues)) }
+            return .List { items: move out }
+        }
+        let item = schema.get("items") ?? std.json.object().finish()
+        for i in 0..given.len() { out.push(conform((try given.at(i)).ok(), item, "$path[$i]", depth + 1, mut issues)) }
+        if number_text(schema, "minItems") is .Some(least) && given.len() < (std.num.parse_u64(least) ?? 0) {
+            issues.push(Issue { depth, path: path.clone(), message: "Too small: expected array to have >=$least items", soft: true })
+        }
+        if number_text(schema, "maxItems") is .Some(most) && given.len() > (std.num.parse_u64(most) ?? u64.MAX) {
+            issues.push(Issue { depth, path: path.clone(), message: "Too big: expected array to have <=$most items", soft: true })
+        }
+        return .List { items: move out }
+    }
+    if base == "object" && schema.get_view("properties") is .Some(properties) {
+        let out = std.json.object()
+        let first = issues.len()
+        let required = schema.get("required") ?? std.json.Value.Null
+        if properties is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let rule = values.get(i).clone()
+                let found = (try given.get(key)).ok()
+                if found.is_none() {
+                    if rule.get_view("default") is .Some(standard) { out.push(key, standard); continue }
+                    let needed = false
+                    for j in 0..required.len() { if required.at_view(j) is .Some(name) && name.as_str() == .Some(key.clone()) { needed = true } }
+                    if !needed { continue }
+                }
+                let at = if path == "" { key.clone() } else { "$path.$key" }
+                out.push(key, conform(found, rule, at, depth + 1, mut issues))
+            }
+        }
+        if schema.get_view("additionalProperties") is .Some(more) && more.as_bool() == .Some(false) && given is .Object { keys, .. } {
+            let extra = ["\"${keys.get(i)}\"" for i in 0..keys.len() if properties.get_view(keys.get(i)) is .None]
+            if extra.len() > 0 { let _ = try issues.insert(first, Issue { depth, path: path.clone(), message: "Unrecognized key${if extra.len() > 1 { "s" } else { "" }}: ${std.text.join(extra, ", ")}" }) }
+        }
+        return out.finish()
+    }
+    // Any names, with one rule for every value.
+    if base == "object" && schema.get_view("additionalProperties") is .Some(rule) && rule.is_object() && given is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            let at = if matches("[^A-Za-z0-9_$$]", key) { "$path[${std.json.encode(key)}]" } else if path == "" { key.clone() } else { "$path.$key" }
+            out.push(key, conform(.Some(values.get(i).clone()), rule.to_owned(), at, depth + 1, mut issues))
+        }
+        return out.finish()
+    }
+    given
+}
+
+priv fn add_types(rule: std.json.Value, mut out: Set<str>) {
+    if rule.get_view("type") is .Some(kind) {
+        if kind.as_str() is .Some(one) { let _ = out.insert(one.clone()) }
+        for i in 0..kind.len() { if kind is .List { items } && items.get(i).as_str() is .Some(one) { let _ = out.insert(one.clone()) } }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if rule.get_view(key) is .Some(branches) && branches.is_array() {
+            for i in 0..branches.len() { add_types(branches.at(i) ?? std.json.Value.Null, mut out) }
+        }
+    }
+}
+
+/// Reads a number, boolean or JSON a model sent as text, when the schema wants one and not text.
+priv fn from_text(raw: str, rule: std.json.Value) -> std.json.Value {
+    let types: Set<str> = Set.new()
+    add_types(rule, mut types)
+    let kept = text(raw)
+    if types.len() == 0 || types.contains("string") { return kept }
+    let parsed = std.json.Value.parse(nako_agent.text.trim(raw)) ?? return kept
+    match parsed {
+        .Number { .. } => {
+            let n = parsed.as_f64() ?? return kept
+            if types.contains("number") || (types.contains("integer") && n == n.to_i64().to_f64()) { parsed.clone() } else { kept }
+        }
+        .Bool { .. } => if types.contains("boolean") { parsed.clone() } else { kept },
+        .List { .. } => if types.contains("array") { parsed.clone() } else { kept },
+        .Object { .. } => if types.contains("object") { parsed.clone() } else { kept },
+        _ => kept,
+    }
+}
+
+pub fn coerce_args(args: std.json.Value, schema: std.json.Value) -> std.json.Value {
+    let .Some(properties) = schema.get_view("properties") else { return args.clone() }
+    match args {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let value = values.get(i).clone()
+                if value.as_str() is .Some(raw) && properties.get_view(key) is .Some(rule) { value = from_text(raw, rule.to_owned()) }
+                out.push(key, value)
+            }
+            out.finish()
+        }
+        _ => args.clone(),
+    }
+}
+
+pub fn check_args(name: str, args: std.json.Value, schema: std.json.Value) -> Checked {
+    let issues: Vec<Issue> = []
+    let value = conform(.Some(coerce_args(args, schema)), schema, "", 0, mut issues)
+    if issues.len() == 0 { return Checked { value: move value, problem: .None } }
+    issues.sort_by { a, b => a.depth.cmp(b.depth) }
+    let lines: Vec<str> = []
+    for issue in issues { lines.push(if issue.path == "" { "✖ ${issue.message}" } else { "✖ ${issue.message}\n  → at ${issue.path}" }) }
+    Checked { value: move value, problem: .Some("Invalid arguments for $name: ${std.text.join(lines, "\n")}") }
+}

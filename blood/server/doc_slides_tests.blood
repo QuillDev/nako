@@ -1,0 +1,19 @@
+/// The text of exported decks, on made-up pages.
+namespace nako_server
+
+test "a deck exported as pdf gets a section for each page, titled by its first short line" {
+    let got = pdf_slides([(1, "Plan\n\n\nfirst\nsecond"), (3, "x".repeat(141))])
+    assert got.markdown == "## Slide 1: Plan\n\nfirst\nsecond\n\n---\n\n## Slide 3\n\n${"x".repeat(141)}\n"
+    assert got.slides.len() == 2 && got.slides[0].title == "Plan" && got.slides[1].index == 3 && got.slides[1].title == ""
+}
+
+test "a damaged deck has no slides" {
+    assert pptx_slides([1, 2, 3]).markdown == "" && pptx_slides(std.bytes.of_str("PK".repeat(40))).slides.len() == 0
+}
+
+test "odd names inside a deck are read or left out, never cut in half" {
+    assert read_attrs(" a=é b='x'").len() == 0
+    let good = read_attrs(" é='ü' b=\"📊\"")
+    assert good.len() == 2 && good[0].1 == "ü" && good[1].1 == "📊"
+    assert slide_notes(Map.new(), "é.xml") == "" && slide_notes(Map.new(), "ppt/slides/é.xml") == ""
+}

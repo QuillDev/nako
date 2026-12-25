@@ -1,0 +1,483 @@
+/// Where each grouped thread stands: its status, summary, pull requests, previews and branch.
+namespace nako_server
+
+priv const DROPPED_AFTER: f64 = 300.0
+priv const DROPPED_UNTIL: f64 = 172_800.0
+priv const TOOL_STALL_AFTER: f64 = 1800.0
+priv const KEEP: u64 = 8
+
+pub struct OverviewRules {
+    priv ci_wait: regex.Matcher,
+    priv ci_prose: regex.Matcher,
+    priv review: regex.Matcher,
+    priv cd: regex.Matcher,
+    priv git_c: regex.Matcher,
+    priv worktree: regex.Matcher,
+    priv new_branch: regex.Matcher,
+    priv push_branch: regex.Matcher,
+}
+
+priv fn rule(text: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime })? }
+
+priv fn matches(m: regex.Matcher, text: str) -> bool { m.captures(text).is_some() }
+
+pub fn OverviewRules.compile() -> OverviewRules fails { regex.Refused } {
+    OverviewRules {
+        ci_wait: rule(r#"(?i)gh\s+(?:pr\s+checks|run\s+(?:watch|view|list))|wait[-_]for[-_]ci|checks?\s+--watch|until\s+[^\n]*\bgh\b|sleep\s+\d{2,}"#)?,
+        ci_prose: rule(r#"(?i)\b(?:waiting (?:on|for) (?:ci|checks|the checks|the build|review)|ci is (?:running|pending)|once ci|checks are (?:running|pending)|when ci (?:is )?(?:green|finishes|passes)|watching ci)\b"#)?,
+        review: rule(r#"(?i)(?:^|[\s·:|/\-])review\b"#)?,
+        cd: rule(r#"^\s*cd\s+((?:"[^"]+")|(?:'[^']+')|[^\s;&|]+)"#)?,
+        git_c: rule(r#"\bgit\s+-C\s+((?:"[^"]+")|(?:'[^']+')|[^\s;&|]+)"#)?,
+        worktree: rule(r#"\bgit(?:\s+-C\s+\S+)?\s+worktree\s+add\s+(?:(?:-b|-B)\s+(\S+)\s+)?(?:--?\S+\s+)*(\S+)"#)?,
+        new_branch: rule(r#"\bgit\s+(?:checkout\s+-[bB]|switch\s+-[cC])\s+(\S+)"#)?,
+        push_branch: rule(r#"\bgit\s+push\s+(?:-u|--set-upstream)\s+\S+\s+(?:HEAD:)?([\w./\-]+)"#)?,
+    }
+}
+
+/// What the server is set up with: where files live, its address, and the overview's rules.
+/// `server` is this server's name on a shared home, or empty. `peer_token` lets the home's other servers call it.
+pub struct Site { pub background: bool, pub db: str, pub server: str, pub peer_token: str, pub read_only: bool, pub origin: str, pub home: str, pub user_home: str, pub own_host: str, pub preview_host: str, pub rules: OverviewRules, pub media: MediaRules, pub clips: str, pub speech: SpeechRules, pub doc_store: str, pub doc_rules: DocRules, pub request_rules: RequestRules, pub environments: Option<EnvCommand>, pub reach: nako_agent.model.Reach, pub hex: Option<HexCommand>, pub proxies: nako_gateway.ConnectorProxies, pub portal_dir: str = "", pub port: u16 = 0, pub extension: str = "", pub web: str = "", pub restart: Vec<str> = [], pub contact: str = "" }
+
+@derive(std.Json, std.Eq)
+pub struct PreviewLink { pub label: str, pub url: str }
+
+@derive(std.Json, std.Eq)
+pub struct ThreadParent { pub id: str, pub title: str }
+
+@derive(std.Json)
+pub struct GroupThread {
+    pub id: str,
+    pub title: str,
+    pub status: str,
+    pub task_state: Option<str>,
+    pub reason: str,
+    pub activity: str,
+    pub summary: str,
+    pub last_active: f64,
+    pub started_at: f64,
+    pub message_count: i64,
+    pub pinned: bool,
+    pub archived: bool,
+    pub background: bool,
+    pub is_lead: bool,
+    pub prs: Vec<PullLink>,
+    pub previews: Vec<PreviewLink>,
+    pub branch: Option<str>,
+    pub links: Vec<AttachedLink>,
+    pub parent: Option<ThreadParent>,
+}
+
+priv struct SeenPull { link: PullLink, at: f64 }
+
+/// What a thread's messages mention, read so far.
+pub struct Scan {
+    priv last_id: i64 = 0,
+    priv prs: Vec<SeenPull> = [],
+    priv previews: Vec<PreviewLink> = [],
+    priv paths: Vec<str> = [],
+    priv branches: Vec<str> = [],
+    priv parent: Option<ThreadParent> = .None,
+    priv heard_user: bool = false,
+}
+
+priv fn keep_last<T: std.Clone>(mut items: Vec<T>) { if items.len() > KEEP { items = items.slice(items.len() - KEEP, items.len()) } }
+
+priv fn add_pull(mut s: Scan, pull: SeenPull) {
+    let at = s.prs.find_index({ p => p.link.key == pull.link.key })
+    if at is .Some(i) { s.prs[i] = pull.clone() } else { s.prs.push(pull.clone()) }
+}
+
+priv fn add_preview(mut s: Scan, link: PreviewLink) {
+    s.previews.retain { p => p.label != link.label }
+    s.previews.push(link.clone())
+}
+
+priv fn add_path(mut s: Scan, path: str) {
+    s.paths.retain { p => p != path }
+    s.paths.push(path.clone())
+}
+
+/// Where each http(s) URL in a text starts and ends.
+priv fn urls(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while (try text.find_from("http", from)).ok() is .Some(at) {
+        from = at + 4
+        let body = if text[at..].starts_with("https://") { at + 8 } else if text[at..].starts_with("http://") { at + 7 } else { continue }
+        let end = body
+        while end < text.len() {
+            let d = std.text.decode_char(text, end)
+            if nako_agent.text.is_space(d.c) || d.c == '<' || d.c == '>' || d.c == '(' || d.c == ')' || d.c == '[' || d.c == ']' || d.c == '{' || d.c == '}' || d.c == '"' || d.c == '\'' || d.c == '`' || d.c == '|' { break }
+            end += d.len
+        }
+        if end > body { out.push((at, end)); from = end }
+    }
+    out
+}
+
+/// A URL without the punctuation that ends a sentence around it.
+priv fn without_tail_marks(url: str) -> str {
+    let end = std.text.rskip_bytes(url, url.len(), { c => c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '*' || c == '_' })
+    url[..end].clone()
+}
+
+/// A path part long enough to be a secret.
+priv fn is_key(part: str) -> bool {
+    if part.len() < 24 { return false }
+    for i in 0..part.len() { if !std.text.is_ascii_alnum(part.byte(i)) && part.byte(i) != '_' && part.byte(i) != '-' { return false } }
+    true
+}
+
+/// Links to a local app or to a host next to this server.
+pub fn preview_links(text: str, preview_host: str, own_host: str) -> Vec<PreviewLink> {
+    let out: Vec<PreviewLink> = []
+    for span in urls(text) {
+        let url = without_tail_marks(text[span.0..span.1])
+        let secure = url.starts_with("https://")
+        let start: u64 = if secure { 8 } else { 7 }
+        if url.len() <= start { continue }
+        let end = std.text.skip_bytes(url, start, { c => c != '/' && c != '?' && c != '#' })
+        let place = std.text.ascii_lower_str(url[start..end].clone()).clone()
+        if (try std.text.rfind(place, "@")).ok() is .Some(at) { place = place[at + 1..].clone() }
+        let port = ""
+        if (try std.text.rfind(place, ":")).ok() is .Some(at) { port = place[at + 1..].clone(); place = place[..at].clone() }
+        if port == (if secure { "443" } else { "80" }) { port = "" }
+        if port != "" && (std.num.parse_u64(port) ?? 65_536) > 65_535 { continue }
+        if place == "" || place.ends_with("github.com") || place == own_host { continue }
+        let named = place.ends_with(".localhost")
+        let loopback = place == "localhost" || place == "127.0.0.1" || named
+        if !loopback && (preview_host == "" || !place.ends_with(".$preview_host")) { continue }
+        if loopback && port == "" && !named { continue }
+        let path_end = std.text.skip_bytes(url, end, { c => c != '?' && c != '#' })
+        let path = url[end..path_end].clone()
+        let secret = false
+        for part in path.split("/") { if is_key(part) { secret = true } }
+        if secret { continue }
+        let label = if port != "" { "$place:$port" } else { place.clone() }
+        out.retain { p => p.label != label }
+        out.push(PreviewLink { label, url })
+    }
+    out
+}
+
+priv fn unquoted_path(path: str) -> str {
+    let n = path.len()
+    if n > 1 && (path.byte(0) == '"' || path.byte(0) == '\'') && path.byte(n - 1) == path.byte(0) { path[1..n - 1].clone() } else { path.clone() }
+}
+
+priv fn call_args(call: std.json.Value) -> std.json.Value {
+    let fun = call.get("function") ?? return .Null
+    let args = fun.get("arguments") ?? return .Null
+    if args is .Str { value } { std.json.decode<std.json.Value>(value) ?? std.json.Value.Null } else { args }
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(found) => found.as_str(), .None => .None } }
+
+/// The directories and branches a reply's tool calls worked in.
+priv fn read_places(rules: OverviewRules, raw: str, mut s: Scan) {
+    let parsed = std.json.decode<std.json.Value>(raw) ?? return
+    let .List { items } = parsed else { return }
+    for i in 0..items.len() {
+        let args = call_args(items.get(i))
+        let paths: Vec<str> = []
+        for key in ["workdir", "cwd"] { if text_at(args, key) is .Some(dir) { paths.push(dir.clone()) } }
+        let command = text_at(args, "command") ?? ""
+        if rules.cd.captures(command) is .Some(c) { paths.push(unquoted_path(c.text(command, 1) ?? "")) }
+        for c in rules.git_c.captures_all(command) { paths.push(unquoted_path(c.text(command, 1) ?? "")) }
+        for c in rules.worktree.captures_all(command) {
+            paths.push(unquoted_path(c.text(command, 2) ?? ""))
+            if c.text(command, 1) is .Some(branch) { s.branches.push(branch.clone()) }
+        }
+        for c in rules.new_branch.captures_all(command) { s.branches.push(c.text(command, 1) ?? "") }
+        for c in rules.push_branch.captures_all(command) { s.branches.push(c.text(command, 1) ?? "") }
+        for path in paths { if path.starts_with("/") { add_path(mut s, path) } }
+    }
+}
+
+@derive(sql.Row)
+priv struct ScanRow { id: i64, role: str, content: Option<str>, tool_calls: Option<str>, timestamp: f64 }
+
+/// Reads what was said since the last scan of this thread.
+priv fn scan_thread(site: Site, id: str, move s: Scan) -> Scan needs { sql.Db } fails { sql.Error } {
+    let scan = move s
+    for row in sql"SELECT id, role, content, tool_calls, timestamp FROM messages WHERE session_id = $id AND id > ${scan.last_id} AND role IN ('user', 'assistant') AND active = 1 AND coalesce(observed, 0) = 0 ORDER BY id LIMIT 4000".query_as<ScanRow>()? {
+        scan.last_id = row.id
+        let body = row.content.clone() ?? ""
+        if row.role == "user" && !scan.heard_user {
+            scan.heard_user = true
+            if nako_agent.transcript.parse_from_thread(body) is .Some(found) { scan.parent = .Some(ThreadParent { id: found.0.session.clone(), title: found.0.title.clone() }) }
+        }
+        for link in pull_links(body) { add_pull(mut scan, SeenPull { link: link.clone(), at: row.timestamp }) }
+        for link in preview_links(body, site.preview_host, site.own_host) { add_preview(mut scan, link) }
+        if row.role == "assistant" { read_places(site.rules, row.tool_calls ?? "", mut scan) }
+        keep_last(mut scan.paths)
+        keep_last(mut scan.branches)
+        keep_last(mut scan.previews)
+    }
+    scan
+}
+
+/// What a chat's threads mention, back through its handoffs.
+priv fn scan_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, id: str) -> Scan needs { sql.Db } fails { sql.Error } {
+    let all = Scan {}
+    for thread in handoff_chain(id)? {
+        let held = realm.with_mutex { mut r => r.scans.remove(thread) } ?? Scan {}
+        let part = scan_thread(site, thread, move held)?
+        if all.parent.is_none() { all.parent = part.parent.clone() }
+        for pull in part.prs { add_pull(mut all, pull) }
+        for link in part.previews { add_preview(mut all, link) }
+        for path in part.paths { add_path(mut all, path) }
+        all.branches.append_cloned(part.branches)
+        realm.with_mutex { mut r => r.scans.insert(thread.clone(), part.clone()) }
+    }
+    keep_last(mut all.paths)
+    keep_last(mut all.branches)
+    keep_last(mut all.previews)
+    all
+}
+
+/// The branch checked out at or above a path, short of the home directory.
+priv fn checkout_branch(path: str, user_home: str) -> Option<str> needs { std.sys.Fs } {
+    let here = path.clone()
+    for _ in 0..8 {
+        if here == user_home { return .None }
+        let dot = std.path.join(here, ".git")
+        let head = ""
+        if (try std.sys.Fs.stat(dot)).ok() is .Some(st) {
+            if st.kind is .Dir { head = std.path.join(dot, "HEAD") } else {
+                let line = nako_agent.text.trim(std.sys.Fs.read_text(dot) ?? "")
+                let dir = if line.starts_with("gitdir:") { nako_agent.text.trim(line[7..]) } else { "" }
+                head = std.path.join(if dir.starts_with("/") { dir } else { std.path.join(here, dir) }, "HEAD")
+            }
+        }
+        if head != "" {
+            let ref = nako_agent.text.trim(std.sys.Fs.read_text(head) ?? "")
+            return if ref.starts_with("ref: refs/heads/") { .Some(ref[16..].clone()) } else { .None }
+        }
+        here = std.path.parent(here) ?? return .None
+    }
+    .None
+}
+
+priv fn branch_of(site: Site, s: Scan, row: nako_agent.db.Session) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    if some_text(row.cwd) is .Some(cwd) { places.push(cwd.clone()) }
+    places.append_cloned(s.paths)
+    places.reverse()
+    for path in places { if checkout_branch(path, site.user_home) is .Some(branch) { return .Some(branch.clone()) } }
+    if some_text(row.git_branch) is .Some(branch) { return .Some(branch.clone()) }
+    if s.branches.len() > 0 { .Some(s.branches[s.branches.len() - 1].clone()) } else { .None }
+}
+
+/// A reply with every sign-off tag cut out.
+priv fn without_tags(text: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    while (try std.text.find_fold_from(text, "<signoff>", done)).ok() is .Some(open) {
+        let close = (try std.text.find_fold_from(text, "</signoff>", open)).ok() ?? break
+        out.push(text[done..open])
+        done = close + 10
+    }
+    out.push(text[done..])
+    out
+}
+
+priv fn without_marks(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) == '#' { at += 1 }
+    while at < line.len() {
+        let c = line.byte(at)
+        if c == '`' { at += 1; continue }
+        if (c == '*' || c == '_') && at + 1 < line.len() && line.byte(at + 1) == c { at += 2; continue }
+        let n = std.text.decode_char(line, at).len
+        out.push(line[at..at + n])
+        at += n
+    }
+    out
+}
+
+/// The start of a reply as one plain line.
+pub fn clean_snippet(raw: str) -> str {
+    let kept = [line.clone() for line in without_tags(raw).split("\n") if !nako_agent.text.trim_start(line).starts_with("MEDIA:")]
+    let body = std.text.join(kept, "\n")
+    if nako_agent.transcript.parse_from_thread(body) is .Some(found) { body = found.1.clone() }
+    let bare = ""
+    let done: u64 = 0
+    for span in urls(body) {
+        bare.push(body[done..span.0])
+        done = span.1
+    }
+    bare.push(body[done..])
+    let lines: Vec<str> = []
+    for line in text_lines(bare) {
+        let plain = nako_agent.text.squash(without_marks(line))
+        if plain != "" { lines.push(plain) }
+    }
+    let joined = std.text.join(lines, " ")
+    if nako_agent.text.count_chars(joined) <= 160 { return joined }
+    let head = nako_agent.text.head_chars(joined, 159)
+    let cut = (try std.text.rfind(head, " ")).ok() ?? head.len()
+    if cut == 0 { cut = head.len() }
+    "${head[..cut]}…"
+}
+
+@derive(sql.Row)
+priv struct TailRow { role: str, content: Option<str>, tool_calls: Option<str>, tool_call_id: Option<str>, timestamp: f64 }
+
+pub struct Tail {
+    pub last_role: str = "",
+    pub last_at: f64 = 0.0,
+    pub last_text: str = "",
+    pub last_reply: str = "",
+    /// The call still waiting for its result, and when it was made.
+    pub open_tool: Option<(str, f64)> = .None,
+}
+
+priv fn open_call(rows: Vec<TailRow>) -> Option<(str, f64)> {
+    let done: Set<str> = Set.new()
+    for row in rows { if row.role == "tool" { let _ = done.insert(row.tool_call_id.clone() ?? "") } }
+    for row in rows {
+        if row.role == "assistant" && (row.tool_calls ?? "") != "" {
+            let open: Option<(str, f64)> = .None
+            let calls = std.json.decode<std.json.Value>(row.tool_calls ?? "") ?? std.json.Value.Null
+            if calls is .List { items } {
+                for i in 0..items.len() {
+                    let call = items.get(i).clone()
+                    if !(call is .Object { .. }) { continue }
+                    let id = text_at(call, "id") ?? ""
+                    let other = text_at(call, "call_id") ?? ""
+                    if (id != "" && done.contains(id)) || (other != "" && done.contains(other)) { continue }
+                    let name = match call.get_view("function") { .Some(f) => text_at(f, "name") ?? "", .None => "" }
+                    open = .Some((text_at(call_args(call), "command") ?? name, row.timestamp))
+                }
+            }
+            return open
+        }
+        if row.role == "user" || row.role == "assistant" { return .None }
+    }
+    .None
+}
+
+priv fn is_cron(text: str) -> bool {
+    text.starts_with("[Cron delivery: ") && text.len() > 16 && text.byte(16) != ']' && text.byte(16) != '\n'
+}
+
+priv fn read_tail(id: str) -> Tail needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT role, content, tool_calls, tool_call_id, timestamp FROM messages WHERE session_id = $id AND active = 1 AND coalesce(observed, 0) = 0 ORDER BY id DESC LIMIT 12".query_as<TailRow>()?
+    let tail = Tail { open_tool: open_call(rows) }
+    for row in rows {
+        let text = nako_agent.text.head(row.content ?? "", 4000)
+        if row.role == "assistant" && text != "" && tail.last_reply == "" { tail.last_reply = text.clone() }
+        if tail.last_role != "" { if tail.last_reply != "" { break } else { continue } }
+        if row.role == "assistant" && text == "" && (row.tool_calls ?? "") != "" { continue }
+        if row.role != "user" && row.role != "assistant" { continue }
+        let cron = row.role == "user" && is_cron(text)
+        tail.last_role = if cron { "assistant" } else { row.role.clone() }
+        tail.last_at = row.timestamp
+        tail.last_text = if cron { "" } else { text }
+    }
+    tail
+}
+
+pub struct Standing { pub hub_status: str, pub asked: bool, pub explicit: Option<str>, pub archived: bool }
+
+/// A thread's status and why. A saved "working" only counts while a turn is live.
+pub fn classify(rules: OverviewRules, s: Standing, tail: Tail, now: f64) -> (str, str) {
+    if s.asked { return ("needs_you", "Needs approval") }
+    if s.hub_status == WORKING {
+        if tail.open_tool is .Some(open) {
+            if matches(rules.ci_wait, open.0) { return ("waiting", "Waiting on CI") }
+            if now - open.1 > TOOL_STALL_AFTER { return ("needs_you", "Tool stalled") }
+        }
+        return ("working", "")
+    }
+    if s.explicit is .Some(state) && state != "working" && state != "" { return (state.clone(), "") }
+    if s.archived { return ("done", "Archived") }
+    if tail.last_role == "user" && tail.last_at > 0.0 {
+        let age = now - tail.last_at
+        if DROPPED_AFTER < age && age < DROPPED_UNTIL { return ("needs_you", "No reply") }
+    }
+    if tail.last_role == "assistant" {
+        let reply = nako_agent.text.trim(without_tags(tail.last_text))
+        if matches(rules.ci_prose, nako_agent.text.tail(reply, 600)) { return ("waiting", "Waiting on CI") }
+        let end = std.text.rskip_bytes(reply, reply.len(), { c => c == '`' || c == '*' || c == '_' || c == ' ' || c == ')' || c == '\n' })
+        if end > 0 && reply.byte(end - 1) == '?' { return ("needs_you", "Asked you") }
+    }
+    if s.hub_status == NEEDS_YOU { return ("needs_you", "Needs input") }
+    ("idle", "")
+}
+
+priv fn standing(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.db.Session, note: Option<ThreadNote>) -> Standing {
+    let (status, asked) = realm.with_mutex { mut r => (r.hub.status.lookup(row.id) ?? "", r.hub.requests_for(row.id).len() > 0) }
+    let explicit: Option<str> = match note { .Some(n) => n.task_state.clone(), .None => .None }
+    Standing { hub_status: status, asked, explicit, archived: row.archived != 0 || row.auto_archived != 0 }
+}
+
+pub fn thread_status(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, row: nako_agent.db.Session, note: Option<ThreadNote>) -> str
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    classify(site.rules, standing(realm, row, note), read_tail(row.id)?, nako_agent.db.now()).0
+}
+
+/// What the group list shows about one thread. It leaves out what only a scan of the whole chat finds.
+pub struct ThreadBrief { pub title: str, pub status: str, pub task_state: Option<str>, pub summary: str }
+
+pub fn brief_thread(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, row: nako_agent.db.Session, note: Option<ThreadNote>) -> ThreadBrief
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let tail = read_tail(row.id)?
+    let where_it_is = standing(realm, row, note)
+    let summary = match note { .Some(n) => n.summary.clone(), .None => "" }
+    if summary == "" { summary = clean_snippet(tail.last_reply) }
+    ThreadBrief { title: nako_agent.db.display_title(row)?, status: classify(site.rules, where_it_is, tail, nako_agent.db.now()).0, task_state: where_it_is.explicit.clone(), summary }
+}
+
+/// Everything the overview shows about one thread.
+pub fn inspect_thread(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, row: nako_agent.db.Session, note: Option<ThreadNote>) -> GroupThread
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error }
+{
+    let scan = scan_chat(realm, site, row.id)?
+    let tail = read_tail(row.id)?
+    let where_it_is = standing(realm, row, note)
+    let (status, reason) = classify(site.rules, where_it_is, tail, nako_agent.db.now())
+    let summary = match note { .Some(n) => n.summary.clone(), .None => "" }
+    if summary == "" { summary = clean_snippet(tail.last_reply) }
+    let pulls = scan.prs.clone()
+    pulls.sort_by { a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } }
+    let previews = scan.previews.clone()
+    previews.reverse()
+    previews.truncate(3)
+    pulls.truncate(4)
+    let review = scan.parent.is_some() && matches(site.rules.review, row.title ?? "")
+    GroupThread {
+        id: row.id.clone(), title: nako_agent.db.display_title(row)?, activity: if status == "working" { nako_agent.text.trim(row.last_activity_description ?? "") } else { "" },
+        status, reason, summary, task_state: where_it_is.explicit.clone(), last_active: row.last_activity_at ?? row.started_at, started_at: row.started_at,
+        message_count: row.message_count, pinned: row.pinned != 0, archived: where_it_is.archived,
+        background: where_it_is.archived || (row.chat_id ?? "") == INBOX || review, is_lead: false,
+        prs: [p.link.clone() for p in pulls], previews, branch: branch_of(site, scan, row),
+        links: match note { .Some(n) => n.links.clone(), .None => [] }, parent: scan.parent.clone(),
+    }
+}
+
+priv fn status_rank(status: str) -> u64 {
+    match status { "needs_you" => 0, "working" => 1, "waiting" => 2, "idle" => 3, "done" => 4, _ => 9 }
+}
+
+/// A group's threads, the ones that need someone first.
+pub fn group_threads(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, group: str) -> Vec<GroupThread>
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error }
+{
+    let chats = group_members(group)?
+    if chats.len() == 0 { return [] }
+    let notes = thread_notes()?
+    let out: Vec<GroupThread> = []
+    for row in sql"SELECT * FROM sessions WHERE ${nako_agent.db.in_account("default")} AND chat_id IN ${sql.list(chats)} AND source = 'portal' AND ended_at IS NULL AND coalesce(hidden, 0) = 0 ORDER BY coalesce(last_activity_at, started_at) DESC".query_as<nako_agent.db.Session>()? {
+        out.push(inspect_thread(realm, site, row, notes.lookup(row.chat_id ?? ""))?)
+    }
+    out.sort_by { a, b =>
+        let order = status_rank(a.status).cmp(status_rank(b.status))
+        if !(order is .Equal) { order } else if a.last_active > b.last_active { .Less } else if a.last_active < b.last_active { .Greater } else { a.id.cmp(b.id) }
+    }
+    out
+}

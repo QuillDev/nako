@@ -1,0 +1,161 @@
+/// Sends the owner's alerts to subscribed browsers (RFC 8030, 8291 and 8292). Ported from portal/server/auth/push.ts.
+/// A subscription's address lets anyone push to it, so neither it nor its keys may be logged.
+namespace nako_server
+
+priv const PUSH_MS: u64 = 15_000
+priv const PUSH_TOKEN_SECONDS: i64 = 43_200
+
+@derive(sql.Row)
+pub struct PushRow { pub endpoint: str, pub keys_json: str }
+
+/// One message for one browser.
+priv struct WebPush { to: PushRow, payload: str }
+
+/// `gone` are subscriptions their push service no longer knows.
+priv struct WebPushes { due: Vec<WebPush> = [], gone: Vec<str> = [], running: bool = false }
+
+@derive(std.Json)
+priv struct PushPayload { title: str, body: str, session: str }
+
+@derive(std.Json)
+priv struct PushClaims { aud: str, exp: i64, sub: str }
+
+// On the database thread
+
+/// Queues an alert for every subscribed browser. Only the owner can subscribe, so the caller must have checked that the chat is the owner's.
+priv fn queue_push(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, session: str, title: str, body: str) needs { PortalStore, std.sys.Stdio } {
+    if site.read_only || !site.reach.secure.on { return }
+    let rows = try { PortalStore.pushes()? } catch { _ => { std.sys.Stdio.eprintln("portal: subscribed browsers couldn't be read"); return } }
+    let payload = std.json.encode(PushPayload { title: title.clone(), body: body.clone(), session: session.clone() })
+    realm.with_mutex { mut r => for row in rows { r.alarm.web.due.push(WebPush { to: row.clone(), payload: payload.clone() }) } }
+}
+
+priv fn drop_gone_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PortalStore, std.sys.Stdio } {
+    for endpoint in realm.with_mutex({ mut r => std.mem.replace(mut r.alarm.web.gone, []) }) {
+        try { PortalStore.remove_push(endpoint)? } catch { _ => std.sys.Stdio.eprintln("portal: an ended push subscription couldn't be removed") }
+    }
+}
+
+// On a spare thread
+
+/// Takes a thread when messages wait. With none free they wait for the next look.
+pub fn may_send_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { nako_agent.tools.ToolState } {
+    if !realm.with_mutex({ mut r => r.alarm.web.due.len() > 0 && !r.alarm.web.running }) || !nako_agent.tools.ToolState.take_thread() { return false }
+    realm.with_mutex { mut r => r.alarm.web.running = true }
+    true
+}
+
+pub fn pushes_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => !r.alarm.web.running } }
+
+/// Sends what waits on the thread `may_send_pushes` took. Nothing is tried twice.
+pub fn send_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.alarm.web.running = false } }
+    while !is_closing(realm) {
+        let due = realm.with_mutex { mut r => std.mem.replace(mut r.alarm.web.due, []) }
+        if due.len() == 0 { return }
+        let .Some(key) = read_push_key(site) else { std.sys.Stdio.eprintln("portal: alerts weren't sent, because the push key can't be read"); return }
+        // Side by side while threads are free, so one slow push service holds up fewer browsers.
+        let aside: u64 = 0
+        while aside + 1 < due.len() && nako_agent.tools.ToolState.take_thread() { aside += 1 }
+        scope {
+            let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            defer Vec.drain_with(move crew, { move w => w.join_ok() })
+            for i in 0..aside { crew.push_linear(fork { push_aside(realm, site, key, due[i]) }) }
+            for i in aside..due.len() { if !is_closing(realm) { push_one(realm, site, key, due[i]) } }
+        }
+    }
+}
+
+priv fn push_aside(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, key: [u8; 32], one: WebPush)
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    push_one(realm, site, key, one)
+    nako_agent.tools.ToolState.give_thread()
+}
+
+priv fn push_one(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, key: [u8; 32], one: WebPush)
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let status = post_push(site, key, one) ?? { std.sys.Stdio.eprintln("portal: an alert couldn't be sent to a browser"); return }
+    if status == 404 || status == 410 { realm.with_mutex { mut r => r.alarm.web.gone.push(one.to.endpoint.clone()) } } else if status > 299 { std.sys.Stdio.eprintln("portal: a push service answered $status") }
+}
+
+/// The push service's answer, or none when it couldn't be asked. A redirect isn't followed. Ends early when the server stops.
+priv fn post_push(site: Site, key: [u8; 32], one: WebPush) -> Option<u16>
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let at = std.url.parse(one.to.endpoint) ?? return .None
+    if at.scheme != "https" || !nako_agent.model.may_dial(site.reach.secure, one.to.endpoint) { return .None }
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(HELPERS_OVER, call, std.sys.Clock.now() + PUSH_MS * 1_000_000)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } {
+        try {
+            let keys = std.json.decode<PushKeys>(one.to.keys_json)?
+            let body = seal_push(std.bytes.of_str(one.payload), unb64url(keys.p256dh)?, unb64url(keys.auth)?, new_secret()?, std.sys.Random.bytes(16)?)?
+            let until = std.sys.Clock.wall().ns / 1_000_000_000 + PUSH_TOKEN_SECONDS
+            let q = http.ClientRequest.post(one.to.endpoint).with_bytes_body(body).with_header("authorization", push_login(key, at.origin(), until, site.contact)?)?
+            q = q.with_header("content-encoding", "aes128gcm")?.with_header("content-type", "application/octet-stream")?.with_header("ttl", "86400")?.with_header("urgency", "high")?
+            q = q.with_timeout(http.ClientTimeout { connect_ms: PUSH_MS, headers_ms: PUSH_MS, total_ms: PUSH_MS, idle_ms: PUSH_MS })
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: false, allow_private_ips: true, max_body_bytes: .Some(65_536) }, call.token())?
+            defer http.HttpStream.close(move s)
+            .Some(s.status())
+        } catch { _ => .None }
+    }
+}
+
+/// The message as only the browser with these keys can read it, in one aes128gcm record. `secret` and `salt` must be new for each message.
+priv fn seal_push(plain: [u8], browser: [u8], auth: [u8], secret: [u8; 32], salt: [u8]) -> Vec<u8> fails { tls.BadKeyShare } {
+    let own = public_point(secret)
+    let shared = tls.p256_shared(secret, browser)?
+    let about: Vec<u8> = std.bytes.of_str("WebPush: info\0").clone()
+    about.append_copy(browser.to_vec())
+    about.append_copy(own.to_vec())
+    let input: [u8; 32] = [0; 32]
+    derive_push(auth, shared.expose(), about, mut input)
+    shared.wipe()
+    let key: [u8; 16] = [0; 16]
+    derive_push(salt, input, std.bytes.of_str("Content-Encoding: aes128gcm\0"), mut key)
+    let nonce: [u8; 12] = [0; 12]
+    derive_push(salt, input, std.bytes.of_str("Content-Encoding: nonce\0"), mut nonce)
+    let out = std.bytes.Bytes.with_capacity(plain.len + 103)
+    out.push_bytes(salt)
+    // Records of 4096 bytes, then the length of the key that follows.
+    out.push_bytes([0u8, 0, 16, 0, 65])
+    out.push_bytes(own)
+    // 2 marks the last record.
+    let last = plain.to_vec()
+    last.push(2)
+    tls.aes_gcm_seal(key, nonce, [], last, mut out)
+    out.into_vec()
+}
+
+priv fn derive_push(salt: [u8], input: [u8], about: [u8], mut out: [u8]) requires out.len <= 32 {
+    let mixed: [u8; 32] = [0; 32]
+    tls.hkdf_extract(.Sha256, salt, input, mut mixed)
+    tls.hkdf_expand(.Sha256, mixed, about, mut out)
+}
+
+/// The Authorization header that says who sends, good for one push service until `until`.
+priv fn push_login(key: [u8; 32], service: str, until: i64, contact: str) -> str fails { tls.BadDer } {
+    let claims = std.json.encode(PushClaims { aud: service.clone(), exp: until, sub: contact.clone() })
+    let said = "${b64url(std.bytes.of_str("{\"typ\":\"JWT\",\"alg\":\"ES256\"}"))}.${b64url(std.bytes.of_str(claims))}"
+    let signature = raw_signature(tls.ecdsa_p256_sign(key, std.crypto.sha256(std.bytes.of_str(said))))?
+    "vapid t=$said.${b64url(signature)}, k=${b64url(public_point(key))}"
+}
+
+/// The two numbers of a P-256 signature as 32 bytes each, which is how a token carries them.
+priv fn raw_signature(der: [u8]) -> [u8; 64] fails { tls.BadDer } {
+    let out: [u8; 64] = [0; 64]
+    let top = tls.DerReader.new(der)
+    let pair = top.enter(top.expect(der, 0x30)?)?
+    for end in [32u64, 64u64] {
+        let n = span_of(der, pair.expect(der, 0x02)?.body)
+        // DER drops leading zeros, and adds one when the first bit is set.
+        for i in 0..std.num.min<u64>(n.len(), 32) { out[end - 1 - i] = n[n.len() - 1 - i] }
+    }
+    out
+}

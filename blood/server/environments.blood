@@ -1,0 +1,298 @@
+/// Local dev environments, listed and stopped by the commands set at startup.
+namespace nako_server
+
+pub struct EnvCommand { priv list: Vec<str>, priv stop: Option<Vec<str>>, priv env: Vec<str> }
+
+@derive(std.Json)
+priv struct EnvLink { label: str, url: str }
+
+@derive(std.Json)
+priv struct EnvItem {
+    name: str, status: str, links: Vec<EnvLink>, @std.Json(omit_empty: true) memory: Option<i64>, @std.Json(omit_empty: true) detail: Option<str>,
+    @std.Json(omit_empty: true) session: Option<str>,
+}
+
+@derive(std.Json)
+priv struct EnvListing { title: str, environments: Vec<EnvItem>, links: Vec<EnvLink>, can_stop: bool }
+
+@derive(std.Json)
+priv struct EnvStopped { stopped: str }
+
+priv struct EnvOutcome { run: u64, listing: Option<EnvListing>, error: str }
+
+/// The last listing, kept for a few seconds, and the run that will replace it.
+pub struct EnvBoard {
+    priv cached: Option<EnvListing> = .None, priv at_ns: u64 = 0, priv running: u64 = 0, priv last_run: u64 = 0, priv ended: Vec<EnvOutcome> = [],
+    /// Set when the server stops, so a command still running is ended.
+    pub closing: bool = false,
+}
+
+priv const KEEP_NS: u64 = 5_000_000_000
+priv const LIST_SECONDS: u64 = 20
+priv const STOP_SECONDS: u64 = 60
+
+pub struct BadCommand { pub why: str }
+
+/// Splits a command line the way Python's shlex does.
+pub fn split_command(line: str) -> Vec<str> fails { BadCommand } {
+    let out: Vec<str> = []
+    let token = ""
+    let started = false
+    let quote: u32 = 0
+    let escaped = false
+    for c: u32 in line.chars() {
+        if escaped {
+            // Inside double quotes a backslash only escapes itself and the quote.
+            if quote != 0 && c != '\\' && c != quote { token.push("\\") }
+            token.push_scalar(c)
+            escaped = false
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else if c == '\\' && quote == '"' { escaped = true } else { token.push_scalar(c) }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if started { out.push(std.mem.take(mut token)); started = false }
+        } else {
+            started = true
+            if c == '\\' { escaped = true } else if c == '\'' || c == '"' { quote = c } else { token.push_scalar(c) }
+        }
+    }
+    if escaped { fail BadCommand { why: "No escaped character" } }
+    if quote != 0 { fail BadCommand { why: "No closing quotation" } }
+    if started { out.push(token) }
+    out
+}
+
+/// `~/x` and `~name/x` as full paths.
+priv fn expand_home(path: str, user_home: str) -> str needs { std.sys.Fs } {
+    if !path.starts_with("~") { return path.clone() }
+    let end = (try path.find("/")).ok() ?? path.len()
+    let home = user_home.clone()
+    if end > 1 {
+        home = ""
+        for line in (std.sys.Fs.read_text("/etc/passwd") ?? "").split("\n") {
+            let fields = line.split(":")
+            if home == "" && fields.len() > 5 && fields[0] == path[1..end] { home = fields[5].clone() }
+        }
+        if home == "" { return path.clone() }
+    }
+    while home.ends_with("/") { home = home[..home.len() - 1].clone() }
+    let full = "$home${path[end..]}"
+    if full == "" { "/" } else { full }
+}
+
+priv fn command_words(line: str, user_home: str) -> Vec<str> needs { std.sys.Fs } fails { BadCommand } {
+    let words = split_command(line)?
+    if words.len() == 0 { fail BadCommand { why: "The command is empty" } }
+    words[0] = expand_home(words[0], user_home)
+    words
+}
+
+/// None when no list command is set. `env` is what the commands run with.
+pub fn EnvCommand.parse(list: str, stop: str, user_home: str, env: Vec<str>) -> Option<EnvCommand> needs { std.sys.Fs } fails { BadCommand } {
+    if list == "" { return .None }
+    .Some(EnvCommand { list: command_words(list, user_home)?, stop: if stop == "" { .None } else { .Some(command_words(stop, user_home)?) }, env: env.clone() })
+}
+
+priv fn env_text(v: std.json.Value, key: str, limit: u64) -> str {
+    let found = v.get(key) ?? return ""
+    let raw = match found {
+        .Str { .. } => found.as_str() ?? "",
+        .Null | .List { .. } | .Object { .. } => "",
+        _ => if whole_number(found) is .Some(n) { "$n" } else { found.encode() },
+    }
+    nako_agent.text.head_chars(nako_agent.text.squash(raw), limit)
+}
+
+/// A JSON number without a fraction.
+priv fn whole_number(v: std.json.Value) -> Option<i64> {
+    if v is .Bool { .. } { return .None }
+    let n = v.as_f64() ?? return .None
+    if std.f64.floor(n) != n || n > 9_007_199_254_740_991.0 || n < -9_007_199_254_740_991.0 { .None } else { .Some(n.to_i64()) }
+}
+
+priv fn env_links(v: std.json.Value) -> Vec<EnvLink> {
+    let out: Vec<EnvLink> = []
+    for link in list_items(json_at(v, "links")) {
+        if out.len() == 20 { break }
+        let url = nako_agent.text.trim(text_field(link, "url"))
+        let parsed = std.url.parse(url) ?? continue
+        if parsed.scheme != "http" && parsed.scheme != "https" { continue }
+        let label = env_text(link, "label", 60)
+        out.push(EnvLink { label: if label == "" { parsed.host.clone() } else { label }, url })
+    }
+    out
+}
+
+priv fn read_listing(raw: str, can_stop: bool) -> EnvListing fails { BadCommand } {
+    let data = std.json.decode<std.json.Value>(raw) ?? fail BadCommand { why: "output isn't JSON" }
+    if !(json_at(data, "environments") is .List { .. }) { fail BadCommand { why: "output needs an \"environments\" list" } }
+    let items: Vec<EnvItem> = []
+    let all = list_items(json_at(data, "environments"))
+    for i in 0..std.num.min(all.len(), 200) {
+        let item = all[i].clone()
+        let name = env_text(item, "name", 120)
+        if name == "" { continue }
+        let status = text_field(item, "status")
+        let detail = env_text(item, "detail", 200)
+        let session = text_field(item, "session")
+        let memory: Option<i64> = match whole_number(json_at(item, "memory")) { .Some(n) => if n >= 0 { .Some(n) } else { .None }, .None => .None }
+        items.push(EnvItem {
+            name, status: if status == "running" || status == "partial" { status } else { "stopped" }, links: env_links(item), memory,
+            detail: some_text(.Some(detail)), session: if is_session_id(session) { .Some(session) } else { .None },
+        })
+    }
+    let title = env_text(data, "title", 40)
+    EnvListing { title: if title == "" { "Environments" } else { title }, environments: items, links: env_links(data), can_stop }
+}
+
+/// The file a program name means, looked up in PATH.
+priv fn program_path(program: str, env: Vec<str>) -> str needs { std.sys.Fs } fails { BadCommand } {
+    if program.contains("/") { return program.clone() }
+    let dirs = "/bin:/usr/bin"
+    for entry in env { if entry.starts_with("PATH=") { dirs = entry[5..].clone() } }
+    let denied = program == ""
+    for dir in dirs.split(":") {
+        if program == "" { break }
+        let path = if dir == "" { "./$program" } else { "$dir/$program" }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
+        if st.kind is .File && (st.mode & 0o111) != 0 { return path }
+        denied = true
+    }
+    fail BadCommand { why: "can't run $program: ${if denied { "Permission denied" } else { "No such file or directory" }}" }
+}
+
+/// How a program ended, and what it printed.
+priv struct Ran { code: str, out: std.bytes.Bytes, err: str }
+
+/// What the command printed, once it ended well.
+priv fn run_command(words: Vec<str>, env: Vec<str>, seconds: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand, std.sys.IoError }
+{
+    let ran = run_program(words, env, "", seconds, std.u64.MAX, realm)?
+    if ran.code != "0" {
+        let lines = text_lines(nako_agent.text.trim(ran.err))
+        let why = if lines.len() == 0 { "exit ${ran.code}" } else { lines[lines.len() - 1].clone() }
+        let names = words[0].split("/")
+        fail BadCommand { why: "${names[names.len() - 1]} failed: ${nako_agent.text.head_chars(why, 200)}" }
+    }
+    std.text.from_utf8_lossy(ran.out)
+}
+
+/// Runs a program to its end, in `folder` unless that is "". Kills it when it takes too long, prints more than `most` bytes, or the server stops.
+priv fn run_program(words: Vec<str>, env: Vec<str>, folder: str, seconds: u64, most: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand, std.sys.IoError }
+{
+    let program = words[0].clone()
+    let cmd = std.sys.command(program_path(program, env)?)
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i].clone()) }
+    cmd.env = .Some(env.clone())
+    if folder != "" { cmd.cwd = folder.clone() }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail BadCommand { why: "can't run $program: ${kind.message()}" } }
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let late = false
+    let closing = false
+    // Both pipes close before the exit is read, as anything the command started may still be printing.
+    for errors in [false, true] {
+        let open = true
+        while open && !late && !closing {
+            open = try {
+                if errors { child.read_stderr_within(mut err, 100_000_000)? > 0 } else { child.read_stdout_within(mut out, 100_000_000)? > 0 }
+            } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+            if out.len() > most { std.sys.IoChild.abort(move child); fail BadCommand { why: "$program printed too much" } }
+            late = open && std.sys.Clock.now() >= deadline
+            closing = realm.with_mutex { mut r => r.environments.closing }
+        }
+    }
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None && !late && !closing {
+        exit = child.wait_within(100_000_000) ?? Option<std.sys.Exit>.None
+        late = exit is .None && std.sys.Clock.now() >= deadline
+        closing = realm.with_mutex { mut r => r.environments.closing }
+    }
+    let .Some(ended) = exit else {
+        std.sys.IoChild.abort(move child)
+        fail BadCommand { why: if late { "$program took longer than ${seconds}s" } else { "The server is stopping" } }
+    }
+    let _ = std.sys.IoChild.close_exit(move child)?
+    let code = match ended { .Code { code } => "$code", .Signal { number } => "-$number", .Unknown => "1" }
+    Ran { code, out, err: std.text.from_utf8_lossy(err) }
+}
+
+/// Which run this request waits for, and whether it has to do it.
+priv struct EnvTurn { cached: Option<EnvListing>, run: u64, mine: bool }
+
+priv fn join_run(mut b: EnvBoard, now_ns: u64) -> EnvTurn {
+    if b.cached.is_some() && now_ns - b.at_ns < KEEP_NS { return EnvTurn { cached: b.cached.clone(), run: 0, mine: false } }
+    if b.running != 0 { return EnvTurn { cached: .None, run: b.running, mine: false } }
+    b.last_run += 1
+    b.running = b.last_run
+    EnvTurn { cached: .None, run: b.running, mine: true }
+}
+
+priv fn end_run(mut b: EnvBoard, outcome: EnvOutcome, now_ns: u64) {
+    // A stop in the meantime made this listing old. Requests that waited for it still get it.
+    if b.running == outcome.run {
+        b.running = 0
+        if outcome.listing.is_some() { b.cached = outcome.listing.clone(); b.at_ns = now_ns }
+    }
+    b.ended.push(outcome.clone())
+    if b.ended.len() > 8 { let _ = (try b.ended.remove(0)).ok() }
+}
+
+priv fn env_outcome(b: EnvBoard, run: u64) -> Option<EnvOutcome> {
+    for o in b.ended { if o.run == run { return .Some(o.clone()) } }
+    .None
+}
+
+/// The current listing. Requests that come together share one run of the command.
+priv fn list_environments(set: EnvCommand, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> EnvListing needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand } {
+    let now = std.sys.Clock.now()
+    let turn = realm.with_mutex { mut r => join_run(mut r.environments, now) }
+    if turn.cached is .Some(listing) { return listing.clone() }
+    if turn.mine {
+        let outcome = try {
+            let printed = run_command(set.list, set.env, LIST_SECONDS, realm)?
+            EnvOutcome { run: turn.run, listing: .Some(read_listing(printed, set.stop.is_some())?), error: "" }
+        } catch {
+            BadCommand { why } => EnvOutcome { run: turn.run, listing: .None, error: why }
+            std.sys.IoError { kind, .. } => EnvOutcome { run: turn.run, listing: .None, error: "can't run ${set.list[0]}: ${kind.message()}" }
+        }
+        let ended = std.sys.Clock.now()
+        realm.with_mutex { mut r => end_run(mut r.environments, outcome, ended) }
+    }
+    // A run always ends within its time limit.
+    while true {
+        let outcome: Option<EnvOutcome> = realm.with_mutex { mut r => env_outcome(r.environments, turn.run) }
+        if outcome is .Some(o) {
+            if o.listing is .Some(listing) { return listing.clone() }
+            fail BadCommand { why: o.error.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail BadCommand { why: "The command didn't finish" }
+}
+
+pub fn answer_environments(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused }
+{
+    let stopping = route is .StopEnvironment
+    let missing = if stopping { "no stop command is set" } else { "no environments command is set" }
+    let set = site.environments.clone() ?? fail Refused { status: 404, message: missing }
+    try {
+        if !stopping { return json_reply(list_environments(set, realm)?) }
+        let stop = set.stop.clone() ?? fail Refused { status: 404, message: missing }
+        let name = path_param(req)
+        if !list_environments(set, realm)?.environments.any({ e => e.name == name && e.status != "stopped" }) { fail Refused { status: 404, message: "$name isn't running" } }
+        stop.push(name.clone())
+        let _ = run_command(stop, set.env, STOP_SECONDS, realm)?
+        realm.with_mutex { mut r => r.environments.cached = .None; r.environments.running = 0 }
+        json_reply(EnvStopped { stopped: name })
+    } catch {
+        Refused { status, message } => fail Refused { status, message }
+        BadCommand { why } => fail Refused { status: 502, message: why }
+        std.sys.IoError { kind, .. } => fail Refused { status: 502, message: kind.message() }
+    }
+}

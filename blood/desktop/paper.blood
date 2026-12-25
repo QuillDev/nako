@@ -1,0 +1,114 @@
+/// Drawing a PDF's pages with the system's Ghostscript, shut in by bubblewrap: no network, none of the user's files, and limits on time and memory.
+namespace nako_desktop
+
+pub enum PaperDrawn {
+    /// A page as a PNG, and how many pages there are.
+    Page { png: Vec<u8>, pages: u64 },
+    Bad,
+    /// This machine can't draw PDFs.
+    NoTool,
+}
+
+pub const PAPER_SIDE: u64 = 2048
+priv const DRAW_NS: u64 = 15_000_000_000
+priv const MOST_PAGES: u64 = 10_000
+priv const MOST_PNG: u64 = 33_554_432
+priv const TOOLS: [str; 4] = ["/usr/bin/bwrap", "/usr/bin/gs", "/usr/bin/prlimit", "/usr/bin/sh"]
+
+/// Runs inside. Takes the PDF on its input, the page as $1 and the longer side as $2. Answers with "pages width height" on a line, then the PNG.
+priv const DRAW: str = r#"cat > /tmp/in.pdf || exit 1
+said=$(gs -q -dSAFER -dBATCH -dNOPAUSE -dNODISPLAY --permit-file-read=/tmp/in.pdf -dAT="$1" -dSIDE="$2" -c '
+(/tmp/in.pdf) (r) file runpdfbegin
+/p AT pdfgetpage def
+/b p /CropBox known { p /CropBox get } { p /MediaBox get } ifelse def
+/w b 2 get b 0 get sub abs def /h b 3 get b 1 get sub abs def
+p /Rotate known { p /Rotate get cvi 180 mod 0 ne { /t w def /w h def /h t def } if } if
+/m w h gt { w } { h } ifelse def
+(\n) print pdfpagecount =print ( ) print w SIDE mul m div round cvi =print ( ) print h SIDE mul m div round cvi = quit') || exit 1
+said=$(printf '%s\n' "$said" | tail -n 1)
+set -- "$1" $said
+[ "$#" = 4 ] && [ "$3" -ge 1 ] && [ "$4" -ge 1 ] || exit 1
+gs -q -dSAFER -dBATCH -dNOPAUSE -sDEVICE=png16m -dUseCropBox -g"$3x$4" -dPDFFitPage -dTextAlphaBits=4 -dGraphicsAlphaBits=4 -dFirstPage="$1" -dLastPage="$1" -sOutputFile=/tmp/page.png /tmp/in.pdf > /dev/null || exit 1
+echo "$2 $3 $4"
+cat /tmp/page.png"#
+
+/// Draws the page at `at`, from 0, with its longer side `side` pixels.
+pub fn draw_paper(pdf: Vec<u8>, at: u64, side: u64) -> PaperDrawn needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for tool in TOOLS { if !((try std.sys.Fs.exists(tool)).ok() ?? false) { return .NoTool } }
+    let cmd = std.sys.command("/usr/bin/bwrap")
+    for a in [
+        "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "TMPDIR", "/tmp", "--setenv", "HOME", "/tmp"
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"
+        "--ro-bind-try", "/etc/fonts", "/etc/fonts", "--ro-bind-try", "/etc/ghostscript", "/etc/ghostscript", "--ro-bind-try", "/var/lib/ghostscript", "/var/lib/ghostscript"
+        "--proc", "/proc", "--dev", "/dev", "--size", "134217728", "--tmpfs", "/tmp"
+        "prlimit", "--as=1500000000", "--cpu=12", "--fsize=67108864", "--core=0", "sh", "-c", DRAW, "sh", "${at + 1}", "$side"
+    ] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some([])
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) ?? return .NoTool
+    let deadline = std.sys.Clock.now() + DRAW_NS
+    let fed: u64 = 0
+    let taking = true
+    while taking && fed < pdf.len() && std.sys.Clock.now() < deadline {
+        try { fed += child.write_some(pdf[fed..pdf.len()])? } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(2)) } else { taking = false },
+        }
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let open = fed == pdf.len()
+    while open && out.len() <= MOST_PNG && std.sys.Clock.now() < deadline {
+        open = try { child.read_stdout_within(mut out, 20_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+    }
+    let now = std.sys.Clock.now()
+    let ended: Option<std.sys.Exit> = if fed < pdf.len() || open || now >= deadline { .None } else { child.wait_within(deadline - now) ?? .None }
+    std.sys.IoChild.abort(move child)
+    if !(ended is .Some(exit) && exit is .Code { code } && code == 0) || out.len() > MOST_PNG { return .Bad }
+    let all = std.bytes.Bytes.into_vec(move out)
+    let line: u64 = 0
+    while line < all.len() && line < 64 && all[line] != '\n' { line += 1 }
+    if line >= all.len() || line == 64 { return .Bad }
+    let said = std.text.from_utf8_lossy(all[0..line]).split(" ")
+    let .Some(pages) = (try std.num.parse_u64(said[0])).ok() else { return .Bad }
+    if pages == 0 { return .Bad }
+    .Page { png: all[line + 1..all.len()].to_vec(), pages: std.num.min(pages, MOST_PAGES) }
+}
+
+/// One page as pixels, for the window.
+priv fn pixels_of(path: str, png: Vec<u8>) -> Option<Pixels> {
+    let .Some(art) = (try image.decode(png, image.Caps { max_pixels: PAPER_SIDE * PAPER_SIDE })).ok() else { return .None }
+    .Some(Pixels { path: path.clone(), w: art.w, h: art.h, rgba: art.pixels.clone() })
+}
+
+/// The first page, small, for a tile.
+pub fn cover_of(path: str, pdf: Vec<u8>) -> Option<Pixels> needs { Place } {
+    if Place.paper(pdf, 0, 440) is .Page { png, .. } { pixels_of(path, png) } else { .None }
+}
+
+/// What to tell the window about the page at `at`. `pdf` is nothing when the file couldn't be read.
+pub fn paper_news(path: str, pdf: Option<Vec<u8>>, at: u64) -> News needs { Place } {
+    let .Some(bytes) = pdf else { return News.Paper { path: path.clone(), at, pages: 0, art: .None, no_tool: false } }
+    match Place.paper(bytes, at, PAPER_SIDE) {
+        .Page { png, pages } => News.Paper { path: path.clone(), at, pages, art: pixels_of(path, png), no_tool: false },
+        .Bad => News.Paper { path: path.clone(), at, pages: 0, art: .None, no_tool: false },
+        .NoTool => News.Paper { path: path.clone(), at, pages: 0, art: .None, no_tool: true },
+    }
+}
+
+/// Takes in a drawn page, or opens the file in the system's browser when pages can't be drawn here.
+pub fn learn_paper(mut s: State, path: str, at: u64, pages: u64, move art: Option<Pixels>, no_tool: bool) {
+    let .Picture { files, at: index } = s.modal else { return }
+    if index >= files.len() || files[index].path != path || s.look.page != at { return }
+    s.look.drawing = false
+    if no_tool && files[index].session.len() > 0 {
+        s.link = .Some("${s.origin}${file_url(files[index], false)}")
+        s.modal = .None
+        return
+    }
+    if pages > 0 { s.look.pages = pages }
+    s.look.failed = art is .None
+    if move art is .Some(p) { s.look.full_px = .Some(move p); s.look.at = LookAt {} }
+}

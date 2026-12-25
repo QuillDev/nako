@@ -1,0 +1,46 @@
+/// The key browsers check push messages against. It is made from `vapid.pem` beside the Portal's database, which both servers share.
+namespace nako_server
+
+@derive(std.Json)
+priv struct PushKey { key: str }
+
+priv fn pem_of(der: [u8]) -> str {
+    let pem = "-----BEGIN PRIVATE KEY-----\n"
+    let body = std.enc.base64_str(der, .Standard)
+    let at: u64 = 0
+    while at < body.len() { let end = std.num.min(at + 64, body.len()); pem.push(body[at..end]); pem.push("\n"); at = end }
+    pem.push("-----END PRIVATE KEY-----\n")
+    pem
+}
+
+priv fn new_secret() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let secret: [u8; 32] = [0; 32]
+    while !tls.p256_scalar_valid(secret) { let raw = std.sys.Random.bytes(32)?; for i in 0..32 { secret[i] = raw[i] } }
+    secret
+}
+
+priv fn new_push_key() -> str needs { std.sys.Random } fails { std.os.Errno, tls.CertWriteError } { pem_of(tls.p256_pkcs8(new_secret()?)?) }
+
+pub fn push_key_reply(site: Site) -> http.Response needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let wrong = Refused { status: 500, message: "The push key can't be read" }
+    let path = "${site.portal_dir}/vapid.pem"
+    // Never replaces a key: every subscribed browser would stop getting messages.
+    if !is_there(path) && !site.read_only {
+        try { let _ = make_private(path, new_push_key()?)? } catch { _ => fail wrong }
+    }
+    let secret = read_push_key(site) ?? fail wrong
+    json_reply(PushKey { key: b64url(public_point(secret)) })
+}
+
+/// The private half of `vapid.pem`. Never makes one.
+pub fn read_push_key(site: Site) -> Option<[u8; 32]> needs { std.sys.Fs } {
+    let body = ""
+    for line in (std.sys.Fs.read_text("${site.portal_dir}/vapid.pem") ?? return .None).split("\n") { if !line.starts_with("-----") { body.push(nako_agent.text.trim(line)) } }
+    if signing_secret(decode_std(body)) is .Some(.P256(secret)) { .Some(secret) } else { .None }
+}
+
+priv fn public_point(secret: [u8; 32]) -> [u8; 65] {
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(secret, mut point)
+    point
+}

@@ -1,0 +1,225 @@
+/// Orders chats for the sidebar: pinned first, then by age, with groups folded and spawned chats under their parent.
+namespace nako_desktop
+
+pub enum Row {
+    Label { text: str },
+    Chat { ix: u64, depth: u64 },
+    /// `open` is the chat a click opens.
+    Group { id: str, name: str, color: str, open: str, count: u64, needs_you: bool, working: bool, unread: bool, members: Vec<str> },
+}
+
+priv fn parent_ix(chats: Vec<Chat>, by_id: Map<str, u64>, ix: u64) -> Option<u64> {
+    let .Some(id) = chats[ix].spawned_from else { return .None }
+    let .Some(up) = by_id.lookup(id) else { return .None }
+    if up == ix || chats[up].group is .Some(_) || chats[up].notifications { return .None }
+    .Some(up)
+}
+
+/// Follows parents up to the chat that isn't under another. A pinned chat stays a root of its own.
+priv fn root_ix(chats: Vec<Chat>, parents: Vec<Option<u64>>, ix: u64) -> u64 {
+    let at = ix
+    let hops: u64 = 0
+    while parents[at] is .Some(up) && hops < chats.len() { at = up; hops += 1 }
+    at
+}
+
+priv fn add_tree(mut rows: Vec<Row>, mut placed: Vec<bool>, parents: Vec<Option<u64>>, ix: u64, depth: u64) {
+    if placed[ix] { return }
+    placed[ix] = true
+    rows.push(.Chat { ix, depth })
+    for i in 0..parents.len() { if parents[i] == .Some(ix) { add_tree(mut rows, mut placed, parents, i, depth + 1) } }
+}
+
+priv fn add_group(mut rows: Vec<Row>, mut placed: Vec<bool>, chats: Vec<Chat>, group: ChatGroup) {
+    let lead = group.lead_session ?? ""
+    let members: Vec<str> = []
+    let needs_you = false
+    let working = false
+    let unread = false
+    for i in 0..chats.len() {
+        let .Some(g) = chats[i].group else { continue }
+        if g.id != group.id || placed[i] { continue }
+        placed[i] = true
+        let status = chats[i].status ?? ""
+        let state = chats[i].group_status ?? ""
+        if status == "needs you" || status == "failed" || state == "needs_you" { needs_you = true }
+        if status == "working" || state == "working" { working = true }
+        if chats[i].finished { unread = true }
+        members.push(chats[i].id.clone())
+    }
+    let count = members.len()
+    if members.contains(lead) { count -= 1 }
+    let open = if lead.len() > 0 { lead.clone() } else { members[0].clone() }
+    rows.push(.Group { id: group.id.clone(), name: group.name.clone(), color: group.color.clone(), open: move open, count, needs_you, working, unread, members: move members })
+}
+
+/// Without `nest`, a spawned chat is a row of its own.
+pub fn build_rows(chats: Vec<Chat>, nest: bool) -> Vec<Row> needs { std.sys.Clock } {
+    let rows: Vec<Row> = []
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..chats.len() { by_id.insert(chats[i].id.clone(), i) }
+    let parents: Vec<Option<u64>> = Vec.filled(chats.len(), .None)
+    for i in 0..chats.len() {
+        if !nest || chats[i].group is .Some(_) || chats[i].pinned || chats[i].notifications { continue }
+        // Refuse a link that would close a loop.
+        if parent_ix(chats, by_id, i) is .Some(up) { if root_ix(chats, parents, up) != i { parents[i] = .Some(up) } }
+    }
+    let placed: Vec<bool> = Vec.filled(chats.len(), false)
+    for i in 0..chats.len() { if chats[i].notifications { placed[i] = true; rows.push(.Chat { ix: i, depth: 0 }) } }
+    let pinned = false
+    for i in 0..chats.len() {
+        if !chats[i].pinned || placed[i] { continue }
+        if !pinned { rows.push(.Label { text: "pinned" }); pinned = true }
+        add_tree(mut rows, mut placed, parents, i, 0)
+    }
+    // A tree sits where its newest chat would, and the server lists the newest first.
+    let labels: Vec<str> = ["today", "yesterday", "this week", "this month", "older"]
+    let bucket: Vec<str> = []
+    for c in chats { bucket.push(age_bucket(c.started_at)) }
+    for label in labels {
+        let headed = false
+        for i in 0..chats.len() {
+            if placed[i] || bucket[i] != label { continue }
+            if !headed { rows.push(.Label { text: label.clone() }); headed = true }
+            if chats[i].group is .Some(group) { add_group(mut rows, mut placed, chats, group) } else {
+                add_tree(mut rows, mut placed, parents, root_ix(chats, parents, i), 0)
+            }
+        }
+    }
+    rows
+}
+
+pub enum ListStep { Up, Down, First, Last }
+
+pub fn in_list(key: str) -> bool { key == "requests" || key == "desktops" }
+
+/// The rows of the chat list in order, as `tab:`, `chat:` or `group:` and what they open.
+fn list_rows(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    let placed = false
+    for r in s.rows {
+        let bell = r is .Chat { ix, .. } && ix < s.chats.len() && s.chats[ix].notifications
+        if bell && has_connections(s) { continue }
+        if !placed && !bell { placed = true; if !has_connections(s) { out.push("tab:requests") }; out.push("tab:desktops") }
+        match r { .Chat { ix, .. } => if ix < s.chats.len() { out.push("chat:${s.chats[ix].id}") }, .Group { open, .. } => out.push("group:$open"), .Label { .. } => () }
+    }
+    if !placed { if !has_connections(s) { out.push("tab:requests") }; out.push("tab:desktops") }
+    out
+}
+
+/// The row that is open, if the list has it.
+fn open_row(s: State) -> Option<str> {
+    if s.tab.len() > 0 { return if in_list(s.tab) { .Some("tab:${s.tab}") } else { .None } }
+    for r in s.rows {
+        match r {
+            .Chat { ix, .. } => if ix < s.chats.len() && s.chats[ix].id == s.open { return .Some("chat:${s.open}") },
+            .Group { open, members, .. } => if members.contains(s.open) { return .Some("group:$open") },
+            .Label { .. } => (),
+        }
+    }
+    .None
+}
+
+/// Tab stops once for the whole list, at the open row or else the first.
+pub fn list_stop(s: State, row: str) -> ui.TabStop {
+    if row == "tab:new" || row == "tab:find" || row == "tab:snoozed" { return .Auto }
+    let at: str = if open_row(s) is .Some(r) { r } else { let all = list_rows(s); if all.len() > 0 { all[0].clone() } else { "" } }
+    if row == at { .Auto } else { .Skip }
+}
+
+pub fn list_keys(mut v: ui.View<Msg>) {
+    v.on_key(.Up, ui.Mods {}, .StepList(.Up))
+    v.on_key(.Down, ui.Mods {}, .StepList(.Down))
+    v.on_key(.Home, ui.Mods {}, .StepList(.First))
+    v.on_key(.End, ui.Mods {}, .StepList(.Last))
+}
+
+/// How long after a letter the next one still adds to it.
+priv const TYPE_NS: u64 = 1_000_000_000
+
+/// What a row of the chat list says.
+fn row_label(s: State, row: str) -> str {
+    if row == "tab:requests" { return "Requests" }
+    if row == "tab:desktops" { return "Desktops" }
+    for r in s.rows {
+        match r {
+            .Chat { ix, .. } => if ix < s.chats.len() && row == "chat:${s.chats[ix].id}" { let c = s.chats[ix].clone(); return if c.notifications { "Notifications" } else if c.title.trim().len() == 0 { "New chat" } else { c.title.clone() } },
+            .Group { open, name, .. } => if row == "group:$open" { return name.clone() },
+            .Label { .. } => (),
+        }
+    }
+    ""
+}
+
+/// Adds typed letters to the ones just before and returns what the first match opens. One letter over and over goes through its matches.
+pub fn type_list(mut s: State, text: str) -> Option<Msg> needs { std.sys.Clock } {
+    let at = std.sys.Clock.now()
+    s.row_typed = if at - s.row_typed_at > TYPE_NS { lower(text) } else { "${s.row_typed}${lower(text)}" }
+    s.row_typed_at = at
+    let all = list_rows(s)
+    if all.len() == 0 || s.row_typed.len() == 0 { return .None }
+    let head = s.row_typed.byte(0)
+    let one = cut(s.row_typed, 0, std.num.min(if head < 0x80 { 1 } else if head < 0xe0 { 2 } else if head < 0xf0 { 3 } else { 4 }, s.row_typed.len()))
+    let cycle = s.row_typed.replace(one, "").len() == 0
+    let now = open_row(s) ?? all[0].clone()
+    let from = if cycle { (all.find_index({ r => r == now }) ?? 0) + 1 } else { 0 }
+    let want: str = if cycle { one } else { s.row_typed.clone() }
+    for k in 0..all.len() {
+        let row = all[(from + k) % all.len()].clone()
+        if lower(row_label(s, row)).starts_with(want) { return if row == now { .None } else { .Some(row_msg(row)) } }
+    }
+    .None
+}
+
+fn row_msg(row: str) -> Msg {
+    let what = cut(row, (row.find(":") ?? 0) + 1, row.len())
+    if row.starts_with("tab:") { .Tab(what) } else { .Pick(what) }
+}
+
+/// Letters typed on a row of the chat list.
+pub fn typed_on_row(e: ui.InputEvent) -> Option<Msg> { if e.kind is .Text { text } && text.trim().len() > 0 { .Some(.TypeList(text.clone())) } else { .None } }
+
+/// What a step from the open row opens. It stops at the ends.
+pub fn step_list(s: State, step: ListStep) -> Option<Msg> {
+    let all = list_rows(s)
+    if all.len() == 0 { return .None }
+    let now = open_row(s) ?? all[0].clone()
+    let at = all.find_index({ r => r == now }) ?? 0
+    let to: u64 = match step { .Up => if at > 0 { at - 1 } else { 0 }, .Down => std.num.min(at + 1, all.len() - 1), .First => 0, .Last => all.len() - 1 }
+    if all[to] == now { return .None }
+    .Some(row_msg(all[to]))
+}
+
+pub fn open_row_id(s: State) -> ui.Id {
+    let list = ui.Id.root().child("all").child("root").child("side").child("list").child("chats")
+    let row = open_row(s) ?? ""
+    if row.starts_with("tab:") { return list.child(s.tab) }
+    if row.starts_with("group:") { return list.child("group-${cut(row, 6, row.len())}").child("open") }
+    for r in s.rows { if r is .Chat { ix, depth } && ix < s.chats.len() && s.chats[ix].id == s.open && depth > 0 { return list.child("nest-${s.open}").child("row").child("chat-${s.open}").child("open") } }
+    list.child("chat-${s.open}").child("open")
+}
+
+/// Notes how far each end of the chat list is faded, in fifteenths. An end is fully faded with 15 points hidden past it.
+pub fn fade_rows(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let id = ui.Id.root().child("all").child("root").child("side").child("list").child("chats")
+    let most = if scene.scroll_range_for(id.bits) is .Some(range) { range.most } else { 0.0 }
+    let at = scene.scroll_of(id)
+    let above = std.num.clamp(at, 0.0, 15.0).round()
+    let below = std.num.clamp(most - at, 0.0, 15.0).round()
+    if above == s.rows_above && below == s.rows_below { return false }
+    s.rows_above = above
+    s.rows_below = below
+    true
+}
+
+/// Scrolls the list so the row the arrow keys reached is in view.
+pub fn reveal_row(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !s.row_moved { return false }
+    s.row_moved = false
+    let id = ui.Id.root().child("all").child("root").child("side").child("list").child("chats")
+    let .Some(pane) = scene.rect_of(id) else { return false }
+    let .Some(r) = scene.rect_of(open_row_id(s)) else { return false }
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    let by = if r.y < pane.y { r.y - pane.y } else if r.y + r.h > pane.y + pane.h { r.y + r.h - pane.y - pane.h } else { return false }
+    scene.eph.scroll_by(id, by, range.most, scene.now_ns)
+}

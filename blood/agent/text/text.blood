@@ -1,0 +1,100 @@
+/// JavaScript string rules the stored data depends on: lengths and cuts count UTF-16 units, and
+/// whitespace is what String.trim and `\s` accept.
+namespace nako_agent.text
+
+pub fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+/// The byte offset `count` units in, or the end of `s`. A cut through a surrogate pair drops the pair.
+pub fn unit_offset(s: str, count: u64) -> u64 {
+    let used: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let wide: u64 = if c > 0xffff { 2 } else { 1 }
+        if used + wide > count { break }
+        used += wide
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    at
+}
+
+/// `s.slice(0, count)`.
+pub fn head(s: str, count: u64) -> str { s[..unit_offset(s, count)].clone() }
+
+/// `s.slice(-count)`.
+pub fn tail(s: str, count: u64) -> str {
+    let all = units(s)
+    if all <= count { s.clone() } else { s[unit_offset(s, all - count)..].clone() }
+}
+
+/// `Array.from(s).slice(0, count).join("")`, which counts code points.
+pub fn head_chars(s: str, count: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == count { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}
+
+pub fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn trim_start(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !is_space(d.c) { break }
+        at += d.len
+    }
+    s[at..].clone()
+}
+
+pub fn trim_end(s: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if !is_space(d.c) { end = at }
+    }
+    s[..end].clone()
+}
+
+pub fn trim(s: str) -> str { trim_end(trim_start(s)) }
+
+pub fn is_blank(s: str) -> bool {
+    for c in s.chars() { if !is_space(c) { return false } }
+    true
+}
+
+/// `s.trim().replace(/\s+/g, " ")`.
+pub fn squash(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if is_space(c) { gap = out.len() > 0 } else {
+            if gap { out.push(" "); gap = false }
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+pub fn words(s: str) -> Vec<str> {
+    let flat = squash(s)
+    if flat.len() == 0 { [] } else { flat.split(" ") }
+}

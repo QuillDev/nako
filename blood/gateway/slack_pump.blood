@@ -1,0 +1,120 @@
+/// Joins the two halves of Slack: workers send questions over a channel, and the database thread answers them between its other work.
+namespace nako_gateway
+
+pub linear struct SlackCall { ask: SlackAsk, back: std.sync.Sink<Option<SlackAnswer>> }
+
+/// Work for a Slack worker.
+pub enum SlackWork {
+    Event { team: str, event: std.json.Value },
+    Reply { job: SlackReplyJob },
+    Resume { wait: SlackWait },
+    Request { job: RequestJob },
+    Admission { job: AdmissionJob },
+    Write { job: ReplyJob },
+    Check { check: SlackCheck },
+    Send { send: HostSend, names: Map<str, str> },
+    /// One worker ends.
+    Leave,
+}
+
+priv fn drop_call(move c: SlackCall) {
+    let SlackCall { ask: _, back } = move c
+    std.sync.Sink.release(move back)
+}
+
+/// Closes the question channel. Workers still waiting are refused.
+pub fn close_calls(move calls: std.sync.Channel<SlackCall>) { calls.close_drain({ move c => drop_call(move c) }) }
+
+pub layer SlackDesk.Remote(calls: std.sync.Channel<SlackCall>): SlackDesk {
+    fn ask(ask: SlackAsk) -> SlackAnswer fails { Refused } {
+        let back: std.sync.Channel<Option<SlackAnswer>> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move back)
+        match move calls.send(SlackCall { ask: ask.clone(), back: back.sink() }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => drop_call(move item),
+            .Err(.Closed { item }) => drop_call(move item),
+        }
+        let got = (try back.recv()).ok() ?? fail Refused { why: "Nako is stopping" }
+        got ?? fail Refused { why: "Slack message refused" }
+    }
+}
+
+/// Answers one waiting question. False when there is none.
+priv fn answer_next(mut s: SlackState, calls: std.sync.Channel<SlackCall>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, SlackAgent } {
+    match move calls.try_recv() {
+        .Ok(c) => {
+            let SlackCall { ask, back } = move c
+            let said: Option<SlackAnswer> = try { .Some(answer_slack(mut s, ask)?) } catch {
+                Refused { why } => { std.sys.Stdio.eprintln("slack: $why"); .None }
+                _ => { std.sys.Stdio.eprintln("slack: the database failed"); .None }
+            }
+            let _ = back.send(move said)
+            std.sync.Sink.release(move back)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Does all the Slack work that is ready on the database thread. Never blocks.
+pub fn pump_slack(mut s: SlackState, news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<SlackCall>, work: std.sync.Channel<SlackWork>)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, SlackAgent }
+{
+    while news.try_recv() is .Ok(item) {
+        match item {
+            .Event { team, event } => { note_arrival(mut s, event); s.handling += 1; let _ = work.send(SlackWork.Event { team: team.clone(), event: event.clone() }) }
+            .Ready => { s.accepted = true; std.sys.Stdio.eprintln("slack: connected") }
+            .Down { why } => std.sys.Stdio.eprintln("slack: $why"),
+            .Refused { why } => { s.accepted = false; std.sys.Stdio.eprintln("slack: $why") }
+            .Ended => s.heard_all = true,
+        }
+    }
+    while answer_next(mut s, calls) {}
+    while SlackAgent.next_done() is .Some(done) {
+        let ended = try finish_slack(mut s, done)
+        if ended is .Err(_) { std.sys.Stdio.eprintln("slack: a finished turn couldn't be read") }
+        if ended is .Ok(found) && found is .Some(job) { s.unsent.push(job.clone()) }
+    }
+    for job in next_replies(mut s) { let _ = work.send(SlackWork.Reply { job: job.clone() }) }
+    while SlackAgent.next_send() is .Some(send) { let _ = work.send(SlackWork.Send { send: send.clone(), names: s.names.clone() }) }
+    while SlackAgent.next_check() is .Some(check) { let _ = work.send(SlackWork.Check { check: check.clone() }) }
+    for job in std.mem.take(mut s.dropped) { let _ = work.send(SlackWork.Reply { job: job.clone() }) }
+    if (try slack_requests(mut s)) is .Ok(due) {
+        for job in due.0 { let _ = work.send(SlackWork.Request { job: job.clone() }) }
+        for job in due.2 { let _ = work.send(SlackWork.Admission { job: job.clone() }) }
+        for job in due.1 { let _ = work.send(SlackWork.Write { job: job.clone() }) }
+    } else { std.sys.Stdio.eprintln("slack: owner answers couldn't be read") }
+    for wait in next_waiting(mut s) { let _ = work.send(SlackWork.Resume { wait: wait.clone() }) }
+}
+
+/// Takes Slack work until the channel closes.
+pub fn work_slack(me: SlackSelf, bot_id: str, work: std.sync.Channel<SlackWork>) needs { SlackWeb, SlackDesk, SlackJudge, ChatImages, ReplyModel, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    while (try work.recv()).ok() is .Some(item) {
+        match item {
+            .Leave => return,
+            .Event { team, event } => {
+                if (try handle_slack(me, bot_id, team, event)) is .Err(e) { std.sys.Stdio.eprintln("slack: handling a message failed: ${e.why}") }
+                let _ = try SlackDesk.ask(.Handled { event: event.clone() })
+            }
+            .Reply { job } => { reply_slack(me, job); let _ = try SlackDesk.ask(.Settled { job: job.clone() }) }
+            .Request { job } => if (try post_request(me, job)) is .Err(e) { std.sys.Stdio.eprintln("slack: an owner answer is still waiting: ${e.why}") },
+            .Admission { job } => if (try send_slack_admission(me, job)) is .Err(e) { std.sys.Stdio.eprintln("slack: a note about access is still waiting: ${e.why}") },
+            .Write { job } => if (try write_slack_reply(me, job)) is .Err(e) { std.sys.Stdio.eprintln("slack: returned findings are still waiting: ${e.why}") },
+            .Send { send, names } => if (try send_host_slack(me, send, names)) is .Err(e) { std.sys.Stdio.eprintln("slack: a sent message couldn't be confirmed: ${e.why}") },
+            .Check { check } => {
+                let facts = (try slack_facts(me, check.user, chat_channel(check.chat).clone())).ok()
+                if (try SlackDesk.ask(.Checked { check: check.clone(), facts })) is .Err(e) { std.sys.Stdio.eprintln("slack: an access check failed: ${e.why}") }
+            }
+            .Resume { wait } => if (try resume_slack(me, wait)) is .Err(e) { std.sys.Stdio.eprintln("slack: starting a message failed: ${e.why}") },
+        }
+    }
+}
+
+/// Which bot this is, from Slack. Nothing is heard until Slack confirms it.
+pub fn slack_login(my_account: str) -> SlackState needs { SlackWeb } fails { Refused } {
+    let r = slack_read("auth.test", json_object([], []))? ?? fail Refused { why: "Slack is rate limiting" }
+    let team = json_text(r, "team_id") ?? ""
+    let user = json_text(r, "user_id") ?? ""
+    if team.len() == 0 || !is_slack_user(user) { fail Refused { why: "Slack didn't say which bot this is" } }
+    SlackState.new(SlackSelf { team, bot_user: user, my_account: my_account.clone() }, json_text(r, "bot_id") ?? "")
+}

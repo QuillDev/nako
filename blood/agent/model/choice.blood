@@ -1,0 +1,238 @@
+/// The model a chat runs on: reading it, changing it, and what one turn uses.
+namespace nako_agent.model
+
+pub struct NoChoice { pub why: str }
+
+pub struct Preset { pub id: str, pub name: str, pub instructions: str, pub provider: str, pub model: str, pub effort: str, pub speed: str }
+
+/// The owner's saved presets.
+pub fn read_presets() -> Vec<Preset> needs { sql.Db } fails { sql.Error } { presets_at("portal:model_presets")? }
+
+priv fn presets_at(key: str) -> Vec<Preset> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Preset> = []
+    let all = std.json.Value.parse(nako_agent.db.get_kv(key)? ?? "[]") ?? std.json.Value.Null
+    for i in 0..all.len() {
+        let one = all.at(i) ?? std.json.Value.Null
+        let pick = one.get("pick") ?? std.json.Value.Null
+        out.push(Preset {
+            id: text_at(one, "id"), name: text_at(one, "name"), instructions: text_at(one, "instructions"),
+            provider: text_at(pick, "provider"), model: text_at(pick, "model"), effort: text_at(pick, "effort"), speed: text_at(pick, "speed"),
+        })
+    }
+    out
+}
+
+priv fn default_choice(reach: Reach, config: std.json.Value) -> Choice
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    let routes = turn_routes(reach, config, Choice {})?
+    if routes.len() > 0 { return Choice { provider: routes[0].provider.clone(), model: routes[0].model.clone() } }
+    let m = section(config, "model")
+    let provider = text_at(m, "provider")
+    if provider == "" { provider = auto_provider(reach.home, config) }
+    if provider == "" { provider = "anthropic" }
+    Choice { provider: canonical_provider(provider), model: text_at(m, "default") }
+}
+
+priv fn default_speed(config: std.json.Value) -> str {
+    let tier = text_at(section(config, "model"), "service_tier")
+    if tier == "priority" { "fast" } else { tier }
+}
+
+priv fn first_filled(a: str, b: str) -> str { if a != "" { a.clone() } else { b.clone() } }
+
+priv fn preset_id(id: str, overridden: bool) -> str needs { sql.Db } fails { sql.Error } {
+    let own = nako_agent.db.get_kv("session_preset:$id")? ?? ""
+    if own != "" || overridden { own } else { nako_agent.db.get_kv("profile_preset:default")? ?? "" }
+}
+
+@derive(std.Json)
+pub struct SessionModel {
+    pub provider: str, pub model: str,
+    @std.Json(omit_empty: true) pub effort: Option<str>,
+    @std.Json(rename: "cacheRates6h") pub cache_rates: Vec<nako_agent.db.CacheRate>,
+    @std.Json(rename: "presetId", omit_empty: true) pub preset: Option<str>,
+    pub overridden: bool, pub speed: str, pub efforts: Vec<str>, pub speeds: Vec<str>,
+    @std.Json(rename: "contextWindow") pub context_window: i64,
+}
+
+priv fn owner_chat(session: str) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, NoChoice } {
+    let row = nako_agent.db.live_session(session)? ?? fail NoChoice { why: "No chat with that id" }
+    if row.account_id != "default" || (row.user_id ?? "") == "member" { fail NoChoice { why: "No chat with that id" } }
+    row
+}
+
+pub fn session_model(reach: Reach, config: std.json.Value, session: str) -> SessionModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, nako_agent.vault.BadToken }
+{
+    let row = owner_chat(session)?
+    let standard = default_choice(reach, config)?
+    let provider = match row.provider { .Some(p) => canonical_provider(p), .None => standard.provider.clone() }
+    let model = row.model.clone() ?? standard.model.clone()
+    let saved = nako_agent.db.get_kv("session_effort:${row.id}")? ?? ""
+    let chosen = (row.model ?? "") != "" || (row.provider ?? "") != ""
+    let o = model_options(reach.home, config, provider, model)?
+    SessionModel {
+        effort: unless_blank(first_filled(saved, text_at(section(config, "model"), "reasoning_effort"))), cache_rates: nako_agent.db.portal_cache_rates("default")?,
+        preset: unless_blank(preset_id(row.id, chosen)?), overridden: chosen || saved != "",
+        speed: first_filled(nako_agent.db.get_kv("session_speed:${row.id}")? ?? "", default_speed(config)),
+        efforts: o.efforts.clone(), speeds: o.speeds.clone(), context_window: o.context_window, provider, model,
+    }
+}
+
+priv fn unless_blank(s: str) -> Option<str> { if s == "" { .None } else { .Some(s.clone()) } }
+
+/// A change to a chat's model. A field left out stays as it is.
+@derive(std.Json)
+pub struct ModelChange {
+    @std.Json(rename: "presetId") pub preset: Option<str>,
+    pub provider: Option<str>, pub model: Option<str>, pub effort: Option<str>, pub speed: Option<str>, pub reset: Option<bool>,
+}
+
+/// Saves a chat's model, preset, effort and speed together.
+pub fn set_session_model(reach: Reach, config: std.json.Value, session: str, change: ModelChange) -> SessionModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, nako_agent.vault.BadToken }
+{
+    if reach.fixed.is_some() { fail NoChoice { why: "This server is set to run one model" } }
+    let row = owner_chat(session)?
+    let standard = default_choice(reach, config)?
+    let c = change.clone()
+    let preset = c.preset ?? ""
+    if preset != "" {
+        let found = read_presets()?.find({ p => p.id == preset }) ?? fail NoChoice { why: "No preset with that ID" }
+        c = ModelChange { preset: .Some(preset.clone()), provider: .Some(found.provider.clone()), model: .Some(found.model.clone()), effort: .Some(found.effort.clone()), speed: .Some(found.speed.clone()), reset: .None }
+    }
+    if c.speed is .Some(s) && !["", "normal", "fast", "ultrafast"].any({ k => k == s }) { fail NoChoice { why: "Unknown speed" } }
+    let reset = c.reset ?? false
+    let asked = c.provider ?? ""
+    let provider = if asked != "" { canonical_provider(asked) } else { row.provider.clone() ?? standard.provider.clone() }
+    let kept = row.model.clone() ?? standard.model.clone()
+    let model = c.model.clone() ?? if asked != "" { still_offered(reach, config, provider, kept)? } else { kept.clone() }
+    if !reset && model == "" { fail NoChoice { why: "Pick a model" } }
+    if reset { c.speed = .Some(""); c.effort = .Some("") }
+    // The model the chat last answered with, so switching back undoes the note.
+    let key = "handoff_from:${row.id}"
+    let left = std.json.Value.parse(nako_agent.db.get_kv(key)? ?? "null") ?? std.json.Value.Null
+    let from = Choice { provider: text_at(left, "provider"), model: text_at(left, "model") }
+    if from.model == "" { from = Choice { provider: row.provider.clone() ?? standard.provider.clone(), model: kept } }
+    let after = if reset { standard.clone() } else { Choice { provider: provider.clone(), model: model.clone() } }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            nako_agent.db.set_session_model(row.id, if reset { .None } else { .Some(model.clone()) }, if reset { .None } else { .Some(provider.clone()) })?
+            if c.speed is .Some(s) { nako_agent.db.set_kv("session_speed:${row.id}", s)? }
+            if c.effort is .Some(e) { nako_agent.db.set_kv("session_effort:${row.id}", e)? }
+            nako_agent.db.set_kv("session_preset:${row.id}", preset)?
+            if row.message_count > 0 {
+                if canonical_provider(after.provider) == canonical_provider(from.provider) && after.model == from.model { nako_agent.db.delete_kv(key)? }
+                else { nako_agent.db.set_kv(key, "{\"provider\":${std.json.encode(from.provider)},\"model\":${std.json.encode(from.model)}}")? }
+            }
+        }
+    }?
+    session_model(reach, config, row.id)?
+}
+
+/// Keeps `model` when the provider offers it, otherwise that provider's first model.
+priv fn still_offered(reach: Reach, config: std.json.Value, provider: str, model: str) -> str
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    if !custom_providers(config).any({ p => p.slug == provider }) && login_identity(reach.home, config, provider) == "" { return model.clone() }
+    let rows = offered_models(reach.home, config, provider)?
+    if rows.len() == 0 || rows.any({ m => m.id == model }) { model.clone() } else { rows[0].id.clone() }
+}
+
+pub struct TurnModel { pub routes: Vec<Route>, pub effort: str = "", pub instructions: str = "" }
+
+/// The model a chat left when it was switched, which writes the handoff note. None when it wasn't.
+pub fn left_model(session: str) -> Option<Choice> needs { sql.Db } fails { sql.Error } {
+    let left = std.json.Value.parse(nako_agent.db.get_kv("handoff_from:$session")? ?? "null") ?? std.json.Value.Null
+    if nako_agent.tools.arg_opt(left, "provider").is_none() || nako_agent.tools.arg_opt(left, "model").is_none() { return .None }
+    .Some(Choice { provider: text_at(left, "provider"), model: text_at(left, "model") })
+}
+
+/// A model with its effort and speed, as a Slack channel's settings pin it.
+pub struct Pin { pub provider: str = "", pub model: str = "", pub effort: str = "", pub speed: str = "" }
+
+/// What one turn of a chat uses. A `private` chat never falls back to a provider the owner didn't name.
+pub fn turn_model(reach: Reach, config: std.json.Value, row: nako_agent.db.Session, private: bool) -> TurnModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    if reach.fixed is .Some(only) { return TurnModel { routes: [only.clone()] } }
+    let pick = Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
+    if private { return TurnModel { routes: private_routes(reach, config, pick)?, effort: text_at(section(config, "model"), "reasoning_effort") } }
+    pinned_model(reach, config, row, Pin {})?
+}
+
+priv fn tune(reach: Reach, config: std.json.Value, mut routes: Vec<Route>, speed: str)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    for r in mut routes {
+        let o = model_options(reach.home, config, r.provider, r.model)?
+        r.context_window = o.context_window
+        if speed != "normal" && o.speeds.contains(speed) { r.speed = if speed == "fast" { "priority" } else { speed.clone() } }
+    }
+}
+
+/// What one turn uses when its channel pins a model. The chat's own choice still comes first.
+pub fn pinned_model(reach: Reach, config: std.json.Value, row: nako_agent.db.Session, pin: Pin) -> TurnModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    if reach.fixed is .Some(only) { return TurnModel { routes: [only.clone()] } }
+    let pick = Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
+    let use = if pick.provider == "" && pick.model == "" { pin.clone() } else { Pin { provider: pick.provider.clone(), model: pick.model.clone() } }
+    pick = Choice { provider: use.provider.clone(), model: use.model.clone() }
+    let standard = first_filled(use.effort, text_at(section(config, "model"), "reasoning_effort"))
+    let routes = turn_routes(reach, config, pick)?
+    tune(reach, config, mut routes, first_filled(nako_agent.db.get_kv("session_speed:${row.id}")? ?? "", first_filled(use.speed, default_speed(config))))?
+    let out = TurnModel { effort: first_filled(nako_agent.db.get_kv("session_effort:${row.id}")? ?? "", standard), routes }
+    let id = preset_id(row.id, pick.model != "" || pick.provider != "")?
+    if id != "" && out.routes.len() > 0 {
+        for p in read_presets()? {
+            if p.id == id && canonical_provider(p.provider) == out.routes[0].provider && p.model == out.routes[0].model { out.instructions = p.instructions.clone() }
+        }
+    }
+    out
+}
+
+/// What a shared chat's turn uses: exactly the named preset, or without one the default models. Routes that can't be used are left out.
+/// `owner` says the owner is asking, whose turn also takes the preset's speed.
+pub fn shared_model(reach: Reach, config: std.json.Value, preset: Option<str>, owner: bool) -> TurnModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, nako_agent.vault.BadToken }
+{
+    if reach.fixed is .Some(only) { return TurnModel { routes: [only.clone()] } }
+    let out = TurnModel { routes: [], effort: text_at(section(config, "model"), "reasoning_effort") }
+    let speed = default_speed(config)
+    if preset is .Some(id) {
+        let found = read_presets()?.find({ p => p.id == id }) ?? fail NoChoice { why: "Shared preset unavailable" }
+        if route_to(reach, config, canonical_provider(found.provider), found.model, "", "")? is .Some(r) { out.routes.push(r.clone()) }
+        out.effort = found.effort.clone()
+        if owner { speed = found.speed.clone() }
+    } else { out.routes = default_routes(reach, config, false)? }
+    // Antigravity acts on this machine, so it never answers a shared chat.
+    out.routes.retain { r => r.problem == "" && r.agy.is_none() }
+    for r in mut out.routes { if r.claude is .Some(plan) { let locked = plan.clone(); locked.locked = true; r.claude = .Some(locked) } }
+    tune(reach, config, mut out.routes, speed)?
+    out
+}
+
+/// Answers `/model`: shows the presets, or puts the chat on one by name. True when it couldn't.
+pub fn model_command(reach: Reach, config: std.json.Value, row: nako_agent.db.Session, asked: str) -> (str, bool)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, nako_agent.vault.BadToken }
+{
+    let blank = ModelChange { preset: .None, provider: .None, model: .None, effort: .None, speed: .None, reset: .None }
+    let want = std.text.lower(asked)
+    if want == "reset" {
+        let _ = set_session_model(reach, config, row.id, ModelChange { reset: .Some(true), ..blank })?
+        return ("reset this chat to the default.", false)
+    }
+    let presets = read_presets()?
+    if want == "" {
+        let id = preset_id(row.id, (row.model ?? "") != "" || (row.provider ?? "") != "")?
+        let now = match presets.find({ p => p.id == id }) { .Some(p) => p.name.clone(), .None => "none" }
+        let names = std.text.join([p.name.clone() for p in presets], ", ")
+        return ("current preset: $now. available presets: ${if names == "" { "none" } else { names }}.", false)
+    }
+    let matches = presets.filter({ p => std.text.lower(p.name) == want })
+    if matches.len() != 1 { return ("unknown or ambiguous preset: $asked. use !model to list presets.", true) }
+    let _ = set_session_model(reach, config, row.id, ModelChange { preset: .Some(matches[0].id.clone()), ..blank })?
+    ("switched this chat to ${matches[0].name}.", false)
+}

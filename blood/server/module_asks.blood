@@ -1,0 +1,245 @@
+/// What a custom module's program asks of Nako: saved values, notes to the owner, posts and log entries. The task that owns the
+/// program puts an ask on the board, and the database thread answers it. A post to Slack or Discord is saved first and handed over once.
+namespace nako_server
+
+/// More asks than this at once are refused.
+priv const MOST_ASKS: u64 = 1000
+priv const ASKS_PER_TICK: u64 = 50
+priv const MOST_VALUE: u64 = 1_000_000
+priv const MOST_POST: u64 = 100_000
+priv const POST_AGAIN_MS: i64 = 60_000
+priv const POST_GIVE_UP_MS: i64 = 3_600_000
+priv const POSTS: str = "module-post:"
+priv const POSTED: str = "module-posted:"
+/// Sources the Gateway log already has.
+priv const LOG_TAKEN: [str; 5] = ["portal", "slack", "discord", "drive", "github"]
+priv const LOG_KINDS: [str; 5] = ["message", "sent", "edited", "deleted", "decision"]
+
+/// `run` names one start of the program, so an answer never reaches a later one. `id` and `params` are JSON.
+priv struct OwnAsk { module: str, run: u64, id: str, method: str, params: str }
+
+priv struct OwnReply { module: str, run: u64, line: str }
+
+/// The post on its way to Slack or Discord. There is never more than one.
+priv struct OwnSend { id: str, target: str, text: str, said: Option<nako_gateway.OwnerPost> = .None }
+
+/// The name `can` must have for a method, or "" for one Nako doesn't know.
+priv fn ability_of(method: str) -> str {
+    match method {
+        "nako/store.get" | "nako/store.set" | "nako/store.delete" | "nako/store.delete_if_equal" | "nako/store.list" => "store",
+        "nako/notify" => "notify",
+        "nako/post" => "post",
+        "nako/log" => "log",
+        _ => "",
+    }
+}
+
+priv fn reply_line(id: std.json.Value, body: (str, std.json.Value)) -> str { "${own_text([("jsonrpc", nako_agent.tools.text("2.0")), ("id", id.clone()), body.clone()]).encode()}\n" }
+
+priv fn error_line(id: std.json.Value, code: i64, why: str) -> str { reply_line(id, ("error", own_text([("code", nako_agent.tools.int(code)), ("message", nako_agent.tools.text(why))]))) }
+
+/// Answers a program's request at once, or puts it on the board and answers "".
+pub fn ModuleBoard.take_ask(mut b: ModuleBoard, name: str, id: std.json.Value, method: str, params: std.json.Value) -> str {
+    if method == "ping" { return reply_line(id, ("result", std.json.object().finish())) }
+    let ability = ability_of(method)
+    let i = b.row(name) ?? return ""
+    if ability == "" { return error_line(id, -32601, "Method not found") }
+    if !b.rows[i].m.can.contains(ability) { return error_line(id, -32601, "module.json doesn't list \"$ability\" in \"can\"") }
+    if b.asks.len() >= MOST_ASKS { return error_line(id, -32000, "Too many requests at once. Nothing was done") }
+    b.asks.push(OwnAsk { module: name.clone(), run: b.rows[i].run, id: id.encode(), method: method.clone(), params: params.encode() })
+    ""
+}
+
+// The database thread
+
+/// Answers what programs asked, and moves waiting posts along. Never blocks.
+priv fn tick_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let asks = realm.with_mutex { mut r =>
+        let all = std.mem.replace(mut r.own.asks, [])
+        if all.len() > ASKS_PER_TICK { r.own.asks = all.slice(ASKS_PER_TICK, all.len()); all = all.slice(0, ASKS_PER_TICK) }
+        all
+    }
+    let posted: Vec<nako_gateway.PortalPost> = []
+    for ask in asks {
+        let fresh: Vec<nako_gateway.PortalPost> = []
+        let queued = false
+        let id = std.json.Value.parse(ask.id) ?? std.json.Value.Null
+        let line = try {
+            let value = sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { answer_ask_of(ask, mut fresh, mut queued)? } })?
+            // Nothing is shown unless it was saved.
+            posted.append_cloned(fresh)
+            reply_line(id, ("result", value))
+        } catch {
+            Refused { message, .. } => error_line(id, -32000, message),
+            nako_gateway.Refused { why } => error_line(id, -32000, why),
+            _ => { std.sys.Stdio.eprintln("modules: ${ask.module}: the database failed"); error_line(id, -32000, "The database failed. Nothing was saved") }
+        }
+        realm.with_mutex { mut r =>
+            if queued { r.own.post_at = 0 }
+            if r.own.row(ask.module) is .Some(i) && r.own.rows[i].run == ask.run { r.own.replies.push(OwnReply { module: ask.module.clone(), run: ask.run, line: line.clone() }) }
+        }
+    }
+    let moved: Option<()> = try move_posts(realm, mut posted)
+    if moved is .None {
+        std.sys.Stdio.eprintln("modules: a module's posts can't be read or saved")
+        realm.with_mutex { mut r => r.own.post_at = work_now() + POST_AGAIN_MS }
+    }
+    for p in posted { let _ = try apply_event(realm, .Outgoing { chat: p.chat.clone(), id: new_id(), text: p.text.clone() }, now_ms) }
+    if posted.len() > 0 { changed(realm) }
+}
+
+priv fn key_in(params: std.json.Value) -> str fails { Refused } {
+    let key = nako_gateway.json_text(params, "key") ?? ""
+    if key == "" || key.len() > 500 { fail refuse("\"key\" must be text of 1 to 500 bytes") }
+    key
+}
+
+priv fn text_in(params: std.json.Value) -> str fails { Refused } {
+    let text = nako_gateway.json_text(params, "text") ?? ""
+    if nako_agent.text.is_blank(text) || text.len() > MOST_POST { fail refuse("\"text\" must hold something, and at most $MOST_POST bytes") }
+    text
+}
+
+priv fn stored_value(raw: str) -> std.json.Value fails { Refused } { std.json.Value.parse(raw) ?? fail refuse("The saved value can't be read") }
+
+priv fn answer_ask_of(ask: OwnAsk, mut posted: Vec<nako_gateway.PortalPost>, mut queued: bool) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, nako_gateway.Refused } {
+    let p = std.json.Value.parse(ask.params) ?? std.json.Value.Null
+    let mine = "module:${ask.module}:default:"
+    let done = std.json.object().finish()
+    match ask.method {
+        "nako/store.get" => {
+            let raw = nako_agent.db.get_kv("$mine${key_in(p)?}")?
+            own_text([("value", match raw { .Some(r) => stored_value(r)?, .None => .Null })])
+        }
+        "nako/store.set" => {
+            let key = key_in(p)?
+            if !nako_gateway.json_has(p, "value") { fail refuse("\"value\" is missing") }
+            let raw = nako_gateway.json_get(p, "value").encode()
+            if raw.len() > MOST_VALUE { fail refuse("\"value\" is over $MOST_VALUE bytes") }
+            nako_agent.db.set_kv("$mine$key", raw)?
+            done
+        }
+        "nako/store.delete" => { nako_agent.db.delete_kv("$mine${key_in(p)?}")?; done }
+        "nako/store.delete_if_equal" => {
+            let key = key_in(p)?
+            if !nako_gateway.json_has(p, "value") { fail refuse("\"value\" is missing") }
+            let raw = nako_agent.db.get_kv("$mine$key")?
+            let same = match raw { .Some(r) => stored_value(r)? == nako_gateway.json_get(p, "value"), .None => false }
+            if same { nako_agent.db.delete_kv("$mine$key")? }
+            own_text([("deleted", nako_agent.tools.yes_no(same))])
+        }
+        "nako/store.list" => {
+            let under = "$mine${nako_gateway.json_text(p, "prefix") ?? ""}"
+            let out: Vec<std.json.Value> = []
+            // LIKE takes _ for any character and ignores case.
+            for row in nako_agent.db.kv_with_prefix(under)? { if row.key.starts_with(under) { out.push(own_text([("key", nako_agent.tools.text(row.key[mine.len()..].clone())), ("value", stored_value(row.value)?)])) } }
+            own_text([("items", nako_gateway.json_list(out))])
+        }
+        "nako/log" => { log_own(ask.module, nako_gateway.json_get(p, "event"))?; done }
+        _ => {
+            let key = key_in(p)?
+            let text = text_in(p)?
+            let id = message_id(ask.module, "${ask.method}:$key")
+            if nako_agent.db.get_kv("$POSTED$id")?.is_some() || nako_agent.db.get_kv("$POSTS$id")?.is_some() { return done }
+            let target = if ask.method == "nako/notify" { "portal:inbox" } else { nako_agent.text.trim(nako_gateway.json_text(p, "target") ?? "") }
+            let to = nako_gateway.message_target(target, "", "")?
+            if to.platform == "portal" {
+                posted.push(nako_gateway.post_portal(to.chat ?? "inbox", text)?)
+                nako_agent.db.set_kv("$POSTED$id", "${work_now()}")?
+                return done
+            }
+            if to.platform != "slack" && to.platform != "discord" { fail refuse("\"target\" must start with portal, slack or discord") }
+            save_post(id, own_text([("module", nako_agent.tools.text(ask.module)), ("target", nako_agent.tools.text(target)), ("text", nako_agent.tools.text(text)), ("since", std.json.Value.from_i64(work_now()))]))?
+            queued = true
+            done
+        }
+    }
+}
+
+/// Every entry is under the module's own name, so it can't pass for a message from Slack or anywhere else.
+priv fn log_own(module: str, e: std.json.Value) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if LOG_TAKEN.any({ n => n == module }) { fail refuse("The log already has a source named \"$module\"") }
+    let kind = nako_gateway.json_text(e, "kind") ?? ""
+    if !LOG_KINDS.any({ k => k == kind }) { fail refuse("\"kind\" must be one of ${std.text.join(LOG_KINDS.to_vec(), ", ")}") }
+    let channel = nako_gateway.json_text(e, "channel") ?? ""
+    if channel == "" { fail refuse("\"channel\" is missing") }
+    let message = nako_gateway.json_text(e, "message_id")
+    if message is .None && kind != "decision" { fail refuse("\"message_id\" is missing") }
+    if nako_gateway.json_text(e, "channel_name") is .Some(name) && name != "" { nako_agent.db.set_kv(channel_name_key(module, channel), name)? }
+    log_once(nako_gateway.LogEvent {
+        platform: module.clone(), kind, channel, message_id: message, thread_id: nako_gateway.json_text(e, "thread_id"), user_id: nako_gateway.json_text(e, "user_id"), user_name: nako_gateway.json_text(e, "user_name"),
+        text: nako_gateway.json_text(e, "text"), detail: nako_gateway.json_text(e, "detail"), reason: nako_gateway.json_text(e, "reason"), target_id: nako_gateway.json_text(e, "target_id"),
+    })?
+}
+
+// Posts to Slack and Discord
+
+priv fn save_post(id: str, entry: std.json.Value) needs { sql.Db } fails { sql.Error } { nako_agent.db.set_kv("$POSTS$id", entry.encode())? }
+
+priv fn end_post(id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    nako_agent.db.set_kv("$POSTED$id", "${work_now()}")?
+    nako_agent.db.delete_kv("$POSTS$id")?
+}
+
+/// The owner reads what couldn't be posted, so it isn't lost.
+priv fn tell_unposted(id: str, entry: std.json.Value, about: str, mut posted: Vec<nako_gateway.PortalPost>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
+    posted.push(nako_gateway.post_portal("inbox", "A message from the ${nako_gateway.json_text(entry, "module") ?? ""} module to ${nako_gateway.json_text(entry, "target") ?? ""} $about Here it is:\n\n${nako_gateway.json_text(entry, "text") ?? ""}")?)
+    end_post(id)?
+}
+
+/// Notes how the last post went, then hands over the next one that is due.
+priv fn move_posts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut posted: Vec<nako_gateway.PortalPost>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
+    let now = work_now()
+    let (last, due) = realm.with_mutex { mut r => (r.own.send.clone(), now >= r.own.post_at) }
+    if last is .Some(s) && s.said is .None { return }
+    if last is .None && !due { return }
+    let fresh: Vec<nako_gateway.PortalPost> = []
+    let (next, at) = sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { next_post(last, now, mut fresh)? } })?
+    posted.append_cloned(fresh)
+    realm.with_mutex { mut r => r.own.send = next.clone(); r.own.post_at = at }
+}
+
+/// The post to hand over now, and when to look again. It is marked as handed over before it is, so a server that dies meanwhile
+/// leaves it as unsure and nobody sends it a second time.
+priv fn next_post(last: Option<OwnSend>, now: i64, mut posted: Vec<nako_gateway.PortalPost>) -> (Option<OwnSend>, i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
+    if last is .Some(s) {
+        let entry = std.json.Value.parse(nako_agent.db.get_kv("$POSTS${s.id}")? ?? "") ?? std.json.Value.Null
+        let since = nako_gateway.json_get(entry, "since").as_i64() ?? 0
+        let how = s.said.clone() ?? nako_gateway.OwnerPost.Unsure { why: "Nako stopped" }
+        match how {
+            .Sent => end_post(s.id)?,
+            .NotSent { why } => if now - since > POST_GIVE_UP_MS { tell_unposted(s.id, entry, "couldn't be sent for an hour ($why).", mut posted)? }
+                else { save_post(s.id, nako_gateway.json_with(nako_gateway.json_without(entry, ["handed"]), "next", std.json.Value.from_i64(now + POST_AGAIN_MS)))? },
+            .Unsure { why } => tell_unposted(s.id, entry, "may not have been sent ($why).", mut posted)?,
+            .Waiting { .. } => tell_unposted(s.id, entry, "may not have been sent.", mut posted)?,
+        }
+    }
+    for row in nako_agent.db.kv_with_prefix(POSTED)? { if now - (std.num.parse_i64(row.value) ?? now) > SENT_KEPT_MS { nako_agent.db.delete_kv(row.key)? } }
+    let best: Option<(i64, str, std.json.Value)> = .None
+    let again = now + 3_600_000
+    for row in nako_agent.db.kv_with_prefix(POSTS)? {
+        let id: str = row.key[POSTS.len()..].clone()
+        let entry = std.json.Value.parse(row.value) ?? continue
+        // Handed over by a server that stopped before it knew.
+        if nako_gateway.json_flag(entry, "handed") { tell_unposted(id, entry, "may not have been sent, because Nako stopped meanwhile.", mut posted)?; continue }
+        let due = nako_gateway.json_get(entry, "next").as_i64() ?? 0
+        if due > now { again = std.num.min(again, due); continue }
+        let since = nako_gateway.json_get(entry, "since").as_i64() ?? 0
+        let sooner = match best { .Some(b) => since < b.0, .None => true }
+        if sooner { best = .Some((since, id, entry)) }
+    }
+    let (_, id, entry) = best ?? return (.None, again)
+    save_post(id, nako_gateway.json_with(entry, "handed", nako_agent.tools.yes_no(true)))?
+    (.Some(OwnSend { id, target: nako_gateway.json_text(entry, "target") ?? "", text: nako_gateway.json_text(entry, "text") ?? "" }), 0)
+}
+
+/// Hands the post on the board to its platform and asks how it went. Runs beside the database thread, since both questions wait for it.
+pub fn carry_posts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>, mut going: Option<(str, str)>) {
+    let found: Option<OwnSend> = realm.with_mutex { mut r => r.own.send.clone() }
+    let send = found ?? return
+    if send.said.is_some() { return }
+    let said = match going { .Some(g) => nako_gateway.check_owner_post(calls, g.0, g.1), .None => nako_gateway.start_owner_post(calls, send.target, send.text) }
+    if said is .Waiting { platform, id } { going = .Some((platform.clone(), id.clone())); return }
+    going = .None
+    realm.with_mutex { mut r => if r.own.send is .Some(s) && s.id == send.id { r.own.send = .Some(OwnSend { said: .Some(said.clone()), ..send.clone() }) } }
+}

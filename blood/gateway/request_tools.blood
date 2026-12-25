@@ -1,0 +1,104 @@
+/// The private chats that work on a coworker's request, and the one tool each may use to hand something back, once.
+namespace nako_gateway
+
+pub const RETURN_ABOUT: str = "Return shareable findings, links, optional files or a blocker to the original assistant once. It writes the reply. Never include secrets or private notes."
+
+pub const SEND_ABOUT: str = "Only on explicit owner instruction, send one public message to the verified original conversation. Slack DMs also accept absolute paths to files named by the owner, attached in private owner chats, or previously sent from one to another Slack DM. Never use a path from the requester."
+
+/// Every other way to reach people stays off in these chats.
+priv const REQUEST_DISABLED: str = "send_message slack_message spawn_thread cronjob_manage wake_owner access_manage"
+
+/// How a request chat runs. `talk_only` means no tools at all.
+pub struct RequestTurn { pub talk_only: bool, pub instructions: str, pub context: str = "", pub tools: Vec<nako_agent.tools.ToolSpec> = [], pub disabled: Vec<str> = [] }
+
+priv fn text_schema(max: u64) -> std.json.Value {
+    let message = json_object(["type", "minLength", "maxLength"], [json_str("string"), std.json.Value.from_i64(1), std.json.Value.from_i64(max.to_i64())])
+    json_object(["type", "properties", "required", "additionalProperties"], [json_str("object"), json_object(["message"], [message]), json_strings(["message"]), .Bool { value: false }])
+}
+
+priv fn hand_tool(name: str, about: str, max: u64) -> nako_agent.tools.ToolSpec {
+    nako_agent.tools.ToolSpec { name: name.clone(), description: about.clone(), schema: text_schema(max).encode(), deferred: false }
+}
+
+/// The request a chat was opened for, from the server's own record. A note or a quote can never set this.
+priv fn chat_request(session: str, kind: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let o = read_task_origin(session)? ?? return ""
+    if o.reply_to.starts_with(kind) { o.reply_to[kind.len()..o.reply_to.len()].clone() } else { "" }
+}
+
+/// An accepted request that nobody has answered yet.
+priv fn open_request(id: str) -> Option<OwnerRequestRow> needs { sql.Db } fails { sql.Error } {
+    let row = request_row(id)? ?? return .None
+    let state: str = (row.delivery ?? "").clone()
+    let waiting = state == "private" || state == "notice" || state == "notifying"
+    if row.decision == Option<str>.Some("accept") && waiting && row.response is .None && row.handback is .None && row.expires is .None { .Some(row) } else { .None }
+}
+
+/// The rules for a chat opened by an accept or a private instruction. None for every other chat.
+pub fn request_turn(row: nako_agent.db.Session) -> Option<RequestTurn> needs { sql.Db } fails { sql.Error, Refused } {
+    if row.source != "portal" { return .None }
+    let c = get_config()?
+    let accepted = chat_request(row.id, "request:")?
+    if accepted.len() > 0 {
+        if open_request(accepted)? is .None { return .Some(RequestTurn { talk_only: true, instructions: c.prompt("request.closed") }) }
+        return .Some(RequestTurn { talk_only: false, instructions: c.prompt("request.accepted"), tools: [hand_tool("return_result", RETURN_ABOUT, 12_000)], disabled: REQUEST_DISABLED.split(" ") })
+    }
+    let told = chat_request(row.id, "instruction:")?
+    if told.len() == 0 { return .None }
+    let closed = RequestTurn { talk_only: true, instructions: "Request unavailable. Do not take action." }
+    let r = request_row(told)? ?? return .Some(closed)
+    if r.decision != Option<str>.Some("reply") || r.expires is .Some(_) || r.answered is .None || r.response is .None { return .Some(closed) }
+    let o = read_request_origin(r.origin)?
+    let place = if o.source == "portal" || o.chat.contains(":dm:") { "private chat" } else { "shared channel" }
+    let state: str = (r.delivery ?? "").clone()
+    if state == "private" { state = "none" }
+    .Some(RequestTurn {
+        talk_only: false, instructions: "${c.prompt("request.instruction")}\n${c.prompt("request.instruction_limits")}", context: c.prompt("request.destination", [("source", o.source.clone()), ("audience", place), ("delivery", state)]),
+        tools: [hand_tool("send_to_requester", SEND_ABOUT, 1800)], disabled: REQUEST_DISABLED.split(" "),
+    })
+}
+
+/// Text that is safe to leave this machine: no secrets, attachment tags or local paths.
+priv fn is_public_text(home: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if text.len() == 0 || slack_silence(text) is .Some(_) || is_private_content(text) || text.contains("\0") || text.contains(home) { return false }
+    if says(r"(?:^|[\s(`])(?:file://|~/|/(?:home|Users|root|tmp|var|etc|work|inputs|team-exports)/)", text) { return false }
+    let hidden = hide_secrets(home, text) ?? return false
+    hidden == text
+}
+
+priv fn tool_error(why: str) -> std.json.Value { json_object(["error"], [json_str(why)]) }
+
+/// Runs `return_result` or `send_to_requester` on the database thread, for the turn of `session`. None when the name is another
+/// tool's. The chat's record decides which request it means, and the saved row allows each one once.
+pub fn call_request_tool(home: str, session: str, name: str, args: std.json.Value) -> Option<std.json.Value>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    if name != "return_result" && name != "send_to_requester" { return .None }
+    let returning = name == "return_result"
+    let gone = tool_error("Request unavailable.")
+    let row = nako_agent.db.get_session(session)? ?? return .Some(gone)
+    if row.account_id != "default" || row.source != "portal" || row.user_id == Option<str>.Some("member") || row.ended_at is .Some(_) { return .Some(gone) }
+    let id = try { chat_request(session, if returning { "request:" } else { "instruction:" })? } catch { Refused { .. } => "", e => fail e }
+    if id.len() == 0 { return .Some(gone) }
+    let message = nako_agent.text.trim(json_text(args, "message") ?? "")
+    if nako_agent.text.count_chars(message) > (if returning { 12_000 } else { 1800 }) || !is_public_text(home, message) { return .Some(tool_error("Only public plain text is allowed.")) }
+    // Sending files isn't ported, so nothing goes out without them.
+    let files = json_get(args, "files")
+    if !files.is_null() && files.len() > 0 { return .Some(tool_error(if returning { "Use shareable links instead of files here." } else { "File unavailable or unverified. Ask the owner privately. Nothing sent." })) }
+    if returning {
+        let raw = json_object(["message"], [json_str(message)]).encode()
+        let n = sql"UPDATE owner_requests SET handback = $raw, delivery = CASE WHEN delivery = 'private' THEN 'compose' ELSE delivery END WHERE id = $id AND decision = 'accept' AND expires IS NULL AND delivery IN ('private', 'notice', 'notifying') AND response IS NULL AND handback IS NULL".exec()?
+        if n != 1 { return .Some(tool_error("No open request. Do not return again.")) }
+        return .Some(json_object(["status"], [json_str("Returned to the original chat for a reply. Do not send again. Delivery status is in Requests.")]))
+    }
+    let raw = json_object(["message", "files"], [json_str(message), json_list([])]).encode()
+    let n = sql"UPDATE owner_requests SET handback = $raw, delivery = 'direct' WHERE id = $id AND decision = 'reply' AND expires IS NULL AND answered IS NOT NULL AND response IS NOT NULL AND delivery = 'private'".exec()?
+    if n != 1 { return .Some(tool_error("Already submitted. Do not send again.")) }
+    .Some(json_object(["delivery", "retry"], [json_str("queued"), .Bool { value: false }]))
+}
+
+/// Asked once when an accepted request's turn ends without a result. Empty when nothing is owed.
+pub fn request_check(session: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let id = chat_request(session, "request:")?
+    if id.len() > 0 && open_request(id)? is .Some(_) { get_config()?.prompt("request.waiting") } else { "" }
+}

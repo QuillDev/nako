@@ -1,0 +1,20 @@
+namespace nako_agent.model
+
+test "a shared chat's Claude can't touch files, and the owner's own chat keeps the normal one" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv("portal:model_presets", "[{\"id\":\"c\",\"name\":\"C\",\"pick\":{\"provider\":\"claude-code\",\"model\":\"claude-opus-5-6\",\"effort\":\"low\",\"speed\":\"\"}}]")?
+        let s = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some("C1") })?
+        provide { nako_agent.tools.ToolState.Memory(["CLAUDE_CODE_OAUTH_TOKEN=made-up"]) } {
+            let config = std.json.Value.parse("{\"model\":{\"provider\":\"claude-subscription\",\"default\":\"claude-opus-5-5\"}}")?
+            let reach = Reach { home: "/no-such-home" }
+            for preset in [Option<str>.None, Option<str>.Some("c")] {
+                let shared = shared_model(reach, config, preset, false)?
+                assert shared.routes.len() == 1
+                assert (shared.routes[0].claude.clone() ?? ClaudePlan { home: "", logins: [] }).locked
+            }
+            let own = turn_model(reach, config, s, false)?
+            assert own.routes[0].claude is .Some(plan) && !plan.locked
+        }
+    }
+}

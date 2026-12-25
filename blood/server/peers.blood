@@ -1,0 +1,442 @@
+/// The other servers on a shared home. Each announces itself in `servers/` with its loopback port, which also says it honours chat
+/// claims. The files and calls match the TypeScript's.
+namespace nako_server
+
+priv const ANSWER_MS: u64 = 10_000
+
+@derive(std.Json)
+pub struct Peer { pub server: str, pub pid: u64, pub port: u64, pub token: str, pub claims: i64 }
+
+@derive(std.Json)
+priv struct PeerCall { method: str, args: std.json.Value }
+
+/// `Gone` means nothing was delivered. `Unsure` means it may have been, so it must not be sent again.
+pub enum PeerAnswer { Said { value: std.json.Value }, Refused { why: str }, Gone, Unsure }
+
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    // Not being allowed to signal it also means it is alive.
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH }
+}
+
+/// Every live server that left a file, this one included. `claims` is 0 for a Blood server with the setting off.
+priv fn announced(home: str) -> Vec<Peer> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<Peer> = []
+    let files = std.sys.Fs.list("$home/servers") ?? return out
+    for e in files {
+        if !e.name.ends_with(".json") { continue }
+        // One that is just leaving has no file to read.
+        let raw = std.sys.Fs.read_text("$home/servers/${e.name}") ?? continue
+        let peer = std.json.decode<Peer>(raw) ?? continue
+        if is_alive(peer.pid) { out.push(peer) }
+    }
+    out
+}
+
+pub fn other_servers(home: str, server: str) -> Vec<Peer> needs { std.sys.Fs, std.sys.Process } {
+    let all = announced(home)
+    all.retain { p => p.server != server && p.claims == 1 }
+    all
+}
+
+/// Another live Nako on this home that a turn may not start beside. When this server claims chats, that is one that doesn't.
+/// When it doesn't, that is any other.
+pub fn blocks_turns(home: str, claims: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Process.pid().to_u64()
+    let known = announced(home)
+    for p in known { if p.pid != me && (!claims || p.claims != 1) { return .Some(p.pid) } }
+    for e in std.sys.Fs.list(home)? {
+        if !e.name.starts_with("gateway-") || !e.name.ends_with(".sock") { continue }
+        let pid = std.num.parse_u64(e.name[8..e.name.len() - 5]) ?? continue
+        if pid != me && is_alive(pid) && (!claims || !known.any({ p => p.pid == pid })) { return .Some(pid) }
+    }
+    .None
+}
+
+pub fn announce(home: str, server: str, port: u64, token: str, claims: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    nako_gateway.make_private_dir("$home/servers")?
+    for e in std.sys.Fs.list("$home/servers")? {
+        // Left by a crash. Its process number may be used again.
+        let old = std.json.decode<Peer>(std.sys.Fs.read_text("$home/servers/${e.name}") ?? "") ?? continue
+        if !is_alive(old.pid) { let _ = (try std.sys.Fs.remove("$home/servers/${e.name}")).ok() }
+    }
+    nako_gateway.write_private("$home/servers/$server.json", std.json.encode(Peer { server: server.clone(), pid: std.sys.Process.pid().to_u64(), port, token: token.clone(), claims: if claims { 1 } else { 0 } }))?
+}
+
+pub fn leave(home: str, server: str) needs { std.sys.Fs } { let _ = (try std.sys.Fs.remove("$home/servers/$server.json")).ok() }
+
+/// Calls another server once. It blocks, so never from the database thread.
+pub fn call_peer(p: Peer, method: str, args: Vec<std.json.Value>, within_ms: u64) -> PeerAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    provide { http.TlsNone } {
+        let body = std.json.encode(PeerCall { method: method.clone(), args: nako_gateway.json_list(args) })
+        let q = try { http.ClientRequest.post("http://127.0.0.1:${p.port}/call").with_json_body(body).with_header("authorization", "Bearer ${p.token}")? } catch { _ => return .Gone }
+        q = q.with_timeout(http.ClientTimeout { connect_ms: within_ms, headers_ms: within_ms, total_ms: within_ms, idle_ms: within_ms })
+        try {
+            let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) })?
+            defer http.HttpStream.close(move s)
+            let status = s.status()
+            let raw = std.text.from_utf8_lossy(s.read_all_bytes()?)
+            if status != 200 { return .Refused { why: raw } }
+            .Said { value: std.json.Value.parse(raw) ?? return .Unsure }
+        } catch {
+            http.ClientError.Request { kind: .Connect { .. }, .. } => .Gone
+            _ => .Unsure
+        }
+    }
+}
+
+/// Answers another server's call about a turn this one runs. Null means no such turn runs here, so the caller may wait and take the chat.
+pub fn answer_peer(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, token: str) -> http.Outcome needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
+    if !has_token(req, token) { fail Refused { status: 403, message: "" } }
+    let call = std.json.decode_bytes<PeerCall>(req.body_bytes()) ?? fail refuse("Invalid call")
+    let first = (call.args.at(0) ?? std.json.Value.Null).as_str() ?? ""
+    .Reply(match call.method {
+        "join" => json_reply(join_turn(realm, first, call.args.at(1) ?? std.json.Value.Null)?),
+        "sendNow" => {
+            let sent = Gateway.send_now(first, (call.args.at(1) ?? std.json.Value.Null).as_str() ?? "", (call.args.at(2) ?? std.json.Value.Null).as_f64() ?? 0.0)
+            if sent is .Some(ticket) {
+                park_send(realm, .None, request, ticket)
+                let head = http.ResponseHead.new(200)
+                head.headers.set("Content-Type", "application/json; charset=utf-8") ?? ()
+                return .Pull { head }
+            }
+            json_reply(false)
+        }
+        "answer" => {
+            let request = PortalRequest { id: first.clone(), method: "approval", params: "{}", answerable: true }
+            let open = try { Gateway.resolve(request, (call.args.at(1) ?? std.json.Value.Null).encode())?; true } catch { Refused { .. } => false }
+            if open { realm.with_mutex { mut r => r.hub.settle(first) } }
+            json_reply(open)
+        }
+        "asks" => json_reply(open_asks(realm)?),
+        _ => fail refuse("Unknown control call"),
+    })
+}
+
+priv fn join_turn(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, m: std.json.Value) -> std.json.Value needs { sql.Db, Gateway } fails { sql.Error, Refused } {
+    if !Gateway.is_running(session) { return .Null }
+    let row = nako_agent.db.get_session(session)? ?? return .Null
+    let account = if nako_agent.tools.arg_text(m, "accountId") == "" { "default" } else { nako_agent.tools.arg_text(m, "accountId") }
+    if row.source != nako_agent.tools.arg_text(m, "platform") || (row.chat_id ?? "") != nako_agent.tools.arg_text(m, "chatId") || row.account_id != account || row.source != "portal" { return .Null }
+    let member = account != "default"
+    if member && nako_agent.tools.arg_text(m, "userId") != "member" { return .Null }
+    // Kept for the server that sent it, which starts a turn with it once this one ends.
+    if nako_agent.tools.arg_text(m, "displayKind") != "" || (m.get("literal") ?? std.json.Value.Null).as_bool() == .Some(true) { return .Null }
+    let files: Vec<Upload> = []
+    if (m.get("files") ?? std.json.Value.Null) is .List { items } {
+        for i in 0..items.len() {
+            let f = items.get(i).clone()
+            let data = std.enc.base64_decode_vec(nako_agent.tools.arg_text(f, "data"), .Standard) ?? fail refuse("Invalid file")
+            files.push(Upload { filename: nako_agent.tools.arg_text(f, "filename"), content_type: nako_agent.tools.arg_text(f, "content_type"), data })
+        }
+    }
+    let by = m.get("sender") ?? std.json.Value.Null
+    let sender = if member { nako_agent.db.Sender { kind: "user", id: .Some("member") } } else if by.is_object() { nako_agent.db.Sender { kind: nako_agent.tools.arg_text(by, "type"), id: nako_agent.tools.arg_opt(by, "id") } } else { nako_agent.db.Sender { kind: "user", id: .Some("owner") } }
+    let id = nako_agent.tools.arg_opt(m, "id")
+    let given = id.clone() ?? ""
+    let ack = Gateway.inbound(Inbound { session: session.clone(), chat: nako_agent.tools.arg_text(m, "chatId"), text: nako_agent.text.trim(nako_agent.tools.arg_text(m, "text")), files, id, sender })?
+    let o = std.json.object()
+    match ack {
+        .Queued { id: held, text, timestamp } => {
+            realm.with_mutex { mut r => r.hub.queue(session, QueuedMessage { id: held.clone(), text: text.clone(), timestamp }) }
+            o.push("sessionId", nako_agent.tools.text(session)); o.push("delivery", nako_agent.tools.text("queued")); o.push("id", nako_agent.tools.text(held)); o.push("timestamp", std.json.Value.from_f64(timestamp)); o.push("text", nako_agent.tools.text(text))
+        }
+        .Stopped => { o.push("delivery", nako_agent.tools.text("stopped")); o.push("id", nako_agent.tools.text(given)); o.push("timestamp", std.json.Value.from_f64(0.0)) }
+        .Started { .. } => return .Null,
+    }
+    o.finish()
+}
+
+/// What a worker thread wants done in a chat that another server may hold.
+pub enum PeerAsk {
+    /// `from` is the thread that sent it, if one did.
+    Say { session: str, text: str, files: Vec<Upload>, id: Option<str>, from: Option<str> },
+    Now { session: str, id: str, timestamp: f64 },
+    Answer { id: str, result: std.json.Value },
+    Delete { session: str },
+    Broadcast { group: str, body: Vec<u8> },
+    /// A teammate's new chat, whose pictures were made on a worker.
+    Open { form: MessageForm },
+}
+
+/// `Call` names the servers to ask. `Wait` means the chat is held but nobody can take the message yet.
+pub enum PeerStep { Sent { how: Delivery }, Opened { session: str, how: Delivery }, Planned { plan: BroadcastPlan }, Done, Failed { status: u16, message: str }, Call { peers: Vec<Peer>, method: str, args: Vec<std.json.Value> }, Wait }
+
+/// The request behind an ask. The database thread checks who sent it again at every step.
+pub struct PeerFrom { route: Route, proof: Proof }
+
+pub linear struct PeerWork { from: PeerFrom, ask: PeerAsk, back: std.sync.Sink<PeerStep> }
+
+priv fn drop_peer_work(move w: PeerWork) {
+    let PeerWork { from: _, ask: _, back } = move w
+    std.sync.Sink.release(move back)
+}
+
+/// A worker still waiting is told the server is stopping.
+pub fn close_peer_line(line: std.sync.Channel<PeerWork>) {
+    line.close()
+    while line.try_recv() is .Ok(w) { drop_peer_work(move w) }
+}
+
+pub fn release_peer_line(move line: std.sync.Channel<PeerWork>) { line.close_drain({ move w => drop_peer_work(move w) }) }
+
+priv fn ask_desk(line: std.sync.Channel<PeerWork>, from: PeerFrom, ask: PeerAsk) -> PeerStep {
+    let back: std.sync.Channel<PeerStep> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move back)
+    match move line.send(PeerWork { from: from.clone(), ask: ask.clone(), back: back.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_peer_work(move item),
+        .Err(.Closed { item }) => drop_peer_work(move item),
+    }
+    (try back.recv()).ok() ?? PeerStep.Failed { status: 503, message: "Nako is offline right now" }
+}
+
+/// Answers the workers, on the database thread. Never blocks.
+pub fn tick_peers(line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+    while line.try_recv() is .Ok(w) {
+        let PeerWork { from, ask, back } = move w
+        let step = try { step_for(from, ask, realm, site, token)? } catch {
+            Refused { status, message } => PeerStep.Failed { status, message }
+            _ => { std.sys.Stdio.eprintln("portal: the database failed for a chat on a shared home"); PeerStep.Failed { status: 500, message: "The database failed" } }
+        }
+        let _ = back.send(step)
+        std.sync.Sink.release(move back)
+    }
+}
+
+/// The server holding a session's chat, when this one runs no turn there.
+pub fn held_by(session: str, site: Site) -> Option<str> needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
+    if site.server == "" || Gateway.is_running(session) { return .None }
+    let row = nako_agent.db.get_session(session)? ?? return .None
+    nako_agent.db.claim_holder(row, site.server)?
+}
+
+priv fn step_for(from: PeerFrom, ask: PeerAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> PeerStep needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+    let by = caller_by(from.proof, token)? ?? fail Refused { status: 401, message: "sign in" }
+    check_member(from.route, by)?
+    if by.account.role == "owner" { peer_step(ask, by.login != "" && from.route is .Send | .Stop, realm, site)? } else { member_step(from.route, ask, by.account.account_id, realm, site)? }
+}
+
+/// A member's ask, only ever about a chat of their own.
+priv fn member_step(route: Route, ask: PeerAsk, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+    let missing = Refused { status: 404, message: "" }
+    match ask {
+        .Open { form } => { let (session, how) = create_member_chat(realm, form, account, site)?; .Opened { session, how } }
+        // The form was checked by `member_form` before it left this thread.
+        .Say { session, text, files, id, .. } => {
+            let live = live_member(member_chat(session, account)? ?? fail missing, account)?
+            let said = if route is .Send { text.clone() } else { "/stop" }
+            if route is .Send && is_member_command(said) && !is_team_skill(said) { fail Refused { status: 403, message: "Send text only" } }
+            let holder = held_by(live.id, site)?
+            if route is .Send && holder is .Some(name) {
+                let peers = named_server(name, site)
+                // Under another work scope the message starts a new thread, once that server is done.
+                let moves = try { nako_gateway.scope_changed(live)? } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }
+                if peers.len() == 0 || moves { return .Wait }
+                return .Call { peers, method: "join", args: [nako_agent.tools.text(live.id), wire_message(live.id, Said { text: said, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } }, files, id)?] }
+            }
+            let name = holder ?? return .Sent { how: send_member(realm, live, said, files, id.clone())? }
+            let peers = named_server(name, site)
+            if peers.len() == 0 { .Sent { how: .Stopped } } else { stop_there(peers, live)? }
+        }
+        .Delete { session } => delete_step(live_member(member_chat(session, account)? ?? fail missing, account)?, realm, site)?,
+        _ => fail Refused { status: 403, message: "Owner access required" },
+    }
+}
+
+priv fn named_server(name: str, site: Site) -> Vec<Peer> needs { std.sys.Fs, std.sys.Process } {
+    let peers = other_servers(site.home, site.server)
+    peers.retain { p => p.server == name }
+    peers
+}
+
+priv fn stop_there(peers: Vec<Peer>, live: nako_agent.db.Session) -> PeerStep needs { sql.Db } fails { sql.Error, Refused } {
+    .Call { peers: peers.clone(), method: "join", args: [nako_agent.tools.text(live.id), wire_message(live.id, said_by("/stop", .None)?, [], .None)?] }
+}
+
+/// Deletes a chat the caller may delete, once no other server works in it.
+priv fn delete_step(live: nako_agent.db.Session, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused } {
+    if held_by(live.id, site)? is .Some(name) {
+        let peers = named_server(name, site)
+        return if peers.len() == 0 { .Wait } else { stop_there(peers, live)? }
+    }
+    if Gateway.is_running(live.id) { delete_live(realm, live, site.home)?; return .Done }
+    let claim = nako_agent.db.take_claim(live, site.server, nako_gateway.random_hex(16) ?? fail refuse("Couldn't delete the chat"))? ?? return .Wait
+    defer { let _ = (try nako_agent.db.release_claim(claim)).ok() }
+    delete_live(realm, live, site.home)?
+    .Done
+}
+
+/// The owner's ask.
+priv fn peer_step(ask: PeerAsk, direct: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused } {
+    match ask {
+        .Answer { id, result } => {
+            let held = realm.with_mutex({ mut r => r.hub.requests.lookup(id) }) ?? fail refuse("That request is no longer open")
+            if !held.elsewhere { answer_request(realm, held.request, result.clone())?; return .Done }
+            .Call { peers: other_servers(site.home, site.server), method: "answer", args: [nako_agent.tools.text(id), checked_answer(held.request, result.clone())?] }
+        }
+        .Now { session, id, timestamp } => {
+            let holder = held_by(session, site)?
+            if holder is .Some(name) {
+                let peers = other_servers(site.home, site.server)
+                peers.retain { p => p.server == name }
+                return .Call { peers, method: "sendNow", args: [nako_agent.tools.text(session), nako_agent.tools.text(id), std.json.Value.from_f64(timestamp)] }
+            }
+            // Only sent here when another server held the chat, and it has just let go.
+            cannot_send_now()
+        }
+        .Delete { session } => {
+            editable(session, "The Notifications chat can't be deleted")?
+            delete_step(nako_agent.db.get_session(live_owner(session)?)? ?? fail refuse("No chat with that id"), realm, site)?
+        }
+        .Open { .. } => fail Refused { status: 403, message: "Not a member" },
+        .Broadcast { group, body } => .Planned { plan: plan_broadcast(group, body, realm, site)? },
+        .Say { session: asked, text, files, id, from } => {
+            let session = match chat_of(asked)? { .Some(chat) => session_of(chat)? ?? asked.clone(), .None => asked.clone() }
+            if held_by(session, site)? is .Some(name) {
+                let peers = other_servers(site.home, site.server)
+                peers.retain { p => p.server == name }
+                // Its server is gone, so there is no turn to stop, and a message waits until the claim runs out.
+                if peers.len() == 0 { return if text == "/stop" { .Sent { how: .Stopped } } else { .Wait } }
+                let said = said_by(text, from)?
+                // The other server can check its own chat, but not which thread this really came from.
+                if from.is_some() { check_origin(Inbound { session: session.clone(), chat: "", text: "", files: [], id: .None, sender: said.sender.clone() })? }
+                return .Call { peers, method: "join", args: [nako_agent.tools.text(session), wire_message(session, said, files, id)?] }
+            }
+            try { .Sent { how: send_to_chat(realm, asked, text, files.clone(), id.clone(), from, direct)? } } catch {
+                Refused { status, message } => {
+                    // Another server took the chat just now.
+                    if held_by(session, site)?.is_some() { return .Wait }
+                    fail Refused { status, message }
+                }
+                err => fail err,
+            }
+        }
+    }
+}
+
+priv fn cannot_send_now() -> PeerStep { .Failed { status: 409, message: cannot_send().message } }
+
+priv fn wire_message(session: str, said: Said, files: Vec<Upload>, id: Option<str>) -> std.json.Value needs { sql.Db } fails { sql.Error, Refused } {
+    let row = nako_agent.db.get_session(session)? ?? fail refuse("No chat with that id")
+    let t = std.json.object()
+    t.push("type", nako_agent.tools.text(said.sender.kind))
+    t.push("id", nako_agent.tools.text(said.sender.id ?? ""))
+    let o = std.json.object()
+    o.push("platform", nako_agent.tools.text(row.source))
+    o.push("chatId", nako_agent.tools.text(row.chat_id ?? ""))
+    o.push("accountId", nako_agent.tools.text(row.account_id))
+    let member = row.account_id != "default"
+    o.push("userId", nako_agent.tools.text(if member { "member" } else { "owner" }))
+    o.push("displayName", nako_agent.tools.text("you"))
+    o.push("text", nako_agent.tools.text(said.text))
+    if id is .Some(given) { o.push("id", nako_agent.tools.text(given)) }
+    // Only the owner's messages name a sender. The TypeScript refuses one from a member.
+    if !member { o.push("sender", t.finish()) }
+    let all: Vec<std.json.Value> = []
+    for f in files {
+        let one = std.json.object()
+        one.push("filename", nako_agent.tools.text(f.filename))
+        one.push("content_type", nako_agent.tools.text(f.content_type))
+        one.push("data", nako_agent.tools.text(std.enc.base64_str(f.data, .Standard)))
+        all.push(one.finish())
+    }
+    o.push("files", nako_gateway.json_list(all))
+    o.finish()
+}
+
+priv const HELD_WAIT_NS: u64 = 60_000_000_000
+
+/// Runs one ask from a worker thread: here, or once on the server that holds the chat.
+priv fn settle_ask(line: std.sync.Channel<PeerWork>, from: PeerFrom, ask: PeerAsk) -> PeerStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let end = std.sys.Clock.now() + HELD_WAIT_NS
+    while std.sys.Clock.now() < end {
+        let step = ask_desk(line, from, ask)
+        if step is .Failed { status, message } { fail Refused { status, message: message.clone() } }
+        if step is .Sent { .. } | .Planned { .. } | .Done { return step }
+        if step is .Call { peers, method, args } {
+            for p in peers {
+                match call_peer(p, method, args, ANSWER_MS) {
+                    // The other server ends its turn first, and then the chat is free to delete.
+                    .Said { .. } if ask is .Delete { .. } => {}
+                    .Said { value } => if method != "join" { if value.as_bool() == .Some(true) { return .Done } } else if !value.is_null() {
+                        let id = nako_agent.tools.arg_text(value, "id")
+                        return .Sent { how: if nako_agent.tools.arg_text(value, "delivery") == "stopped" { .Stopped } else { .Queued { id, timestamp: (value.get("timestamp") ?? std.json.Value.Null).as_f64() ?? 0.0 } } }
+                    },
+                    .Refused { why } => fail refuse(why),
+                    .Unsure => fail Refused { status: 502, message: "Another Nako is working in this chat and didn't confirm. Check the chat before trying again." },
+                    .Gone => {}
+                }
+            }
+            if method == "sendNow" { if cannot_send_now() is .Failed { status, message } { fail Refused { status, message } } }
+            if method == "answer" { fail refuse("That request is no longer open") }
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail Refused { status: 409, message: "Another Nako is still working in this chat, so nothing was sent." }
+}
+
+pub fn is_shared_route(route: Route) -> bool { route is .Send | .Stop | .SendNow | .Command | .Answer | .Delete | .Broadcast | .LocalSay }
+
+pub fn answer_shared(route: Route, req: http.Request, request: u64, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { nako_tls.C, nako_sqlite.C, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let from = PeerFrom { route, proof: Proof.of(req, site) }
+    if route is .Answer {
+        let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+        let id = path_param(req)
+        let _ = settle_ask(line, from, .Answer { id: id.clone(), result: body.get("result") ?? fail refuse("Answer the request first") })?
+        realm.with_mutex { mut r => r.hub.settle(id) }
+        return ok_reply()
+    }
+    if route is .Broadcast { return broadcast_shared(line, from, req, realm)? }
+    let (brief, sender) = if route is .LocalSay { read_brief(req)? } else { ("", Option<str>.None) }
+    let session = if route is .Create { "" } else { session_param(req)? }
+    if route is .Delete {
+        let _ = settle_ask(line, from, .Delete { session })?
+        return ok_reply()
+    }
+    if route is .LocalSay {
+        let .Sent { how } = settle_ask(line, from, .Say { session, text: nako_agent.text.trim(brief), files: [], id: .None, from: sender })? else { return ok_reply() }
+        return json_reply(how)
+    }
+    if route is .SendNow {
+        let body = read_body<SendNow>(req, "Invalid queued message")?
+        let _ = settle_ask(line, from, .Now { session, id: body.id, timestamp: body.timestamp })?
+        return ok_reply()
+    }
+    let kept = realm.with_mutex({ mut r => r.forms.remove(request) })
+    // Only teammates' messages are kept, and `askers` says whose.
+    if route is .Send && kept is .Some(_) {
+        let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+        check_google_chat(site, account, session)?
+    }
+    if route is .Create {
+        let form = kept ?? fail offline()
+        form.files = prepare_uploads(form.files)?
+        match ask_desk(line, from, .Open { form }) {
+            .Opened { session, how } => return json_reply(CreatedDelivery { session: session.clone(), sent: delivery_fields(how) }),
+            .Failed { status, message } => fail Refused { status, message: message.clone() },
+            _ => fail offline(),
+        }
+    }
+    let form = if kept is .Some(mine) { MessageForm { files: prepare_uploads(mine.files)?, ..mine.clone() } } else if route is .Send { read_form(req.header("Content-Type") ?? "", req.body_bytes())? } else { MessageForm { text: if route is .Stop { "/stop" } else { read_body<SessionCommand>(req, "Write a command")?.text } } }
+    let text = nako_agent.text.trim(form.text)
+    let .Sent { how } = settle_ask(line, from, .Say { session, text, files: form.files.clone(), id: form.id.clone(), from: .None })? else { return ok_reply() }
+    match route {
+        .Send => json_reply(how),
+        .Command => json_reply(CommandResult { output: .None, sent: !(how is .Stopped) }),
+        _ => ok_reply(),
+    }
+}
+
+/// Sends to each chat like a single message would, so one another server holds gets it from that server.
+priv fn broadcast_shared(line: std.sync.Channel<PeerWork>, from: PeerFrom, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let .Planned { plan } = settle_ask(line, from, .Broadcast { group: path_param(req), body: req.body_bytes().to_vec() })? else { fail offline() }
+    let out = plan.result.clone()
+    if out.dry_run { return json_reply(out) }
+    for t in out.targets.clone() {
+        try { let _ = settle_ask(line, from, .Say { session: t.id.clone(), text: out.text.clone(), files: [], id: .None, from: plan.from.clone() })?; out.sent.push(t.id.clone()) } catch {
+            Refused { message, .. } => out.failed.push(BroadcastFailure { id: t.id.clone(), error: message.clone() })
+        }
+    }
+    changed(realm)
+    json_reply(out)
+}

@@ -1,0 +1,185 @@
+/// Which provider and model a turn calls, from the chat's choice and the settings.
+namespace nako_agent.model
+
+/// How providers are reached. Keys go out in clear text, so `proxy` must be on this machine; it maps <proxy>/<provider> to that
+/// provider's HTTPS base address. With `fixed`, every turn uses that one model and no login is read.
+/// `renews` lets this server replace an expiring ChatGPT login. Off unless set, so nothing else ever spends one.
+pub struct Reach { pub home: str, pub proxy: str = "", pub secure: Secure = Secure {}, pub fixed: Option<Route> = .None, pub renews: bool = false }
+
+pub fn is_local_proxy(url: str) -> bool { like(r"^http://(127\.0\.0\.1|localhost):[0-9]{1,5}(/[A-Za-z0-9._/-]*)?$", url) }
+
+pub struct Choice { pub provider: str = "", pub model: str = "" }
+
+priv fn section(config: std.json.Value, key: str) -> std.json.Value { config.get(key) ?? std.json.Value.Null }
+priv fn text_at(v: std.json.Value, key: str) -> str { nako_agent.tools.arg_text(v, key) }
+
+priv fn stuck(provider: str, model: str, why: str) -> Route {
+    Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: "", key: "", problem: why.clone(), context_window: context_window_for(model) }
+}
+
+/// Lets the call find the newest ChatGPT login itself.
+priv fn renew_through(mut route: Route, reach: Reach, login: Login) {
+    route.login_home = login.home.clone()
+    route.renews = reach.renews
+    route.proxy = reach.proxy.clone()
+}
+
+/// A route to one model, or none when nothing could ever answer it. A route that can't be used now says why, so a
+/// picked model fails where it is seen instead of another one quietly answering.
+pub fn route_to(reach: Reach, config: std.json.Value, provider: str, model: str, base_url: str, api_key: str) -> Option<Route>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    let route = Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: if reach.proxy != "" { "${reach.proxy}/$provider" } else { provider_home(provider) }, key: "", secure: reach.secure.clone(), context_window: context_window_for(model) }
+    for p in custom_providers(config) {
+        if p.slug != provider { continue }
+        if p.base_url.starts_with("http://") || (reach.proxy == "" && reach.secure.on) { route.base_url = p.base_url.clone() } else if reach.proxy == "" { return .Some(stuck(provider, model, "${p.label} needs the provider proxy")) }
+        route.key = custom_key(reach.home, p)?
+        return .Some(route)
+    }
+    if provider.starts_with("custom-") { return .None }
+    let .Some(info) = all_providers().find({ p => p.id == provider }) else {
+        // Any other name is an OpenAI-compatible server, which needs an address.
+        if base_url == "" { return .None }
+        if !base_url.starts_with("http://") { return .Some(stuck(provider, model, "$provider needs an http:// address on this server")) }
+        route.base_url = base_url.clone()
+        route.key = if api_key != "" { api_key.clone() } else { setting(reach.home, ["${std.text.ascii_upper_str(provider).replace("-", "_")}_API_KEY", "OPENAI_API_KEY"]) }
+        return .Some(route)
+    }
+    if provider == "claude-subscription" {
+        // It only runs through Claude Code, which has no use for another address.
+        if base_url != "" { return .None }
+        let logins = claude_logins(reach.home, config)
+        if logins.len() == 0 { return .Some(stuck(provider, model, "Sign in to a Claude subscription in Providers")) }
+        route.base_url = ""
+        route.claude = .Some(ClaudePlan { home: reach.home.clone(), logins })
+        return .Some(route)
+    }
+    if provider == "antigravity" {
+        let command = nako_agent.tools.which("agy")
+        if command == "" { return .Some(stuck(provider, model, "Antigravity CLI (agy) is not installed")) }
+        route.base_url = ""
+        route.agy = .Some(AgyPlan { command, home: reach.home.clone(), prompts: nako_agent.prompts.own_prompts(config) })
+        return .Some(route)
+    }
+    let .Some(login) = find_login(reach.home, provider) else { return .Some(stuck(provider, model, "No credentials configured for provider \"$provider\"")) }
+    let problem = if provider == "openai-codex" { codex_problem(reach, login) } else { login_problem(reach, login) }
+    if problem != "" { return .Some(stuck(provider, model, problem)) }
+    if base_url != "" {
+        if !base_url.starts_with("http://") { return .Some(stuck(provider, model, "$provider needs an http:// address on this server")) }
+        route.base_url = base_url.clone()
+    } else if reach.proxy == "" && !reach.secure.on { return .Some(stuck(provider, model, "$provider needs the provider proxy")) }
+    route.key = login.key.clone()
+    route.account = login.account.clone()
+    renew_through(mut route, reach, login)
+    route.wire = match provider { "anthropic" => .Anthropic, "openai" => .Responses, "openai-codex" => .Codex, "gemini" => .Gemini, _ => .Chat }
+    .Some(route)
+}
+
+/// The first provider with a login, in catalog order.
+pub fn auto_provider(home: str, config: std.json.Value) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    for p in all_providers() { if login_identity(home, config, p.id) != "" { return p.id.clone() } }
+    ""
+}
+
+/// The default model and its fallback from the settings. A private chat passes `allow_auto` false, so its text never goes to a guess.
+pub fn default_routes(reach: Reach, config: std.json.Value, allow_auto: bool) -> Vec<Route>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    let out: Vec<Route> = []
+    for name in ["model", "fallback_model"] {
+        let one = section(config, name)
+        let provider = text_at(one, "provider")
+        let model = text_at(one, if name == "model" { "default" } else { "model" })
+        let auto = provider == "" || provider == "auto"
+        if model == "" || (auto && !allow_auto) { continue }
+        if auto { provider = auto_provider(reach.home, config) }
+        if provider == "" { continue }
+        let base = text_at(one, "base_url")
+        if !like(r"^https?://", base) { base = "" }
+        if route_to(reach, config, canonical_provider(provider), model, base, text_at(one, "api_key"))? is .Some(r) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// The chat's own choice first, then the defaults.
+pub fn turn_routes(reach: Reach, config: std.json.Value, pick: Choice) -> Vec<Route>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    if reach.fixed is .Some(only) { return [only.clone()] }
+    let out: Vec<Route> = []
+    if pick.model != "" {
+        let provider = if pick.provider != "" { pick.provider.clone() } else { text_at(section(config, "model"), "provider") }
+        if provider == "" || provider == "auto" { provider = auto_provider(reach.home, config) }
+        if provider != "" && route_to(reach, config, canonical_provider(provider), pick.model, "", "")? is .Some(r) { out.push(r.clone()) }
+    }
+    for r in default_routes(reach, config, true)? { if !out.any({ o => o.provider == r.provider && o.model == r.model }) { out.push(r.clone()) } }
+    if out.len() == 0 {
+        let auto = auto_provider(reach.home, config)
+        let first = known(auto)
+        if first.len() > 0 && route_to(reach, config, auto, first[0].0, "", "")? is .Some(r) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// For chats that may only be talked in: an explicit choice is the only model that may see them.
+pub fn private_routes(reach: Reach, config: std.json.Value, pick: Choice) -> Vec<Route>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    if reach.fixed is .Some(only) { return [only.clone()] }
+    if pick.provider == "" && pick.model == "" {
+        let out = default_routes(reach, config, false)?
+        out.retain { r => can_only_reply(r) }
+        return out
+    }
+    let provider = canonical_provider(if pick.provider != "" { pick.provider.clone() } else { text_at(section(config, "model"), "provider") })
+    if pick.model == "" || provider == "" || provider == "auto" { return [] }
+    match route_to(reach, config, provider, pick.model, "", "")? { .Some(r) if can_only_reply(r) => [r.clone()], _ => [] }
+}
+
+/// The providers left out run a local agent, which can act on this machine.
+priv fn can_only_reply(r: Route) -> bool { r.provider != "claude-subscription" && r.provider != "antigravity" }
+
+/// What a provider offers: the list the TypeScript last saved for this login, else the built-in one. Nothing is fetched here.
+pub fn offered_models(home: str, config: std.json.Value, provider: str) -> Vec<CatalogModel>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    let seed = ""
+    let typed: Vec<str> = []
+    for p in custom_providers(config) {
+        if p.slug == provider { let parts: Vec<str> = ["default", p.base_url.clone(), custom_key(home, p)?]; seed = std.json.encode(parts); typed = p.models.clone() }
+    }
+    if seed == "" { seed = owner_seed(home, config, provider) }
+    saved_models(provider, seed, typed)?
+}
+
+/// What names the saved list of one of the owner's logins, or "" when not connected.
+priv fn owner_seed(home: str, config: std.json.Value, provider: str) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let who = login_identity(home, config, provider)
+    if who == "" { "" } else { "[null,${std.json.encode(who)}]" }
+}
+
+/// Where a provider's model list is saved.
+priv fn catalog_key(provider: str, seed: str) -> str { "model_catalog:$provider:${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(seed)))}" }
+
+/// The list saved under the hash of `seed`, else the built-in one, with the models someone typed in.
+priv fn saved_models(provider: str, seed: str, typed: Vec<str>) -> Vec<CatalogModel> needs { sql.Db } fails { sql.Error } {
+    let out = fallback_models(provider)
+    if seed != "" {
+        let raw = nako_agent.db.get_kv(catalog_key(provider, seed))? ?? ""
+        let saved = (std.json.Value.parse(raw) ?? std.json.Value.Null).get("models") ?? std.json.Value.Null
+        let read = std.json.decode<Vec<CatalogModel>>(saved.encode()) ?? []
+        if read.len() > 0 { out = read }
+    }
+    for id in typed { if !out.any({ m => m.id == id }) { out.push(named_model(provider, id)) } }
+    out
+}
+
+@derive(std.Json)
+pub struct ModelOptions { pub efforts: Vec<str>, pub speeds: Vec<str>, @std.Json(rename: "contextWindow") pub context_window: i64 }
+
+pub fn model_options(home: str, config: std.json.Value, provider: str, model: str) -> ModelOptions
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    for m in offered_models(home, config, canonical_provider(provider))? { if m.id == model { return ModelOptions { efforts: m.efforts.clone(), speeds: m.speeds.clone(), context_window: m.context_window } } }
+    ModelOptions { efforts: [], speeds: [], context_window: context_window_for(model) }
+}

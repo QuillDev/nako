@@ -1,0 +1,300 @@
+/// Personal computers paired with an account. The desktop app on one polls here to say it is there, and to offer its screen.
+///
+/// A poll only offers the screen when it answers the last poll's challenge, right after a poll that offered nothing. So a poll that is
+/// replayed, or sent to a server that has restarted, never turns sharing on. Who is there is kept in memory and is this server's own:
+/// a computer connected to the main Nako reads as offline here.
+namespace nako_server
+
+@derive(sql.Row)
+pub struct MachineRow { pub id: str, pub name: str, pub platform: str }
+
+@derive(std.Json)
+priv struct LocalMachine { id: str, name: str, platform: str, state: str, terminal: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PairAsk { key: str, name: str, platform: str }
+
+@derive(std.Json)
+priv struct Paired { id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ActionOutput { text: Option<str>, image: Option<str>, width: Option<i64>, height: Option<i64> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ActionResult { id: str, output: Option<ActionOutput>, error: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PollAsk { key: str, challenge: Option<str>, grant: Option<str>, terminal: bool, result: Option<ActionResult> }
+
+@derive(std.Json)
+priv struct PollReply { removed: bool, sharing: bool, @std.Json(omit_empty: true) viewer: Option<str> = .None, @std.Json(omit_empty: true) challenge: Option<str> = .None, @std.Json(omit_empty: true) job: Option<std.json.Value> = .None }
+
+/// An offer of the screen, named by the computer. One viewer may hand it to Nako, in one chat made for it.
+priv struct Grant {
+    nonce: str, terminal: bool,
+    /// The hold of the viewer that gave it to her, and her chat and its session.
+    lease: str = "", chat: str = "", session: str = "",
+    /// The poll already under way when she got it may not carry her first action.
+    skip: bool = false,
+    action: Option<PendingAction> = .None, screen: Option<(i64, i64)> = .None, pointer: Option<(i64, i64)> = .None,
+}
+
+/// One thing Nako does there. It goes out with a poll, and its result comes back with a later one.
+priv struct PendingAction { id: str, action: std.json.Value, sent: bool = false, result: Option<std.json.Value> = .None }
+
+/// A computer heard from lately. `ready` after a poll that offered nothing.
+priv struct Presence { account: str, login: str, challenge: str, until: u64, ready: bool, grant: Option<Grant>, used: Set<str> }
+
+/// A connection that hasn't yet said which viewer it is for.
+priv struct Arrival { machine: str, socket: Socket, until: u64 }
+
+/// A closed connection with its goodbye still to send.
+priv struct Leaving { socket: Socket, ticks: u64 }
+
+/// Who opened a computer's newest viewer. It outlives the viewer.
+/// `lease` is its newest Dive call.
+priv struct LastView { account: str, login: str, ticket: str, lease: str }
+
+pub struct MachineDesk {
+    priv live: Map<str, Presence>, priv viewers: Vec<MachineViewer>, priv arrivals: Vec<Arrival>, priv leaving: Vec<Leaving>,
+    /// Streams whose viewer closed, by request.
+    priv ended: Set<u64>,
+    priv last: Map<str, LastView>,
+    /// Dive calls whose viewer closed. They end at the next tick.
+    priv dives_over: Vec<DiveOver>,
+    /// What viewers want of Nako, for the database thread.
+    priv asks: Vec<NakoAsk>,
+    /// Chats whose computer was taken back, as account, session and chat. Their turns end at the next tick.
+    priv cancels: Vec<(str, str, str)>,
+    /// The computers behind connections being handed over, by flight.
+    pub opening: Map<u64, str>,
+    /// What a worker needs to open or drive a viewer, by request.
+    pub tickets: Map<u64, MachineTicket>,
+    /// Set right before a restart. No computer can start sharing then.
+    priv retired: bool = false,
+}
+
+pub fn MachineDesk.new() -> MachineDesk { MachineDesk { live: Map.new(), viewers: [], arrivals: [], leaving: [], ended: Set.new(), last: Map.new(), dives_over: [], asks: [], cancels: [], opening: Map.new(), tickets: Map.new() } }
+
+priv const PRESENT_NS: u64 = 25_000_000_000
+
+priv fn no_machine() -> Refused { Refused { status: 404, message: "" } }
+priv fn bad_ask() -> Refused { Refused { status: 400, message: "" } }
+
+/// Only the desktop app, over a connection others can't read. A web page always sends `Sec-Fetch-Mode`.
+priv fn need_app(req: http.Request, site: Site) fails { Refused } {
+    let host = site.own_host.clone()
+    if !is_https(site) && host != "localhost" && host != "127.0.0.1" && !site.origin.starts_with("http://[::1]") { fail forbidden() }
+    if req.header("Sec-Fetch-Mode").is_some() || !(req.header("User-Agent") ?? "").starts_with("NakoDesktop/") { fail forbidden() }
+}
+
+/// These belong to one sign-in, which the local token has none of.
+priv fn need_login(by: Caller) fails { Refused } { if by.login == "" { fail sign_in_first() } }
+
+priv fn units_over(s: Option<str>, most: u64) -> bool { match s { .Some(text) => nako_agent.text.units(text) > most, .None => false } }
+
+priv fn refuse_nulls_in(v: std.json.Value) -> bool {
+    if v is .Object { keys, values } { for i in 0..keys.len() { if values[i].is_null() || refuse_nulls_in(values[i]) { return true } } }
+    false
+}
+
+priv fn read_whole<T: std.Json>(req: http.Request) -> T fails { Refused } {
+    let wrong = "Invalid request body"
+    let body = read_body<T>(req, wrong)?
+    if refuse_nulls_in(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong)) { fail refuse(wrong) }
+    body
+}
+
+/// Everyone reaches only their own computers. Another account's reads as missing.
+pub fn answer_machines(route: Route, req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    let account = by.account.account_id.clone()
+    match route {
+        .PairMachine => return pair_computer(req, by, site)?,
+        .PollMachine => return poll_computer(req, by, realm, site)?,
+        .ReportMachine => return report_machine(req, by, realm, site)?,
+        .Machines => {
+            let out: Vec<LocalMachine> = []
+            for m in PortalStore.machines(account)? {
+                let p = present(realm, account, m.id)?
+                let grant: Option<Grant> = match p { .Some(here) => here.grant.clone(), .None => .None }
+                let state = if grant.is_some() { "available" } else if p.is_some() { "online" } else { "offline" }
+                out.push(LocalMachine { id: m.id.clone(), name: m.name.clone(), platform: m.platform.clone(), state, terminal: match grant { .Some(g) => g.terminal, .None => false } })
+            }
+            return json_reply(out)
+        }
+        _ => {}
+    }
+    let id = path_param(req)
+    if route is .ForgetMachine { if !PortalStore.forget_machine(account, id)? { fail no_machine() } } else if !PortalStore.has_machine(account, id, .None)? { fail no_machine() }
+    realm.with_mutex { mut r =>
+        r.machines.close_view(id, 1000, if route is .ForgetMachine { "The computer was removed" } else { "Sharing was turned off" })
+        r.machines.end_share(id)
+        if route is .ForgetMachine { let _ = r.machines.live.remove(id) }
+    }
+    ok_reply()
+}
+
+/// The computer, while it is heard from and the sign-in it uses stands.
+priv fn present(realm: std.sync.Shared<std.sync.Mutex<Realm>>, account: str, id: str) -> Option<Presence> needs { PortalStore, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    let p = realm.with_mutex({ mut r => r.machines.live.lookup(id) }) ?? return .None
+    if p.account == account && p.until > now && PortalStore.login_active(account, p.login, nako_agent.db.now())? { .Some(p) } else { .None }
+}
+
+/// Control, format and line separator characters would let a name pretend to be something else.
+pub fn is_machine_name(name: str) -> bool {
+    let hidden = regex.compile_pcre("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]") ?? return false
+    !nako_agent.text.is_blank(name) && nako_agent.text.units(name) <= 128 && !hidden.is_match(std.bytes.of_str(name))
+}
+
+priv fn pair_computer(req: http.Request, by: Caller, site: Site) -> http.Response needs { PortalStore, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    need_app(req, site)?
+    need_login(by)?
+    let ask = read_whole<PairAsk>(req)?
+    if ask.platform != "macos" && ask.platform != "windows" { fail refuse("Invalid request body") }
+    if !is_hex64(ask.key) || !is_machine_name(ask.name) { fail bad_ask() }
+    match PortalStore.pair_machine(new_uuid()?, by.account.account_id, ask.key, nako_agent.text.trim(ask.name), ask.platform)? {
+        .Paired { id } => json_reply(Paired { id: id.clone() }),
+        .Removed => fail Refused { status: 410, message: "" },
+        .Full => fail refuse("Forget an old desktop before pairing another"),
+    }
+}
+
+/// Takes one poll and says whether its offer stands. `next` is the challenge the following poll has to answer.
+pub fn MachineDesk.hear(mut d: MachineDesk, account: str, id: str, login: str, challenge: str, offer: Option<Grant>, terminal: bool, has_result: bool, next: str, now: u64) -> bool {
+    let old = d.live.remove(id)
+    let p = Presence { account: account.clone(), login: login.clone(), challenge: "", until: 0, ready: false, grant: .None, used: Set.new() }
+    if old is .Some(kept) { if kept.until > now && kept.account == account { p = kept.clone() } else { d.cancel_chat(kept) } }
+    let good = !d.retired && match offer {
+        .Some(g) => {
+            if p.challenge == "" || p.challenge != challenge || p.login != login { false } else {
+                match p.grant {
+                    .Some(held) => held.nonce == g.nonce && held.terminal == g.terminal,
+                    // Each offer starts once, so one that ended can't come back.
+                    .None => p.ready && !has_result && p.used.insert(g.nonce.clone()),
+                }
+            }
+        }
+        .None => false,
+    }
+    if !good { d.cancel_chat(p); p.grant = .None } else if p.grant.is_none() { p.grant = offer.clone() }
+    p.challenge = next.clone()
+    p.login = login.clone()
+    p.ready = offer.is_none() && !has_result && !terminal
+    p.until = now + PRESENT_NS
+    d.live.insert(id.clone(), p)
+    good
+}
+
+/// How many computers are shared now.
+pub fn MachineDesk.shared(d: MachineDesk, now: u64) -> u64 { [p.until for p in d.live.values_view() if p.until > now && p.grant.is_some()].len() }
+
+/// Stops computers from starting to share, unless one is shared already.
+pub fn MachineDesk.retire(mut d: MachineDesk, now: u64) -> bool {
+    if d.shared(now) > 0 { return false }
+    d.retired = true
+    true
+}
+
+pub fn MachineDesk.unretire(mut d: MachineDesk) { d.retired = false }
+
+/// Queues the end of the turn that used a computer.
+pub fn MachineDesk.cancel_chat(mut d: MachineDesk, p: Presence) {
+    if p.grant is .Some(g) { if g.session != "" { d.cancels.push((p.account.clone(), g.session.clone(), g.chat.clone())) } }
+}
+
+/// Takes the computer back from Nako. It stays shared, and whoever gives it to her again starts a new chat.
+pub fn MachineDesk.let_go(mut d: MachineDesk, id: str, lease: str) {
+    let p = d.live.lookup(id) ?? return
+    let g = p.grant.clone() ?? return
+    if g.lease == "" || g.lease != lease { return }
+    d.cancel_chat(p)
+    p.grant = .Some(Grant { nonce: g.nonce, terminal: g.terminal })
+    d.live.insert(id.clone(), p)
+}
+
+/// Ends sharing until the computer offers it anew. No poll can answer an empty challenge.
+pub fn MachineDesk.end_share(mut d: MachineDesk, id: str) {
+    let p = d.live.lookup(id) ?? return
+    d.cancel_chat(p)
+    p.grant = .None
+    p.challenge = ""
+    p.ready = false
+    d.live.insert(id.clone(), p)
+}
+
+/// The session behind an action this poll may carry on with, or "".
+priv fn MachineDesk.due(mut d: MachineDesk, id: str) -> str {
+    let p = d.live.lookup(id) ?? return ""
+    let g = p.grant.clone() ?? return ""
+    if g.skip { g.skip = false; p.grant = .Some(g); d.live.insert(id.clone(), p); return "" }
+    match g.action { .Some(a) => if a.result.is_none() { g.session.clone() } else { "" }, .None => "" }
+}
+
+/// Hands out the waiting action once, or takes in its result.
+priv fn MachineDesk.exchange(mut d: MachineDesk, id: str, result: Option<ActionResult>) -> Option<std.json.Value> {
+    let p = d.live.lookup(id) ?? return .None
+    let g = p.grant.clone() ?? return .None
+    let a = g.action.clone() ?? return .None
+    if a.result.is_some() { return .None }
+    let job: Option<std.json.Value> = .None
+    if !a.sent {
+        a.sent = true
+        job = .Some(nako_gateway.json_object(["id", "action"], [nako_gateway.json_str(a.id), a.action.clone()]))
+    } else if result is .Some(said) && said.id == a.id {
+        a.result = .Some(action_result(said))
+        if said.output is .Some(o) && (o.width ?? 0) != 0 && (o.height ?? 0) != 0 { g.screen = .Some((o.width ?? 0, o.height ?? 0)) }
+        let x = nako_gateway.json_get(a.action, "x").as_i64()
+        let y = nako_gateway.json_get(a.action, "y").as_i64()
+        if (said.error ?? "") == "" && x is .Some(px) && y is .Some(py) && g.screen is .Some((w, h)) && w >= 2 && h >= 2 { g.pointer = .Some((std.num.clamp(px, 0, w), std.num.clamp(py, 0, h))) }
+    } else { return .None }
+    g.action = .Some(a)
+    p.grant = .Some(g)
+    d.live.insert(id.clone(), p)
+    job
+}
+
+priv fn poll_computer(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    need_app(req, site)?
+    need_login(by)?
+    let ask = read_whole<PollAsk>(req)?
+    let id = path_param(req)
+    let account = by.account.account_id.clone()
+    if !is_hex64(ask.key) || !PortalStore.has_machine(account, id, .Some(ask.key.clone()))? { return json_reply(PollReply { removed: true, sharing: false }) }
+    if ask.challenge is .Some(c) && !is_hex64(c) { fail bad_ask() }
+    if ask.grant is .Some(g) && !is_hex64(g) { fail bad_ask() }
+    if ask.result is .Some(done) {
+        if units_over(.Some(done.id.clone()), 128) || units_over(done.error, 32_768) { fail bad_ask() }
+        if done.output is .Some(o) && (units_over(o.text, 32_768) || units_over(o.image, MAX_JPEG)) { fail bad_ask() }
+    }
+    let next = nako_gateway.random_hex(32)?
+    let now = std.sys.Clock.now()
+    let offer: Option<Grant> = match ask.grant { .Some(nonce) => .Some(Grant { nonce: nonce.clone(), terminal: ask.terminal }), .None => .None }
+    let challenge = ask.challenge.clone() ?? ""
+    let offered = ask.grant.clone() ?? ""
+    let (sharing, due) = realm.with_mutex { mut r =>
+        // A result only counts from the computer being watched.
+        let has_result = ask.result.is_some() && r.machines.viewers.any({ v => v.machine == id && v.publisher == by.login && v.grant == offered })
+        if !has_result { ask.result = .None }
+        let sharing = r.machines.hear(account, id, by.login, challenge, offer, ask.terminal, has_result, next, now) && !r.speech.closing
+        (sharing, if sharing { r.machines.due(id) } else { "" })
+    }
+    // Asked again for every action, right before it leaves and when its result comes in.
+    let allowed = due == "" || Gateway.may_drive(due)
+    let reply = realm.with_mutex { mut r =>
+        if sharing && !allowed { r.machines.end_share(id); sharing = false }
+        let job = if sharing && due != "" { r.machines.exchange(id, ask.result) } else { Option<std.json.Value>.None }
+        let viewer = r.machines.polled(id, by.login, if sharing { ask.grant.clone() } else { .None }, now)
+        if viewer.is_none() || !r.machines.is_given(id) { job = .None }
+        PollReply { removed: false, sharing, challenge: .Some(next.clone()), viewer, job }
+    }
+    json_reply(reply)
+}

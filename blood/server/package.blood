@@ -1,0 +1,20 @@
+Package {
+    name: "nako_server"
+    version: "0.1.0"
+    entry: "nako_server.main"
+    deps: [
+        Dep { name: "nako_agent", source: .Path { path: "../agent" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "nako_gateway", source: .Path { path: "../gateway" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "nako_sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "nako_tls", source: .Path { path: "../tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "cbor", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    // Only to open databases with nako_sqlite. No C symbols of its own.
+    ffi: Ffi {}
+}

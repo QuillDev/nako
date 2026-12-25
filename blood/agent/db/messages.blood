@@ -1,0 +1,187 @@
+/// Messages: append, read and page a thread's rows.
+namespace nako_agent.db
+
+@derive(sql.Row, std.Json)
+pub struct Message {
+    pub id: i64,
+    pub session_id: str,
+    pub role: str,
+    pub content: Option<str>,
+    pub tool_call_id: Option<str>,
+    pub tool_calls: Option<str>,
+    pub tool_name: Option<str>,
+    pub timestamp: f64,
+    pub token_count: Option<i64>,
+    pub finish_reason: Option<str>,
+    pub reasoning: Option<str>,
+    pub reasoning_signature: Option<str>,
+    pub prompt_images: Option<str>,
+    pub display_kind: Option<str>,
+    pub sender_type: Option<str>,
+    pub sender_id: Option<str>,
+    pub compacted: i64,
+    pub active: i64,
+    pub observed: i64,
+}
+
+pub struct NewMessage {
+    pub session_id: str,
+    pub role: str,
+    pub content: Option<str> = .None,
+    pub tool_call_id: Option<str> = .None,
+    pub tool_calls: Option<str> = .None,
+    pub tool_name: Option<str> = .None,
+    pub timestamp: Option<f64> = .None,
+    pub token_count: Option<i64> = .None,
+    pub finish_reason: Option<str> = .None,
+    pub reasoning: Option<str> = .None,
+    pub reasoning_signature: Option<str> = .None,
+    pub prompt_images: Option<str> = .None,
+    pub display_kind: Option<str> = .None,
+    pub sender: Option<Sender> = .None,
+    pub active: bool = true,
+}
+
+priv const MESSAGE_FIELDS: str = "id, session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_count, finish_reason, reasoning, reasoning_signature, prompt_images, display_kind, sender_type, sender_id, compacted, active, observed"
+
+pub fn append_message(m: NewMessage) -> Message needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = m.timestamp ?? now()
+    let kind: Option<str> = .None
+    let who: Option<str> = .None
+    if m.sender is .Some(sender) { kind = .Some(sender.kind.clone()); who = sender.id.clone() }
+    let tools = flag(m.role == "tool")
+    sql.tx_write { mut tx =>
+        let row = tx.returning_one<Message>(sql"INSERT INTO messages(session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, token_count, finish_reason, reasoning, reasoning_signature, prompt_images, display_kind, sender_type, sender_id, compacted, active, observed) VALUES(${m.session_id}, ${m.role}, ${m.content}, ${m.tool_call_id}, ${m.tool_calls}, ${m.tool_name}, $at, ${m.token_count}, ${m.finish_reason}, ${m.reasoning}, ${m.reasoning_signature}, ${m.prompt_images}, ${m.display_kind}, $kind, $who, 0, ${flag(m.active)}, 0) RETURNING ${sql.frag(MESSAGE_FIELDS)}")?
+        let _ = tx.exec(sql"UPDATE sessions SET message_count = message_count + 1, tool_call_count = tool_call_count + $tools, last_activity_at = $at WHERE id = ${m.session_id}")?
+        row
+    }?
+}
+
+/// Saves a prompt's images the first time it is sent, and returns whichever copy was saved first.
+pub fn snapshot_message_images(id: i64, images: str) -> str needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE messages SET prompt_images = $images WHERE id = $id AND prompt_images IS NULL".exec()?
+    sql"SELECT prompt_images FROM messages WHERE id = $id".scalar_opt<str>()? ?? "[]"
+}
+
+pub fn get_messages(session: str, active_only: bool) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    let active = if active_only { sql.frag("AND active = 1") } else { sql.frag("") }
+    sql"SELECT ${sql.frag(MESSAGE_FIELDS)} FROM messages WHERE session_id = $session $active ORDER BY id".query_as<Message>()?
+}
+
+/// A row as a transcript needs it. Tool results are left out unless asked for.
+@derive(sql.Row)
+pub struct ShownRow {
+    pub id: i64,
+    pub role: str,
+    pub content: Option<str>,
+    pub tool_calls: Option<str>,
+    pub tool_call_id: Option<str>,
+    pub tool_name: Option<str>,
+    pub display_kind: Option<str>,
+    pub finish_reason: Option<str>,
+    pub reasoning: Option<str>,
+    pub timestamp: f64,
+    pub sender_type: Option<str>,
+    pub sender_id: Option<str>,
+}
+
+pub enum WindowKind { All, Spoken, Projected, Prompt, PublishedPrompt }
+
+/// Rows before an id (the newest with none), or from an id on.
+pub enum WindowEdge { Newest, Before { id: i64 }, From { id: i64 } }
+
+pub struct Window { pub rows: Vec<ShownRow>, pub more: bool }
+
+priv const SHOWN_FIELDS: str = "tool_calls, tool_call_id, tool_name, display_kind, finish_reason, reasoning, timestamp, sender_type, sender_id"
+/// What String.trim removes, so blank rows are skipped without reading them.
+priv const TRIMMED: str = "\t\n\u{b}\u{c}\r \u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+
+priv fn nonblank() -> sql.Query { sql"trim(content, $TRIMMED) <> ''" }
+
+/// Up to `limit` of a thread's rows, oldest first. `more` says rows remain past the window.
+pub fn message_window(session: str, edge: WindowEdge, limit: i64, kind: WindowKind) -> Window needs { sql.Db } fails { sql.Error } {
+    let published = "(display_kind IS NULL OR display_kind IN ('', 'steer', 'failed_turn'))"
+    let only = match kind {
+        .All => sql.frag("1"),
+        .Spoken => sql"role <> 'tool' AND ${nonblank()} AND ${sql.unsafe_raw(published)}",
+        .Projected => sql"(role = 'tool' OR ${nonblank()})",
+        .Prompt => sql"role = 'user' AND ${nonblank()} AND (display_kind IS NULL OR display_kind <> 'turn_context')",
+        .PublishedPrompt => sql"role = 'user' AND ${nonblank()} AND ${sql.unsafe_raw(published)}",
+    }
+    let place = match edge {
+        .Newest => sql.frag("1 ORDER BY id DESC"),
+        .Before { id } => sql"id < $id ORDER BY id DESC",
+        .From { id } => sql"id >= $id ORDER BY id ASC",
+    }
+    let rows = sql"SELECT id, role, CASE WHEN role = 'tool' THEN NULL ELSE content END AS content, ${sql.frag(SHOWN_FIELDS)} FROM messages WHERE session_id = $session AND role IN ('assistant', 'user', 'tool') AND $only AND $place LIMIT ${limit + 1}".query_as<ShownRow>()?
+    let more = rows.len() > limit.to_u64()
+    if more { rows.truncate(limit.to_u64()) }
+    if !(edge is .From { .. }) { rows.reverse() }
+    Window { rows: move rows, more }
+}
+
+pub fn has_rows_before(session: str, before: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM messages WHERE session_id = $session AND role IN ('assistant', 'user', 'tool') AND id < $before LIMIT 1".scalar_opt<i64>()?.is_some()
+}
+
+/// The last tool rows from an id on, with the start of each result.
+pub fn recent_tools(session: str, from: i64, limit: i64) -> Vec<ShownRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, role, substr(content, 1, 2000) AS content, ${sql.frag(SHOWN_FIELDS)} FROM messages WHERE session_id = $session AND role = 'tool' AND id >= $from ORDER BY id DESC LIMIT $limit".query_as<ShownRow>()?
+    rows.reverse()
+    rows
+}
+
+@derive(sql.Row)
+priv struct RowRole { id: i64, role: str }
+
+/// Whether a Notifications prompt is still open: no reply after it that a tool doesn't follow.
+pub fn post_turn_open(session: str, prompt: i64, before: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let after = prompt
+    let replied = false
+    while true {
+        let rows = sql"SELECT id, role FROM messages WHERE session_id = $session AND id > $after AND (role = 'tool' OR (role IN ('user', 'assistant') AND ${nonblank()})) ORDER BY id LIMIT 200".query_as<RowRole>()?
+        for row in rows {
+            if replied && row.role != "tool" { return false }
+            if row.id >= before { return true }
+            replied = row.role == "assistant"
+            after = row.id
+        }
+        if rows.len() < 200 { break }
+    }
+    !replied
+}
+
+@derive(sql.Row)
+priv struct CallRow { id: i64, tool_calls: Option<str> }
+
+/// The saved calls of the last assistant row before `before` that made call `id`.
+pub fn tool_call_before(session: str, before: i64, id: str) -> Option<ToolCall> needs { sql.Db } fails { sql.Error } {
+    let below = before
+    while true {
+        let rows = sql"SELECT id, tool_calls FROM messages WHERE session_id = $session AND role = 'assistant' AND tool_calls IS NOT NULL AND id < $below ORDER BY id DESC LIMIT 64".query_as<CallRow>()?
+        for row in rows {
+            let calls = stored_tool_calls(row.tool_calls)
+            while (try calls.pop()).ok() is .Some(call) { if call.id == id { return .Some(call) } }
+            below = row.id
+        }
+        if rows.len() < 64 { break }
+    }
+    .None
+}
+
+/// The newest time among the rows a transcript shows.
+pub fn last_shown_timestamp(session: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT timestamp FROM messages WHERE session_id = $session AND role IN ('user', 'assistant', 'tool') AND (role = 'tool' OR ${nonblank()}) ORDER BY timestamp DESC LIMIT 1".scalar_opt<f64>()?
+}
+
+/// Replaces rows up to an id with a summary. `keep` stays active; `folded` are older summaries it covers.
+pub fn mark_messages_compacted(session: str, through: i64, summary: str, keep: Vec<i64>, folded: Vec<i64>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now()
+    let text = "[Compacted conversation summary]\n$summary"
+    let old = if folded.len() > 0 { sql"(id <= $through OR id IN ${sql.list(folded)})" } else { sql"id <= $through" }
+    let kept = if keep.len() > 0 { sql"id NOT IN ${sql.list(keep)}" } else { sql.frag("1") }
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"UPDATE messages SET active = 0, compacted = 1 WHERE session_id = $session AND active = 1 AND $old AND $kept")?
+        let _ = tx.exec(sql"INSERT INTO messages(session_id, role, content, timestamp, finish_reason, compacted, active, observed) VALUES($session, 'system', $text, $at, 'compaction', 0, 1, 0)")?
+    }?
+}

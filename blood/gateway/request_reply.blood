@@ -1,0 +1,143 @@
+/// Turns the findings a private chat returned into the reply the requester reads. The model gets no tools and only untrusted data.
+namespace nako_gateway
+
+/// One reply to write. `attempt` marks this claim, so a draft that comes back late is dropped.
+pub struct ReplyDraft { pub id: str, pub source: str, pub session: str, pub attempt: f64, pub instructions: str, pub prompt: str, pub preset: Option<str>, settings: str, scope: str }
+
+priv const REPLY_LIMIT: u64 = 1800
+
+/// The requester's own rules, as in their normal chat. `channel` is empty for Portal, and `dm` says a Discord chat is private.
+pub fn reply_instructions(home: str, c: Config, p: Profile, a: WorkAccounts, source: str, user: str, channel: str, dm: bool, uploads: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let own: Vec<str> = []
+    if own_login(a.github) { own.push("github") }
+    if own_login(a.erp) { own.push("erp") }
+    let slack = source == "slack"
+    let services = service_words(c, a, .None)
+    let work = join_filled([if services.len() > 0 { services } else { c.prompt("team.tools") }, c.prompt("team.deliverables"), uploads.clone()], "\n")
+    let place: str = before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()
+    let team = join_filled([
+        work, c.prompt("team.audience"), c.prompt("team.google"), c.prompt("team.messaging"),
+        if slack { c.prompt("slack.sender") } else { "" }, if slack { place } else { "" },
+    ], "\n\n")
+    let single = p.individual ?? false
+    let all = join_filled([
+        c.prompt("safety.fixed"), if own.len() > 0 { c.prompt("safety.connected_services_named", [("services", std.text.join(own, ", "))]) } else { "" }, c.prompt(if single { "safety.individual_permissions" } else { "safety.default_permissions" }),
+        c.prompt("team.ordinary_work"), c.prompt("team.allowed_work"), c.prompt("team.blocked_work"), c.prompt("team.prepare_help"), c.prompt("team.consent"),
+        c.prompt("safety.owner_heading"), shared_voice(c, home), json_text(c.slack(), "profile_instructions") ?? "", team, if slack { slack_reply(c) } else { "" },
+        identity_line(c, p, source, user, channel, dm), permission_lines(c, p, user),
+        context_line(c, p), untrusted_line(c, "person.follow_request"),
+    ], "\n\n")
+    "${hide_secrets(home, all)?}\n\n${c.prompt("team.help_reply")}"
+}
+
+/// Slack's fresh answer about the requester, as a verified event. None when this chat is no longer theirs.
+pub fn request_event(me: SlackSelf, o: RequestOrigin, f: SlackFacts) -> Option<ChatEvent> needs { sql.Db } fails { sql.Error, Refused } {
+    let turn: Option<str> = match o.external { .Some(e) => e.linked_turn.clone(), .None => .None }
+    if !slack_chat_current(me, o.chat, f, turn)? { return .None }
+    let internal = match f.person { .Some(p) => p.internal, .None => false }
+    .Some(ChatEvent { team: me.team.clone(), internal, draft: .None, workspace: .Some(EventWorkspace { channel: f.channel.clone(), user: f.user.clone(), linked_turn: turn }) })
+}
+
+priv struct ReplyRights { profile: Profile, accounts: WorkAccounts, scope: str }
+
+/// Who the requester is now. `scope` changes with their identity, permissions or connected accounts.
+priv fn reply_rights(c: Config, live: nako_agent.db.Session, o: RequestOrigin, event: Option<ChatEvent>) -> ReplyRights needs { sql.Db } fails { sql.Error, Refused } {
+    if o.source == "portal" {
+        if !same_profile(live.id, o)? { fail Refused { why: "Profile changed" } }
+        // A member outside the team workspace writes with their own model, which isn't ported.
+        if !portal_team_workspace(c, o.account) { fail Refused { why: "Replies with a member's own model aren't ported yet" } }
+        let profile = person_profile(c, "portal", o.account) ?? fail Refused { why: "Missing work profile" }
+        let accounts = work_accounts(o.account)?
+        return ReplyRights { scope: portal_scope(c, o.account, true, accounts) ?? "", profile, accounts }
+    }
+    let .Team { who } = audience(c, o.source, live.chat_id, live.chat_type, live.user_id, event)? else { fail Refused { why: "Chat unavailable" } }
+    if !who.team_workspace { fail Refused { why: "Workspace unavailable" } }
+    let profile = who.profile ?? fail Refused { why: "Missing work profile" }
+    let accounts = who.accounts ?? WorkAccounts.none()
+    ReplyRights { scope: json_list([json_opt(who.account_id), json_str(accounts.scope()), profile.json.clone()]).encode(), profile, accounts }
+}
+
+@derive(sql.Row)
+priv struct ContextRow { role: str, content: Option<str> }
+
+/// The member's own earlier lines, saved with their request. The owner's private chat never saw them.
+priv fn member_context(session: str, o: RequestOrigin) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let lines: Vec<std.json.Value> = []
+    let s = nako_agent.db.get_session(session)? ?? return .Null
+    if o.source != "portal" || o.context_ids.len() == 0 || s.hidden != 0 || s.source != o.source || s.chat_id != Option<str>.Some(o.chat.clone()) || s.account_id != o.account || s.user_id != Option<str>.Some(o.user.clone()) { return .Null }
+    for r in sql"SELECT role, content FROM messages WHERE session_id = $session AND id < ${o.message} AND id IN ${sql.list(o.context_ids)} AND tool_calls IS NULL AND (display_kind IS NULL OR display_kind IN ('', 'steer')) AND (finish_reason IS NULL OR finish_reason NOT IN ('error', 'failure', 'tool_calls')) AND (role = 'assistant' OR (role = 'user' AND sender_type = 'user' AND sender_id = ${o.user})) ORDER BY id".query_as<ContextRow>()? {
+        let line = spoken_body("portal", r.content ?? "")
+        if line.len() > 0 { lines.push(json_object(["role", "text"], [json_str(r.role), json_str(line)])) }
+    }
+    json_list(lines)
+}
+
+priv fn upload_note(c: Config, home: str, s: nako_agent.db.Session) -> str {
+    let key = sha256_hex(json_strings([s.account_id.clone(), (s.chat_id ?? "").clone()]).encode())
+    c.prompt("team.uploads", [("folder", json_str("$home/team-uploads/$key").encode())])
+}
+
+/// Claims returned findings and builds the reply's prompt. Call only while the chat is idle. A requester who lost access blocks it.
+pub fn claim_reply(home: str, id: str, event: Option<ChatEvent>) -> Option<ReplyDraft> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let row = request_row(id)? ?? return .None
+    if row.delivery != Option<str>.Some("compose") || row.decision != Option<str>.Some("accept") || row.expires is .Some(_) { return .None }
+    let at = now_seconds()
+    if sql"UPDATE owner_requests SET delivery = 'composing', attempt = $at WHERE id = $id AND delivery = 'compose'".exec()? != 1 { return .None }
+    let made: Option<ReplyDraft> = try { .Some(build_reply(home, row, at, event)?) } catch { Refused { .. } => .None, e => fail e }
+    if made is .None { block_draft(id, at)? }
+    made
+}
+
+priv fn block_draft(id: str, at: f64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE owner_requests SET delivery = 'blocked' WHERE id = $id AND delivery = 'composing' AND attempt = $at".exec()?
+}
+
+priv fn build_reply(home: str, row: OwnerRequestRow, at: f64, event: Option<ChatEvent>) -> ReplyDraft needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let o = read_request_origin(row.origin)?
+    let live = request_destination(row.session_id, o)? ?? fail Refused { why: "Chat unavailable" }
+    let findings = handback_message(row.handback ?? "")
+    if findings.len() == 0 { fail Refused { why: "Missing work result" } }
+    let c = get_config()?
+    let r = reply_rights(c, live, o, event)?
+    let portal = o.source == "portal"
+    let channel: str = if portal { "" } else { chat_channel(o.chat).clone() }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let context = member_context(row.session_id, o)?
+    if !context.is_null() { keys.push("context"); values.push(context) }
+    keys.push("request"); values.push(json_str(row.ask))
+    keys.push("findings"); values.push(json_str(findings))
+    ReplyDraft {
+        id: row.id.clone(), source: o.source.clone(), session: live.id.clone(), attempt: at, prompt: json_object(keys, values).encode(), preset: team_preset(c, o.source),
+        instructions: reply_instructions(home, c, r.profile, r.accounts, o.source, if portal { o.account.clone() } else { o.user.clone() }, channel, o.source == "discord" && live.chat_type == Option<str>.Some("dm"), if portal { upload_note(c, home, live) } else { "" })?,
+        settings: work_settings(c), scope: r.scope.clone(),
+    }
+}
+
+/// Saves a written reply for delivery, or blocks it. `text` is None when the model failed. `event` must be freshly verified.
+pub fn finish_reply(home: str, d: ReplyDraft, text: Option<str>, event: Option<ChatEvent>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let row = request_row(d.id)? ?? return false
+    let said = nako_agent.text.trim(text ?? "")
+    let good = try { nako_agent.text.units(said) <= REPLY_LIMIT && is_public_text(home, said) && reply_allowed(d, row, event)? } catch { Refused { .. } => false, e => fail e }
+    if !good { block_draft(d.id, d.attempt)?; return false }
+    sql"UPDATE owner_requests SET delivery = 'result', response = $said WHERE id = ${d.id} AND delivery = 'composing' AND attempt = ${d.attempt}".exec()? == 1
+}
+
+/// Whether nothing about the requester changed while the reply was written.
+priv fn reply_allowed(d: ReplyDraft, row: OwnerRequestRow, event: Option<ChatEvent>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let o = read_request_origin(row.origin)?
+    let live = request_destination(row.session_id, o)? ?? return false
+    let c = get_config()?
+    live.id == d.session && work_settings(c) == d.settings && reply_rights(c, live, o, event)?.scope == d.scope
+}
+
+/// Whether a claimed reply may still be written. Asked before every model call.
+pub fn reply_current(d: ReplyDraft, event: Option<ChatEvent>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let row = request_row(d.id)? ?? return false
+    row.delivery == Option<str>.Some("composing") && reply_allowed(d, row, event)?
+}
+
+/// Blocks findings whose requester can't be answered any more.
+pub fn block_reply(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE owner_requests SET delivery = 'blocked' WHERE id = $id AND delivery = 'compose'".exec()?
+}

@@ -1,0 +1,128 @@
+/// Writes the reply for returned findings: finding what is ready, calling the model without tools, and Slack's part of it.
+namespace nako_gateway
+
+pub struct ReplyJob { pub id: str, pub origin: RequestOrigin }
+
+/// A claimed reply and the model that writes it.
+pub struct ReplyWork { pub draft: ReplyDraft, pub model: nako_agent.model.TurnModel }
+
+/// One model call. `started` means output had begun, so it can't be tried again.
+pub struct ReplyAttempt { pub text: str, pub started: bool, pub used_tool: bool, pub error: Option<nako_agent.model.ModelError>, pub used: Vec<nako_agent.model.TokenUse> = [],
+    pub calls: Vec<nako_agent.db.ToolCall> = [], pub reasoning: str = "", pub signature: str = "" }
+
+/// Calls a model from a worker.
+pub shareable service ReplyModel {
+    fn call(route: nako_agent.model.Route, request: nako_agent.model.Request, cancel: std.tasks.CancelToken) -> ReplyAttempt;
+}
+
+pub layer ReplyModel.Live: ReplyModel
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    fn call(route: nako_agent.model.Route, request: nako_agent.model.Request, cancel: std.tasks.CancelToken) -> ReplyAttempt {
+        let out = ReplyAttempt { text: "", started: false, used_tool: false, error: .None }
+        try {
+            if route.claude is .Some(plan) { nako_agent.model.stream_claude(route, plan, request, cancel) { e => hear_reply(mut out, e) }? }
+            else { nako_agent.model.stream_reply(route, request, cancel) { e => hear_reply(mut out, e) }? }
+        } catch { nako_agent.model.ModelError { kind, message, status, body, retry_after, limit_bytes } => out.error = .Some(nako_agent.model.ModelError { kind, message, status, body, retry_after, limit_bytes }) }
+        out
+    }
+}
+
+priv fn hear_reply(mut out: ReplyAttempt, e: nako_agent.model.StreamEvent) {
+    if !(e is .Note { .. }) { out.started = true }
+    if e is .Text { text } { out.text.push(text) }
+    if e is .Call { call } { out.used_tool = true; out.calls.push(call.clone()) }
+    if e is .Reasoning { text } { out.reasoning.push(text) }
+    if e is .Signature { signature } { out.signature = signature.clone() }
+    if e is .Usage { usage } { out.used.push(usage.clone()) }
+}
+
+/// Returned findings waiting for a reply. One whose chat is gone is blocked. Whether the chat is idle is checked at the claim.
+pub fn due_replies(source: str, id: Option<str>) -> Vec<ReplyJob> needs { sql.Db } fails { sql.Error } {
+    let one = match id { .Some(only) => sql"id = $only", .None => sql.frag("1") }
+    let out: Vec<ReplyJob> = []
+    for found in sql"SELECT id FROM owner_requests WHERE $one AND delivery = 'compose' AND decision = 'accept' AND expires IS NULL ORDER BY created".query_as<RequestId>()? {
+        let row = request_row(found.id)? ?? continue
+        let o = read_request_origin(row.origin) ?? { block_reply(row.id)?; continue }
+        if o.source != source { continue }
+        if request_destination(row.session_id, o)? is .None { block_reply(row.id)?; continue }
+        out.push(ReplyJob { id: row.id.clone(), origin: o })
+    }
+    out
+}
+
+/// Claims a reply and picks its model. A reply no shared model can write is blocked. Call only while the chat is idle.
+pub fn start_reply(reach: nako_agent.model.Reach, id: str, event: Option<ChatEvent>) -> Option<ReplyWork>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error }
+{
+    let d = claim_reply(reach.home, id, event)? ?? return .None
+    let model = try { reply_model(reach, d)? } catch { Refused { .. } => nako_agent.model.TurnModel { routes: [] }, e => fail e }
+    if model.routes.len() == 0 { block_draft(d.id, d.attempt)?; return .None }
+    .Some(ReplyWork { draft: d, model })
+}
+
+priv fn reply_model(reach: nako_agent.model.Reach, d: ReplyDraft) -> nako_agent.model.TurnModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    // A Portal member's workspace chat has no default model of its own.
+    if d.source == "portal" && d.preset is .None { fail Refused { why: "Select a shared workspace model" } }
+    team_model(get_config()?, reach, d.source, d.preset, false)?
+}
+
+/// Stopping one of these "turns" ends the replies being written for that platform.
+pub const SLACK_REPLIES: str = "slack-replies"
+pub const DISCORD_REPLIES: str = "discord-replies"
+pub const PORTAL_REPLIES: str = "portal-replies"
+
+/// Writes the reply on a worker within `limit` nanoseconds, or until `over` is stopped. `allowed` is asked before every model call. None when nothing usable came back.
+pub fn write_reply(w: ReplyWork, over: str, limit: u64, allowed: () -> bool from { allowed }) -> Option<str> needs { ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(over, call, std.sys.Clock.now() + limit)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    try_models(w, call.token(), allowed)
+}
+
+priv fn try_models(w: ReplyWork, cancel: std.tasks.CancelToken, allowed: () -> bool from { allowed }) -> Option<str> needs { ReplyModel, std.tasks.Tasks } {
+    let said = nako_agent.model.ChatMessage { role: "user", content: .Text { text: w.draft.prompt.clone() } }
+    let request = nako_agent.model.Request { session: w.draft.session.clone(), system: w.draft.instructions.clone(), messages: [said], max_tokens: .Some(2048), effort: w.model.effort.clone() }
+    ask_models(w.model.routes, request, cancel, allowed).text
+}
+
+/// Tokens one model used.
+pub struct ModelUse { pub provider: str, pub model: str, pub tokens: nako_agent.model.TokenUse }
+
+/// `text` is None when nothing usable came back.
+pub struct ModelSaid { pub text: Option<str> = .None, pub used: Vec<ModelUse> = [] }
+
+/// The same retries as a turn: a dropped connection twice more, then the next route, and a server error twice more on the last one. `allowed` is asked before every call.
+priv fn ask_models(routes: Vec<nako_agent.model.Route>, request: nako_agent.model.Request, cancel: std.tasks.CancelToken, allowed: () -> bool from { allowed }) -> ModelSaid needs { ReplyModel, std.tasks.Tasks } {
+    let out = ModelSaid {}
+    let waits: [u64; 2] = [1_000_000_000, 3_000_000_000]
+    for i in 0..routes.len() {
+        let route = routes[i].clone()
+        for attempt in 0..3 {
+            if cancel.is_cancelled() || !allowed() { return out }
+            let got = ReplyModel.call(route, request, cancel)
+            for tokens in got.used { out.used.push(ModelUse { provider: route.provider.clone(), model: route.model.clone(), tokens: tokens.clone() }) }
+            if got.used_tool || cancel.is_cancelled() { return out }
+            let .Some(error) = got.error else { out.text = .Some(got.text.clone()); return out }
+            if got.started || !error.retryable() { return out }
+            let again = error.kind == .Connection || (error.server_failed() && i + 1 == routes.len())
+            if !again || attempt == 2 { break }
+            if cancel.wait_timeout(waits[attempt]) { return out }
+        }
+    }
+    out
+}
+
+priv const REPLY_TIME: u64 = 60_000_000_000
+
+/// Writes one Slack reply. Slack confirms the requester before the claim and again after the model is done.
+pub fn write_slack_reply(me: SlackSelf, job: ReplyJob) needs { SlackWeb, SlackDesk, ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused } {
+    let facts = request_facts(me, job.origin)? ?? { let _ = SlackDesk.ask(.BlockReply { job: job.clone() })?; return }
+    let .Draft { work } = SlackDesk.ask(.ClaimReply { job: job.clone(), facts: facts.clone() })? else { return }
+    let text = write_reply(work, SLACK_REPLIES, REPLY_TIME, { => (SlackDesk.ask(.ReplyCurrent { job: job.clone(), draft: work.draft.clone(), facts: facts.clone() }) ?? SlackAnswer.No) is .Yes })
+    let now: Option<SlackFacts> = if text is .Some(_) { request_facts(me, job.origin) ?? .None } else { .None }
+    let _ = SlackDesk.ask(.FinishReply { job: job.clone(), draft: work.draft.clone(), text, facts: now })?
+}

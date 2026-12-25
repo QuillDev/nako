@@ -1,0 +1,24 @@
+namespace nako_gateway
+
+priv fn log_said(id: i64, kind: str, ts: str, thread: str, user: str, text: str, target: str) needs { sql.Db } fails { sql.Error } {
+    let at = 1000.0 + id.to_f64()
+    let detail: Option<str> = if kind == "decision" { .Some("replied") } else { .None }
+    let session: Option<str> = if kind == "decision" { .Some("s1") } else { .None }
+    let _ = sql"INSERT INTO platform_events(id, at, profile, platform, kind, channel, message_id, thread_id, user_id, text, target_id, detail, session_id) VALUES($id, $at, 'default', 'slack', $kind, 'D1', $ts, $thread, $user, $text, $target, $detail, $session)".exec()?
+}
+
+test "an instruction shows only the exchange from the request's own thread, without files or secrets" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        log_said(1, "message", "1.0", "7.0", "UA", "blue posters?", "")?
+        log_said(2, "decision", "2.0", "7.0", "", "", "1.0")?
+        log_said(3, "sent", "2.0", "7.0", "UBOT", "yes, two sizes", "")?
+        log_said(4, "message", "3.0", "9.0", "UA", "another thread", "")?
+        log_said(5, "decision", "4.0", "9.0", "", "", "3.0")?
+        log_said(6, "message", "5.0", "7.0", "UA", "see MEDIA:/tmp/a.png", "")?
+        log_said(7, "decision", "6.0", "7.0", "", "", "5.0")?
+        log_said(8, "message", "8.0", "7.0", "UA", "ask the owner", "")?
+        let o = read_request_origin(r#"{"source":"slack","chat":"D1:guest:dm:UA","user":"UA","account":"default","generation":null,"message":1,"thread":"7.0","external":{"id":"8.0","workspace":"TEAM","bot":"UBOT"}}"#)?
+        assert instruction_context("s1", o)? == ["Requester: blue posters?", "Assistant: yes, two sizes"]
+    }
+}

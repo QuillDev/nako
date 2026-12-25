@@ -1,0 +1,296 @@
+namespace nako_gateway
+
+/// The model asks for one tool.
+priv fn model_calls(news: std.sync.Channel<nako_agent.turn.News>, job: nako_agent.turn.Job, name: str, args: str) {
+    model_says(news, job, .Call { call: nako_agent.db.ToolCall { id: "a", name: name.clone(), arguments: nako_agent.db.parse_object(args) } }, "tool_use")
+}
+
+priv const ASK_HELP: str = r#"{"offered":false,"question":"Can I open the sheet?"}"#
+
+priv fn inbox_size() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM owner_requests".scalar_opt<i64>()? ?? 0 }
+
+/// The newest tool result saved in any chat.
+priv fn last_result() -> str needs { sql.Db } fails { sql.Error } { sql"SELECT content FROM messages WHERE role = 'tool' ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? "" }
+
+test "a teammate's help request reaches the owner only after Slack confirms them again" {
+    for allowed in [true, false] {
+        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+            seed_agent()?
+            let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move jobs)
+            let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move news)
+            let turns = std.sync.Shared.new_mutex(SlackTurns {})
+            defer std.sync.Shared.release_mutex(move turns)
+            provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+                let _ = SlackAgent.accept(agent_task("UMATE", "t1", "please open the sheet")?)?
+                let job = next_job(jobs) ?? fail Refused { why: "no model call" }
+                let .Reply { request, .. } = job.work else { fail Refused { why: "not a model call" } }
+                assert request.tools.any({ t => t.name == "request_owner_help" }) && !request.tools.any({ t => t.name == "owner_requests" })
+                model_calls(news, job, "request_owner_help", ASK_HELP)
+                assert SlackAgent.next_done() is .None
+                // No worker runs it, and nothing is saved while Slack is being asked.
+                assert next_job(jobs) is .None && inbox_size()? == 0
+                let check = SlackAgent.next_check() ?? fail Refused { why: "Slack wasn't asked" }
+                assert check.user == "UMATE" && SlackAgent.next_check() is .None
+                SlackAgent.end_check(check.id, allowed)
+                SlackAgent.end_check(check.id, true)
+                assert inbox_size()? == (if allowed { 1 } else { 0 })
+                assert last_result()?.contains(if allowed { "\"requested\"" } else { "unconfirmed" })
+                assert next_job(jobs) is .Some(_)
+            }
+        }
+    }
+}
+
+test "a request still waiting for Slack is dropped when its turn is stopped" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let _ = SlackAgent.accept(agent_task("UMATE", "t1", "please open the sheet")?)?
+            model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "request_owner_help", ASK_HELP)
+            assert SlackAgent.next_done() is .None
+            let check = SlackAgent.next_check() ?? fail Refused { why: "Slack wasn't asked" }
+            assert SlackAgent.accept(agent_task("UMATE", "t2", "/stop")?)? is .Stopped
+            SlackAgent.end_check(check.id, true)
+            assert inbox_size()? == 0
+        }
+    }
+}
+
+test "saying yes to an offer sends the message the offer was about" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let _ = SlackAgent.accept(agent_task("UMATE", "t1", "please open the sheet")?)?
+            model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "prepare_owner_help", "{}")
+            assert SlackAgent.next_done() is .None && inbox_size()? == 0
+            model_says(news, next_job(jobs) ?? fail Refused { why: "no model call" }, .Text { text: "want me to ask?" }, "stop")
+            assert SlackAgent.next_done() is .Some(_)
+            let _ = SlackAgent.accept(agent_task("UMATE", "t2", "yes please")?)?
+            model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "request_owner_help", r#"{"offered":true,"question":"Can I open the sheet?"}"#)
+            assert SlackAgent.next_done() is .None
+            SlackAgent.end_check((SlackAgent.next_check() ?? fail Refused { why: "Slack wasn't asked" }).id, true)
+            assert sql"SELECT ask FROM owner_requests".scalar_opt<str>()? == Option<str>.Some("please open the sheet")
+        }
+    }
+}
+
+test "a request whose upload couldn't be read is refused instead of being sent without it" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let task = agent_task("UMATE", "t1", "please print this")?
+            task.files.missed = 1
+            let _ = SlackAgent.accept(task)?
+            model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "prepare_owner_help", "{}")
+            assert SlackAgent.next_done() is .None && last_result()?.contains("uploads couldn't be read")
+            model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "request_owner_help", ASK_HELP)
+            assert SlackAgent.next_done() is .None
+            SlackAgent.end_check((SlackAgent.next_check() ?? fail Refused { why: "Slack wasn't asked" }).id, true)
+            assert last_result()?.contains("uploads couldn't be read") && inbox_size()? == 0
+        }
+    }
+}
+
+test "the owner can decline from Slack, but nothing is recorded for an accept this server can't carry out" {
+    for word in ["decline", "accept"] {
+        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+            seed_agent()?
+            let _ = saved_request(Quoted { decision: "decline", delivery: "queued" })?
+            let _ = sql"UPDATE owner_requests SET decision = NULL, answered = NULL, delivery = NULL".exec()?
+            let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move jobs)
+            let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move news)
+            let turns = std.sync.Shared.new_mutex(SlackTurns {})
+            defer std.sync.Shared.release_mutex(move turns)
+            provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+                let _ = SlackAgent.accept(agent_task("UOWNER", "t1", "$word Mira’s request")?)?
+                model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "owner_requests", r#"{"action":"answer"}"#)
+                assert SlackAgent.next_done() is .None && SlackAgent.next_check() is .None
+                let decided = sql"SELECT coalesce(decision, 'open') FROM owner_requests".scalar_opt<str>()? ?? ""
+                assert decided == (if word == "decline" { "decline" } else { "open" })
+                assert last_result()?.contains(if word == "decline" { "Recorded." } else { "can't open private chats yet" })
+            }
+        }
+    }
+}
+
+test "accepting from Slack leaves the request open when its answer could never be sent" {
+    // Where the request came from, then the decision and delivery saved, the owner's work chats, and what the tool says.
+    // An exact proposal is only recorded: it sends nothing and starts nothing.
+    for want in [("slack", "accept notice", 1i64, "started work privately"), ("discord", "open none", 0i64, "isn't connected to Discord"), ("member", "open none", 0i64, "members in the team workspace"), ("proposal", "accept private", 0i64, "manual action only")] {
+        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+            seed_agent()?
+            let from = saved_request(Quoted { decision: "decline", delivery: "queued" })?
+            let asked = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: from, role: "user", content: .Some("check the proof"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("UMATE") }) })?.id
+            let _ = sql"UPDATE owner_requests SET decision = NULL, answered = NULL, delivery = NULL, origin = json_set(origin, '$$.message', $asked)".exec()?
+            if want.0 == "discord" || want.0 == "proposal" { let _ = sql"UPDATE owner_requests SET origin = json_set(origin, '$$.source', 'discord')".exec()? }
+            if want.0 == "member" {
+                let _ = sql"UPDATE owner_requests SET origin = json_set(origin, '$$.source', 'portal', '$$.account', 'ann')".exec()?
+                nako_agent.db.set_kv("config:default", get_config()?.root.encode().replace("\"coworker_access\":true", "\"coworker_access\":false"))?
+            }
+            if want.0 == "proposal" { let _ = sql"UPDATE owner_requests SET expires = 9999999999".exec()? }
+            let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move jobs)
+            let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move news)
+            let turns = std.sync.Shared.new_mutex(SlackTurns {})
+            defer std.sync.Shared.release_mutex(move turns)
+            provide { RequestChats.Quiet, ConnectorReach.Only(["slack"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, SlackSetup { private_chats: true, ..shared_setup() }) } {
+                let _ = SlackAgent.accept(agent_task("UOWNER", "t1", "accept Mira’s request")?)?
+                model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "owner_requests", r#"{"action":"answer"}"#)
+                assert SlackAgent.next_done() is .None
+                let saved = sql"SELECT coalesce(decision, 'open') || ' ' || coalesce(delivery, 'none') FROM owner_requests".scalar_opt<str>()? ?? ""
+                assert saved == want.1
+                assert sql"SELECT count(*) FROM sessions WHERE source = 'portal'".scalar_opt<i64>()? == Option<i64>.Some(want.2)
+                assert last_result()?.contains(want.3)
+            }
+        }
+    }
+}
+
+test "a teammate can't call the owner's tool, even by name" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let _ = saved_request(Quoted { decision: "decline", delivery: "queued" })?
+        let _ = sql"UPDATE owner_requests SET decision = NULL, answered = NULL, delivery = NULL".exec()?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let _ = SlackAgent.accept(agent_task("UMATE", "t1", "accept Mira’s request")?)?
+            model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, "owner_requests", r#"{"action":"answer"}"#)
+            assert SlackAgent.next_done() is .None
+            // It goes to a worker like any other name, and workers know no such tool.
+            let job = next_job(jobs) ?? fail Refused { why: "no job" }
+            let .Tool { call, .. } = job.work else { fail Refused { why: "not a tool call" } }
+            assert nako_agent.tools.builtin_specs().all({ s => s.name != call.name })
+            assert sql"SELECT count(*) FROM owner_requests WHERE decision IS NULL".scalar_opt<i64>()? == Option<i64>.Some(1)
+        }
+    }
+}
+
+/// One message from a teammate in a thread of C1. The model calls `tool`, Slack confirms the sender if it is asked, and the turn ends.
+priv fn play_help(user: str, thread: str, ts: str, text: str, tool: str, args: str, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>)
+    needs { sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let c = get_config()?
+    let scope = profile_scope(c, slack_profile(c, user, true), .Some(Workspace { channel: .Some("C1"), linked_turn: .None }), .Some(user.clone()))
+    let chat = "C1:$thread:guest$scope:team:$user"
+    let task = agent_task("UMATE", ts, text)?
+    task.user = user.clone()
+    task.chat = chat.clone()
+    task.event = work_event(user, "C1")
+    task.sent.id = ts.clone()
+    task.sent.thread = .Some(thread.clone())
+    task.session = match nako_agent.db.find_by_chat("slack", chat, "default")? {
+        .Some(row) => row.id.clone(),
+        .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: "thread", user_id: .Some(user.clone()) })?.id.clone(),
+    }
+    assert SlackAgent.accept(task)? is .Started
+    model_calls(news, next_job(jobs) ?? fail Refused { why: "no model call" }, tool, args)
+    assert SlackAgent.next_done() is .None
+    if SlackAgent.next_check() is .Some(check) { SlackAgent.end_check(check.id, true) }
+    model_says(news, next_job(jobs) ?? fail Refused { why: "the turn stopped" }, .Text { text: "ok" }, "stop")
+    assert SlackAgent.next_done() is .Some(_)
+}
+
+test "a yes sends an offered request once, and only from the person and thread it was offered in" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let _ = access_add("slack-users", ["UOTHER"])?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let yes = r#"{"offered":true,"question":"Can I change the stock?"}"#
+            play_help("UMATE", "41.0", "41.0", "change stock", "prepare_owner_help", "{}", jobs, news)?
+            play_help("UOTHER", "41.0", "42.0", "yes", "request_owner_help", yes, jobs, news)?
+            play_help("UMATE", "42.0", "43.0", "yes", "request_owner_help", yes, jobs, news)?
+            assert inbox_size()? == 0
+            play_help("UMATE", "41.0", "44.0", "yes", "request_owner_help", yes, jobs, news)?
+            // Used up, so a repeated delivery of the same yes finds nothing to send.
+            assert nako_agent.db.kv_with_prefix("help-offer:")?.len() == 0
+            play_help("UMATE", "41.0", "45.0", "yes", "request_owner_help", yes, jobs, news)?
+            assert inbox_size()? == 1 && sql"SELECT ask FROM owner_requests".scalar_opt<str>()? == Option<str>.Some("change stock")
+            let origin = read_request_origin(sql"SELECT origin FROM owner_requests".scalar_opt<str>()? ?? "")?
+            assert origin.user == "UMATE" && request_link(origin) == "https://slack.com/archives/C1/p41000000"
+        }
+    }
+}
+
+/// What the owner's `owner_requests` list answers when asked from this chat.
+priv fn owner_list(chat: str, kind: str, channel_type: str, thread: Option<str>, ts: str, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let task = agent_task("UOWNER", ts, "check requests")?
+    task.chat = chat.clone()
+    task.session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: kind.clone(), user_id: .Some("UOWNER") })?.id
+    task.sent.id = ts.clone()
+    task.sent.thread = thread.clone()
+    task.sent.channel_type = .Some(channel_type.clone())
+    assert SlackAgent.accept(task)? is .Started
+    let job = next_job(jobs) ?? fail Refused { why: "no model call" }
+    assert job.context.session == task.session
+    model_calls(news, job, "owner_requests", r#"{"action":"list"}"#)
+    assert SlackAgent.next_done() is .None
+    let said = sql"SELECT content FROM messages WHERE session_id = ${task.session} AND role = 'tool' ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
+    // Ended here, so its next model call isn't taken for another chat's.
+    model_says(news, next_job(jobs) ?? fail Refused { why: "the turn stopped" }, .Text { text: "ok" }, "stop")
+    assert SlackAgent.next_done() is .Some(_)
+    said
+}
+
+test "in a shared channel the owner is shown only that thread's requests, and all of them in private" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let scope = "guest:p${"a".repeat(32)}"
+        for r in [("channel", "C1:7.0:$scope:team:UMATE", "\"7.0\"", "blue posters"), ("private", "D7:$scope:dm:UMATE", "null", "private catalog")] {
+            let origin = "{\"source\":\"slack\",\"chat\":\"${r.1}\",\"user\":\"UMATE\",\"account\":\"default\",\"generation\":null,\"message\":1,\"thread\":${r.2},\"external\":{\"id\":\"13.0\",\"workspace\":\"TEAM\",\"bot\":\"UBOT\"}}"
+            let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created) VALUES(${r.0}, 'x', $origin, 'Mira Lee', 'Slack', ${r.3}, 1)".exec()?
+        }
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let here = owner_list("C1:7.0:owner-channel:UOWNER", "channel", "channel", .Some("7.0"), "16.0", jobs, news)?
+            assert here.contains("blue posters") && !here.contains("private catalog")
+            // Another thread, the same thread number in another channel, a group DM, and this very thread once Slack calls it a group DM.
+            for c in [("C1:8.0", "channel", "8.0"), ("C2:7.0", "channel", "7.0"), ("G1:7.0", "mpim", "7.0"), ("C1:7.0", "mpim", "7.0")] {
+                let said = owner_list("${c.0}:owner-channel:UOWNER", "channel", c.1, .Some(c.2.clone()), "17.0", jobs, news)?
+                assert said.contains("this thread only") && !said.contains("blue posters") && !said.contains("private catalog")
+            }
+            let own = owner_list("D1:owner:UOWNER", "dm", "im", .None, "18.0", jobs, news)?
+            assert own.contains("blue posters") && own.contains("private catalog")
+        }
+    }
+}

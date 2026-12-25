@@ -1,0 +1,471 @@
+/// Speech to text through Hex, a local program this server starts on first use and talks to over loopback HTTP.
+/// Routes run on worker threads. One task owns the program, another gets models ready, and the main thread saves settings.
+namespace nako_server
+
+pub struct HexCommand { priv words: Vec<str>, priv env: Vec<str> }
+
+@derive(std.Json)
+pub struct SpeechSettings { enabled: bool = false, model: str = "cohere_transcribe", language: str = "en" }
+
+@derive(std.Json)
+priv struct SpeechModel {
+    id: str, name: str, installed: bool, verified: bool, @std.Json(rename: "downloadBytes") download_bytes: i64, languages: Vec<str>,
+    @std.Json(rename: "supportsLanguageDetection") detects: bool,
+}
+
+@derive(std.Json)
+priv struct SpeechState {
+    @std.Json(flatten: true) settings: SpeechSettings, available: bool, status: str, progress: Option<f64>, error: Option<str>,
+    @std.Json(omit_empty: true) models: Option<Vec<SpeechModel>>,
+}
+
+@derive(std.Json)
+priv struct SpeechUpdate { enabled: Option<bool>, model: Option<str>, language: Option<str>, prepare: Option<bool> }
+
+@derive(std.Json)
+priv struct Transcript { transcript: str, @std.Json(rename: "durationMs") duration_ms: f64 }
+
+priv struct Hex { url: str, token: str }
+
+/// Getting one model ready. A new `round` replaces the one before it.
+priv struct Preparing { round: u64 = 0, model: str = "", language: str = "", status: str = "idle", progress: Option<f64> = .None, error: Option<str> = .None }
+
+priv struct PendingSave { id: u64, settings: SpeechSettings }
+
+pub struct SpeechDesk {
+    priv settings: SpeechSettings = SpeechSettings {}, priv saves: Vec<PendingSave> = [], priv last_save: u64 = 0, priv saved: u64 = 0, priv unsaved: Vec<u64> = [],
+    priv hex: Option<Hex> = .None, priv starting: bool = false, priv start_error: str = "", priv models: Option<Vec<SpeechModel>> = .None, priv prep: Preparing = Preparing {},
+    priv clips: u64 = 0, priv next_ticket: u64 = 0, priv serving: u64 = 0,
+    /// Requests from the owner, who alone sees the model list.
+    priv owners: Set<u64>,
+    pub closing: bool = false,
+    /// Asks the database thread to read the settings.
+    pub unread: bool = false,
+}
+
+pub fn SpeechDesk.new() -> SpeechDesk { SpeechDesk { owners: Set.new() } }
+
+priv const MAX_AUDIO: u64 = 26_214_400
+priv const MAX_CLIPS: u64 = 8
+priv const START_NS: u64 = 15_000_000_000
+
+priv struct HexTrouble { why: str }
+
+/// `given` is a full command line. Without one, `hex` is looked up in PATH and ~/.local/bin.
+pub fn HexCommand.find(given: str, user_home: str, env: Vec<str>) -> Option<HexCommand> needs { std.sys.Fs } fails { BadCommand } {
+    if given != "" { return .Some(HexCommand { words: command_words(given, user_home)?, env: env.clone() }) }
+    let path = program_path("hex", env) ?? "$user_home/.local/bin/hex"
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    if !(st.kind is .File) || (st.mode & 0o111) == 0 { return .None }
+    .Some(HexCommand { words: [path, "service", "--embedded"], env: env.clone() })
+}
+
+priv fn is_closing(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => r.speech.closing } }
+
+// Main thread
+
+/// Reads the saved settings and who is asking, before a request leaves for a worker.
+pub fn admit_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>, route: Route, request: u64, owner: bool) needs { PortalStore } fails { sql.Error } {
+    let settings = saved_speech()?
+    realm.with_mutex { mut r =>
+        r.speech.settings = settings.clone()
+        if owner && route is .Dictation { let _ = r.speech.owners.insert(request) }
+    }
+}
+
+priv fn saved_speech() -> SpeechSettings needs { PortalStore } fails { sql.Error } {
+    let v = std.json.decode<std.json.Value>(PortalStore.meta("dictation")? ?? "null") ?? std.json.Value.Null
+    let standard = SpeechSettings {}
+    let model = nako_agent.text.trim(text_field(v, "model"))
+    let language = nako_agent.text.trim(text_field(v, "language"))
+    SpeechSettings {
+        enabled: json_at(v, "enabled").as_bool() ?? false, model: if model == "" { standard.model.clone() } else { model },
+        language: if language == "" { standard.language.clone() } else { language },
+    }
+}
+
+/// Saves what workers changed. The database belongs to the main thread.
+pub fn save_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PortalStore } fails { sql.Error } {
+    // A call that hears the owner needs them too.
+    if realm.with_mutex({ mut r => r.speech.unread }) { let now_set = saved_speech()?; realm.with_mutex { mut r => r.speech.settings = now_set.clone(); r.speech.unread = false } }
+    let waiting = realm.with_mutex { mut r => std.mem.replace(mut r.speech.saves, []) }
+    for one in waiting {
+        let ok = (try PortalStore.set_meta("dictation", std.json.encode(one.settings))).is_ok()
+        realm.with_mutex { mut r =>
+            if ok { r.speech.settings = one.settings.clone() } else { r.speech.unsaved.push(one.id) }
+            r.speech.saved = one.id
+        }
+    }
+}
+
+// The program
+
+/// Runs Hex whenever a request asks for it, until the server stops.
+pub fn keep_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let set = command.clone() ?? return
+    while !is_closing(realm) {
+        if !realm.with_mutex({ mut r => r.speech.starting }) { std.sys.Clock.sleep(std.time.millis(25)); continue }
+        let why = try { run_hex(realm, set)?; "" } catch {
+            HexTrouble { why } => why,
+            BadCommand { why } => why,
+            std.sys.IoError { kind, .. } => "can't run ${set.words[0]}: ${kind.message()}",
+        }
+        realm.with_mutex { mut r => r.speech.hex = .None; r.speech.models = .None; r.speech.starting = false; r.speech.start_error = why.clone() }
+    }
+}
+
+/// The address and token in Hex's ready line.
+priv fn ready_line(line: str) -> Option<Hex> {
+    if !line.starts_with("{") { return .None }
+    let v = std.json.decode<std.json.Value>(line) ?? return .None
+    let url = text_field(v, "url")
+    let token = text_field(v, "token")
+    if text_field(v, "type") != "ready" || !url.starts_with("http://") || token == "" { return .None }
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    .Some(Hex { url, token })
+}
+
+priv fn run_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCommand) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HexTrouble, BadCommand, std.sys.IoError } {
+    let cmd = std.sys.command(program_path(set.words[0], set.env)?)
+    for i in 1..set.words.len() { std.sys.arg(mut cmd, set.words[i].clone()) }
+    cmd.env = .Some(set.env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let deadline = std.sys.Clock.now() + START_NS
+    let printed = std.bytes.Bytes.new()
+    let ready = false
+    while !is_closing(realm) {
+        let got = try { child.read_stdout_within(mut printed, 100_000_000)? } catch {
+            std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }; 1 }
+        }
+        if ready {
+            // Read on, so Hex never blocks on a full pipe.
+            printed.clear()
+            if got == 0 { return }
+            continue
+        }
+        for line in std.text.from_utf8_lossy(printed.view_of()).split("\n") {
+            if !ready && ready_line(nako_agent.text.trim(line)) is .Some(hex) {
+                ready = true
+                realm.with_mutex { mut r => r.speech.hex = .Some(hex.clone()); r.speech.starting = false }
+            }
+        }
+        if ready { continue }
+        if got == 0 { fail HexTrouble { why: "Hex exited before reporting ready" } }
+        if std.sys.Clock.now() >= deadline { fail HexTrouble { why: "Hex took too long to start" } }
+    }
+    // Hex stops by itself once its input closes. After a second it is killed.
+    child.close_stdin()
+    let _ = child.wait_within(1_000_000_000)?
+}
+
+/// The running Hex, started if need be.
+priv fn need_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Hex needs { std.sys.Clock } fails { HexTrouble } {
+    let running: Option<Hex> = realm.with_mutex { mut r =>
+        if r.speech.hex.is_none() && !r.speech.starting { r.speech.starting = true; r.speech.start_error = "" }
+        r.speech.hex.clone()
+    }
+    if running is .Some(hex) { return hex.clone() }
+    while !is_closing(realm) {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let now: Option<Hex> = realm.with_mutex { mut r => r.speech.hex.clone() }
+        if now is .Some(hex) { return hex.clone() }
+        let why = realm.with_mutex { mut r => if r.speech.starting { "" } else if r.speech.start_error == "" { "Hex stopped" } else { r.speech.start_error.clone() } }
+        if why != "" { fail HexTrouble { why } }
+    }
+    fail HexTrouble { why: "Dictation is shutting down" }
+}
+
+priv struct HexReply { status: u16, body: std.json.Value }
+
+priv fn ask_hex(hex: Hex, request: http.ClientRequest, total_ms: u64) -> HexReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { HexTrouble } {
+    provide { http.TlsNone } {
+        try {
+            let q = request.clone().with_bearer(hex.token)?.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: total_ms, total_ms, idle_ms: total_ms })
+            let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(4_194_304) })?
+            defer http.HttpStream.close(move s)
+            let raw = s.read_all_bytes()?
+            HexReply { status: s.status(), body: std.json.decode_bytes<std.json.Value>(raw) ?? std.json.Value.Null }
+        } catch { _ => fail HexTrouble { why: "Hex didn't answer" } }
+    }
+}
+
+priv fn read_model(v: std.json.Value) -> Option<SpeechModel> {
+    let id = text_field(v, "id")
+    if id == "" { return .None }
+    let name = text_field(v, "name")
+    .Some(SpeechModel {
+        name: if name == "" { id.clone() } else { name }, id, installed: json_at(v, "installed").as_bool() ?? false, verified: json_at(v, "verified").as_bool() ?? false,
+        download_bytes: whole_number(json_at(v, "downloadBytes")) ?? 0, detects: json_at(v, "supportsLanguageDetection").as_bool() ?? false,
+        languages: [l.as_str() ?? "" for l in list_items(json_at(v, "languages")) if (l.as_str() ?? "") != ""],
+    })
+}
+
+priv fn speech_models(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<SpeechModel> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { HexTrouble } {
+    let known: Option<Vec<SpeechModel>> = realm.with_mutex { mut r => r.speech.models.clone() }
+    if known is .Some(all) { return all.clone() }
+    let hex = need_hex(realm)?
+    let reply = ask_hex(hex, http.ClientRequest.get("${hex.url}/models"), 10_000)?
+    if reply.status < 200 || reply.status > 299 { fail HexTrouble { why: "Hex models list failed (${reply.status})" } }
+    let out: Vec<SpeechModel> = []
+    for v in list_items(reply.body) { if read_model(v) is .Some(m) { out.push(m.clone()) } }
+    realm.with_mutex { mut r => r.speech.models = .Some(out.clone()) }
+    out
+}
+
+// Getting a model ready
+
+priv fn is_preparing(p: Preparing) -> bool { p.status == "downloading" || p.status == "verifying" || p.status == "loading" }
+
+priv fn start_preparing(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: SpeechSettings) {
+    realm.with_mutex { mut r =>
+        let p = r.speech.prep.clone()
+        if !(is_preparing(p) && p.model == s.model && p.language == s.language) {
+            r.speech.prep = Preparing { round: p.round + 1, model: s.model.clone(), language: s.language.clone(), status: "loading" }
+        }
+    }
+}
+
+/// Changes the shown progress, unless a newer round has replaced this one.
+priv fn show_progress(realm: std.sync.Shared<std.sync.Mutex<Realm>>, round: u64, status: str, progress: Option<f64>, error: Option<str>) {
+    realm.with_mutex { mut r =>
+        if r.speech.prep.round == round { r.speech.prep.status = status.clone(); r.speech.prep.progress = progress; r.speech.prep.error = error.clone() }
+    }
+}
+
+priv fn watch_round(realm: std.sync.Shared<std.sync.Mutex<Realm>>, round: u64, call: std.tasks.CancelSource, over: std.tasks.CancelSource) needs { std.tasks.Tasks } {
+    while !over.token().wait_timeout(50_000_000) {
+        if realm.with_mutex({ mut r => r.speech.closing || r.speech.prep.round != round }) { call.cancel(); return }
+    }
+}
+
+/// Follows one download until Hex says the model is ready.
+priv fn prepare_model(realm: std.sync.Shared<std.sync.Mutex<Realm>>, job: Preparing, cancel: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { HexTrouble }
+{
+    let hex = need_hex(realm)?
+    let url = "${hex.url}/models/"
+    std.url.encode_component(mut url, job.model)
+    url.push("/prepare?language=")
+    std.url.encode_component(mut url, job.language)
+    provide { http.TlsNone } {
+        try {
+            let q = http.ClientRequest.post(url).with_bearer(hex.token)?.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 600_000, total_ms: 0, idle_ms: 600_000 })
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
+            defer http.HttpStream.close(move s)
+            if !s.is_ok() {
+                let body = std.json.decode_bytes<std.json.Value>(s.read_all_bytes_with_cancel(cancel)?) ?? std.json.Value.Null
+                fail HexTrouble { why: hex_message(body, "Hex prepare failed (${s.status()})") }
+            }
+            let parser = http.SseParser.new()
+            while s.next_sse_with_cancel(mut parser, cancel)? is .Some(event) {
+                let v = std.json.decode<std.json.Value>(event.data) ?? continue
+                match text_field(v, "type") {
+                    "downloading" => {
+                        let total = json_at(v, "totalBytes").as_f64() ?? 0.0
+                        let part = (json_at(v, "downloadedBytes").as_f64() ?? 0.0) / total
+                        show_progress(realm, job.round, "downloading", if total > 0.0 { .Some(if part > 1.0 { 1.0 } else if part < 0.0 { 0.0 } else { part }) } else { .None }, .None)
+                    }
+                    "verifying" => show_progress(realm, job.round, "verifying", .None, .None),
+                    "loading" => show_progress(realm, job.round, "loading", .None, .None),
+                    "ok" => return,
+                    "error" => fail HexTrouble { why: hex_message(v, "Model preparation failed") },
+                    _ => {}
+                }
+            }
+            fail HexTrouble { why: "Hex ended model preparation unexpectedly" }
+        } catch {
+            HexTrouble { why } => fail HexTrouble { why }
+            _ => fail HexTrouble { why: "Hex stopped answering" }
+        }
+    }
+}
+
+priv fn hex_message(body: std.json.Value, otherwise: str) -> str {
+    let message = text_field(body, "message")
+    let code = text_field(body, "code")
+    if message != "" { message } else if code != "" { code } else { otherwise.clone() }
+}
+
+/// Gets models ready one at a time, until the server stops.
+pub fn prepare_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let done: u64 = 0
+    while !is_closing(realm) {
+        let job = realm.with_mutex { mut r => r.speech.prep.clone() }
+        if job.round == done { std.sys.Clock.sleep(std.time.millis(25)); continue }
+        done = job.round
+        if job.status == "idle" { continue }
+        let call = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move call)
+        let over = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move over)
+        let trouble = scope {
+            let watcher = fork { watch_round(realm, job.round, call, over) }
+            let why = try { prepare_model(realm, job, call.token())?; "" } catch { HexTrouble { why } => why }
+            over.cancel()
+            watcher.join_ok()
+            why
+        }
+        if trouble != "" { show_progress(realm, job.round, "error", .None, .Some(trouble)); continue }
+        // The list still says the model isn't installed.
+        realm.with_mutex { mut r => r.speech.models = .None }
+        show_progress(realm, job.round, "ready", .Some(1.0), .None)
+    }
+}
+
+// Routes
+
+priv fn speech_state(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, with_models: bool) -> SpeechState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let settings = realm.with_mutex { mut r => r.speech.settings.clone() }
+    let state = SpeechState { settings: settings.clone(), available: command.is_some(), status: "idle", progress: .None, error: .None, models: .None }
+    if command.is_none() { return state }
+    let models: Vec<SpeechModel> = []
+    if with_models || settings.enabled {
+        models = try { speech_models(realm)? } catch { HexTrouble { why } => return SpeechState { status: "error", error: .Some(why), ..state } }
+    }
+    let prep = realm.with_mutex { mut r => r.speech.prep.clone() }
+    if prep.status != "idle" && prep.model == settings.model && prep.language == settings.language {
+        state.status = prep.status.clone()
+        state.progress = prep.progress
+        state.error = prep.error.clone()
+    } else if models.any({ m => m.id == settings.model && m.installed }) { state.status = "ready" }
+    if with_models { state.models = .Some(models) }
+    state
+}
+
+/// `wanted` if the model knows it, else the closest it has.
+priv fn model_language(m: SpeechModel, wanted: str) -> str {
+    if m.languages.contains(wanted) { return wanted.clone() }
+    if m.languages.contains("*") { return if wanted == "" { "en" } else { wanted.clone() } }
+    if m.languages.contains("en") { return "en" }
+    if m.detects && m.languages.contains("auto") { return "auto" }
+    if m.languages.len() > 0 { m.languages[0].clone() } else { "en" }
+}
+
+/// Hands new settings to the main thread and waits until they are saved.
+priv fn save_settings(realm: std.sync.Shared<std.sync.Mutex<Realm>>, next: SpeechSettings) needs { std.sys.Clock } fails { Refused } {
+    let id = realm.with_mutex { mut r =>
+        r.speech.last_save += 1
+        r.speech.saves.push(PendingSave { id: r.speech.last_save, settings: next.clone() })
+        r.speech.last_save
+    }
+    while !is_closing(realm) {
+        if realm.with_mutex({ mut r => r.speech.saved >= id }) {
+            if realm.with_mutex({ mut r => r.speech.unsaved.contains(id) }) { break }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail Refused { status: 500, message: "The dictation settings couldn't be saved" }
+}
+
+priv fn update_speech(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> SpeechState
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    let wrong = "Invalid dictation settings"
+    let body = read_body<SpeechUpdate>(req, wrong)?
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong)
+    if !(raw is .Object { .. }) { fail refuse(wrong) }
+    refuse_null(raw, ["enabled", "model", "language", "prepare"], wrong)?
+    if command.is_none() { fail refuse("Hex is not installed on this server") }
+    let models = try { speech_models(realm)? } catch { HexTrouble { why } => fail Refused { status: 500, message: why } }
+    let old = realm.with_mutex { mut r => r.speech.settings.clone() }
+    let next = old.clone()
+    next.enabled = body.enabled ?? old.enabled
+    let model = nako_agent.text.trim(body.model ?? "")
+    let language = nako_agent.text.trim(body.language ?? "")
+    let at = models.find_index({ m => m.id == if model == "" { old.model.clone() } else { model.clone() } })
+    if model != "" {
+        let found = models[at ?? fail refuse("Unknown dictation model: $model")].clone()
+        next.model = found.id.clone()
+        next.language = model_language(found, if body.language.is_some() { language } else { old.language.clone() })
+    } else if language != "" {
+        next.language = match at { .Some(i) => model_language(models[i], language), .None => language }
+    } else if models.len() > 0 {
+        let found = models[at ?? 0].clone()
+        next.model = found.id.clone()
+        next.language = model_language(found, old.language)
+    }
+    save_settings(realm, next)?
+    if next.enabled {
+        let failed = realm.with_mutex { mut r => r.speech.prep.status == "error" }
+        let ready = models.any({ m => m.id == next.model && m.installed })
+        if body.prepare == .Some(true) || !ready || failed || next.model != old.model || next.language != old.language { start_preparing(realm, next) }
+    } else {
+        realm.with_mutex { mut r => r.speech.prep = Preparing { round: r.speech.prep.round + 1 } }
+    }
+    speech_state(realm, command, true)
+}
+
+priv fn is_wav(b: [u8]) -> bool { b.len() >= 44 && std.bytes.eq(b[0..4], std.bytes.of_str("RIFF")) && std.bytes.eq(b[8..12], std.bytes.of_str("WAVE")) }
+
+priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, audio: [u8]) -> Transcript
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused, HexTrouble }
+{
+    if command.is_none() { fail refuse("Hex is not installed on this server") }
+    let settings = realm.with_mutex { mut r => r.speech.settings.clone() }
+    if !settings.enabled { fail refuse("Dictation is turned off in Settings > Models") }
+    if audio.len() == 0 { fail refuse("No audio recorded") }
+    if !is_wav(audio) { fail refuse("Expected WAV audio") }
+    let hex = need_hex(realm)?
+    let url = "${hex.url}/transcriptions?model="
+    std.url.encode_component(mut url, settings.model)
+    url.push("&language=")
+    std.url.encode_component(mut url, settings.language)
+    let request = http.ClientRequest.post(url).with_bytes_body(audio.to_vec()).with_header("Content-Type", "audio/wav") ?? fail HexTrouble { why: "Hex can't be asked" }
+    let reply = ask_hex(hex, request, 120_000)?
+    if reply.status < 200 || reply.status > 299 {
+        let code = text_field(reply.body, "code")
+        if code == "model-not-installed" || code == "model-not-prepared" || reply.status == 404 { fail refuse("Dictation model isn't ready yet. Check Settings > Models.") }
+        if code == "queue-full" || reply.status == 429 { fail refuse("Hex is busy transcribing another clip. Try again in a moment.") }
+        fail refuse(hex_message(reply.body, "Hex transcription failed (${reply.status})"))
+    }
+    if !(reply.body is .Object { .. }) { fail HexTrouble { why: "Unexpected Hex transcription response" } }
+    Transcript { transcript: nako_agent.text.trim(text_field(reply.body, "transcript")), duration_ms: json_at(reply.body, "durationMs").as_f64() ?? 0.0 }
+}
+
+/// Hex hears one clip at a time. A few more wait their turn.
+priv fn transcribe_in_turn(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> Transcript
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    let kind = std.text.ascii_lower_str(nako_agent.text.trim((req.header("Content-Type") ?? "").split(";")[0]))
+    if kind != "audio/wav" && kind != "audio/wave" && kind != "audio/x-wav" { fail refuse("Expected audio/wav body") }
+    if req.body_bytes().len() > MAX_AUDIO { fail Refused { status: 413, message: "Recording is too large" } }
+    transcribe_queued(realm, command, req.body_bytes())?
+}
+
+pub fn transcribe_queued(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, audio: [u8]) -> Transcript
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    let given: Option<u64> = realm.with_mutex { mut r =>
+        if r.speech.clips >= MAX_CLIPS { Option<u64>.None } else {
+            r.speech.clips += 1
+            r.speech.next_ticket += 1
+            Option<u64>.Some(r.speech.next_ticket - 1)
+        }
+    }
+    let ticket = given ?? fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." }
+    // Tickets are served in order, so every one taken has to be given up, even when the server is stopping.
+    while realm.with_mutex({ mut r => r.speech.serving != ticket }) { std.sys.Clock.sleep(std.time.millis(10)) }
+    defer realm.with_mutex { mut r => r.speech.serving += 1; r.speech.clips -= 1 }
+    if is_closing(realm) { fail Refused { status: 503, message: "Dictation is shutting down" } }
+    try { transcribe_clip(realm, command, audio)? } catch {
+        HexTrouble { why } => fail Refused { status: 500, message: why }
+        Refused { status, message } => fail Refused { status, message }
+    }
+}
+
+pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    match route {
+        .UpdateDictation => json_reply(update_speech(req, realm, site.hex)?),
+        .Transcribe => json_reply(transcribe_in_turn(req, realm, site.hex)?),
+        _ => {
+            let owner = realm.with_mutex { mut r => r.speech.owners.shift_remove(request) }
+            json_reply(speech_state(realm, site.hex, owner && query_value(req, "models") == .Some("1")))
+        }
+    }
+}

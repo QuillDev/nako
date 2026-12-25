@@ -1,0 +1,33 @@
+/// Lines to and from a running process, without either side waiting on a full pipe.
+namespace nako_agent.tools
+
+/// `ended` is set once the process closed its output or stopped listening.
+pub struct Pipe { raw: std.bytes.Bytes, looked: u64 = 0, unsent: std.bytes.Bytes, sent: u64 = 0, pub errors: std.bytes.Bytes, pub ended: bool = false }
+
+pub fn Pipe.new() -> Pipe { Pipe { raw: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new() } }
+
+/// Adds text to send. It must end its own line.
+pub fn Pipe.queue(mut p: Pipe, line: str) { p.unsent.push_str(line) }
+
+/// Moves what it can both ways, waiting up to `wait_ns` for output.
+pub fn Pipe.move_bytes(mut p: Pipe, mut child: std.sys.IoChild, wait_ns: u64) {
+    if p.sent < p.unsent.len() {
+        try { p.sent += child.write_some(p.unsent.view_of()[p.sent..])? } catch { std.sys.IoError { kind, .. } => if !(kind is .WouldBlock) { p.ended = true } }
+        if p.sent == p.unsent.len() { p.unsent = std.bytes.Bytes.new(); p.sent = 0 }
+    }
+    let wait = if p.sent < p.unsent.len() { std.num.min(wait_ns, 2_000_000) } else { wait_ns }
+    let quiet = try { child.read_stdout_within(mut p.raw, wait)? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .TimedOut) }
+    if quiet { p.ended = true }
+    // Read always, or a process that logs a lot would block on a full pipe.
+    let _ = (try child.read_stderr_within(mut p.errors, 0)).ok()
+}
+
+pub fn Pipe.take_line(mut p: Pipe) -> Option<str> {
+    let size = p.raw.len()
+    let end = std.bytes.find_byte(p.raw.view_of(), p.looked, size, '\n')
+    if end == size { p.looked = size; return .None }
+    let line = std.text.from_utf8_lossy(p.raw.view_of()[..end])
+    p.raw.consume(end + 1)
+    p.looked = 0
+    .Some(line)
+}

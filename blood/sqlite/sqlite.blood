@@ -1,0 +1,238 @@
+/// `sql.Db` on the real SQLite library, one connection per layer.
+namespace nako_sqlite
+
+/// The library itself. A program provides it only where it opens a database. Safe to share between threads: SQLite is built
+/// with SQLITE_THREADSAFE=1, and each connection sits behind one lock.
+pub shareable extern service C {
+    fn open(path: [u8], busy_ms: i32, read_only: i32) -> i64 = "nsq_open";
+    /// Takes the write lock of a file used only as a lock, until `close`. Below 0 is SQLite's error, 5 being busy.
+    fn lock(path: [u8]) -> i64 = "nsq_lock";
+    fn close(db: i64) -> i32 = "nsq_close";
+    fn prepare(db: i64, s: [u8]) -> i64 = "nsq_prepare";
+    fn exec(db: i64, s: [u8]) -> i32 = "nsq_exec";
+    fn code(db: i64) -> i32 = "nsq_code";
+    fn error_at(db: i64) -> i32 = "nsq_error_at";
+    fn params(st: i64) -> i32 = "nsq_params";
+    fn bind_null(st: i64, i: i32) -> i32 = "nsq_bind_null";
+    fn bind_int(st: i64, i: i32, v: i64) -> i32 = "nsq_bind_int";
+    fn bind_real(st: i64, i: i32, v: f64) -> i32 = "nsq_bind_real";
+    fn bind_text(st: i64, i: i32, s: [u8]) -> i32 = "nsq_bind_text";
+    fn bind_blob(st: i64, i: i32, s: [u8]) -> i32 = "nsq_bind_blob";
+    fn step(st: i64) -> i32 = "nsq_step";
+    fn finalize(st: i64) -> i32 = "nsq_finalize";
+    fn columns(st: i64) -> i32 = "nsq_columns";
+    fn cell_type(st: i64, c: i32) -> i32 = "nsq_type";
+    fn cell_int(st: i64, c: i32) -> i64 = "nsq_int";
+    fn cell_real(st: i64, c: i32) -> f64 = "nsq_real";
+    fn cell_size(st: i64, c: i32) -> i64 = "nsq_size";
+    fn cell_copy(st: i64, c: i32, mut out: [u8]) = "nsq_copy";
+    fn name_size(st: i64, c: i32) -> i64 = "nsq_name_size";
+    fn name_copy(st: i64, c: i32, mut out: [u8]) = "nsq_name";
+    fn autocommit(db: i64) -> i32 = "nsq_autocommit";
+    fn changes(db: i64) -> i64 = "nsq_changes";
+    fn total_changes(db: i64) -> i64 = "nsq_total_changes";
+    fn guard(db: i64) -> i32 = "nsq_guard";
+    fn stop_after(db: i64, ms: i64) = "nsq_stop_after";
+    fn scratch(busy_ms: i32) -> i64 = "nsq_scratch";
+    fn prepare_first(db: i64, s: [u8]) -> i64 = "nsq_prepare_first";
+    fn message_size(db: i64) -> i64 = "nsq_message_size";
+    fn message(db: i64, mut out: [u8]) = "nsq_message";
+}
+
+/// `tx` is the open transaction, or 0.
+priv struct Conn { db: i64, tx: u64 = 0, last_tx: u64 = 0 }
+
+/// How long to wait for another process, as the TypeScript does.
+priv const BUSY_MS: i32 = 10_000
+
+priv fn error_of(code: i32, at: i32) -> sql.Error {
+    match code {
+        2067 | 1555 | 2579 => return .UniqueViolation,
+        787 => return .ForeignKeyViolation,
+        _ => {}
+    }
+    match code % 256 {
+        1 => .Syntax { at: if at < 0 { 0 } else { at.to_i64().to_u64() } },
+        5 | 6 => .Busy,
+        8 | 10 | 14 => .Connection,
+        19 => .Constraint,
+        20 => .Decode,
+        18 | 21 | 25 => .Usage,
+        _ => .Internal,
+    }
+}
+
+priv fn last_error(db: i64) -> sql.Error needs { C } { error_of(C.code(db), C.error_at(db)) }
+
+priv fn open_conn(path: str, read_only: bool) -> std.sync.Mutex<Conn> needs { C } fails { sql.Error } {
+    let db = C.open(std.bytes.of_str(path), BUSY_MS, if read_only { 1 } else { 0 })
+    if db <= 0 { fail error_of((0 - db).to_i32(), -1) }
+    std.sync.Mutex.new(Conn { db })
+}
+
+/// Closing also ends an open transaction without saving it.
+priv fn close_conn(move m: std.sync.Mutex<Conn>) needs { C } { let _ = C.close(std.sync.Mutex.into_inner(move m).db) }
+
+priv fn bind(st: i64, i: i32, v: sql.Val) -> i32 needs { C } fails { sql.Error } {
+    match v {
+        .Null => C.bind_null(st, i),
+        .Bool(b) => C.bind_int(st, i, if b { 1 } else { 0 }),
+        .Int(n) => C.bind_int(st, i, n),
+        .Real(f) => C.bind_real(st, i, f),
+        .Text(s) => C.bind_text(st, i, std.bytes.of_str(s)),
+        .Bytes(b) => C.bind_blob(st, i, b.view_of()),
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+priv fn cell(st: i64, c: i32) -> sql.Val needs { C } {
+    let kind = C.cell_type(st, c)
+    if kind == 1 { return .Int(C.cell_int(st, c)) }
+    if kind == 2 { return .Real(C.cell_real(st, c)) }
+    if kind == 5 { return .Null }
+    let b = Vec.zeroed_u8(C.cell_size(st, c).to_u64())
+    C.cell_copy(st, c, mut b)
+    // Broken text is read with replacement characters, as the TypeScript does.
+    if kind == 3 { .Text(std.text.from_utf8_lossy(b)) } else { .Bytes(b) }
+}
+
+priv fn drain(db: i64, st: i64, params: [sql.Val], keep: bool) -> sql.Rows needs { C } fails { sql.Error } {
+    if params.len() != C.params(st).to_i64().to_u64() { fail sql.Error.Usage }
+    for i in 0..params.len() { if bind(st, (i + 1).to_i32(), params[i])? != 0 { fail last_error(db) } }
+    let rows = sql.Rows { columns: [], items: [] }
+    let count: i32 = 0
+    let named = false
+    while true {
+        let code = C.step(st)
+        if code != 100 && code != 101 { fail error_of(code, C.error_at(db)) }
+        // Read after the first step, which may prepare again for a changed schema.
+        if keep && !named {
+            named = true
+            count = C.columns(st)
+            for c in 0..count {
+                let b = Vec.zeroed_u8(C.name_size(st, c).to_u64())
+                C.name_copy(st, c, mut b)
+                rows.columns.push(std.text.from_utf8_lossy(b))
+            }
+        }
+        if code == 101 { break }
+        if !keep { continue }
+        let vals: Vec<sql.Val> = Vec.with_capacity(count.to_i64().to_u64())
+        for c in 0..count { vals.push(cell(st, c)) }
+        rows.items.push(sql.Record { vals })
+    }
+    rows
+}
+
+priv fn run_one(db: i64, kind: sql.BatchKind, query: str, params: [sql.Val]) -> sql.BatchOut needs { C } fails { sql.Error } {
+    let st = C.prepare(db, std.bytes.of_str(query))
+    if st == -1 { fail sql.Error.Usage }
+    if st == 0 { if C.code(db) == 0 { fail sql.Error.Usage }; fail last_error(db) }
+    defer { let _ = C.finalize(st) }
+    let before = C.total_changes(db)
+    let rows = drain(db, st, params, !(kind is .Exec))?
+    if !(kind is .Exec) { return .Rows { rows } }
+    // SQLite keeps the last statement's count when one changes nothing, such as CREATE.
+    .Exec { changes: if C.total_changes(db) == before { 0 } else { C.changes(db) } }
+}
+
+/// The connection, for a statement of `scope`.
+priv fn enter(c: Conn, scope: sql.TxScope) fails { sql.Error } {
+    match scope {
+        // The connection is busy with the open transaction.
+        .Auto => if c.tx != 0 { fail sql.Error.Busy },
+        .In(id) => if id == 0 || c.tx != id { fail sql.Error.Transaction },
+    }
+}
+
+/// Notes a transaction SQLite ended by itself, and ends one a plain statement left open.
+priv fn leave(mut c: Conn, scope: sql.TxScope) needs { C } fails { sql.Error } {
+    let open = C.autocommit(c.db) == 0
+    if scope is .In(_) { if !open { c.tx = 0 }; return }
+    if open { let _ = C.exec(c.db, std.bytes.of_str("ROLLBACK")); fail sql.Error.Transaction }
+}
+
+priv fn run_all(mut c: Conn, scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { C } fails { sql.Error } {
+    enter(c, scope)?
+    let out: Vec<sql.BatchOut> = []
+    for op in ops {
+        let got = try run_one(c.db, op.kind, op.sql, op.params.view_of())
+        let left = try leave(mut c, scope)
+        match move got { .Ok(one) => out.push(move one), .Err(e) => fail e }
+        if left is .Err(e) { fail e }
+    }
+    out
+}
+
+priv fn run_single(mut c: Conn, scope: sql.TxScope, kind: sql.BatchKind, query: str, params: [sql.Val]) -> sql.BatchOut needs { C } fails { sql.Error } {
+    enter(c, scope)?
+    let got = try run_one(c.db, kind, query, params)
+    let left = try leave(mut c, scope)
+    match move got {
+        .Ok(one) => { if left is .Err(e) { fail e }; one }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_script(mut c: Conn, script: str) needs { C } fails { sql.Error } {
+    enter(c, .Auto)?
+    let code = C.exec(c.db, std.bytes.of_str(script))
+    let at = C.error_at(c.db)
+    leave(mut c, .Auto)?
+    if code != 0 { fail error_of(code, at) }
+}
+
+priv fn begin_tx(mut c: Conn, mode: sql.TxMode) -> u64 needs { C } fails { sql.Error } {
+    if c.tx != 0 { fail sql.Error.Busy }
+    let how = match mode { .Deferred | .ReadOnly => "BEGIN DEFERRED", .Immediate => "BEGIN IMMEDIATE", .Exclusive => "BEGIN EXCLUSIVE" }
+    let code = C.exec(c.db, std.bytes.of_str(how))
+    if code != 0 { fail error_of(code, -1) }
+    c.last_tx += 1
+    c.tx = c.last_tx
+    c.tx
+}
+
+/// A commit that fails leaves the transaction open, so it can be tried again or rolled back.
+priv fn commit_tx(mut c: Conn, id: u64) needs { C } fails { sql.Error } {
+    enter(c, .In(id))?
+    let code = C.exec(c.db, std.bytes.of_str("COMMIT"))
+    if C.autocommit(c.db) != 0 { c.tx = 0 }
+    if code != 0 { fail error_of(code, -1) }
+}
+
+priv fn rollback_tx(mut c: Conn, id: u64) needs { C } fails { sql.Error } {
+    enter(c, .In(id))?
+    c.tx = 0
+    // SQLite may have rolled back already.
+    if C.autocommit(c.db) != 0 { return }
+    let code = C.exec(c.db, std.bytes.of_str("ROLLBACK"))
+    if code != 0 { fail error_of(code, -1) }
+}
+
+/// Opens or creates the file, in WAL mode with the TypeScript's settings.
+pub layer Open(path: str): sql.Db needs { C } fails { sql.Error } {
+    let conn: std.sync.Mutex<Conn> = open_conn(path, false)?
+    defer close_conn(move conn)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { conn.with { mut c => run_single(mut c, tx, kind, s, params)? } }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { conn.with { mut c => run_all(mut c, tx, ops)? } }
+    fn exec_script(s: str) fails { sql.Error } { conn.with { mut c => run_script(mut c, s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { conn.with { mut c => begin_tx(mut c, mode)? } }
+    fn commit(tx_id: u64) fails { sql.Error } { conn.with { mut c => commit_tx(mut c, tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { conn.with { mut c => rollback_tx(mut c, tx_id)? } }
+}
+
+/// As `Open`, but with `read_only` the file must exist and SQLite itself refuses every write.
+pub layer OpenAs(path: str, read_only: bool): sql.Db needs { C } fails { sql.Error } {
+    let conn: std.sync.Mutex<Conn> = open_conn(path, read_only)?
+    defer close_conn(move conn)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { conn.with { mut c => run_single(mut c, tx, kind, s, params)? } }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { conn.with { mut c => run_all(mut c, tx, ops)? } }
+    fn exec_script(s: str) fails { sql.Error } { conn.with { mut c => run_script(mut c, s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { conn.with { mut c => begin_tx(mut c, mode)? } }
+    fn commit(tx_id: u64) fails { sql.Error } { conn.with { mut c => commit_tx(mut c, tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { conn.with { mut c => rollback_tx(mut c, tx_id)? } }
+}

@@ -1,0 +1,63 @@
+/// Messages Nako sends outside a reply: where a target points, and posting into the owner's Portal chats.
+namespace nako_gateway
+
+/// `chat` is None for a platform's home channel. Only Slack targets have a thread.
+@derive(Eq, Show)
+pub struct MessageTarget { pub platform: str, pub chat: Option<str> = .None, pub thread: Option<str> = .None }
+
+priv fn some_text(s: str) -> Option<str> { if s.len() > 0 { .Some(s.clone()) } else { .None } }
+
+/// Reads `platform`, `platform:chat`, `slack:channel:thread` or `origin`, which is the chat asking. An owner chat's key is cut to its
+/// channel. A Slack thread that isn't a message id is refused, which includes a teammate's own chat key: the TypeScript passes that
+/// to Slack as a thread id.
+pub fn message_target(raw: str, platform: str, chat: str) -> MessageTarget fails { Refused } {
+    let target = nako_agent.text.trim(raw)
+    if target == "origin" && platform.len() > 0 {
+        let at = if platform == "slack" || platform == "discord" { replace_matches(chat, r":owner(?:-channel)?:[A-Z0-9]+\z", regex.PcreOptions {}, { _ => "" }) } else { chat.clone() }
+        target = if at.len() > 0 { "$platform:$at" } else { platform.clone() }
+    }
+    let name: str = before(target, ":").clone()
+    let rest: str = if name.len() < target.len() { target[name.len() + 1..target.len()].clone() } else { "" }
+    if name != "slack" { return MessageTarget { platform: name, chat: some_text(rest) } }
+    let channel: str = before(rest, ":").clone()
+    if channel.len() == 0 || channel.len() == rest.len() { return MessageTarget { platform: name, chat: some_text(rest) } }
+    let thread: str = rest[channel.len() + 1..rest.len()].clone()
+    if thread.len() > 0 && !is_message_id(thread) { fail Refused { why: "That Slack thread isn't a message id" } }
+    MessageTarget { platform: name, chat: .Some(channel.clone()), thread: some_text(thread) }
+}
+
+pub struct PortalPost { pub session: str, pub chat: str, pub text: str }
+
+priv fn is_owner_session(s: nako_agent.db.Session) -> bool { s.account_id == "default" && s.user_id != Option<str>.Some("member") }
+
+/// The owner's Portal chat with this key, opened when there is none.
+pub fn open_portal_chat(chat: str, title: str) -> nako_agent.db.Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    if nako_agent.db.find_by_chat("portal", chat, "default")? is .Some(found) { return found.clone() }
+    try { nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), title: .Some(title.clone()) })? } catch { _ => fail Refused { why: "Couldn't open the chat" } }
+}
+
+/// The owner's Notifications chat, opened when there is none.
+pub fn open_inbox() -> nako_agent.db.Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } { open_portal_chat("inbox", "Notifications")? }
+
+/// Adds a message to one of the owner's own Portal chats without starting a turn. `target` is `new`, `inbox`, a chat id or a session id. The model never sees a `display_only` one.
+pub fn post_portal(target: str, text: str, display_only: bool = false) -> PortalPost needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let gone = Refused { why: "Portal thread not found: $target" }
+    let found: Option<nako_agent.db.Session> = .None
+    if target == "new" {
+        let first = nako_agent.text.trim(text).split("\n")[0].clone()
+        let id = random_hex(8) ?? fail Refused { why: "Couldn't open the chat" }
+        found = .Some(open_portal_chat(id, nako_agent.text.head(if first.len() > 0 { first } else { "new thread" }, 80))?)
+    } else if target.len() == 0 || target == "inbox" {
+        found = .Some(open_inbox()?)
+    } else if nako_agent.db.get_session(target)? is .Some(row) {
+        if !is_owner_session(row) || row.source != "portal" { fail gone }
+        found = nako_agent.db.live_session(row.id)?
+        if found is .Some(live) && live.ended_at is .Some(_) { fail gone }
+    } else { found = nako_agent.db.find_by_chat("portal", target, "default")? }
+    let s = found ?? fail gone
+    let chat: str = (s.chat_id ?? "").clone()
+    // A machine's chat belongs to the program running there.
+    if !is_owner_session(s) || chat.len() == 0 || chat.starts_with("machine-") { fail gone }
+    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: s.id.clone(), role: "assistant", content: .Some(text.clone()), active: !display_only })?
+    PortalPost { session: s.id.clone(), chat, text: text.clone() }
+}

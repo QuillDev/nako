@@ -1,0 +1,134 @@
+/// Passkey checks for sign-in and registration (ES256 and RS256, attestation "none").
+/// The signature math is Blood's `tls` package, which is unaudited.
+namespace nako_server
+
+priv const PRESENT: u8 = 0x01
+priv const VERIFIED: u8 = 0x04
+priv const ATTESTED: u8 = 0x40
+
+priv enum PublicKey { Ec { point: Vec<u8> }, Rsa { n: Vec<u8>, e: Vec<u8> } }
+
+/// What this server expects of the browser's answer.
+pub struct Expected { pub challenge: Vec<u8>, pub origin: str, pub host: str }
+
+pub struct Registered { pub id: Vec<u8>, pub cose_key: Vec<u8>, pub sign_count: u32 }
+
+pub struct Assertion { pub client_data: Vec<u8>, pub auth_data: Vec<u8>, pub signature: Vec<u8> }
+
+priv struct AuthData { flags: u8, sign_count: u32, id: Vec<u8>, cose_key: Vec<u8> }
+
+pub fn b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// Reads base64url or base64, padded or not, as browsers and older clients send it.
+pub fn unb64url(text: str) -> Vec<u8> fails { Refused } {
+    let digits: str = ""
+    let marks: u64 = 0
+    for c in text.chars() {
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { continue }
+        if c == '=' { marks += 1; continue }
+        if marks > 0 { fail refuse("malformed base64url") }
+        if c == '+' { digits.push("-") } else if c == '/' { digits.push("_") } else { digits.push_scalar(c) }
+    }
+    let odd = digits.len() % 4
+    if odd == 1 || (marks > 0 && (odd == 0 || odd + marks > 4)) { fail refuse("malformed base64url") }
+    std.enc.base64_decode_vec_with(std.bytes.of_str(digits), .UrlNoPad, .Lenient) ?? fail refuse("malformed base64url")
+}
+
+priv fn check_client_data(raw: [u8], ceremony: str, want: Expected) fails { Refused } {
+    let client = std.json.decode_bytes<std.json.Value>(raw) ?? fail refuse("client data is not JSON")
+    if !(client is .Object { .. }) { fail refuse("client data is not an object") }
+    if text_field(client, "type") != ceremony { fail refuse("wrong ceremony type") }
+    if !std.crypto.ct_eq(unb64url(text_field(client, "challenge"))?, want.challenge) { fail refuse("challenge mismatch") }
+    if text_field(client, "origin") != want.origin { fail refuse("origin mismatch") }
+    match client.get("crossOrigin") ?? std.json.Value.Null {
+        .Null | .Bool { value: false } => {}
+        _ => fail refuse("cross-origin ceremony"),
+    }
+}
+
+/// A string field, or "" when it is missing or something else.
+pub fn text_field(v: std.json.Value, key: str) -> str {
+    let found = v.get(key) ?? return ""
+    found.as_str() ?? ""
+}
+
+/// Definite lengths only, and no repeated keys, so a key can't be read two ways.
+priv fn strict_cbor() -> cbor.Options { cbor.Options { max_depth: 32, allow_indefinite: false, reject_duplicate_keys: true } }
+
+priv fn read_auth_data(raw: [u8], host: str) -> AuthData fails { Refused } {
+    if raw.len < 37 { fail refuse("authenticator data too short") }
+    let out = AuthData { flags: raw[32], sign_count: std.bytes.load_u32_be(raw, 33), id: [], cose_key: [] }
+    if (out.flags & ATTESTED) != 0 {
+        if raw.len < 55 { fail refuse("attested credential data too short") }
+        let key_at = 55 + (raw[53].to_u64() << 8 | raw[54].to_u64())
+        if raw.len < key_at { fail refuse("credential id truncated") }
+        // Extensions may follow the key, so only the key's own bytes are kept.
+        let doc = cbor.Doc.parse_with(raw[key_at..], cbor.Options { allow_trailing: true, ..strict_cbor() }) ?? fail refuse("malformed credential public key")
+        out.id.push_bytes(raw[55..key_at])
+        out.cose_key.push_bytes(raw[key_at..key_at + doc.consumed_bytes()])
+    }
+    if !std.crypto.ct_eq(raw[0..32], std.crypto.sha256(std.bytes.of_str(host))) { fail refuse("RP ID mismatch") }
+    if (out.flags & PRESENT) == 0 { fail refuse("user not present") }
+    if (out.flags & VERIFIED) == 0 { fail refuse("user not verified") }
+    out
+}
+
+priv fn number_at(entries: Vec<cbor.MapEntry>, key: i64) -> Option<i64> {
+    for e in entries { if e.key.as_i64() == .Some(key) { return e.value.as_i64() } }
+    .None
+}
+
+priv fn bytes_at(entries: Vec<cbor.MapEntry>, key: i64) -> Vec<u8> {
+    for e in entries { if e.key.as_i64() == .Some(key) { return if e.value is .Bytes { v } { v.clone() } else { [] } } }
+    []
+}
+
+priv fn read_key(cose: [u8]) -> PublicKey fails { Refused } {
+    let value = cbor.decode_with(cose, strict_cbor()) ?? fail refuse("malformed stored key")
+    let .Map { entries } = value else { fail refuse("credential public key is not a COSE map") }
+    let kind = number_at(entries, 1)
+    let algorithm = number_at(entries, 3)
+    if algorithm == .Some(-7) && kind == .Some(2) && number_at(entries, -1) == .Some(1) {
+        let x = bytes_at(entries, -2)
+        let y = bytes_at(entries, -3)
+        if x.len() != 32 || y.len() != 32 { fail refuse("bad EC2 key") }
+        let point: Vec<u8> = [0x04]
+        point.push_bytes(x)
+        point.push_bytes(y)
+        if !tls.ec_point_valid(.P256, point) { fail refuse("Invalid EC key. Point is not on the curve specified.") }
+        return .Ec { point }
+    }
+    if algorithm == .Some(-257) && kind == .Some(3) {
+        let n = bytes_at(entries, -1)
+        let e = bytes_at(entries, -2)
+        if !tls.rsa_key_ok(n, e) { fail refuse("bad RSA key") }
+        return .Rsa { n, e }
+    }
+    fail refuse("unsupported key type")
+}
+
+/// Checks a new passkey and returns what to store.
+pub fn verify_registration(client_data: [u8], attestation: [u8], want: Expected) -> Registered fails { Refused } {
+    check_client_data(client_data, "webauthn.create", want)?
+    let object = cbor.decode_with(attestation, strict_cbor()) ?? fail refuse("attestation object is not CBOR")
+    let .Some(.Bytes { v: raw }) = object.get_text("authData") else { fail refuse("attestation object has no authenticator data") }
+    let data = read_auth_data(raw, want.host)?
+    if (data.flags & ATTESTED) == 0 { fail refuse("no attested credential") }
+    let _ = read_key(data.cose_key)?
+    Registered { id: data.id.clone(), cose_key: data.cose_key.clone(), sign_count: data.sign_count }
+}
+
+/// Checks a sign-in and returns the passkey's new signature count.
+pub fn verify_assertion(given: Assertion, want: Expected, cose_key: [u8], stored_count: i64) -> u32 fails { Refused } {
+    check_client_data(given.client_data, "webauthn.get", want)?
+    let data = read_auth_data(given.auth_data, want.host)?
+    let signed: Vec<u8> = given.auth_data.clone()
+    signed.push_bytes(std.crypto.sha256(given.client_data))
+    let digest = std.crypto.sha256(signed)
+    match read_key(cose_key)? {
+        .Ec { point } => tls.ecdsa_verify(.P256, point, digest, given.signature) ?? fail refuse("bad signature"),
+        .Rsa { n, e } => tls.rsa_pkcs1_verify(n, e, .Sha256, digest, given.signature) ?? fail refuse("bad signature"),
+    }
+    if (data.sign_count > 0 || stored_count > 0) && data.sign_count.to_i64() <= stored_count { fail refuse("signature counter went backwards") }
+    data.sign_count
+}

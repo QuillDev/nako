@@ -1,0 +1,145 @@
+/// Saved sign-ins for MCP servers: `<home>/mcp-tokens/<name>.json`, with the client and sign-in server beside it.
+namespace nako_agent.mcp
+
+pub struct SignInFailed { pub why: str }
+
+priv fn token_file(home: str, name: str, kind: str) -> str { "$home/mcp-tokens/$name$kind.json" }
+
+priv fn read_saved(path: str) -> std.json.Value needs { std.sys.Fs } {
+    std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+}
+
+priv fn save_private(path: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    save_text(path, "${std.json.format_pretty(v.encode()) ?? v.encode()}\n")?
+}
+
+/// Replaces the file whole, so a crash never leaves half a login. Only the owner can read it.
+priv fn save_text(path: str, words: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    let temp = "$path.tmp.${nako_agent.tools.random_name()}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, words)?
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn wall_seconds() -> f64 needs { std.sys.Clock } { nako_agent.db.now() }
+
+pub fn saved_token(home: str, name: str) -> str needs { std.sys.Fs } { nako_agent.tools.arg_text(read_saved(token_file(home, name, "")), "access_token") }
+
+priv fn can_renew(home: str, name: str) -> bool needs { std.sys.Fs } { nako_agent.tools.arg_text(read_saved(token_file(home, name, "")), "refresh_token") != "" }
+
+/// When the login should be renewed, a minute before it ends. None when it can't be or needn't.
+pub fn renew_at(home: str, name: str) -> Option<f64> needs { std.sys.Fs } {
+    let t = read_saved(token_file(home, name, ""))
+    if nako_agent.tools.arg_text(t, "access_token") == "" || nako_agent.tools.arg_text(t, "refresh_token") == "" { return .None }
+    match part(t, "expires_at").as_f64() { .Some(end) => .Some(end - 60.0), .None => .None }
+}
+
+/// Saves what the sign-in server sent. A renewal often leaves out the refresh token, so the old one is kept. `both` uses the given one in any case.
+priv fn save_tokens(home: str, name: str, said: std.json.Value, old_refresh: str, both: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let o = std.json.object()
+    for key in ["access_token", "id_token", "token_type"] { if nako_agent.tools.arg_opt(said, key) is .Some(v) { o.push(key, nako_agent.tools.text(v)) } }
+    let raw = part(said, "expires_in")
+    let lasts = raw.as_f64() ?? (std.num.parse_f64(raw.as_str() ?? "") ?? 0.0)
+    if lasts > 0.0 { o.push("expires_in", std.json.Value.from_f64(lasts)) }
+    if nako_agent.tools.arg_opt(said, "scope") is .Some(v) { o.push("scope", nako_agent.tools.text(v)) }
+    let refresh = nako_agent.tools.arg_text(said, "refresh_token")
+    if refresh == "" || both { refresh = old_refresh.clone() }
+    if refresh != "" { o.push("refresh_token", nako_agent.tools.text(refresh)) }
+    if lasts > 0.0 { o.push("expires_at", std.json.Value.from_f64(wall_seconds() + lasts)) }
+    save_private(token_file(home, name, ""), o.finish())?
+}
+
+/// Encodes a form the way browsers do.
+priv fn form_body(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for f in fields {
+        if out != "" { out.push("&") }
+        out.push(form_word(f.0))
+        out.push("=")
+        out.push(form_word(f.1))
+    }
+    out
+}
+
+priv fn form_word(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '*') { out.push_byte(b) }
+        else if b == ' ' { out.push("+") }
+        else { out.push("%"); out.push(std.text.ascii_upper_str(std.text.to_hex([b]))) }
+    }
+    out
+}
+
+/// How the client proves itself: what it registered with, else the safest way the server takes.
+priv fn client_method(client: std.json.Value, meta: std.json.Value) -> str {
+    let secret = nako_agent.tools.arg_text(client, "client_secret") != ""
+    let takes = strings(part(meta, "token_endpoint_auth_methods_supported"))
+    let own = nako_agent.tools.arg_text(client, "token_endpoint_auth_method")
+    if ["client_secret_basic", "client_secret_post", "none"].any({ m => m == own }) && (takes.len() == 0 || takes.contains(own)) { return own }
+    if takes.len() == 0 { return if secret { "client_secret_basic" } else { "none" } }
+    if secret && takes.contains("client_secret_basic") { return "client_secret_basic" }
+    if secret && takes.contains("client_secret_post") { return "client_secret_post" }
+    if takes.contains("none") || !secret { "none" } else { "client_secret_post" }
+}
+
+/// `basic` is the client's id and secret, when they go in a header.
+priv fn token_request(url: str, form: str, basic: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let q = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(form)).with_header("content-type", "application/x-www-form-urlencoded")?.with_header("accept", "application/json")?
+    if basic == "" { q } else { q.with_header("authorization", "Basic ${std.enc.base64_str(std.bytes.of_str(basic), .Standard)}")? }
+}
+
+/// Asks the sign-in server for tokens. Redirects aren't followed, since the form carries the login.
+priv fn ask_tokens(secure: nako_agent.model.Secure, meta: std.json.Value, client: std.json.Value, given: Vec<(str, str)>) -> std.json.Value
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
+{
+    let url = nako_agent.tools.arg_text(meta, "token_endpoint")
+    let refused = dial_refusal(secure, url, "Sign-in servers")
+    if refused != "" { fail SignInFailed { why: refused } }
+    let id = nako_agent.tools.arg_text(client, "client_id")
+    let secret = nako_agent.tools.arg_text(client, "client_secret")
+    let fields = given.clone()
+    let method = client_method(client, meta)
+    if method != "client_secret_basic" { fields.push(("client_id", id.clone())) }
+    if method == "client_secret_post" && secret != "" { fields.push(("client_secret", secret.clone())) }
+    provide { nako_tls.OpenSsl(secure.test_ca) } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        try {
+            let q = token_request(url, form_body(fields), if method == "client_secret_basic" { "$id:$secret" } else { "" }) ?? fail SignInFailed { why: "The client login can't be sent" }
+            let s = http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout {}), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel.token())?
+            defer http.HttpStream.close(move s)
+            let body = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel.token())?)
+            let said = std.json.Value.parse(body) ?? std.json.Value.Null
+            if !s.is_ok() {
+                let code = nako_agent.tools.arg_text(said, "error")
+                let detail = nako_agent.tools.arg_text(said, "error_description")
+                fail SignInFailed { why: if detail != "" { detail } else if code != "" { code } else { "The sign-in server answered HTTP ${s.status()}" } }
+            }
+            if nako_agent.tools.arg_text(said, "access_token") == "" { fail SignInFailed { why: "The sign-in server sent no access token" } }
+            said
+        } catch {
+            SignInFailed { why } => fail SignInFailed { why },
+            e => fail SignInFailed { why: send_error(e) },
+        }
+    }
+}
+
+/// Renews a login that is over or nearly so, or any renewable one when `refused` says the server turned it down.
+/// Callers must take turns: a refresh token often works only once.
+pub fn renew_login(secure: nako_agent.model.Secure, home: str, name: str, refused: bool)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
+{
+    if !can_renew(home, name) { return }
+    let due = renew_at(home, name) ?? if refused { 0.0 } else { return }
+    if !refused && due > wall_seconds() { return }
+    let meta = read_saved(token_file(home, name, ".meta"))
+    let client = read_saved(token_file(home, name, ".client"))
+    if !meta.is_object() || !client.is_object() { fail SignInFailed { why: "Cannot refresh $name: missing ${if meta.is_object() { "client" } else { "metadata" }} file" } }
+    let refresh = nako_agent.tools.arg_text(read_saved(token_file(home, name, "")), "refresh_token")
+    let said = ask_tokens(secure, meta, client, [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())])?
+    try { save_tokens(home, name, said, refresh)? } catch { std.sys.IoError { kind, .. } => fail SignInFailed { why: "The renewed login couldn't be saved: $kind" } }
+}

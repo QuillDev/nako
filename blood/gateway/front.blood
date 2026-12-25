@@ -1,0 +1,168 @@
+/// The front keeps Slack's and Discord's connections while Nako restarts. It is its own process, so an update doesn't end it.
+/// It numbers what arrives and holds it in memory until Nako says it has it. What it holds is lost if the front itself stops.
+namespace nako_gateway
+
+/// What one platform's connection brought. `wanted` is false until Nako asks for the platform, and again once it turns it off.
+pub struct FrontLine {
+    wanted: bool = false,
+    ready: bool = false,
+    bot: str = "",
+    why: str = "",
+    /// Discord's code for a bot it won't take, or 1 for Slack. 0 when neither refused.
+    refused: i64 = 0,
+    /// Numbers go on from the clock, so a restarted front never gives out one that Nako has already confirmed.
+    last: u64,
+    held: Vec<(u64, std.json.Value)> = [],
+}
+
+pub fn FrontLine.new(now_ms: u64) -> FrontLine { FrontLine { last: now_ms * 1000 } }
+
+priv fn FrontLine.hold(mut l: FrontLine, item: std.json.Value) { l.last += 1; l.held.push((l.last, item.clone())) }
+
+/// Takes over what Slack's connection said so far.
+pub fn FrontLine.gather_slack(mut l: FrontLine, news: std.sync.Channel<SlackNews>) {
+    while news.try_recv() is .Ok(item) {
+        match item {
+            .Ready => { l.ready = true; l.refused = 0; l.why = "" }
+            .Event { team, event } => l.hold(json_object(["team", "event"], [json_str(team), event.clone()])),
+            .Down { why } => { l.ready = false; l.why = why.clone() }
+            .Refused { why } => { l.ready = false; l.refused = 1; l.why = why.clone() }
+            .Ended => {}
+        }
+    }
+}
+
+/// The same for Discord. An item without a `kind` is a message.
+pub fn FrontLine.gather_discord(mut l: FrontLine, news: std.sync.Channel<DiscordNews>) {
+    while news.try_recv() is .Ok(item) {
+        match item {
+            .Ready { bot } => { l.ready = true; l.refused = 0; l.why = ""; l.bot = bot.clone() }
+            .Event { event, edit } => l.hold(json_object(["event", "edit"], [event.clone(), .Bool { value: edit }])),
+            .Change { kind, event } => l.hold(json_object(["event", "kind"], [event.clone(), json_str(kind)])),
+            .Down { why } => { l.ready = false; l.why = why.clone() }
+            .Refused { code } => { l.ready = false; l.refused = code.to_i64() }
+            .Ended => {}
+        }
+    }
+}
+
+/// Forgets everything up to `took`, which Nako has, and answers with what is left.
+pub fn FrontLine.answer(mut l: FrontLine, took: u64) -> str {
+    l.wanted = true
+    l.held.retain { h => h.0 > took }
+    json_object(["ready", "bot", "why", "refused", "last", "items"], [
+        .Bool { value: l.ready }, json_str(l.bot), json_str(l.why), std.json.Value.from_i64(l.refused),
+        std.json.Value.from_i64((if l.held.len() > 0 { l.held[l.held.len() - 1].0 } else { took }).to_i64()), json_list([h.1.clone() for h in l.held]),
+    ]).encode()
+}
+
+/// `answer`, or without a number the platform was turned off, so nothing that came is wanted later.
+pub fn FrontLine.reply(mut l: FrontLine, took: Option<u64>) -> str {
+    let .Some(n) = took else { l = FrontLine { last: l.last }; return "{}" }
+    l.answer(n)
+}
+
+/// Ends the front's connection to a platform.
+pub fn end_link(platform: str) needs { nako_agent.tools.ToolState } { nako_agent.tools.ToolState.stop(if platform == "slack" { SLACK_LINK } else { DISCORD_LINK }) }
+
+priv fn is_wanted(line: std.sync.Shared<std.sync.Mutex<FrontLine>>) -> bool { line.with_mutex { mut l => l.wanted } }
+
+/// Holds Slack's connection for as long as Nako wants it. The tokens are read again for each connection.
+pub fn hold_slack(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<SlackNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    while !over.wait_timeout(100_000_000) {
+        nako_agent.tools.ToolState.go_on(SLACK_LINK)
+        if !is_wanted(line) { continue }
+        let link = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move link)
+        let ends = nako_agent.tools.ToolState.watch(SLACK_LINK, link)
+        defer nako_agent.tools.ToolState.unwatch(ends)
+        let keys = slack_keys(home, at)
+        if keys.bot == "" || keys.app == "" { let _ = news.send(SlackNews.Down { why: NO_SLACK_TOKENS.clone() }); link.token().wait(); continue }
+        provide { ChatWire.Live(keys.secure.test_ca) } { provide { SlackWeb.Http(keys), nako_tls.OpenSsl(keys.secure.test_ca) } { run_slack_socket(keys.secure, news, link.token()) } }
+    }
+}
+
+/// The same for Discord. A bot that Discord refuses waits until it is turned off and on.
+pub fn hold_discord(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<DiscordNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    while !over.wait_timeout(100_000_000) {
+        nako_agent.tools.ToolState.go_on(DISCORD_LINK)
+        if !is_wanted(line) { continue }
+        let link = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move link)
+        let ends = nako_agent.tools.ToolState.watch(DISCORD_LINK, link)
+        defer nako_agent.tools.ToolState.unwatch(ends)
+        let keys = discord_keys(home, at)
+        if keys.token == "" { let _ = news.send(DiscordNews.Down { why: NO_DISCORD_TOKEN.clone() }) } else {
+            provide { nako_tls.OpenSsl(keys.secure.test_ca) } { let _ = run_discord_socket(keys.secure, keys.gateway, keys.token, news, link.token()) }
+        }
+        link.token().wait()
+    }
+}
+
+// Nako's side
+
+/// Where the front is, and the token it takes. `url` is "" when there is none.
+pub struct FrontDoor { pub url: str = "", pub token: str = "" }
+
+/// How long Nako waits after it found nothing new.
+priv const FRONT_REST_NS: u64 = 250_000_000
+
+priv fn ask_front(door: FrontDoor, path: str) -> Option<std.json.Value> needs { ChatWire } {
+    try {
+        let res = ChatWire.ask(http.ClientRequest.post("${door.url}/news/$path").with_bearer(door.token)?.with_timeout(http.ClientTimeout { total_ms: 5000 }).with_max_response_bytes(268_435_456))?
+        if res.status == 200 { .Some(std.json.Value.parse_bytes(res.bytes())?) } else { .None }
+    } catch { _ => .None }
+}
+
+/// Tells the front that a platform was turned off.
+pub fn leave_front(door: FrontDoor, platform: str) needs { ChatWire } { let _ = ask_front(door, "$platform/off") }
+
+/// Passes on what the front holds until `stop`. A batch is confirmed before `each` gets it, so no message is ever acted on twice.
+/// One that wasn't confirmed yet stays with the front for the next Nako. `state` gets the front's answer whenever the connection changed.
+priv fn follow_front(door: FrontDoor, platform: str, stop: std.tasks.CancelToken, state: std.json.Value -> () from { state }, each: std.json.Value -> () from { each }) needs { ChatWire, std.tasks.Tasks } {
+    let took: u64 = 0
+    let batch: Vec<std.json.Value> = []
+    let was: str = ""
+    while !stop.is_cancelled() {
+        let said = ask_front(door, "$platform/$took") ?? json_object(["why"], [json_str("The front isn't answering")])
+        let now = "${json_flag(said, "ready")} ${json_text(said, "bot") ?? ""} ${json_text(said, "why") ?? ""} ${json_get(said, "refused").as_i64() ?? 0}"
+        if now != was { state(said); was = now }
+        if json_get(said, "last").as_i64() is .Some(last) {
+            for item in std.mem.take(mut batch) { each(item) }
+            took = last.to_u64()
+            let items = json_get(said, "items")
+            for i in 0..items.len() { batch.push(items.at(i) ?? std.json.Value.Null) }
+            if batch.len() > 0 { continue }
+        }
+        if stop.wait_timeout(FRONT_REST_NS) { break }
+    }
+}
+
+/// Slack's news from the front instead of its own connection.
+pub fn follow_slack(door: FrontDoor, news: std.sync.Channel<SlackNews>, stop: std.tasks.CancelToken) needs { ChatWire, std.tasks.Tasks } {
+    follow_front(door, "slack", stop, { said =>
+        let why = json_text(said, "why") ?? ""
+        if json_flag(said, "ready") { let _ = news.send(SlackNews.Ready) }
+        else if (json_get(said, "refused").as_i64() ?? 0) != 0 { let _ = news.send(SlackNews.Refused { why }) }
+        else if why != "" { let _ = news.send(SlackNews.Down { why }) }
+    }, { item => let _ = news.send(SlackNews.Event { team: json_text(item, "team") ?? "", event: json_get(item, "event") }) })
+}
+
+/// The same for Discord.
+pub fn follow_discord(door: FrontDoor, news: std.sync.Channel<DiscordNews>, stop: std.tasks.CancelToken) needs { ChatWire, std.tasks.Tasks } {
+    follow_front(door, "discord", stop, { said =>
+        let why = json_text(said, "why") ?? ""
+        let refused = json_get(said, "refused").as_i64() ?? 0
+        if json_flag(said, "ready") { let _ = news.send(DiscordNews.Ready { bot: json_text(said, "bot") ?? "" }) }
+        else if refused != 0 { let _ = news.send(DiscordNews.Refused { code: refused.to_u16() }) }
+        else if why != "" { let _ = news.send(DiscordNews.Down { why }) }
+    }, { item =>
+        let event = json_get(item, "event")
+        if json_text(item, "kind") is .Some(kind) { let _ = news.send(DiscordNews.Change { kind, event }) }
+        else { let _ = news.send(DiscordNews.Event { event, edit: json_flag(item, "edit") }) }
+    })
+}

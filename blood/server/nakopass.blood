@@ -1,0 +1,544 @@
+/// Nakopass: the master password, the sessions it unlocks, and the routes for saved logins and Nako's passkeys.
+/// The browser extension and the Android app unlock the vault. Portal's own pages use the owner's sign-in.
+namespace nako_server
+
+priv const EXTENSION: str = "chrome-extension://cmiedggglgmacmboadhgdcainnfkiego"
+priv const BAD_BODY: str = "Invalid request body"
+priv const MASTER_KEY: str = "nakopass-master-hash"
+priv const PROOF_SECONDS: f64 = 120.0
+priv const MAX_SESSIONS: u64 = 128
+priv const MAX_PROOFS: u64 = 64
+
+priv struct VaultSession { client: str, expires: f64 }
+
+priv struct VaultProof { expires: f64, challenge: Vec<u8>, binding: str }
+
+/// A new master password on its way to the database, which only the main thread uses.
+priv struct MasterSave { id: u64, login: str, previous: str, hash: str }
+
+/// Held in memory. A restart locks the vault.
+pub struct Nakopass {
+    priv sessions: Map<str, VaultSession>, priv proofs: Map<str, VaultProof>,
+    /// The saved hash as last read, and the password checks running against it.
+    priv hash: str = "", priv attempts: Vec<f64> = [], priv checking: u64 = 0,
+    priv saves: Vec<MasterSave> = [], priv last_save: u64 = 0, priv answers: Map<u64, u16>,
+    /// A passkey is signing. Two at once could give a site the same use count twice.
+    priv signing: bool = false,
+    /// Which desktops' Chrome is being loaded or signed in on, by desktop, the run of Chrome each was last loaded into, and the last failed load.
+    pub chromes: Map<str, str>, pub loaded: Map<str, str>, pub failed: Map<str, FailedLoad>,
+    /// A pass over idle and finished desktops is under way.
+    pub reaping: bool = false,
+    /// A document sync runs.
+    pub syncing: bool = false,
+}
+
+pub fn Nakopass.new() -> Nakopass { Nakopass { sessions: Map.new(), proofs: Map.new(), answers: Map.new(), chromes: Map.new(), loaded: Map.new(), failed: Map.new() } }
+
+@derive(std.Json)
+priv struct MasterStatus { configured: bool }
+
+@derive(std.Json)
+priv struct MasterWrite { current: Option<str>, password: str }
+
+@derive(std.Json)
+priv struct UnlockScope { action: str, origin: str, rp_id: str, challenge: str }
+
+@derive(std.Json)
+priv struct UnlockWrite { password: str, scope: Option<UnlockScope> }
+
+@derive(std.Json)
+priv struct UnlockReply { token: str }
+
+@derive(std.Json)
+priv struct PasskeySave { passkey: PasskeyWrite, challenge: str }
+
+@derive(std.Json)
+priv struct ProofScope { action: str, origin: str, rp_id: str, challenge: str, target: str }
+
+@derive(std.Json)
+priv struct ProvenSave { proof: LoginFinish, challenge: str, passkey: PasskeyWrite }
+
+@derive(std.Json)
+priv struct ProvenAsk { proof: LoginFinish, assertion: PasskeyAsk }
+
+@derive(std.Json)
+priv struct PageAsk { url: str }
+
+@derive(std.Json)
+priv struct FillAsk { url: str, id: str, field: str }
+
+@derive(std.Json)
+priv struct FillValue { value: str }
+
+@derive(std.Json)
+priv struct SuggestedLogin { id: str, label: str, username: Option<str>, has_password: bool, has_totp: bool }
+
+@derive(std.Json)
+priv struct Suggestions { logins: Vec<SuggestedLogin>, passkeys: Vec<PasskeyInfo> }
+
+priv fn bare(status: u16) -> Refused { Refused { status, message: "" } }
+priv fn locked() -> Refused { Refused { status: 401, message: "Unlock nakopass" } }
+
+/// Reads a body whose optional fields may be left out but not null.
+priv fn read_vault_body<T: std.Json>(req: http.Request, optional: [str]) -> T fails { Refused } {
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    refuse_null(raw, optional, BAD_BODY)?
+    read_body<T>(req, BAD_BODY)?
+}
+
+// Who may use the vault
+
+/// Routes that check a vault session themselves, with no Portal sign-in.
+pub fn opens_vault(route: Route) -> bool { route is .VaultUnlock | .VaultLock | .VaultSave | .VaultAssert }
+
+/// Routes an unlocked extension or app may use instead of the owner's sign-in.
+pub fn takes_vault_session(route: Route) -> bool {
+    route is .VaultLogins | .SaveLogin | .LoginSecret | .LoginCode | .RemoveLogin | .ImportLogins
+        | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .RemoveAgentPasskey | .VaultSuggestions | .VaultFill
+}
+
+/// `PASSKEY_` and then capitals, digits and _.
+priv fn is_passkey_path_name(name: str) -> bool {
+    if !name.starts_with(PASSKEY_PREFIX) || name.len() == PASSKEY_PREFIX.len() { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return false } }
+    true
+}
+
+/// Whether the extension may write here from its own origin.
+pub fn is_extension_write(route: Option<Route>, req: http.Request) -> bool {
+    let r = route ?? return false
+    let allowed = opens_vault(r) || takes_vault_session(r) || r is .ProofOptions | .ProvenSave | .ProvenAssert
+    // Other secrets share the passkeys' names, so the extension may only name a passkey.
+    if r is .RemoveAgentPasskey && !is_passkey_path_name(path_param(req)) { return false }
+    if r is .LoginSecret | .LoginCode | .RemoveLogin && !is_login_id(path_param(req)) { return false }
+    allowed && req.method() is .Post && req.header("Origin") == .Some(EXTENSION.clone()) && req.header("X-Nako-Extension") == .Some("1")
+}
+
+priv fn vault_client(req: http.Request, site: Site) -> str fails { Refused } {
+    if !is_https(site) { fail bare(403) }
+    let origin = req.header("Origin")
+    if req.header("X-Nako-Extension") == .Some("1") && (origin == .Some(EXTENSION.clone()) || (origin.is_none() && req.method() is .Get)) { return "chrome" }
+    if req.header("X-Nako-Client") == .Some("android") && origin == .Some(site.web_origin()) && req.header("Sec-Fetch-Mode").is_none() { return "android" }
+    fail bare(403)
+}
+
+/// Which client holds the session. A hosted desktop's token never gets here, see desktop_tokens.blood.
+pub fn vault_session(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { std.sys.Clock } fails { Refused } {
+    let token = req.header("X-Nako-Vault") ?? ""
+    let found: Option<VaultSession> = realm.with_mutex { mut r => r.nakopass.sessions.lookup(token) }
+    let session = found ?? fail locked()
+    if session.expires <= nako_agent.db.now() || session.client != vault_client(req, site)? { fail locked() }
+    session.client.clone()
+}
+
+/// Only an unlocked extension may vouch that the owner is there.
+priv fn need_extension(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { std.sys.Clock } fails { Refused } {
+    if vault_session(req, realm, site)? != "chrome" { fail bare(403) }
+}
+
+// The master password. Checking one takes a while and 64 MiB, so that runs on worker threads.
+
+priv struct SavedHash { salt: Vec<u8>, tag: Vec<u8>, memory: u32, rounds: u32, lanes: u32 }
+
+priv fn unpadded(raw: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(raw, .StandardNoPad)).ok() }
+
+/// Reads `$argon2id$v=19$m=65536,t=3,p=1$salt$hash`.
+priv fn read_hash(raw: str) -> Option<SavedHash> {
+    let parts = raw.split("$")
+    if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" { return .None }
+    let out = SavedHash { salt: unpadded(parts[4]) ?? return .None, tag: unpadded(parts[5]) ?? return .None, memory: 0, rounds: 0, lanes: 0 }
+    for pair in parts[3].split(",") {
+        if pair.len() < 3 { return .None }
+        let n = std.num.parse_u64(pair[2..]) ?? return .None
+        if n == 0 || n > 1_048_576 { return .None }
+        match pair[..2] { "m=" => out.memory = n.to_u32(), "t=" => out.rounds = n.to_u32(), "p=" => out.lanes = n.to_u32(), _ => return .None }
+    }
+    if out.memory == 0 || out.rounds == 0 || out.lanes == 0 { .None } else { .Some(out) }
+}
+
+priv fn is_password(given: str, saved: SavedHash) -> bool {
+    let tag = std.crypto.argon2id(std.bytes.of_str(given), saved.salt, saved.memory, saved.rounds, saved.lanes, saved.tag.len()) ?? return false
+    std.crypto.ct_eq(tag, saved.tag)
+}
+
+priv fn hash_password(given: str) -> str needs { std.sys.Random } fails { std.os.Errno, Refused } {
+    let salt = std.sys.Random.bytes(32)?
+    let tag = std.crypto.argon2id(std.bytes.of_str(given), salt, 65_536, 3, 1, 32) ?? fail Refused { status: 500, message: "The password couldn't be saved" }
+    "$$argon2id$$v=19$$m=65536,t=3,p=1$$${std.enc.base64_str(salt, .StandardNoPad)}$$${std.enc.base64_str(tag, .StandardNoPad)}"
+}
+
+/// Checks a password. Every client shares one limit: 8 wrong ones a minute, 2 checks at once.
+priv fn check_password(given: str, expected: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Clock } fails { Refused } {
+    let now = nako_agent.db.now()
+    let admitted = realm.with_mutex { mut r =>
+        r.nakopass.attempts.retain { at => at > now - 60.0 }
+        let room = r.nakopass.attempts.len() + r.nakopass.checking < 8 && r.nakopass.checking < 2
+        if room { r.nakopass.checking += 1 }
+        room
+    }
+    if !admitted { fail Refused { status: 429, message: "Too many attempts. Try again in a minute." } }
+    let saved = read_hash(expected)
+    let right = if saved is .Some(s) { given != "" && nako_agent.text.units(given) <= 1024 && is_password(given, s) } else { false }
+    let ended = nako_agent.db.now()
+    let same = realm.with_mutex { mut r =>
+        r.nakopass.checking -= 1
+        if !right && saved.is_some() { r.nakopass.attempts.push(ended) }
+        r.nakopass.hash == expected
+    }
+    if saved.is_none() { fail Refused { status: 500, message: "The saved master password can't be read" } }
+    if !right { fail Refused { status: 403, message: "Incorrect master password. Try again." } }
+    if !same { fail changed_password() }
+}
+
+priv fn changed_password() -> Refused { Refused { status: 409, message: "Master password changed. Try again." } }
+
+/// Reads the saved hash before a request leaves for a worker.
+pub fn admit_vault(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { PortalStore } fails { sql.Error, Refused } {
+    if route is .VaultUnlock { let _ = vault_client(req, site)? }
+    if route is .SetMaster && !is_https(site) { fail bare(403) }
+    let hash = std.json.decode<str>(PortalStore.meta(MASTER_KEY)? ?? "\"\"") ?? ""
+    realm.with_mutex { mut r => r.nakopass.hash = hash.clone() }
+}
+
+/// Saves new master passwords that workers have hashed, if nothing changed meanwhile.
+pub fn save_masters(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PortalStore, std.sys.Clock } fails { sql.Error } {
+    let waiting = realm.with_mutex { mut r => std.mem.replace(mut r.nakopass.saves, []) }
+    for one in waiting {
+        let status: u16 = 500
+        let current = realm.with_mutex { mut r => r.nakopass.hash.clone() }
+        let signed_in = one.login == "" || ((try PortalStore.login(one.login, nako_agent.db.now())).ok() ?? .None).is_some()
+        if !signed_in { status = 401 } else if current != one.previous { status = 409 } else if (try PortalStore.set_meta(MASTER_KEY, std.json.encode(one.hash))).is_ok() { status = 200 }
+        realm.with_mutex { mut r =>
+            if status == 200 { r.nakopass.hash = one.hash.clone(); r.nakopass.sessions = Map.new(); r.nakopass.attempts = [] }
+            r.nakopass.answers.insert(one.id, status)
+        }
+    }
+}
+
+priv fn set_master(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+    let body = read_vault_body<MasterWrite>(req, ["current"])?
+    if body.password == "" { fail refuse(BAD_BODY) }
+    if nako_agent.text.units(body.password) > 1024 || nako_agent.text.count_chars(body.password) < 15 || nako_agent.text.is_blank(body.password) { fail refuse("Use at least 15 characters.") }
+    let previous = realm.with_mutex { mut r => r.nakopass.hash.clone() }
+    if previous != "" { check_password(body.current ?? "", previous, realm)? }
+    let hash = hash_password(body.password)?
+    let login = cookie_login(req, site)
+    let id = realm.with_mutex { mut r =>
+        r.nakopass.last_save += 1
+        r.nakopass.saves.push(MasterSave { id: r.nakopass.last_save, login: login.clone(), previous: previous.clone(), hash: hash.clone() })
+        r.nakopass.last_save
+    }
+    while !is_closing(realm) {
+        let status: Option<u16> = realm.with_mutex { mut r => r.nakopass.answers.shift_remove(id) }
+        match status {
+            .Some(200) => return ok_reply(),
+            .Some(401) => fail sign_in_first(),
+            .Some(409) => fail changed_password(),
+            .Some(_) => break,
+            .None => std.sys.Clock.sleep(std.time.millis(10)),
+        }
+    }
+    fail Refused { status: 500, message: "The password couldn't be saved" }
+}
+
+priv fn unlock_vault(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+    let client = vault_client(req, site)?
+    let password = read_vault_body<UnlockWrite>(req, ["scope"])?.password
+    if password == "" { fail refuse(BAD_BODY) }
+    let expected = realm.with_mutex { mut r => r.nakopass.hash.clone() }
+    if expected == "" { fail Refused { status: 409, message: "Set your master password in Portal → Settings → Account first." } }
+    check_password(password, expected, realm)?
+    let token = random_token(32)?
+    let now = nako_agent.db.now()
+    let session = VaultSession { client: client.clone(), expires: now + (if client == "chrome" { 86_400.0 } else { 900.0 }) }
+    let opened = realm.with_mutex { mut r =>
+        r.nakopass.sessions.retain { _, s => s.expires > now }
+        // The password may have changed since it was checked.
+        let room = r.nakopass.sessions.len() < MAX_SESSIONS
+        let current = r.nakopass.hash == expected
+        if room && current { r.nakopass.sessions.insert(token.clone(), session.clone()) }
+        (room, current)
+    }
+    if !opened.1 { fail changed_password() }
+    if !opened.0 { fail Refused { status: 429, message: "Too many active sessions. Lock another client first." } }
+    json_reply(UnlockReply { token })
+}
+
+// Proof that the owner is there, made with their Portal passkey for one operation on one site
+
+priv fn proof_binding(req: http.Request, by: Caller, s: ProofScope, site: Site) -> str fails { Refused } {
+    if req.header("Origin") != .Some(EXTENSION.clone()) || by.login == "" || by.account.role != "owner" { fail bare(403) }
+    let page = std.url.parse(s.origin) ?? fail bare(400)
+    if page.scheme != "https" || page.origin() != s.origin || page.host != s.rp_id || s.rp_id == site.own_host { fail bare(400) }
+    let parts: Vec<str> = [by.login.clone(), s.action.clone(), s.origin.clone(), s.rp_id.clone(), s.challenge.clone(), s.target.clone()]
+    nako_gateway.sha256_hex(std.json.encode(parts))
+}
+
+priv fn proof_options(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno }
+{
+    let scope = read_vault_body<ProofScope>(req, [])?
+    if (scope.action != "save" && scope.action != "assert") || scope.origin == "" || scope.rp_id == "" || scope.challenge == "" || scope.target == "" { fail refuse(BAD_BODY) }
+    let binding = proof_binding(req, by, scope, site)?
+    let id = random_token(16)?
+    let challenge = std.sys.Random.bytes(32)?
+    let shown = b64url(challenge)
+    let now = nako_agent.db.now()
+    let proof = VaultProof { expires: now + PROOF_SECONDS, challenge, binding }
+    let room = realm.with_mutex { mut r =>
+        r.nakopass.proofs.retain { _, p => p.expires > now }
+        let room = r.nakopass.proofs.len() < MAX_PROOFS
+        if room { r.nakopass.proofs.insert(id.clone(), proof.clone()) }
+        room
+    }
+    if !room { fail bare(429) }
+    let allow = [Descriptor { r#type: "public-key", id: b64url(p.id) } for p in PortalStore.passkeys("default")?]
+    json_reply(LoginOptions { challenge_id: id, public_key: RequestOptions { challenge: shown, rp_id: site.own_host.clone(), user_verification: "required", allow_credentials: allow, timeout: 120_000 } })
+}
+
+/// Each proof works once, for what it was asked for.
+priv fn finish_proof(req: http.Request, by: Caller, given: LoginFinish, scope: ProofScope, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { PortalStore, std.sys.Clock } fails { Refused, sql.Error }
+{
+    let taken: Option<VaultProof> = realm.with_mutex { mut r => r.nakopass.proofs.shift_remove(given.challenge_id) }
+    let proof = taken ?? fail bare(403)
+    if proof.expires <= nako_agent.db.now() || proof.binding != proof_binding(req, by, scope, site)? { fail bare(403) }
+    let id = unb64url(given.credential.id)?
+    let account = PortalStore.account_of(id)? ?? fail bare(403)
+    let stored = PortalStore.passkey(id)? ?? fail bare(403)
+    if account.role != "owner" { fail bare(403) }
+    let answer = Assertion { client_data: unb64url(given.credential.client_data)?, auth_data: unb64url(given.credential.auth_data)?, signature: unb64url(given.credential.signature)? }
+    let want = Expected { challenge: proof.challenge.clone(), origin: EXTENSION.clone(), host: site.own_host.clone() }
+    let count = verify_assertion(answer, want, stored.cose_key, stored.sign_count)?
+    if !PortalStore.used_passkey(id, stored.sign_count, count, nako_agent.db.now())? { fail bare(403) }
+}
+
+// Which sites a login is for
+
+priv const GOOGLE_HOSTS: [str; 11] = ["accounts.google.com", "google.com", "www.google.com", "gmail.com", "mail.google.com", "youtube.com", "www.youtube.com", "drive.google.com", "docs.google.com", "calendar.google.com", "myaccount.google.com"]
+
+priv fn is_google(host: str) -> bool { for h in GOOGLE_HOSTS { if h == host { return true } }; false }
+
+priv fn is_okta(host: str) -> bool {
+    for end in [".okta.com", ".oktapreview.com", ".okta-emea.com", ".okta-gov.com"] { if host.ends_with(end) { return true } }
+    false
+}
+
+/// Whether a login saved for `uris` may be used on `page`.
+priv fn is_for_page(page: std.url.Url, uris: Vec<str>) -> bool {
+    let loopback = page.scheme == "http" && (page.host == "127.0.0.1" || page.host == "localhost" || page.host == "[::1]")
+    if page.scheme != "https" && !loopback { return false }
+    for raw in uris {
+        let u = std.url.parse(if raw.contains("://") { raw.clone() } else { "https://$raw" }) ?? continue
+        if loopback { if u.scheme == "http" && u.origin() == page.origin() { return true }; continue }
+        if u.scheme != "https" || u.port != page.port { continue }
+        if u.host == page.host { return true }
+        // Each Okta tenant is its own site.
+        if is_okta(page.host) || is_okta(u.host) { continue }
+        if page.host == "accounts.google.com" && is_google(u.host) { return true }
+        if page.host == "www.${u.host}" || u.host == "www.${page.host}" { return true }
+    }
+    false
+}
+
+priv fn is_passkey_for(page: std.url.Url, p: PasskeyInfo) -> bool {
+    if page.scheme == "https" && page.port.is_none() && is_google(page.host) {
+        let sign_in = std.url.parse("https://accounts.google.com") ?? return false
+        return is_for_page(sign_in, [p.origin.clone()]) && (p.rp_id == "google.com" || p.rp_id == "accounts.google.com")
+    }
+    is_for_page(page, [p.origin.clone()]) && rp_matches(p.rp_id, page.host)
+}
+
+priv fn suggest(home: str, url: str) -> Suggestions needs { std.sys.Fs } fails { bsqlite.Error, Refused } {
+    let page = std.url.parse(url) ?? fail bare(400)
+    Suggestions {
+        logins: [SuggestedLogin { id: l.id.clone(), label: l.label.clone(), username: l.username.clone(), has_password: l.has_password, has_totp: l.has_totp } for l in list_logins(home)? if is_for_page(page, l.uris)],
+        passkeys: [p.clone() for p in [passkey_info(e) for e in read_passkeys(home, "")?] if is_passkey_for(page, p)],
+    }
+}
+
+priv fn fill_value(home: str, ask: FillAsk) -> FillValue needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Refused } {
+    let wrong = Refused { status: 403, message: "This login is not saved for this site" }
+    let page = std.url.parse(ask.url) ?? fail wrong
+    let found = [e.clone() for e in read_logins(home, "")? if e.id == ask.id]
+    if found.len() == 0 || !is_for_page(page, found[0].login.uris) { fail Refused { status: 403, message: "This login is not saved for this site" } }
+    let value = match ask.field {
+        "username" => found[0].login.username.clone() ?? "",
+        "password" => found[0].login.password.clone() ?? "",
+        _ => match login_code(home, ask.id)? { .Some(c) => c.code.clone(), .None => "" },
+    }
+    if value == "" { fail Refused { status: 404, message: "This login has no ${ask.field}" } }
+    FillValue { value }
+}
+
+// Routes
+
+/// Whether a passkey for `rp` would work on other people's sites too.
+priv fn is_shared_site(rp: str) -> bool {
+    let name = std.text.ascii_lower_str(nako_agent.text.trim(rp))
+    is_public_suffix(if name.ends_with(".") { name[..name.len() - 1].clone() } else { name })
+}
+
+/// A site may use its own name or a parent domain it owns, and Portal's name can't be used from another address.
+priv fn need_site(origin: str, rp: str, saving: bool, site: Site) fails { Refused } {
+    let url = std.url.parse(origin) ?? fail bare(400)
+    if url.scheme != "https" || url.origin() != origin || rp == "" || !(rp == url.host || (rp_matches(rp, url.host) && !(saving && is_shared_site(rp)))) { fail bare(400) }
+    if rp == site.own_host && url.origin() != site.web_origin() { fail bare(400) }
+}
+
+priv fn read_passkey_body(req: http.Request) -> PasskeyWrite fails { Refused } {
+    let body = read_body<PasskeyWrite>(req, BAD_BODY)?
+    check_passkey_write(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? std.json.Value.Null, body)?
+    body
+}
+
+priv fn read_ask_body(req: http.Request) -> PasskeyAsk fails { Refused } {
+    let body = read_body<PasskeyAsk>(req, BAD_BODY)?
+    check_passkey_ask(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? std.json.Value.Null, body)?
+    body
+}
+
+priv fn body_part(req: http.Request, key: str) -> std.json.Value { json_at(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? std.json.Value.Null, key) }
+
+/// The part of a route that uses the vault's files. It can run again when another process has them.
+priv fn vault_reply(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken }
+{
+    match route {
+        .VaultLogins => json_reply(list_logins(home)?),
+        .SaveLogin => json_reply(save_login(home, read_login_write(req)?)?.0),
+        .LoginSecret => json_reply(reveal_login(find_login(home, path_param(req))? ?? fail Refused { status: 404, message: "Login not found" })),
+        .LoginCode => json_reply(login_code(home, path_param(req))? ?? fail Refused { status: 404, message: "No OTP configured for this login" }),
+        .RemoveLogin => json_reply(SecretRemoval { removed: remove_login(home, path_param(req))? }),
+        .AgentPasskeys => json_reply([passkey_info(e) for e in read_passkeys(home, "")?]),
+        .SaveAgentPasskey | .VaultSave | .ProvenSave => {
+            let body = if route is .SaveAgentPasskey { read_passkey_body(req)? } else if route is .VaultSave { read_body<PasskeySave>(req, BAD_BODY)?.passkey } else { read_body<ProvenSave>(req, BAD_BODY)?.passkey }
+            let saved = save_passkey(home, body)?
+            realm.with_mutex { mut r => r.hub.broadcast(Frame.SecretsChanged) }
+            json_reply(saved)
+        }
+        .AssertPasskey => json_reply(sign_alone(home, read_ask_body(req)?, false, realm)?),
+        .VaultAssert => json_reply(sign_alone(home, read_ask_body(req)?, true, realm)?),
+        .ProvenAssert => json_reply(sign_alone(home, read_body<ProvenAsk>(req, BAD_BODY)?.assertion, true, realm)?),
+        .RemoveAgentPasskey => {
+            let removed = remove_passkey_secret(home, path_param(req))?
+            realm.with_mutex { mut r => r.hub.broadcast(Frame.SecretsChanged) }
+            json_reply(SecretRemoval { removed })
+        }
+        .VaultSuggestions => {
+            let url = read_body<PageAsk>(req, BAD_BODY)?.url
+            if url == "" { fail refuse(BAD_BODY) }
+            json_reply(suggest(home, url)?)
+        }
+        .VaultFill => {
+            let ask = read_body<FillAsk>(req, BAD_BODY)?
+            if ask.url == "" || ask.id == "" || !(ask.field == "username" || ask.field == "password" || ask.field == "totp") { fail refuse(BAD_BODY) }
+            json_reply(fill_value(home, ask)?)
+        }
+        _ => fail bare(404),
+    }
+}
+
+/// Whether the page may ask for a passkey of the site it names.
+priv fn check_assert_site(req: http.Request, site: Site) fails { Refused } {
+    let ask = read_ask_body(req)?
+    if ask.cross_origin == .Some(true) { fail bare(400) }
+    need_site(ask.origin, ask.rp_id ?? "", false, site)?
+}
+
+/// Signs when no other passkey is. Otherwise the caller tries again.
+priv fn sign_alone(home: str, ask: PasskeyAsk, verified: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> SignedAssertion
+    needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+{
+    let free = realm.with_mutex { mut r => let was = r.nakopass.signing; r.nakopass.signing = true; !was }
+    if !free { fail bsqlite.Error.Busy }
+    defer realm.with_mutex { mut r => r.nakopass.signing = false }
+    sign_challenge(home, ask, verified)?
+}
+
+/// Settles what has to be checked once, before the vault is used.
+priv fn check_vault_request(route: Route, req: http.Request, by: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { PortalStore, std.sys.Clock } fails { Refused, sql.Error }
+{
+    if route is .VaultSave {
+        need_extension(req, realm, site)?
+        let body = read_body<PasskeySave>(req, BAD_BODY)?
+        check_passkey_write(body_part(req, "passkey"), body.passkey)?
+        if body.challenge == "" { fail refuse(BAD_BODY) }
+        need_site(body.passkey.origin, body.passkey.rp_id, true, site)?
+    }
+    if route is .VaultAssert {
+        need_extension(req, realm, site)?
+        check_assert_site(req, site)?
+    }
+    if route is .ProvenSave {
+        let body = read_body<ProvenSave>(req, BAD_BODY)?
+        check_passkey_write(body_part(req, "passkey"), body.passkey)?
+        if body.challenge == "" { fail refuse(BAD_BODY) }
+        let scope = ProofScope { action: "save", origin: body.passkey.origin.clone(), rp_id: body.passkey.rp_id.clone(), challenge: body.challenge.clone(), target: body.passkey.credential_id.clone() }
+        finish_proof(req, by ?? fail sign_in_first(), body.proof, scope, realm, site)?
+    }
+    if route is .ProvenAssert {
+        let body = read_body<ProvenAsk>(req, BAD_BODY)?
+        let ask = body.assertion.clone()
+        check_passkey_ask(body_part(req, "assertion"), ask)?
+        if ask.rp_id.is_none() || ask.cross_origin == .Some(true) { fail bare(400) }
+        let scope = ProofScope { action: "assert", origin: ask.origin.clone(), rp_id: ask.rp_id ?? "", challenge: ask.challenge.clone(), target: ask.name.clone() }
+        finish_proof(req, by ?? fail sign_in_first(), body.proof, scope, realm, site)?
+    }
+}
+
+/// `by` is who is signed in to Portal, which a vault session doesn't need.
+pub fn answer_vault(route: Route, req: http.Request, by: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused, sql.Error, std.os.Errno }
+{
+    if route is .VaultLock {
+        let _ = vault_session(req, realm, site)?
+        let token = req.header("X-Nako-Vault") ?? ""
+        let _ = realm.with_mutex { mut r => r.nakopass.sessions.shift_remove(token).is_some() }
+        return ok_reply()
+    }
+    if route is .MasterStatus {
+        if !is_https(site) { fail bare(403) }
+        return json_reply(MasterStatus { configured: (std.json.decode<str>(PortalStore.meta(MASTER_KEY)? ?? "\"\"") ?? "") != "" })
+    }
+    if route is .ProofOptions { return proof_options(req, by ?? fail sign_in_first(), realm, site)? }
+    if !Gateway.online() { fail offline() }
+    check_vault_request(route, req, by, realm, site)?
+    use_vault(route, req, realm, site.home)?
+}
+
+/// Does what the route asks, once everything about the request has been checked.
+priv fn use_vault(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused } {
+    // This can hold up the server's main thread, so it gives up after 2 seconds.
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < deadline {
+        try { return vault_reply(route, req, realm, home)? } catch {
+            Refused { status, message } => fail Refused { status, message },
+            nako_agent.vault.BadToken { why } => fail refuse(why),
+            bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(10)),
+            _ => break,
+        }
+    }
+    std.sys.Stdio.eprintln("portal: the vault couldn't be read or changed")
+    fail Refused { status: 500, message: "The vault couldn't be read or changed" }
+}
+
+/// Unlocking, a new master password and imports take too long for the main thread.
+pub fn answer_slow_vault(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused }
+{
+    try {
+        match route {
+            .VaultUnlock => unlock_vault(req, realm, site)?,
+            .SetMaster => set_master(req, realm, site)?,
+            _ => import_bitwarden(req, realm, site.home)?,
+        }
+    } catch {
+        Refused { status, message } => fail Refused { status, message },
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("portal: no random numbers for the vault")
+            fail Refused { status: 500, message: "The vault couldn't be read or changed" }
+        }
+    }
+}

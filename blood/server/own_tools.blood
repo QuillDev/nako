@@ -1,0 +1,143 @@
+/// The tools that need this server itself: the browser behind browser_exec and browser_vault, who may drive which desktop, the desktop tool, drive_comments_watch, the review tools, and image_generate.
+namespace nako_server
+
+pub fn browser_settings(config: std.json.Value, home: str, secure: nako_agent.model.Secure) -> nako_agent.tools.BrowserSettings {
+    let c = nako_gateway.json_get(config, "browser")
+    nako_agent.tools.BrowserSettings { cdp_url: nako_gateway.json_text(c, "cdp_url") ?? "", chrome_path: nako_gateway.json_text(c, "chrome_path") ?? "", root_home: home.clone(), secure: secure.clone() }
+}
+
+/// Answers those and passes the rest on.
+pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, wires: std.sync.Shared<std.sync.Mutex<nako_tls.Table>>, settings: nako_agent.tools.BrowserSettings, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>): nako_agent.tools.HostTools
+    needs { nako_agent.tools.HostTools, nako_tls.C, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+{
+    fn specs() -> Vec<nako_agent.tools.ToolSpec> {
+        let all = nako_agent.tools.HostTools.specs()
+        all.push(nako_agent.tools.ToolSpec { name: "browser_list_logins", description: LIST_LOGINS_ABOUT.clone(), schema: LIST_LOGINS_SCHEMA.clone(), deferred: true })
+        all.push(nako_agent.tools.ToolSpec { name: "browser_sign_in", description: SIGN_IN_ABOUT.clone(), schema: SIGN_IN_SCHEMA.clone(), deferred: true })
+        all.push(nako_agent.tools.ToolSpec { name: "browser_register_passkey", description: REGISTER_ABOUT.clone(), schema: REGISTER_SCHEMA.clone(), deferred: true })
+        if module_config(site, "desktops") is .Some(_) { all.push(nako_agent.tools.ToolSpec { name: "desktop", description: DESKTOP_ABOUT.clone(), schema: DESKTOP_SCHEMA.clone(), deferred: true }) }
+        if module_config(site, "skydive") is .Some(_) { all.append_move(dive_specs()) }
+        if module_config(site, CHANNEL) is .Some(_) { all.push(nako_agent.tools.ToolSpec { name: "drive_comments_watch", description: WATCH_ABOUT.clone(), schema: WATCH_SCHEMA.clone(), deferred: true }) }
+        if review_settings(site).is_some() { all.append_move(review_specs()) }
+        for s in own_tool_specs(realm) { if !all.any({ t => t.name == s.name }) { all.push(s.clone()) } }
+        if module_config(site, "image") is .Some(_) { all.push(nako_agent.tools.ToolSpec { name: "image_generate", description: nako_agent.model.IMAGE_ABOUT.clone(), schema: nako_agent.model.IMAGE_SCHEMA.clone(), deferred: true }) }
+        all
+    }
+    fn call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value {
+        let erp = nako_agent.tools.erp_tool(ctx, name)
+        if erp != "" { return run_erp(site, calls, erp, args, ctx) }
+        if name == "machine_desktop" || name == "machine_terminal" { return use_machine(realm, name, args, ctx) }
+        if name == "skydive_control" || name == "skydive_report" { return use_dive(realm, name, args, ctx) }
+        if name == "browser_list_logins" { return list_saved_logins(site, calls, args, ctx) }
+        if name == "browser_sign_in" { return sign_in_there(site, calls, args, ctx, realm) }
+        if name == "browser_register_passkey" { return register_there(site, calls, args, ctx, realm) }
+        if name == "drive_comments_watch" { return use_watch(site, args, ctx, realm) }
+        if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx, realm) }
+        if name == "desktop" { return use_desktop(site, args, ctx, realm) }
+        if name != "image_generate" {
+            // Nako's own tools keep their names.
+            let own = own_module_of(realm, name) != "" && !nako_agent.tools.HostTools.specs().any({ s => s.name == name })
+            return if own { use_own(site, realm, name, args, ctx) } else { nako_agent.tools.HostTools.call(name, args, ctx) }
+        }
+        let config = module_config(site, "image") ?? return nako_agent.tools.error("Image generation is off")
+        let settings = nako_gateway.json_get(saved_module(config, "image"), "settings")
+        nako_agent.model.image_generate(site.reach, config, nako_gateway.string_list(nako_gateway.json_get(settings, "providers")) ?? [], args, ctx)
+    }
+    fn open(links: Vec<nako_agent.tools.LinkAsk>, turn: str) -> Vec<nako_agent.tools.LinkReply> { nako_agent.tools.HostTools.open(links, turn) }
+    fn browse(ask: nako_agent.tools.BrowserAsk) -> nako_agent.tools.BrowserSaid {
+        let said = provide { nako_tls.OpenSsl.Over(wires, settings.secure.test_ca) } { nako_agent.tools.browse(room, settings, ask) }
+        if said.hand is .Some(at) { show_hand(realm, ask.page.key, at) }
+        said
+    }
+    fn desktop(name: str, ctx: nako_agent.tools.ToolContext) -> nako_agent.tools.DesktopClaim {
+        let claim = claim_desktop(site, name, ctx, realm)
+        provide { nako_tls.OpenSsl.Over(wires, settings.secure.test_ca) } { nako_agent.tools.note_desktop(room, name, move claim) }
+    }
+    fn let_go(move hold: nako_agent.tools.DesktopHold) {
+        if hold.leaves { provide { nako_tls.OpenSsl.Over(wires, settings.secure.test_ca) } { nako_agent.tools.close_browser(room, "desktop:${hold.session}") } }
+        nako_agent.tools.drop_hold(move hold)
+    }
+    fn login(service: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin> { lend_login(site, calls, service, ctx) }
+    fn work_specs(ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec> { erp_specs(site, calls, realm, ctx) }
+    fn may_work(ctx: nako_agent.tools.ToolContext) -> bool { nako_gateway.turn_may_work(calls, ctx) }
+}
+
+/// The owner's settings now, or none while a module is off.
+priv fn module_config(site: Site, module: str) -> Option<std.json.Value> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } {
+    let config = try { provide { nako_sqlite.OpenAs(site.db, true) } { model_config()? } } catch { _ => return .None }
+    if nako_gateway.json_flag(saved_module(config, module), "enabled") { .Some(config) } else { .None }
+}
+
+priv fn claim_desktop(site: Site, name: str, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> nako_agent.tools.DesktopClaim
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState }
+{
+    let found: Option<(DesktopRoot, HostedDesktop)> = .None
+    try { found = provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, true, realm)? } } catch {
+        Refused { message, .. } => return nako_agent.tools.refuse_desktop(message),
+        _ => return nako_agent.tools.refuse_desktop("The database failed."),
+    }
+    let (r, d) = found ?? return nako_agent.tools.no_desktop()
+    try { hold_desktop(r, d, ctx)? } catch {
+        Refused { message, .. } => nako_agent.tools.refuse_desktop(message),
+        std.sys.IoError { kind, .. } => nako_agent.tools.refuse_desktop("The desktop's files can't be changed: ${kind.message()}"),
+    }
+}
+
+/// None when no desktop has the name. `owned` also refuses another chat's desktop, unless Dive handed it to this one.
+pub fn may_drive(site: Site, name: str, ctx: nako_agent.tools.ToolContext, owned: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<(DesktopRoot, HostedDesktop)>
+    needs { sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let r = desktops_on(site)?
+    let d = read_desktop(r, name) ?? return .None
+    if owned && d.owner != "" && d.owner != ctx.session && desktop_owner(d.owner)?.open != ctx.session && !has_dive_desktop(realm, r, d, ctx) { fail refuse("$name belongs to another chat") }
+    // The owner's Nakopass is signed in there.
+    if ctx.coworker && is_vault_desktop(r, name) { fail refuse("$name holds the owner's Nakopass and is only for owner chats") }
+    .Some((r, d))
+}
+
+priv fn is_vault_desktop(r: DesktopRoot, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${r.root}/$name/$OWNER_MARK") ?? true }
+
+priv fn desktops_on(site: Site) -> DesktopRoot needs { sql.Db, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let config = model_config()?
+    if !nako_gateway.json_flag(saved_module(config, "desktops"), "enabled") { fail refuse("Desktops is off") }
+    desktop_root(config, site, nako_agent.tools.ToolState.env())
+}
+
+/// Pushes back its idle stop and links it to this chat.
+priv fn use_seat(r: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.ToolContext) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.sys.IoError } {
+    touch_desktop(r, d)?
+    write_private("${r.root}/${d.name}/${chat_marker(if ctx.platform == "" { "portal" } else { ctx.platform }, if ctx.chat_id == "" { ctx.session } else { ctx.chat_id })}", "used")?
+}
+
+/// Marks it as used by this chat and locks it for one piece of code. Refuses while someone signs in there.
+priv fn hold_desktop(r: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.ToolContext) -> nako_agent.tools.DesktopClaim needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.sys.IoError } {
+    use_seat(r, d, ctx)?
+    let generation = shared_generation(r, d)?
+    let instance = if generation != "" { "${d.instance}-$generation" } else if d.instance != "" { d.instance.clone() } else { "legacy" }
+    let seat = lock_seat(r, d)?
+    let same = (try still_same(r, d, generation)).ok() ?? false
+    let SeatLock { fd } = move seat
+    if !same {
+        match move fd { .Some(open) => std.sys.Fs.close_quiet(move open), .None => {} }
+        fail refuse("Desktop changed")
+    }
+    nako_agent.tools.hand_desktop("${desk_key(d)}${instance[(if d.instance == "" { "legacy" } else { d.instance.clone() }).len()..]}", d.cdp_port, generation != "", move fd)
+}
+
+/// Names and ports are used again after a desktop is deleted, so its code and connection are kept by allocation.
+priv fn desk_key(d: HostedDesktop) -> str { "desktop.${d.name}-${d.cdp_port}-${if d.instance == "" { "legacy" } else { d.instance.clone() }}" }
+
+/// Shows a Dive call's viewer where Nako's mouse is on its desktop, while she drives there. `key` names the Chrome she used.
+pub fn show_hand(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str, at: nako_agent.tools.BrowserHand) {
+    realm.with_mutex { mut r =>
+        for i in 0..r.dives.sessions.len() {
+            let desk = match r.dives.sessions[i].lease.desk { .Some(d) => "desktop:${desk_key(d.desk)}", .None => "" }
+            if desk != "" && r.dives.sessions[i].takeover.is_some() && (key == desk || key.starts_with("$desk-")) { r.dives.sessions[i].hand = .Some(at.clone()) }
+        }
+    }
+}
+
+priv fn still_same(r: DesktopRoot, d: HostedDesktop, generation: str) -> bool needs { std.sys.Fs } fails { Refused } {
+    let now = read_desktop(r, d.name) ?? return false
+    now.instance == d.instance && shared_generation(r, now)? == generation
+}

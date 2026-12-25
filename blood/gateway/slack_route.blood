@@ -1,0 +1,210 @@
+/// Which Slack messages Nako hears, and which chat each belongs to. Slack's answers are fetched before this runs.
+namespace nako_gateway
+
+pub struct SlackMessage {
+    pub kind: str,
+    pub channel: str,
+    /// "im", "channel", "group", "mpim", or "" when Slack left it out.
+    pub channel_type: str,
+    pub user: str,
+    pub text: str,
+    pub ts: str,
+    pub thread: Option<str>,
+    pub parent_user: str,
+    pub files: Vec<std.json.Value>,
+}
+
+/// A turn that is running or about to. `root` is the message or thread that asked for it.
+pub struct SlackTurn { pub user: str, pub root: str, pub threaded: bool, pub sheets: bool }
+
+pub enum SlackRoute { Chat { base: str }, Skip { why: str } }
+
+priv fn posted_by_app(v: std.json.Value) -> bool { ["bot_id", "bot_profile", "app_id", "webhook_id", "mcp_app", "app_attribution"].any({ key => json_has(v, key) }) }
+
+/// A message someone typed. Anything an app, webhook or Slack itself posted is not.
+priv fn typed_by_person(v: std.json.Value) -> bool {
+    !posted_by_app(v) && is_plain_message(v)
+}
+
+priv fn is_plain_message(v: std.json.Value) -> bool {
+    if !json_has(v, "subtype") { return true }
+    let subtype = json_text(v, "subtype") ?? ""
+    subtype == "file_share" || subtype == "thread_broadcast"
+}
+
+/// Slack's id for the public ChatGPT app: https://slack.com/marketplace/A097V82EGG2
+priv const CHATGPT_APP: str = "A097V82EGG2"
+
+/// A message someone had ChatGPT send as them. Slack must name that app everywhere and this workspace, and no bot or webhook.
+priv fn sent_with_chatgpt(me: SlackSelf, v: std.json.Value) -> bool {
+    if me.team == "" || json_text(v, "team") != .Some(me.team.clone()) || json_text(v, "app_id") != .Some(CHATGPT_APP.clone()) || ["bot_id", "bot_profile", "webhook_id"].any({ key => json_has(v, key) }) { return false }
+    let by = json_get(v, "app_attribution")
+    if json_text(by, "type") != .Some("mcp") || !is_plain_message(v) { return false }
+    [by.clone(), json_get(v, "mcp_app")].all({ app => json_text(app, "id") == .Some(CHATGPT_APP.clone()) && json_text(app, "team_id") == .Some(me.team.clone()) })
+}
+
+/// A message that counts as this person's own words.
+priv fn is_from_person(me: SlackSelf, v: std.json.Value) -> bool { typed_by_person(v) || sent_with_chatgpt(me, v) }
+
+/// The event as a message from a person in a real chat, or none.
+pub fn slack_message(me: SlackSelf, v: std.json.Value) -> Option<SlackMessage> {
+    let kind = json_text(v, "type") ?? ""
+    let channel = json_text(v, "channel") ?? ""
+    let user = json_text(v, "user") ?? ""
+    let ts = json_text(v, "ts") ?? ""
+    for key in ["text", "thread_ts", "parent_user_id", "channel_type", "subtype"] { if !text_or_missing(v, key) { return .None } }
+    if (kind != "message" && kind != "app_mention") || !is_from_person(me, v) || !is_slack_user(user) || user == me.bot_user || ts.len() == 0 { return .None }
+    let channel_type = json_text(v, "channel_type") ?? ""
+    if !is_platform_id(channel, "CDG", 1, NO_LIMIT) || (channel_type == "im") != channel.starts_with("D") { return .None }
+    let files: Vec<std.json.Value> = []
+    let list = json_get(v, "files")
+    if json_has(v, "files") && !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let .Some(file) = list.at_view(i) else { continue }
+        let one_file: std.json.Value = file.to_owned()
+        if !one_file.is_object() { return .None }
+        for key in ["name", "mimetype", "url_private_download"] { if !text_or_missing(one_file, key) { return .None } }
+        files.push(move one_file)
+    }
+    .Some(SlackMessage {
+        kind, channel, channel_type, user, ts, files, text: json_text(v, "text") ?? "",
+        thread: json_text(v, "thread_ts"), parent_user: json_text(v, "parent_user_id") ?? "",
+    })
+}
+
+pub fn SlackMessage.mentions(m: SlackMessage, me: SlackSelf) -> bool { me.bot_user.len() > 0 && m.text.contains("<@${me.bot_user}>") }
+
+/// The DM itself, or the channel thread the message sits in.
+pub fn SlackMessage.home(m: SlackMessage) -> str {
+    if m.channel_type == "im" { m.channel.clone() } else { "${m.channel}:${m.thread ?? m.ts}" }
+}
+
+priv fn id_list(v: std.json.Value) -> Vec<str> {
+    let raw: Vec<str> = match v { .Str { value } => value.split(","), _ => string_list(v) ?? [] }
+    let out: Vec<str> = []
+    for id in raw { if !nako_agent.text.is_blank(id) { out.push(nako_agent.text.trim(id)) } }
+    out
+}
+
+priv fn is_text_or_list(v: std.json.Value) -> bool { v.is_str() || (try string_list(v)).is_ok() }
+
+/// Channels where Nako may answer without being addressed.
+pub fn free_channels(c: Config) -> Vec<str> {
+    let extra = json_get(json_get(json_get(c.root, "platforms"), "slack"), "extra")
+    let ok = extra.is_object()
+    for key in ["free_response_channels", "allow_admin_from"] { if json_has(extra, key) && !is_text_or_list(json_get(extra, key)) { ok = false } }
+    if ok && json_has(extra, "free_response_channels") { return id_list(json_get(extra, "free_response_channels")) }
+    id_list(json_get(c.slack(), "free_response_channels"))
+}
+
+/// The names Nako goes by in Slack besides its tag.
+pub fn slack_names() -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let raw = nako_agent.db.get_kv("slack_names:default")? ?? ""
+    if raw.len() == 0 { return ["nako"] }
+    clean_names(string_list(parse_json(raw)?)?)?
+}
+
+pub fn set_slack_names(names: Vec<str>) needs { sql.Db } fails { sql.Error, Refused } {
+    nako_agent.db.set_kv("slack_names:default", json_strings(clean_names(names)?).encode())?
+}
+
+priv fn clean_names(saved: Vec<str>) -> Vec<str> fails { Refused } {
+    if saved.len() > 20 { fail Refused { why: "Too many Slack names" } }
+    let out: Vec<str> = []
+    for name in saved {
+        if nako_agent.text.count_chars(name) > 40 { fail Refused { why: "A Slack name is too long" } }
+        let t = nako_agent.text.trim(name)
+        let clean = std.text.lower(if t.starts_with("@") { t[1..t.len()].clone() } else { t })
+        if clean.len() > 0 && !out.contains(clean) { out.push(clean) }
+    }
+    out
+}
+
+/// Tagged, or called by one of its names.
+pub fn is_named(m: SlackMessage, me: SlackSelf) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    m.mentions(me) || says_name(m.text, slack_names()?)
+}
+
+/// Remembers which chat a top-level post answered, so replies under it continue that chat.
+pub fn reply_key(channel: str, ts: str) -> str { "slack-reply:default:$channel:$ts" }
+
+priv fn chat_under(m: SlackMessage, me: SlackSelf, suffix: str, turns: Map<str, SlackTurn>, thread: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let home = m.home()
+    // A free-response request started in the channel, not in its new thread.
+    if turns.lookup("${m.channel}$suffix") is .Some(t) && t.root == thread { return .Some(m.channel.clone()) }
+    if turns.contains("$home$suffix") { return .Some(home) }
+    let original = nako_agent.db.get_kv(reply_key(m.channel, thread))? ?? ""
+    if original == m.channel || original.starts_with("${m.channel}:") {
+        let busy = match turns.lookup("$original$suffix") { .Some(t) => t.root != thread, .None => false }
+        return .Some(if suffix.starts_with(":owner-channel:") || suffix == SHARED || busy { home } else { original })
+    }
+    // Slack names the parent's author even for posts made before this mapping existed.
+    if me.bot_user.len() > 0 && m.parent_user == me.bot_user { .Some(home) } else { .None }
+}
+
+/// Applies the channel's addressing rules. `posted` is whether the bot already has a message in this thread.
+pub fn slack_route(c: Config, me: SlackSelf, m: SlackMessage, suffix: str, turns: Map<str, SlackTurn>, posted: bool) -> SlackRoute needs { sql.Db } fails { sql.Error, Refused } {
+    let home = m.home()
+    if m.channel_type == "im" { return .Chat { base: home } }
+    let free = free_channels(c).contains(m.channel)
+    if m.thread is .Some(thread) {
+        if chat_under(m, me, suffix, turns, thread)? is .Some(base) { return .Chat { base } }
+    } else if free {
+        let threaded = match turns.lookup("${m.channel}$suffix") { .Some(t) => t.threaded, .None => false }
+        return .Chat { base: if threaded && m.mentions(me) { home } else { m.channel.clone() } }
+    }
+    if free || is_named(m, me)? { return .Chat { base: home } }
+    if m.thread is .Some(_) && (posted || nako_agent.db.find_by_chat("slack", "$home$suffix", "default")? is .Some(_)) { return .Chat { base: home } }
+    .Skip { why: "not addressed" }
+}
+
+pub struct SlackWords { pub said: str, pub body: str }
+
+/// What was said without the bot's own tag. `!model` stands in for `/model`, which Slack keeps for itself.
+pub fn slack_words(m: SlackMessage, me: SlackSelf) -> SlackWords {
+    let said = nako_agent.text.trim(if me.bot_user.len() > 0 { m.text.replace("<@${me.bot_user}>", "") } else { m.text.clone() })
+    let words = nako_agent.text.words(said)
+    if words.len() > 0 && words[0] == "!model" { let rest: str = said[6..said.len()].clone(); said = "/model$rest" }
+    // With another addressee, dropping our tag makes a joint request look like theirs alone.
+    let shared = m.channel_type != "im" && (regex.compile_pcre("<@[UW][A-Z0-9]+>") ?? return SlackWords { said: said.clone(), body: said }).is_match(said)
+    SlackWords { said: said.clone(), body: if shared { nako_agent.text.trim(m.text) } else { said } }
+}
+
+pub enum SlackCommand { NotOne, Allowed, Denied }
+
+pub fn slack_command(said: str, owner: bool) -> SlackCommand {
+    let words = nako_agent.text.words(said)
+    let name = if words.len() > 0 { words[0].clone() } else { "" }
+    let known = name == "/stop" || name == "/compact" || name == "/status" || name == "/model"
+    if owner { return if known { .Allowed } else { .NotOne } }
+    if known || name == "/handoff" { .Denied } else { .NotOne }
+}
+
+/// The line that tells the model who is speaking, when and where, as Slack verified it. `sent` is the time to show.
+pub fn slack_origin_line(c: Config, me: SlackSelf, m: SlackMessage, name: str, sent: str) -> str {
+    let place = "DM ${m.channel}"
+    if m.channel_type != "im" {
+        let how = if m.mentions(me) { " (mentioned you)" } else if free_channels(c).contains(m.channel) { " (free-response)" } else { "" }
+        let at: str = match m.thread { .Some(t) => "thread $t", .None => "top-level" }
+        place = "$at in ${if m.channel_type == "mpim" { "group DM" } else { "channel" }} ${m.channel}$how"
+    }
+    let owner = if m.user == me.my_account { ", the owner" } else { "" }
+    let shown = if name.len() > 0 { " ($name)" } else { "" }
+    "[Slack: from <@${m.user}>$owner$shown; sent $sent; $place; you are <@${if me.bot_user.len() > 0 { me.bot_user.clone() } else { "unknown" }}>]\n"
+}
+
+pub enum SlackFollowup { New, Ignore, Cancel, Join }
+
+/// Follow-ups in the same conversation join work in flight. Only its requester or the owner can cancel it.
+pub fn slack_followup(m: SlackMessage, said: str, owner: bool, in_channel_chat: bool, direct: bool, active: Option<SlackTurn>) -> SlackFollowup {
+    let same = match active {
+        .Some(t) => match m.thread { .Some(thread) => thread == t.root, .None => !t.threaded && in_channel_chat },
+        .None => false,
+    }
+    let to_someone = (regex.compile_pcre_with(r"^(?:hey[ ,]+|hi[ ,]+)?<@[UW][A-Z0-9]+>", regex.PcreOptions { case_insensitive: true }) ?? return .Ignore).is_match(said)
+    if !direct && (to_someone || (active is .Some(_) && !same)) { return .Ignore }
+    if !same { return .New }
+    let stop = regex.compile_pcre_with(r"^(?:never ?mind|cancel(?: that| this)?|stop)(?: please)?[.!]*\z", regex.PcreOptions { case_insensitive: true }) ?? return .Ignore
+    let theirs = owner || (active is .Some(t) && t.user == m.user)
+    if theirs && stop.is_match(said) { .Cancel } else { .Join }
+}

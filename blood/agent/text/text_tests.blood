@@ -1,0 +1,16 @@
+namespace nako_agent.text
+
+test "cuts count UTF-16 units and never split a character" {
+    assert units("a界😀") == 4
+    assert head("a界😀b", 3) == "a界"
+    assert head("a界😀b", 4) == "a界😀"
+    assert tail("a界😀b", 3) == "😀b"
+    assert head_chars("a界😀b", 3) == "a界😀"
+}
+
+test "whitespace follows String.trim" {
+    assert trim("\t\u{a0} hi there \u{feff}\n") == "hi there"
+    assert squash(" a \n\n b\u{3000}c ") == "a b c"
+    assert words("  ").len() == 0
+    assert is_blank(" \u{2003}\n")
+}

@@ -1,0 +1,157 @@
+/// Restarts this server once nothing runs here any more. Ported from portal/server/machine/restart_panel.ts, without its rolling handover,
+/// which one process can't do. The command comes only from NAKO_BLOOD_RESTART. Without it nothing is ever restarted.
+namespace nako_server
+
+priv const RESTART_TIMEOUT: f64 = 300.0
+priv const NO_RESTART: str = "Gateway management is not available here"
+priv const GONE_ACTION: str = "This restart action is no longer available"
+priv const RESTART_FAILED: str = "A new gateway did not reconnect within five minutes. Check the gateway before retrying."
+priv const REVIEW: str = "Needs review"
+
+/// `instance` names this run of the server.
+pub struct RestartBoard { priv instance: str = "", priv look_at: u64 = 0 }
+
+@derive(std.Json)
+pub struct RestartRow { title: str, tool: str, status: str, @std.Json(omit_empty: true) turn: Option<str> = .None }
+
+/// `threads` are the turns someone marked, by turn.
+@derive(std.Json)
+pub struct RestartPlan {
+    phase: str, @std.Json(omit_empty: true) instance: Option<str> = .None, @std.Json(omit_empty: true) started: Option<f64> = .None, @std.Json(omit_empty: true) error: Option<str> = .None,
+    threads: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct RestartView {
+    phase: str, @std.Json(omit_empty: true) instance: Option<str>, @std.Json(omit_empty: true) started: Option<f64>, @std.Json(omit_empty: true) error: Option<str>,
+    threads: std.json.Value, online: bool, work: Vec<RestartRow>,
+}
+
+priv fn no_plan(phase: str) -> RestartPlan { RestartPlan { phase: phase.clone(), threads: js_object([]) } }
+
+/// Each server has its own, by port. The TypeScript's plan is another key, which is never touched.
+priv fn plan_key(site: Site) -> str { "blood:restart_plan:${site.port}" }
+
+priv fn read_plan(site: Site) -> RestartPlan needs { PortalStore } fails { sql.Error } {
+    let raw = PortalStore.meta(plan_key(site))? ?? return no_plan("idle")
+    std.json.decode<RestartPlan>(raw) ?? no_plan("idle")
+}
+
+priv fn save_plan(site: Site, p: RestartPlan) needs { PortalStore } fails { sql.Error } { PortalStore.set_meta(plan_key(site), std.json.encode(p))? }
+
+priv fn this_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { std.sys.Random } {
+    let fresh = new_id()
+    realm.with_mutex { mut r => if r.restart.instance == "" { r.restart.instance = fresh.clone() }; r.restart.instance.clone() }
+}
+
+/// Everything a restart would cut off. A teammate's private chat isn't named, and neither is a shared computer.
+priv fn restart_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<RestartRow> needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
+    let out: Vec<RestartRow> = []
+    for b in Gateway.busy() {
+        let title = b.name.clone()
+        if title == "" {
+            title = match nako_agent.db.get_session(b.session)? { .Some(row) => if row.account_id == "default" { nako_agent.db.display_title(row)? } else { "A teammate's chat" }, .None => "A chat" }
+        }
+        let tools: Vec<str> = realm.with_mutex { mut r => match r.hub.progress.lookup(b.session) { .Some(p) => [t.name.clone() for t in p.tools if t.state == "running"], .None => [] } }
+        out.push(RestartRow { title, tool: if b.turn == "" { "" } else { std.text.join(tools, ", ") }, status: b.status.clone(), turn: some_text(.Some(b.turn.clone())) })
+    }
+    for _ in 0..shared_computers(realm) { out.push(RestartRow { title: "A shared computer", tool: "", status: "Sharing" }) }
+    out
+}
+
+priv fn shared_computers(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    realm.with_mutex { mut r => r.machines.shared(now) }
+}
+
+/// The action asked for and its turn, or "" to only look.
+priv fn read_action(req: http.Request) -> (str, str) fails { Refused } {
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    if raw.is_null() { return ("", "") }
+    if !(raw is .Object { .. }) { fail refuse("Invalid action") }
+    let action = nako_gateway.json_text(raw, "action") ?? ""
+    let turn = given_field(raw, "turn")
+    if !(action == "start" || action == "cancel" || action == "pause" || action == "pause-all") || (turn.is_some() && nako_gateway.json_text(raw, "turn").is_none()) { fail refuse(GONE_ACTION) }
+    (action, nako_gateway.json_text(raw, "turn") ?? "")
+}
+
+/// Answers the owner's restart panel. It never starts the command itself, see `tick_restart`.
+pub fn answer_restart(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
+{
+    let (action, turn) = if route is .Restart { read_action(req)? } else { ("", "") }
+    if site.restart.len() == 0 { fail refuse(NO_RESTART) }
+    let plan = read_plan(site)?
+    let work = restart_work(realm)?
+    if action != "" {
+        plan = next_plan(plan, action, turn, this_run(realm), work)?
+        save_plan(site, plan)?
+    }
+    json_reply(RestartView { phase: plan.phase.clone(), instance: plan.instance.clone(), started: plan.started, error: plan.error.clone(), threads: plan.threads.clone(), online: true, work })
+}
+
+pub fn next_plan(plan: RestartPlan, action: str, turn: str, instance: str, work: Vec<RestartRow>) -> RestartPlan fails { Refused } {
+    if action == "start" && (plan.phase == "idle" || plan.phase == "done" || plan.phase == "failed") { return RestartPlan { instance: .Some(instance.clone()), ..no_plan("waiting") } }
+    if plan.phase != "waiting" { fail refuse(GONE_ACTION) }
+    let marked: Vec<(str, std.json.Value)> = []
+    if plan.threads is .Object { keys, values } { for i in 0..keys.len() { marked.push((keys[i].clone(), values[i].clone())) } }
+    if action == "cancel" && marked.len() == 0 { return no_plan("idle") }
+    if action != "pause" && action != "pause-all" { fail refuse(GONE_ACTION) }
+    let found = false
+    for w in work {
+        let key = w.turn ?? continue
+        if action == "pause" && key != turn { continue }
+        found = true
+        // A turn can't be put aside and picked up again, so it only gets this mark, as in the TypeScript.
+        if !marked.any({ m => m.0 == key }) { marked.push((key.clone(), as_json(RestartRow { status: REVIEW.clone(), ..w.clone() }))) }
+    }
+    if !found { fail refuse("That turn is no longer active") }
+    RestartPlan { threads: js_object(marked), ..plan.clone() }
+}
+
+/// What a plan becomes on its own, or none while it stays as it is. It turns to "restarting" when the command may run.
+pub fn advance_plan(plan: RestartPlan, instance: str, busy: bool, now: f64) -> Option<RestartPlan> {
+    if plan.phase != "waiting" && plan.phase != "restarting" { return .None }
+    if plan.instance != .Some(instance.clone()) { return .Some(RestartPlan { phase: "done", ..plan.clone() }) }
+    if plan.phase == "waiting" { return if busy { .None } else { .Some(RestartPlan { phase: "restarting", started: .Some(now), ..plan.clone() }) } }
+    if now - (plan.started ?? 0.0) > RESTART_TIMEOUT { .Some(RestartPlan { phase: "failed", error: .Some(RESTART_FAILED), ..plan.clone() }) } else { .None }
+}
+
+/// Once a second on the main thread, where turns are started too, so none can begin between the last look and the command.
+pub fn tick_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+    if site.read_only || site.restart.len() == 0 { return }
+    let now = std.sys.Clock.now()
+    let due = realm.with_mutex { mut r => let ready = now >= r.restart.look_at; if ready { r.restart.look_at = now + 1_000_000_000 }; ready }
+    if due && (try step_restart(realm, site)).is_err() { std.sys.Stdio.eprintln("restart: the plan couldn't be read or saved") }
+}
+
+priv fn step_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error } {
+    let plan = read_plan(site)?
+    if plan.phase != "waiting" && plan.phase != "restarting" { return }
+    let next = advance_plan(plan, this_run(realm), Gateway.busy().len() > 0 || shared_computers(realm) > 0, nako_agent.db.now()) ?? return
+    save_plan(site, next)?
+    // Computers may share again once the restart is given up on.
+    if next.phase != "restarting" { realm.with_mutex { mut r => r.machines.unretire() }; return }
+    // A scheduled job starts on a thread of its own, so it may have begun while that was saved. A computer may have started sharing too.
+    let now = std.sys.Clock.now()
+    if Gateway.busy().len() > 0 || !realm.with_mutex({ mut r => r.machines.retire(now) }) { save_plan(site, plan)?; return }
+    std.sys.Stdio.eprintln("restart: running the command in NAKO_BLOOD_RESTART")
+    let why = try { run_restart(site.restart)?; "" } catch { BadCommand { why } => why, std.sys.IoError { kind, .. } => "can't run ${site.restart[0]}: ${kind.message()}" }
+    if why != "" { realm.with_mutex { mut r => r.machines.unretire() }; save_plan(site, RestartPlan { phase: "failed", error: .Some(why), ..next.clone() })? }
+}
+
+/// Starts the owner's own command, word for word and without a shell, in a session of its own, so it outlives this server.
+priv fn run_restart(words: Vec<str>) needs { std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState } fails { BadCommand, std.sys.IoError } {
+    let env = nako_agent.tools.ToolState.env()
+    let cmd = std.sys.command(program_path(words[0], env)?)
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    cmd.env = .Some(env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    match move std.sys.IoChild.detach(move child) { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) } }
+}

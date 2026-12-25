@@ -1,0 +1,42 @@
+/// Which private workers a member's Portal chat reaches, and when their access ends.
+namespace nako_gateway
+
+/// Ann's open chat under her current work scope, and where it answers.
+priv fn member_place(chat: str) -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+    let s = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("member"), account_id: "ann" })?
+    let scope = portal_scope(get_config()?, "ann", true, work_accounts("ann")?) ?? ""
+    nako_agent.db.set_kv("portal:work-scope:${s.id}", scope)?
+    (s.id.clone(), json_object(["source", "chat", "user", "account", "generation", "message", "external", "thread", "profile", "session"],
+        [json_str("portal"), json_str(chat), json_str("member"), json_str("ann"), .Null, std.json.Value.from_i64(1), .Null, .Null, json_str(scope), json_str(s.id)]).encode())
+}
+
+priv fn may_open(route: str, args: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    try { let _ = open_worker(route, parse_json(args)?)?; "opened" } catch { Refused { why } => why, e => fail e }
+}
+
+test "a member's worker acts only for the chat that opened it, and only while that chat keeps its access" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_agent()?
+        nako_agent.db.set_kv("portal:role:ann", "user")?
+        let (mine, route) = member_place("one")?
+        let (_, other) = member_place("two")?
+        let made = open_worker(route, parse_json("{\"brief\":\"count them\"}")?)?
+        let worker = nako_agent.db.get_session(made.id)? ?? fail Refused { why: "no worker" }
+        assert worker.hidden != 0 && made.parent == mine && work_place(route, made.id, "")?.parent.id == mine
+        assert may_open(route, "{\"brief\":\"again\",\"to\":\"${made.id}\"}")? == "opened"
+        assert may_open(other, "{\"brief\":\"again\",\"to\":\"${made.id}\"}")? == "Worker unavailable" && may_open(route, "{\"brief\":\"again\",\"to\":\"$mine\"}")? == "Worker unavailable"
+        assert may_open(route, "{\"brief\":\" /stop\"}")?.starts_with("Use a text brief") && may_open(route, "{\"brief\":\"x\",\"reply_to\":\"slack:C1:1.0\"}")?.starts_with("Use a text brief")
+        assert member_may_call(worker)
+
+        let config = nako_agent.db.get_kv("config:default")? ?? ""
+        for (key, value) in [("portal:role:ann", "former"), ("portal:credential-generation:ann", "new"), ("portal:work-scope:$mine", "another"), ("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6"), ("config:default", json_with(parse_json(config)?, "slack", json_with(get_config()?.slack(), "coworker_access", .Bool { value: false })).encode())] {
+            let was = nako_agent.db.get_kv(key)?
+            nako_agent.db.set_kv(key, value)?
+            assert !member_may_call(worker) && may_open(route, "{\"brief\":\"more\"}")? == "Chat unavailable"
+            match was { .Some(old) => nako_agent.db.set_kv(key, old)?, .None => nako_agent.db.delete_kv(key)? }
+            assert member_may_call(worker)
+        }
+        let _ = sql"UPDATE sessions SET ended_at = 5, end_reason = 'closed' WHERE id = $mine".exec()?
+        assert !member_may_call(worker) && may_open(route, "{\"brief\":\"more\"}")? == "Chat unavailable"
+    }
+}

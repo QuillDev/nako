@@ -1,0 +1,637 @@
+/// An agent turn: model rounds, their tools, messages sent meanwhile, and stopping. It lives on the
+/// database thread and never blocks: it leaves work in `jobs` and moves on when news comes back.
+namespace nako_agent.turn
+
+/// A chat several people share. Messages from anyone but `owner` are marked as a coworker's.
+pub struct SharedChat { pub owner: str }
+
+/// One purpose per layer. The key names what it replaces, like `person:U1`.
+pub struct ContextLayer { pub key: str, pub text: str }
+
+pub struct TurnOptions {
+    pub session: str,
+    /// Unique to this turn.
+    pub key: str,
+    pub routes: Vec<nako_agent.model.Route>,
+    pub system: str = "",
+    /// The owner's own prompt wording, from `own_prompts`.
+    pub prompts: std.json.Value = std.json.Value.Null,
+    pub preset: str = "",
+    /// Where the chat is, who is talking and so on. Each is saved once, and again only when its own text changes or after compaction.
+    pub layers: Vec<ContextLayer> = [],
+    pub turn_note: str = "",
+    pub coworker: bool = false,
+    pub shared: Option<SharedChat> = .None,
+    /// A passive listener may end without a reply.
+    pub allow_silent: bool = false,
+    /// Deferred ones are found through tool_search instead of being sent. An isolated turn is sent all of them.
+    pub tools: Vec<nako_agent.tools.ToolSpec> = [],
+    /// Runs only the tools in `tools`, whatever the model asks for.
+    pub isolated: bool = false,
+    /// Tools this chat may not use, even through tool_call.
+    pub disabled: Vec<str> = [],
+    pub root_home: str = "",
+    pub cwd: str = "/",
+    pub platform: str = "",
+    pub chat_id: str = "",
+    pub max_rounds: u64 = 60,
+    pub max_same_errors: u64 = 3,
+    pub max_tokens: Option<i64> = .None,
+    pub effort: str = "",
+    pub compaction: CompactionOptions = CompactionOptions {},
+    /// Whether the turn may use the owner's connected servers.
+    pub connected: bool = false,
+    /// Connected sources the sender's own accounts replace.
+    pub replaced: Vec<str> = [],
+    /// For a provider that runs tools itself. None allows it nothing.
+    pub rules: Option<nako_agent.model.HostRules> = .None,
+    /// Lets the chat move to a fresh thread instead of being summarized. The caller opens that thread.
+    pub handoff: Option<HandoffOptions> = .None,
+    /// Answers this instead of asking the model.
+    pub command: Option<Command> = .None,
+    /// The sender's own connected accounts, for its tools.
+    pub work: Option<nako_agent.tools.WorkContext> = .None,
+    /// Its timings leave out what its tools were asked and why they failed.
+    pub private_tools: bool = false,
+}
+
+pub struct Steer { pub id: str = "", pub text: str, pub images: Option<str> = .None, pub timestamp: Option<f64> = .None, pub sender: Option<nako_agent.db.Sender> = .None,
+    /// Only the model sees it.
+    pub hidden: bool = false }
+
+/// What a chat is told while the turn runs.
+pub enum Notice {
+    Text { text: str },
+    Reasoning { text: str },
+    ToolStarted { call: nako_agent.db.ToolCall },
+    ToolFinished { call: nako_agent.db.ToolCall, content: str, failed: bool },
+    Steered { id: str, text: str, row_id: i64 },
+    /// What came of a message sent into the running reply. `accepted` only when the provider confirmed it.
+    SendSettled { id: str, accepted: bool },
+    /// The provider waits for the owner's answer before running a tool.
+    Ask { ask: nako_agent.model.ToolAsk },
+    AskClosed { id: str },
+    FellBack { provider: str, model: str, error: str },
+    Compacted { summary: str },
+    HandoffStarted,
+    Finished { result: TurnResult },
+}
+
+pub struct TurnResult {
+    /// completed, interrupted, paused, max-turns, repeated-errors, error, handoff, switched when the next step needs another policy, or refused for a command that couldn't run.
+    pub status: str,
+    pub text: str,
+    pub rounds: u64,
+    pub used: nako_agent.model.TokenUse,
+    pub provider: str = "",
+    pub model: str = "",
+    pub error: str = "",
+    pub handoff: Option<Handoff> = .None,
+    /// The model provider kept failing on its side.
+    pub provider_down: bool = false,
+}
+
+/// What a chat is told then, whoever is in it.
+pub const PROVIDER_DOWN: str = "the model provider returned an error while i was working on this. try again in a minute."
+
+priv enum Phase { Idle, Replying, Noting { request: str, pending: Vec<Pending>, upgrade: bool, own_routes: bool }, Summarizing { plan: Plan, forced_by: Option<nako_agent.model.ModelError> }, Working, Counting { said: str }, Over }
+
+priv struct Heard { text: str = "", reasoning: str = "", signature: str = "", reason: str = "", calls: Vec<nako_agent.db.ToolCall> = [] }
+
+pub struct Turn {
+    pub options: TurnOptions,
+    /// For the caller to take after every call.
+    pub jobs: Vec<Job> = [],
+    pub notices: Vec<Notice> = [],
+    /// Someone else in a shared chat spoke. Their message waits outside until this turn has stopped.
+    pub next_speaker: bool = false,
+    /// Someone's permissions in a shared chat changed, so the next step needs a new policy.
+    pub changed: bool = false,
+    /// This turn's own policy no longer holds, so not even its reply may be used.
+    pub stale: bool = false,
+    routes: Vec<nako_agent.model.Route>,
+    left_first: bool = false,
+    /// The routes of the request being answered.
+    asked: Vec<nako_agent.model.Route> = [],
+    note_reason: Option<str> = .None,
+    note_tried: bool = false,
+    handoff: Option<Handoff> = .None,
+    phase: Phase = .Idle,
+    step: u64 = 0,
+    rounds: u64 = 0,
+    heard: Heard = Heard {},
+    answered: Option<u64> = .None,
+    results: Vec<Option<std.json.Value>> = [],
+    waiting: Vec<Steer> = [],
+    /// Tools the provider is running, each with the text said before it.
+    provider_calls: Vec<(nako_agent.db.ToolCall, str)> = [],
+    provider_ran: bool = false,
+    asks: Vec<str> = [],
+    steerable: bool = false,
+    /// The queued message being sent into the reply.
+    sending: str = "",
+    pausing: bool = false,
+    /// The summary being written was asked for with `/compact`.
+    compacting: bool = false,
+    recovered: bool = false,
+    used: nako_agent.model.TokenUse = nako_agent.model.TokenUse {},
+    measured: i64 = 0,
+    sent_through: i64 = 0,
+    last_text: str = "",
+    last_route: Option<nako_agent.model.Route> = .None,
+    error: str = "",
+    provider_down: bool = false,
+    error_key: str = "",
+    error_count: u64 = 0,
+    /// How many code calls the running round has, and how many of them were handed out.
+    code_calls: u64 = 0,
+    code_sent: u64 = 0,
+    pub trace: TurnTrace = TurnTrace {},
+}
+
+pub fn Turn.new(options: TurnOptions) -> Turn { Turn { routes: options.routes.clone(), options: options.clone(), note_reason: match options.handoff { .Some(h) => h.now.clone(), .None => .None } } }
+
+pub fn Turn.is_over(t: Turn) -> bool { t.phase is .Over }
+
+/// A message sent while the turn runs. It is read after the current tools, or after the reply.
+pub fn Turn.steer(mut t: Turn, message: Steer) { if !nako_agent.text.is_blank(message.text) { t.waiting.push(message.clone()) } }
+
+/// Adds a question a tool asks the owner. It closes with the turn.
+pub fn Turn.open_ask(mut t: Turn, id: str) { t.asks.push(id.clone()) }
+
+/// Whether the turn still waits for this answer. Asking also marks it answered.
+pub fn Turn.answer_ask(mut t: Turn, id: str) -> bool {
+    let open = t.asks.contains(id)
+    t.asks.retain { a => a != id }
+    open
+}
+
+/// The owner's queued message, to be sent into the running reply. None when it can't be sent now.
+pub fn Turn.send_now(mut t: Turn, id: str, timestamp: f64) -> Option<nako_agent.model.AgySteer> {
+    if !t.steerable || t.sending != "" || t.asks.len() > 0 || t.pausing || !(t.phase is .Replying) { return .None }
+    let found: Vec<Steer> = []
+    for w in t.waiting { if w.id == id { found.push(w.clone()) } }
+    if found.len() != 1 || id == "" { return .None }
+    let m = found[0].clone()
+    let by = m.sender.clone() ?? nako_agent.db.Sender { kind: "", id: .None }
+    if by.kind != "user" || (by.id ?? "") != "owner" || ((m.timestamp ?? 0.0) * 1000.0).round() != (timestamp * 1000.0).round() { return .None }
+    t.sending = id.clone()
+    let parts: Vec<nako_agent.model.Part> = [nako_agent.model.Part.Text { text: m.text.clone() }]
+    parts.append_move(read_parts(std.json.Value.parse(m.images ?? "[]") ?? std.json.Value.Null) ?? [])
+    .Some(nako_agent.model.AgySteer { id: id.clone(), message: nako_agent.model.ChatMessage { role: "user", content: if parts.len() == 1 { .Text { text: m.text.clone() } } else { .Parts { parts } } } })
+}
+
+/// Stops where it is, to go on under another policy.
+pub fn Turn.leave(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } { if !(t.phase is .Over) { t.jobs = []; switch_over(mut t)? } }
+
+/// Saves the messages that still wait, for the turn that goes on.
+pub fn Turn.save_waiting(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = add_waiting(mut t)? }
+
+priv fn switch_over(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = add_waiting(mut t)?; finish(mut t, "switched") }
+
+/// Stops before the next model call, with the transcript ready to continue.
+pub fn Turn.pause(mut t: Turn) { t.pausing = true }
+
+/// Stopped in the tool state once the server is stopping. A turn that begins after that only saves what it was asked.
+pub const DRAINING: str = "server-draining"
+
+/// Starts the turn, or leaves it for the next start while the server is stopping.
+pub fn Turn.begin(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+    if nako_agent.tools.ToolState.stopped(DRAINING) { t.pause() }
+    t.start()?
+}
+
+pub fn Turn.take_jobs(mut t: Turn) -> Vec<Job> { std.mem.take(mut t.jobs) }
+pub fn Turn.take_notices(mut t: Turn) -> Vec<Notice> { std.mem.take(mut t.notices) }
+
+pub fn Turn.start(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if t.trace.origin == 0 { t.trace = TurnTrace.new(t.options.session, "message") }
+    if t.options.command is .Some(command) { start_command(mut t, command.clone())?; return }
+    save_context(mut t, true)?
+    begin_round(mut t)?
+}
+
+priv fn save_context(mut t: Turn, with_note: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let o = t.options.clone()
+    let layers = [l.clone() for l in o.layers if nako_agent.text.trim(l.text) != ""]
+    let rows = if layers.len() > 0 { nako_agent.db.get_messages(o.session, true)? } else { [] }
+    for l in layers {
+        let id = "$CONTEXT_SENDER:${l.key}"
+        let wrapped = wrap_context(nako_agent.text.trim(l.text))
+        let last = ""
+        for row in rows { if is_context(row) && from_agent(row, id) { last = row.content.clone() ?? "" } }
+        if last != wrapped { add_context(mut t, wrapped, id)? }
+    }
+    let note = nako_agent.text.trim(o.turn_note)
+    if with_note && note != "" { add_context(mut t, wrap_context(note), NOTE_SENDER)? }
+}
+
+priv fn add_context(mut t: Turn, body: str, id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = save_row(mut t, nako_agent.db.NewMessage {
+        session_id: t.options.session.clone(), role: "user", content: .Some(body.clone()), display_kind: .Some(CONTEXT_KIND.clone()),
+        sender: .Some(nako_agent.db.Sender { kind: "agent", id: .Some(id.clone()) }),
+    })?
+}
+
+priv fn measured_key(session: str) -> str { "context_measured:$session" }
+
+priv fn begin_round(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if t.rounds >= t.options.max_rounds { finish(mut t, "max-turns"); return }
+    if t.pausing { let _ = add_waiting(mut t)?; finish(mut t, "paused"); return }
+    if t.next_speaker || t.changed { switch_over(mut t)?; return }
+    if start_note(mut t)? { return }
+    go_on(mut t)?
+}
+
+/// Asks the model, after a summary when the chat is near its limit.
+priv fn go_on(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    t.recovered = false
+    if start_compaction(mut t, .None)? { return }
+    t.rounds += 1
+    ask(mut t)?
+}
+
+/// Starts a summary when the chat is near its limit, or when a provider refused it as too long.
+priv fn start_compaction(mut t: Turn, forced_by: Option<nako_agent.model.ModelError>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if t.options.compaction.off || t.routes.len() == 0 { return false }
+    t.trace.round = t.trace.earlier + t.rounds
+    t.trace.compaction = open_span(t.trace, "check compaction")
+    let rows = nako_agent.db.get_messages(t.options.session, true)?
+    let window = t.options.compaction.context_window ?? t.routes[0].context_window
+    let options = t.options.compaction.clone()
+    if forced_by is .Some(e) && e.limit_bytes > 0 { window = std.num.min(window, (e.limit_bytes / 4).to_i64()); options.keep = 0.0 }
+    let .Some(plan) = plan_compaction(t.options.prompts, t.options.session, rows, t.options.system, window, options, t.measured, forced_by.is_some()) else { end_compaction(mut t.trace); return false }
+    t.heard = Heard {}
+    t.answered = .None
+    t.step += 1
+    nako_agent.model.recall_claude(mut t.routes, t.options.session)?
+    t.asked = t.routes.clone()
+    queue(mut t, .Reply { routes: t.routes.clone(), request: plan.request.clone(), preset: "" })
+    t.phase = .Summarizing { plan, forced_by: forced_by.clone() }
+    true
+}
+
+priv fn queue(mut t: Turn, work: Work) {
+    let place: Option<nako_agent.tools.CodePlace> = .None
+    if work is .Tool { call, .. } && nako_agent.tools.runs_code(call.name) {
+        place = .Some(nako_agent.tools.CodePlace { round: "${t.options.key}:${t.step}", place: t.code_sent, of: t.code_calls })
+        t.code_sent += 1
+    }
+    let o = t.options.clone()
+    if o.handoff.is_none() { o.disabled.push(HANDOFF_TOOL.clone()) }
+    t.jobs.push(Job {
+        turn: o.key.clone(), step: t.step, work: work.clone(),
+        context: nako_agent.tools.ToolContext { session: o.session, root_home: o.root_home, cwd: o.cwd, platform: o.platform, chat_id: o.chat_id, turn: o.key, disabled: o.disabled, connected: o.connected, replaced: o.replaced, code_place: place, coworker: o.coworker, own: if o.isolated { o.tools.clone() } else { [] }, added: if o.isolated { [] } else { nako_agent.tools.added_tools(o.tools) }, work: o.work },
+    })
+}
+
+priv fn ask(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let loading = open_span(t.trace, "load history")
+    let rows = nako_agent.db.get_messages(t.options.session, true)?
+    t.sent_through = if rows.len() > 0 { rows[rows.len() - 1].id } else { 0 }
+    t.heard = Heard {}
+    t.answered = .None
+    t.step += 1
+    t.phase = .Replying
+    nako_agent.model.recall_claude(mut t.routes, t.options.session)?
+    let request = nako_agent.model.Request {
+        session: t.options.session.clone(), source: t.options.platform.clone(), system: t.options.system.clone(), messages: conversation(rows, t.options.coworker, t.options.shared),
+        tools: offered_tools(t.options), max_tokens: t.options.max_tokens, effort: t.options.effort.clone(), rules: t.options.rules.clone(),
+    }
+    t.provider_ran = false
+    t.asked = t.routes.clone()
+    end_span(mut t.trace, loading)
+    open_round(mut t, request)
+    // Preset instructions belong to the chat's own model, so a turn that left it sends none.
+    queue(mut t, .Reply { routes: t.routes.clone(), request, preset: if t.left_first { "" } else { t.options.preset.clone() } })
+}
+
+priv fn add_use(mut total: nako_agent.model.TokenUse, u: nako_agent.model.TokenUse) {
+    total.input += u.input
+    total.output += u.output
+    total.cache_read = .Some((total.cache_read ?? 0) + (u.cache_read ?? 0))
+    total.cache_write = .Some((total.cache_write ?? 0) + (u.cache_write ?? 0))
+    total.reasoning = .Some((total.reasoning ?? 0) + (u.reasoning ?? 0))
+}
+
+/// Takes one piece of news. News for another turn or an earlier step changes nothing.
+pub fn Turn.hear(mut t: Turn, news: News) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if news.turn != t.options.key || news.step != t.step || t.phase is .Over { return }
+    match news.what {
+        .Event { route, event } => hear_event(mut t, route, event)?,
+        .FellBack { route, error } => {
+            let from = t.asked[route].clone()
+            let _ = save_row(mut t, nako_agent.db.NewMessage {
+                session_id: t.options.session.clone(), role: "system", active: false, finish_reason: .Some("provider_fallback"),
+                content: .Some("${from.provider} / ${from.model}: $error"),
+            })?
+            t.notices.push(.FellBack { provider: from.provider, model: from.model, error: error.clone() })
+        }
+        .ReplyEnded { error } => reply_ended(mut t, error)?,
+        .ServersCounted { connected, total } => {
+            let .Counting { said } = t.phase.clone() else { return }
+            end_command(mut t, "$said\nmcp connected: $connected/$total", false)?
+        }
+        .ToolEnded { index, result } => {
+            if index >= t.results.len() || t.results[index].is_some() { return }
+            let call = t.heard.calls[index].clone()
+            t.results[index] = .Some(result.clone())
+            end_tool(mut t, index, call, result)
+            t.notices.push(.ToolFinished { content: result_text(result), failed: failure_of(call.name, result), call })
+            if !t.results.any({ r => r.is_none() }) { tools_done(mut t)? }
+        }
+    }
+}
+
+priv fn hear_event(mut t: Turn, route: u64, event: nako_agent.model.StreamEvent) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if event is .Note { note } { nako_agent.model.save_claude_note(note)?; return }
+    t.answered = .Some(route)
+    let summary = t.phase is .Summarizing { .. }
+    if !summary { time_event(mut t, event) }
+    let private = summary || t.phase is .Noting { .. }
+    if !summary { t.last_route = .Some(t.asked[route].clone()) }
+    match event {
+        .Text { text } => { t.heard.text.push(text); if !private { t.notices.push(.Text { text: text.clone() }) } }
+        .Reasoning { text } => { t.heard.reasoning.push(text); if !private { t.notices.push(.Reasoning { text: text.clone() }) } }
+        .Signature { signature } => t.heard.signature = signature.clone(),
+        .Call { call } => t.heard.calls.push(call.clone()),
+        .Done { reason } => t.heard.reason = reason.clone(),
+        .Usage { usage } => {
+            add_use(mut t.used, usage)
+            let from = t.asked[route].clone()
+            let began = std.sys.Clock.now()
+            nako_agent.db.record_usage(nako_agent.db.Usage {
+                session_id: t.options.session.clone(), model: from.model, provider: from.provider, input: usage.input, output: usage.output,
+                cache_read: usage.cache_read, cache_write: usage.cache_write ?? 0, reasoning: usage.reasoning ?? 0, cacheable: !summary,
+            })?
+            count_write(mut t.trace, began)
+            if !summary {
+                // Several calls added together say nothing about one prompt.
+                t.measured = if t.provider_ran { 0 } else { usage.input }
+                if t.measured > 0 && !private { nako_agent.db.set_kv(measured_key(t.options.session), "{\"tokens\":${usage.input},\"through\":${t.sent_through}}")? }
+            }
+        }
+        .ToolStart { call } => {
+            t.provider_ran = true
+            t.provider_calls.push((call.clone(), std.mem.take(mut t.heard.text)))
+            t.notices.push(.ToolStarted { call: call.clone() })
+        }
+        .ToolEnd { call, content, failed } => {
+            save_provider_call(mut t, call, content, failed)?
+            if t.pausing && t.provider_calls.len() == 0 {
+                end_round(mut t, "")
+                queue(mut t, .Stop)
+                let _ = add_waiting(mut t)?
+                finish(mut t, "paused")
+            }
+        }
+        .Ask { ask } => { t.asks.push(ask.id.clone()); t.notices.push(.Ask { ask: ask.clone() }) }
+        .AskClosed { id } => { if t.answer_ask(id) { t.notices.push(.AskClosed { id: id.clone() }) } }
+        .Steerable { on } => t.steerable = on,
+        .SteerSent { id, fate } => steer_sent(mut t, id, fate)?,
+        .Accepted | .BlockStart { .. } | .BlockEnd | .Note { .. } => {}
+    }
+}
+
+/// A tool the provider ran is saved as a round of its own.
+priv fn save_provider_call(mut t: Turn, call: nako_agent.db.ToolCall, content: str, failed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let before = ""
+    for c in t.provider_calls { if c.0.id == call.id { before = c.1.clone() } }
+    t.provider_calls.retain { c => c.0.id != call.id }
+    let body = nako_agent.tools.head_tail(content, MAX_RESULT, "")
+    let _ = save_row(mut t, nako_agent.db.NewMessage {
+        session_id: t.options.session.clone(), role: "assistant", content: .Some(before), tool_calls: .Some(nako_agent.db.encode_tool_calls([call.clone()])), finish_reason: .Some("tool_calls"),
+    })?
+    let _ = save_row(mut t, nako_agent.db.NewMessage {
+        session_id: t.options.session.clone(), role: "tool", content: .Some(body.clone()), tool_call_id: .Some(call.id.clone()),
+        tool_name: .Some(call.name.clone()), finish_reason: if failed { .Some("tool_error") } else { .None },
+    })?
+    t.notices.push(.ToolFinished { call: call.clone(), content: body, failed })
+}
+
+/// A refused message stays queued. One that may have been read is never sent again.
+priv fn steer_sent(mut t: Turn, id: str, fate: nako_agent.model.SteerFate) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if t.sending != id { return }
+    t.sending = ""
+    t.notices.push(.SendSettled { id: id.clone(), accepted: fate == .Sent })
+    if fate == .Refused { return }
+    t.provider_ran = true
+    let at = t.waiting.find_index({ w => w.id == id }) ?? return
+    let m = t.waiting.remove(at) ?? return
+    save_steer(mut t, m, fate == .Sent)?
+}
+
+priv fn reply_ended(mut t: Turn, error: Option<nako_agent.model.ModelError>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let was = std.mem.replace(mut t.phase, .Idle)
+    if !(was is .Summarizing { .. }) { end_round(mut t, match error { .Some(e) => e.message.clone(), .None => "" }) }
+    t.steerable = false
+    // The reply ended before the message went out, so it is still queued.
+    if t.sending != "" { let id = t.sending.clone(); steer_sent(mut t, id, .Refused)? }
+    if was is .Summarizing { plan, .. } && t.compacting { compact_ended(mut t, plan, error)?; return }
+    if was is .Summarizing { plan, forced_by } { summary_ended(mut t, plan, forced_by, error.is_some())?; return }
+    let own_routes = was is .Noting { own_routes: true, .. }
+    if !own_routes && t.answered is .Some(route) && route > 0 {
+        t.routes = t.routes.slice(route, t.routes.len())
+        t.left_first = true
+    }
+    if was is .Noting { request, pending, upgrade, .. } {
+        if error is .Some(e) && e.kind == .Interrupted { finish(mut t, "interrupted"); return }
+        note_ended(mut t, request, pending, upgrade, error.is_some())?
+        return
+    }
+    if error is .Some(e) {
+        if e.kind == .Interrupted { interrupt(mut t)?; return }
+        if t.changed { switch_over(mut t)?; return }
+        if e.context_overflow() && !t.recovered && !t.provider_ran && t.heard.text == "" && t.heard.calls.len() == 0 {
+            t.recovered = true
+            if start_compaction(mut t, .Some(e.clone()))? { return }
+        }
+        t.provider_down = e.server_failed()
+        give_up(mut t, e.message)
+        return
+    }
+    if t.stale { switch_over(mut t)?; return }
+    let h = t.heard.clone()
+    if h.calls.len() == 0 && nako_agent.text.is_blank(h.text) {
+        if !t.options.allow_silent || (h.reason != "stop" && h.reason != "end_turn") { give_up(mut t, "The model returned no answer or tool call"); return }
+        h.text = ""
+    }
+    t.last_text = h.text.clone()
+    if h.calls.len() > 0 || h.text != "" {
+        let _ = save_row(mut t, nako_agent.db.NewMessage {
+            session_id: t.options.session.clone(), role: "assistant", content: .Some(h.text.clone()),
+            tool_calls: if h.calls.len() > 0 { .Some(nako_agent.db.encode_tool_calls(h.calls)) } else { .None },
+            reasoning: unless_empty(h.reasoning), reasoning_signature: unless_empty(h.signature),
+            finish_reason: .Some(if h.reason == "" { "stop" } else { h.reason.clone() }),
+        })?
+    }
+    if h.calls.len() > 0 { run_tools(mut t, h.calls)?; return }
+    if add_waiting(mut t)? || t.next_speaker { begin_round(mut t)? } else { finish(mut t, "completed") }
+}
+
+priv fn unless_empty(s: str) -> Option<str> { if s == "" { .None } else { .Some(s.clone()) } }
+
+priv fn summary_ended(mut t: Turn, plan: Plan, forced_by: Option<nako_agent.model.ModelError>, failed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    end_compaction(mut t.trace)
+    let summary = nako_agent.text.trim(t.heard.text)
+    if !failed && summary != "" {
+        nako_agent.db.mark_messages_compacted(t.options.session, plan.through, summary, plan.keep, plan.folded)?
+        t.measured = 0
+        nako_agent.db.delete_kv(measured_key(t.options.session))?
+        t.trace.spans.push(TraceSpan { name: "compacted", round: t.trace.round, start: trace_ms(t.trace), ms: 0.0, attrs: .Some(attr_object([("tokensBefore", nako_agent.tools.int(plan.before)), ("forced", nako_agent.tools.yes_no(forced_by.is_some()))])) })
+        t.notices.push(.Compacted { summary })
+        save_context(mut t, false)?
+    } else if forced_by is .Some(e) {
+        // The same request would be refused again.
+        give_up(mut t, e.message)
+        return
+    }
+    if forced_by.is_none() { t.rounds += 1 }
+    ask(mut t)?
+}
+
+priv fn run_tools(mut t: Turn, calls: Vec<nako_agent.db.ToolCall>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    t.phase = .Working
+    t.step += 1
+    t.results = []
+    t.code_calls = calls.filter({ c => nako_agent.tools.runs_code(c.name) }).len()
+    t.code_sent = 0
+    t.trace.tools = []
+    for i in 0..calls.len() {
+        let call = calls[i].clone()
+        t.notices.push(.ToolStarted { call: call.clone() })
+        let timed = open_tool(t, call)
+        t.trace.tools.push(timed)
+        if t.options.isolated && !t.options.tools.any({ spec => spec.name == call.name }) {
+            let refused = nako_agent.tools.error("\"${call.name}\" isn't available here")
+            t.results.push(.Some(refused.clone()))
+            end_tool(mut t, i, call, refused)
+            t.notices.push(.ToolFinished { content: result_text(refused), failed: true, call })
+            continue
+        }
+        t.results.push(.None)
+        queue(mut t, .Tool { index: i, call })
+    }
+    if !t.results.any({ r => r.is_none() }) { tools_done(mut t)? }
+}
+
+/// Results past this size are cut before they are saved and sent again every round.
+priv const MAX_RESULT: u64 = 100_000
+
+priv fn result_text(result: std.json.Value) -> str {
+    if read_parts(result.get("content") ?? std.json.Value.Null) is .Some(parts) && has_image(parts) { return result.encode() }
+    nako_agent.tools.head_tail(result.as_str() ?? result.encode(), MAX_RESULT, "")
+}
+
+priv fn failure_of(name: str, result: std.json.Value) -> bool { nako_agent.tools.tool_failure(name, result).is_some() }
+
+/// Saves results in call order, so each call has its result right after the assistant message.
+priv fn save_results(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for i in 0..t.results.len() {
+        let call = t.heard.calls[i].clone()
+        let result = t.results[i].clone() ?? std.json.Value.Null
+        let _ = save_row(mut t, nako_agent.db.NewMessage {
+            session_id: t.options.session.clone(), role: "tool", content: .Some(result_text(result)), tool_call_id: .Some(call.id.clone()),
+            tool_name: .Some(call.name.clone()), finish_reason: if failure_of(call.name, result) { .Some("tool_error") } else { .None },
+        })?
+    }
+}
+
+priv fn tools_done(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    save_results(mut t)?
+    hear_handoff_ask(mut t)
+    if same_errors(mut t) { finish(mut t, "repeated-errors"); return }
+    let _ = add_waiting(mut t)?
+    begin_round(mut t)?
+}
+
+/// Whether every call of enough rounds in a row failed the same way.
+priv fn same_errors(mut t: Turn) -> bool {
+    let keys: Vec<str> = []
+    for i in 0..t.results.len() {
+        let call = t.heard.calls[i].clone()
+        let result = t.results[i].clone() ?? std.json.Value.Null
+        if !failure_of(call.name, result) { t.error_key = ""; t.error_count = 0; return false }
+        keys.push("${call.name}:${call.arguments.encode()}:${result_text(result)}")
+    }
+    keys.sort()
+    let key = std.text.join(keys, "|")
+    t.error_count = if key == t.error_key { t.error_count + 1 } else { 1 }
+    t.error_key = key
+    if t.error_count < t.options.max_same_errors { return false }
+    t.error = result_text(t.results[0].clone() ?? std.json.Value.Null)
+    true
+}
+
+/// Saves the messages that came in meanwhile. False when there were none.
+priv fn add_waiting(mut t: Turn) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let all = std.mem.take(mut t.waiting)
+    for m in all { save_steer(mut t, m, true)? }
+    all.len() > 0
+}
+
+priv fn save_steer(mut t: Turn, m: Steer, confirmed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let row = save_row(mut t, nako_agent.db.NewMessage {
+        session_id: t.options.session.clone(), role: "user", content: .Some(if confirmed { m.text.clone() } else { "[Delivery unconfirmed] ${m.text}" }), active: confirmed,
+        prompt_images: m.images.clone(), timestamp: m.timestamp, display_kind: if m.hidden { .Some(HANDOFF_HIDDEN.clone()) } else if confirmed { .Some("steer") } else { .None }, sender: m.sender.clone(),
+    })?
+    if confirmed && !m.hidden { t.notices.push(.Steered { id: m.id.clone(), text: m.text.clone(), row_id: row.id }) }
+}
+
+/// Keeps what streamed before the stop, so the transcript shows where it ended.
+priv fn interrupt(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if t.heard.text != "" || t.heard.reasoning != "" {
+        t.last_text = t.heard.text.clone()
+        let _ = save_row(mut t, nako_agent.db.NewMessage {
+            session_id: t.options.session.clone(), role: "assistant", content: .Some(t.heard.text.clone()),
+            reasoning: unless_empty(t.heard.reasoning), finish_reason: .Some("interrupted"),
+        })?
+    }
+    finish(mut t, "interrupted")
+}
+
+/// Stops at once. Running tools and model calls are told to end, and nothing waits for them.
+pub fn Turn.stop(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } { stop_because(mut t, "interrupted by the user")? }
+
+priv fn stop_because(mut t: Turn, reason: str) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+    if t.phase is .Over { return }
+    nako_agent.tools.ToolState.stop(t.options.key)
+    for c in t.provider_calls.clone() { save_provider_call(mut t, c.0, "Error: $reason", true)? }
+    if t.sending != "" { let id = t.sending.clone(); steer_sent(mut t, id, .Unsure)? }
+    if t.phase is .Replying || t.phase is .Noting { .. } { end_round(mut t, "The operation was aborted.") }
+    if t.phase is .Replying { interrupt(mut t)?; return }
+    if t.phase is .Working {
+        for i in 0..t.results.len() {
+            if t.results[i].is_some() { continue }
+            let why = "Error: $reason"
+            t.results[i] = .Some(nako_agent.tools.text(why))
+            let call = t.heard.calls[i].clone()
+            end_tool(mut t, i, call, nako_agent.tools.text(why))
+            t.notices.push(.ToolFinished { call: t.heard.calls[i].clone(), content: why, failed: true })
+        }
+        save_results(mut t)?
+    }
+    finish(mut t, "interrupted")
+}
+
+/// Stops for a restart. Messages that were still waiting are saved, so the next run reads them.
+pub fn Turn.stop_for_restart(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+    stop_because(mut t, "stopped because Nako restarted before it finished")?
+    let _ = add_waiting(mut t)?
+}
+
+priv fn give_up(mut t: Turn, why: str) {
+    t.error = why.clone()
+    finish(mut t, "error")
+}
+
+priv fn finish(mut t: Turn, status: str) {
+    t.phase = .Over
+    t.trace.status = status.clone()
+    for id in std.mem.take(mut t.asks) { t.notices.push(.AskClosed { id: id.clone() }) }
+    let from = t.last_route.clone()
+    t.notices.push(.Finished { result: TurnResult {
+        status: status.clone(), text: t.last_text.clone(), rounds: t.rounds, used: t.used.clone(), error: t.error.clone(), handoff: t.handoff.clone(), provider_down: t.provider_down,
+        provider: match from { .Some(r) => r.provider.clone(), .None => "" }, model: match from { .Some(r) => r.model.clone(), .None => "" },
+    } })
+}

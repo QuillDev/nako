@@ -1,0 +1,566 @@
+/// The Users settings page: who may use this portal, their roles, and the Slack and Discord accounts linked to them.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct ChatAccount { pub platform: str, pub user_id: str }
+
+@derive(std.Json)
+pub struct PortalUser { pub account_id: str, pub name: str, pub role: str, pub status: str, pub invite_connection: Option<ChatAccount> }
+
+@derive(std.Json)
+pub struct ChatConnection { pub platform: str, pub user_id: str, pub account_id: str }
+
+@derive(std.Json)
+pub struct ChatConnections { pub connections: Vec<ChatConnection> }
+
+/// Someone Nako knows from Slack or Discord who has no portal account.
+@derive(std.Json)
+pub struct ChatContact { pub platform: str, pub user_id: str, pub name: str }
+
+/// A missing list means the server doesn't offer it.
+@derive(std.Json)
+pub struct PortalUsers { pub users: Vec<PortalUser>, pub contacts: Option<Vec<ChatContact>>, pub connections: Option<Vec<ChatConnection>> }
+
+@derive(std.Json)
+pub struct PromptProfile { pub platform: Option<str>, pub permissions: str, pub individual: bool, pub context: Option<str> }
+
+@derive(std.Json)
+pub struct UserPrompt { pub profiles: Vec<PromptProfile>, pub instructions: Option<str> }
+
+@derive(std.Json)
+pub struct InviteLink { pub url: str }
+
+@derive(std.Json)
+priv struct InviteBody {
+    pub name: str, pub role: str
+    @std.Json(omit_empty: true) pub account_id: Option<str>
+    @std.Json(omit_empty: true) pub connection: Option<ChatAccount>
+}
+
+pub enum AccessDialog {
+    /// Manages `user`, or invites someone new.
+    User { user: Option<PortalUser>, role: str },
+    Contact { contact: ChatContact, invite: bool, target: str, role: str },
+    InviteLink { url: str },
+    Revoke { user: PortalUser },
+    /// Links an account to `user`, or unlinks `linked` when it isn't empty.
+    Link { user: PortalUser, role: str, platform: str, linked: str },
+    Prompt { user: PortalUser, role: str, prompt: Option<UserPrompt>, tab: u64 },
+}
+
+pub enum AccessOp {
+    Edit(PortalUser),
+    Invite,
+    Contact(ChatContact),
+    /// Whether to invite the contact instead of linking them.
+    ContactInvite(bool),
+    /// Opens a dialog's menu with its right edge at `x` and its top at `y`.
+    Menu { key: str, x: f32, y: f32 },
+    CloseMenu,
+    Choose(str),
+    Revoke,
+    Link { platform: str, linked: str },
+    Prompt,
+    PromptTab(u64),
+    Submit,
+}
+
+priv const DIALOG_W: f32 = 390.0
+priv const MENU_W: f32 = 280.0
+
+priv fn platform_name(platform: str) -> str { if platform == "slack" { "Slack" } else { "Discord" } }
+
+priv fn role_name(role: str) -> str { match role { "owner" => "Owner", "admin" => "Admin", _ => "User" } }
+
+priv fn is_member(u: PortalUser) -> bool { u.status == "active" && u.role != "owner" }
+
+priv fn member_role(u: PortalUser) -> str { if u.role == "admin" { "admin" } else { "user" } }
+
+priv fn links_of(s: State) -> Vec<ChatConnection> { if s.set.users is .Some(all) { (all.connections ?? []).clone() } else { [] } }
+
+/// Members who could still be linked to an account on `platform`.
+priv fn link_targets(s: State, platform: str) -> Vec<(str, str)> {
+    let .Some(all) = s.set.users else { return [] }
+    let links = links_of(s)
+    [(u.account_id.clone(), u.name.clone()) for u in all.users if (is_member(u) && !links.any({ c => c.account_id == u.account_id && c.platform == platform }))]
+}
+
+priv fn show(mut s: State, move dialog: AccessDialog) {
+    s.set.error = ""
+    s.set.unfolded = ""
+    s.modal = .Access(dialog)
+}
+
+/// Dialogs opened from "Manage user" go back to it. A change on its way keeps its dialog open.
+pub fn close_access(mut s: State) {
+    if s.set.busy { return }
+    let now = std.mem.replace(mut s.modal, .None)
+    s.set.error = ""
+    s.set.unfolded = ""
+    match move now {
+        .Access(.Prompt { user, role, .. }) => s.modal = .Access(.User { user: .Some(user), role }),
+        .Access(.Link { user, role, .. }) => s.modal = .Access(.User { user: .Some(user), role }),
+        _ => (),
+    }
+}
+
+/// The dialog's change went through.
+pub fn access_changed(mut s: State) {
+    if s.modal is .Access(_) { close_access(mut s) }
+}
+
+pub fn take_prompt(mut s: State, path: str, x: UserPrompt) {
+    let next: Option<AccessDialog> = match s.modal {
+        .Access(.Prompt { user, role, tab, .. }) => if path == prompt_path(user) { .Some(.Prompt { user: user.clone(), role: role.clone(), prompt: .Some(x.clone()), tab }) } else { .None },
+        _ => .None,
+    }
+    if move next is .Some(d) { s.modal = .Access(d) }
+}
+
+priv fn prompt_path(u: PortalUser) -> str { "/api/users/${segment(u.account_id)}/prompt" }
+
+pub fn act_access(mut s: State, move op: AccessOp) {
+    match move op {
+        .Edit(user) => {
+            if is_member(user) && s.set.users is .Some(all) && all.connections is .None { s.tab_asks.push(.Read { part: "connections", path: "/api/me/connections" }) }
+            let role = member_role(user)
+            show(mut s, .User { user: .Some(user), role })
+        },
+        .Invite => { s.set.typed.insert("invite-name", ""); show(mut s, .User { user: .None, role: "user" }) },
+        .Contact(contact) => {
+            s.set.typed.insert("invite-name", contact.name.clone())
+            let invite = link_targets(s, contact.platform).len() == 0
+            show(mut s, .Contact { contact, invite, target: "", role: "user" })
+        },
+        .Menu { key, x, y } => { s.set.typed.insert("menu-filter", ""); s.set.menu_x = x; s.set.menu_y = y; s.set.unfolded = key },
+        .CloseMenu => s.set.unfolded = "",
+        .Submit => submit(mut s),
+        other => {
+            let .Access(dialog) = s.modal else { return }
+            let next = step(dialog, other)
+            let same = other is .Choose(_) || other is .PromptTab(_) || other is .ContactInvite(_)
+            if other is .Link { .. } { s.set.typed.insert("external-id", "") }
+            if other is .Prompt && dialog is .User { user: .Some(user), .. } { s.tab_asks.push(.Read { part: "prompt", path: prompt_path(user) }) }
+            if same { s.set.unfolded = ""; s.modal = .Access(next) } else { show(mut s, move next) }
+        },
+    }
+}
+
+/// The dialog that follows `now` once `op` is done.
+priv fn step(now: AccessDialog, op: AccessOp) -> AccessDialog {
+    match (now, op) {
+        (.User { user, .. }, .Choose(id)) => .User { user: user.clone(), role: id.clone() },
+        (.Contact { contact, invite: true, target, .. }, .Choose(id)) => .Contact { contact: contact.clone(), invite: true, target: target.clone(), role: id.clone() },
+        (.Contact { contact, role, .. }, .Choose(id)) => .Contact { contact: contact.clone(), invite: false, target: id.clone(), role: role.clone() },
+        (.Contact { contact, target, role, .. }, .ContactInvite(on)) => .Contact { contact: contact.clone(), invite: on, target: target.clone(), role: role.clone() },
+        (.User { user: .Some(user), .. }, .Revoke) => .Revoke { user: user.clone() },
+        (.User { user: .Some(user), role }, .Link { platform, linked }) => .Link { user: user.clone(), role: role.clone(), platform: platform.clone(), linked: linked.clone() },
+        (.User { user: .Some(user), role }, .Prompt) => .Prompt { user: user.clone(), role: role.clone(), prompt: .None, tab: 0 },
+        (.Prompt { user, role, prompt, .. }, .PromptTab(tab)) => .Prompt { user: user.clone(), role: role.clone(), prompt: prompt.clone(), tab },
+        _ => now.clone(),
+    }
+}
+
+/// Whether the dialog has everything its button needs.
+priv fn is_ready(s: State, d: AccessDialog) -> bool {
+    let named = typed_in(s, "invite-name").trim().len() > 0
+    match d {
+        .User { user, .. } => user is .Some(_) || named,
+        .Contact { invite, target, .. } => if invite { named } else { target.len() > 0 },
+        .Link { linked, .. } => linked.len() > 0 || typed_in(s, "external-id").trim().len() > 0,
+        _ => true,
+    }
+}
+
+priv fn send_invite(mut s: State, move body: InviteBody) {
+    s.set.busy = true
+    s.set.error = ""
+    s.tab_asks.push(.Invite { body: std.json.encode(body) })
+}
+
+priv fn submit(mut s: State) {
+    let .Access(now) = s.modal else { return }
+    if s.set.busy || !is_ready(s, now) { return }
+    let dialog = now.clone()
+    let name = typed_in(s, "invite-name").trim()
+    match dialog {
+        .User { user: .Some(u), role } => {
+            if u.status == "active" { post_tab(mut s, "/api/users/${segment(u.account_id)}/role", json_id("role", role)) } else {
+                send_invite(mut s, InviteBody { name: u.name.clone(), role: role.clone(), account_id: .Some(u.account_id.clone()), connection: .None })
+            }
+        },
+        .User { role, .. } => send_invite(mut s, InviteBody { name, role: role.clone(), account_id: .None, connection: .None }),
+        .Contact { contact, invite, target, role } => {
+            let account = ChatAccount { platform: contact.platform.clone(), user_id: contact.user_id.clone() }
+            if invite { send_invite(mut s, InviteBody { name, role: role.clone(), account_id: .None, connection: .Some(account) }) } else {
+                post_tab(mut s, "/api/users/${segment(target)}/connect", std.json.encode(account))
+            }
+        },
+        .Revoke { user } => post_tab(mut s, "/api/users/${segment(user.account_id)}/revoke", "{}"),
+        .Link { user, platform, linked, .. } => {
+            let id = if linked.len() > 0 { linked.clone() } else { typed_in(s, "external-id").trim() }
+            post_tab(mut s, "/api/users/${segment(user.account_id)}/${if linked.len() > 0 { "disconnect" } else { "connect" }}", std.json.encode(ChatAccount { platform: platform.clone(), user_id: id }))
+        },
+        _ => (),
+    }
+}
+
+pub fn problem(s: State, mut v: ui.View<Msg>, text: str) needs { Theme } {
+    v.row("error", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        icon_in(s, mut v, "icon", "alert_red", 16.0, 1.0)
+        words_in(mut v, "text", text, 13.0, SANS, TEXT)
+    }
+}
+
+pub fn grey_bar(mut v: ui.View<Msg>, key: str, w: f32, h: f32, radius: f32) needs { Theme } { v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: ink(SECOND), radius }) }) }
+
+/// Grey bars where rows will be, with a second line each when `detail` is on.
+pub fn draw_waiting(mut v: ui.View<Msg>, rows: u64, detail: bool, w: f32) needs { Theme } {
+    let sizes: [f32; 6] = [0.62, 0.48, 0.72, 0.54, 0.66, 0.44]
+    v.col("waiting", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..rows {
+            v.col_ix(i, ui.Box { h: .Fixed(if detail { 52.0 } else { 36.0 }), gap: 6.0, justify: .Center, pad: ui.Insets.xy(6.0, 6.0) }) { mut v =>
+                let part = sizes[i % 6]
+                grey_bar(mut v, "title", (w - 12.0) * part, 13.0, 6.0)
+                if detail { grey_bar(mut v, "detail", (w - 12.0) * std.num.max(part * 0.65, 0.28), 10.0, 5.0) }
+            }
+        }
+    }
+}
+
+priv fn platform_label(s: State, mut v: ui.View<Msg>, platform: str) needs { Theme } {
+    v.row("on-$platform", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        icon_in(s, mut v, "mark", platform, 12.0, 1.0)
+        words_in(mut v, "name", platform_name(platform), 11.0, SANS, MUTED)
+    }
+}
+
+priv fn first_letter(name: str) -> str {
+    if name.len() == 0 { return "?" }
+    let end: u64 = 1
+    while end < name.len() && !name.is_char_boundary(end) { end += 1 }
+    std.text.upper(cut(name, 0, end))
+}
+
+/// One person. `status` is empty for a contact, and `open` is missing for the owner.
+priv fn draw_person(s: State, mut v: ui.View<Msg>, key: str, title: str, status: str, platforms: Vec<str>, role: str, line: bool, open: Option<Msg>) needs { Theme } {
+    if line { rule(mut v, "rule-$key") }
+    v.row(key, ui.Box { h: .Fixed(if line { 65.0 } else { 66.0 }), gap: 12.0, align: .Center, style: v.style(ui.Style { hover_bg: if open is .Some(_) { veil(0.06) } else { .None } }) }) { mut v =>
+        if open is .Some(msg) { v.on_click(msg.clone()); v.describe(0, "Manage $title") }
+        v.row("face", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: ink(RAISED), radius: 17.0 }) }) { mut v => words_in(mut v, "letter", first_letter(title), 13.0, SANS, TEXT) }
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            line_in(mut v, "name", title, 14.0, SANS_MEDIUM, TEXT)
+            v.row("meta", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                if status.len() > 0 { words_in(mut v, "status", status, 11.0, SANS, MUTED) }
+                for i in 0..platforms.len() {
+                    if i > 0 || status.len() > 0 { words_in(mut v, "dot-$i", "·", 11.0, SANS, MUTED) }
+                    platform_label(s, mut v, platforms[i])
+                }
+            }
+        }
+        words_in(mut v, "role", role, 13.0, SANS, MUTED)
+        if open is .Some(_) { icon_in(s, mut v, "arrow", "chevron_right", 15.0, 0.6) } else { v.spacer("gap", .Fixed(15.0), .Fixed(1.0)) }
+    }
+}
+
+/// A name over a smaller line.
+priv fn two_lines(mut v: ui.View<Msg>, name: str, below: str) needs { Theme } {
+    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("name", name, .Fill, .Fixed(19.0), v.style(ui.Style { color: ink(TEXT), font: ui.Font.sized(14.0, SANS_MEDIUM) }))
+        v.text_box("below", below, .Fill, .Fixed(14.0), v.style(ui.Style { color: ink(MUTED), font: ui.Font.sized(11.0, SANS) }))
+    }
+}
+
+priv fn has(text: str, query: str) -> bool { lower(text).contains(query) }
+
+pub fn draw_users(s: State, mut v: ui.View<Msg>) needs { Theme } { v.col("users", ui.Box {}) { mut v => draw_directory(s, mut v) } }
+
+priv fn draw_directory(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let w = std.num.min(v.width() - side_width(s, v.width()) - 209.0, 576.0) - 48.0
+    let ready = s.set.users is .Some(_) && !s.set.busy
+    v.row("top", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+        words_in(mut v, "title", "Users", 14.0, SANS_MEDIUM, TEXT)
+        search_in(s, mut v, "filter", "Search users", typed_in(s, "users")) { move text => Msg.TypeIn { key: "users", text } }
+        v.row("invite", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, bg: ink(PRIMARY), hover_bg: lit_button(PRIMARY), pressed_bg: held_button(PRIMARY), radius: 14.0, pad: ui.Insets.xy(14.0, 0.0), opacity: if ready { 1.0 } else { 0.45 } }) }) { mut v =>
+            if ready { v.on_click(.Access(.Invite)) }
+            white_icon(s, mut v, "icon", "plus", 16.0)
+            words_in(mut v, "text", "Invite user", 13.0, SANS_MEDIUM, 0xffffff)
+        }
+    }
+    if s.set.error.len() > 0 && !(s.modal is .Access(_)) { problem(s, mut v, s.set.error); return }
+    let .Some(all) = s.set.users else { draw_waiting(mut v, 4, true, w); return }
+    let query = lower(typed_in(s, "users").trim())
+    let links = links_of(s)
+    let shown: u64 = 0
+    v.col("people", ui.Box {}) { mut v =>
+        for u in all.users {
+            let name = u.name.trim()
+            let title = if u.role != "owner" { name } else if name.len() == 0 { "You" } else { "$name (you)" }
+            let on: Vec<ChatAccount> = [ChatAccount { platform: c.platform.clone(), user_id: c.user_id.clone() } for c in links if c.account_id == u.account_id]
+            if u.invite_connection is .Some(c) { on.insert(0, c.clone()) ?? () }
+            if !has(title, query) && !has("portal", query) && lower(u.account_id) != query && !on.any({ c => has(c.platform, query) || has(c.user_id, query) }) { continue }
+            let open: Option<Msg> = if u.role == "owner" { .None } else { .Some(.Access(.Edit(u.clone()))) }
+            draw_person(s, mut v, "user-${u.account_id}", title, if u.status == "active" && on.len() > 0 { "Portal" } else { u.status }, [c.platform.clone() for c in on], role_name(u.role), shown > 0, open)
+            shown += 1
+        }
+        for c in all.contacts ?? [] {
+            if !has(c.name, query) && !has(c.platform, query) && !has(c.user_id, query) { continue }
+            draw_person(s, mut v, "contact-${c.platform}-${c.user_id}", c.name, "", [c.platform.clone()], "Not linked", shown > 0, .Some(.Access(.Contact(c.clone()))))
+            shown += 1
+        }
+    }
+    if shown == 0 && query.len() > 0 { v.row("none", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => quiet(mut v, "text", "No matching users") } }
+}
+
+/// The pill that opens a dialog's menu, with its label on the left.
+priv fn draw_choice(s: State, mut v: ui.View<Msg>, key: str, label: str, shown: str) needs { Theme } {
+    setting_row(mut v, key, label) { mut v =>
+        let st = v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, bg: ink(CARD), hover_bg: edge_on(CARD, 0.06), radius: 15.0, border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+            v.describe(0, label)
+            words_in(mut v, "text", shown, 13.0, SANS, TEXT)
+            icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.6)
+        }
+        v.on_input { move e => if presses(e) { .Send(.Access(.Menu { key: key.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } }
+    }
+}
+
+priv fn draw_choices(s: State, mut v: ui.View<Msg>, options: Vec<(str, str)>, picked: str) needs { Theme } {
+    let query = lower(typed_in(s, "menu-filter").trim())
+    overlay(mut v, "choices", FLOAT, 0.0, s.set.menu_x - MENU_W, s.set.menu_y, MENU_W, .Access(.CloseMenu)) { mut v =>
+        v.row("filter-row", ui.Box { h: .Fixed(35.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            icon_in(s, mut v, "icon", "search", 16.0, 0.6)
+            v.field("filter", "Search", typed_in(s, "menu-filter"), ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.TypeIn { key: "menu-filter", text } }
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
+        v.col("rows", ui.Box { pad: ui.Insets.all(4.0) }) { mut v =>
+            for o in options {
+                if !has(o.1, query) { continue }
+                let on = o.0 == picked
+                v.row("row-${o.0}", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 14.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { edge_on(FLOAT, 0.06) } else { .None }, hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+                    v.on_click(.Access(.Choose(o.0.clone())))
+                    line_in(mut v, "text", o.1, 13.0, SANS, TEXT)
+                    if on { icon_in(s, mut v, "check", "check", 14.0, 1.0) }
+                }
+            }
+        }
+    }
+}
+
+/// Side-by-side choices, `w` points wide. Each is a label and its icon, if any.
+pub fn draw_segments(s: State, mut v: ui.View<Msg>, key: str, w: f32, labels: Vec<(str, str)>, picked: u64, send: |u64| -> Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0), style: v.style(ui.Style { radius: 14.0, border_w: 1.0, border: edge_on(CARD, 0.04) }) }) { mut v =>
+        for i in 0..labels.len() {
+            let on = i == picked
+            let st = v.style(ui.Style { radius: 14.0, bg: if on { ink(BG) } else { .None }, border_w: if on { 1.0 } else { 0.0 }, border: edge_on(CARD, 0.08) })
+            v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+                v.on_click(send(i))
+                if labels[i].1.len() > 0 { icon_in(s, mut v, "mark", labels[i].1, 15.0, 1.0) }
+                words_in(mut v, "text", labels[i].0, 13.0, SANS, if on { TEXT } else { MUTED })
+            }
+        }
+    }
+}
+
+priv fn draw_invite_name(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    field_in(mut v, "name", "Display name", typed_in(s, "invite-name")) { move text => Msg.TypeIn { key: "invite-name", text } }
+}
+
+priv fn draw_connection(s: State, mut v: ui.View<Msg>, platform: str, linked: str) needs { Theme } {
+    v.row("link-$platform", ui.Box { h: .Fixed(52.0), gap: 12.0, align: .Center }) { mut v =>
+        icon_in(s, mut v, "mark", platform, 20.0, 1.0)
+        two_lines(mut v, platform_name(platform), if linked.len() > 0 { linked } else { "Not linked" })
+        small_button(mut v, "change", if linked.len() > 0 { "Unlink" } else { "Link" }, !s.set.busy, .Access(.Link { platform: platform.clone(), linked: linked.clone() }))
+    }
+}
+
+priv fn draw_member(s: State, mut v: ui.View<Msg>, u: PortalUser, role: str) needs { Theme } {
+    words_in(mut v, "who", u.name, 14.0, SANS_MEDIUM, TEXT)
+    draw_choice(s, mut v, "role", "Role", role_name(role))
+    if is_member(u) {
+        v.row("prompt", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+            v.on_click(.Access(.Prompt))
+            icon_in(s, mut v, "icon", "file_text", 16.0, 0.6)
+            line_in(mut v, "text", "User prompt", 13.0, SANS, TEXT)
+            icon_in(s, mut v, "arrow", "chevron_right", 15.0, 0.6)
+        }
+        heading(mut v, "linked", "Connected accounts")
+        if s.set.users is .Some(all) && all.connections is .Some(links) {
+            v.col("links", ui.Box { gap: 2.0 }) { mut v =>
+                for platform in ["slack", "discord"] {
+                    let linked: str = ""
+                    for c in links { if c.account_id == u.account_id && c.platform == platform { linked = c.user_id.clone() } }
+                    draw_connection(s, mut v, platform, linked)
+                }
+            }
+        } else if s.set.error.len() == 0 { draw_waiting(mut v, 2, true, DIALOG_W - 40.0) }
+    }
+    if u.status == "revoked" { quiet(mut v, "again", "Only invite the same person again. They’ll regain access to their chat history.") }
+    if u.invite_connection is .Some(c) { quiet(mut v, "links-on", "Links ${platform_name(c.platform)} · ${c.user_id} on signup.") }
+    if u.status == "invited" { quiet(mut v, "replaces", "Creating another link cancels the previous invite.") }
+    if u.status == "revoked" { return }
+    v.row("revoke", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 14.0, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+        v.on_click(.Access(.Revoke))
+        icon_in(s, mut v, "icon", "trash", 16.0, 1.0)
+        words_in(mut v, "text", "Revoke access", 13.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+priv fn draw_contact(s: State, mut v: ui.View<Msg>, c: ChatContact, invite: bool, target: str, role: str) needs { Theme } {
+    let name = platform_name(c.platform)
+    two_lines(mut v, c.name, "$name · ${c.user_id}")
+    v.row("choice", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+        draw_segments(s, mut v, "how", 232.0, [("Link existing", ""), ("Invite new", "")], if invite { 1 } else { 0 }) { i => Msg.Access(.ContactInvite(i == 1)) }
+    }
+    if invite {
+        v.col("form", ui.Box { gap: 12.0 }) { mut v => draw_invite_name(s, mut v); draw_choice(s, mut v, "role", "Role", role_name(role)) }
+        return
+    }
+    let options = link_targets(s, c.platform)
+    if options.len() == 0 { quiet(mut v, "nobody", "No Portal users available to link to $name."); return }
+    let shown: str = "Choose"
+    for o in options { if o.0 == target { shown = o.1.clone() } }
+    draw_choice(s, mut v, "target", "Portal account", shown)
+}
+
+/// Accounts with the same prompt share a tab.
+priv fn prompt_groups(p: UserPrompt) -> Vec<(PromptProfile, Vec<str>)> {
+    let out: Vec<(PromptProfile, Vec<str>)> = []
+    for x in p.profiles {
+        let name: str = if x.platform is .Some(on) { on.clone() } else { "portal" }
+        let found = false
+        for g in mut out {
+            if !found && g.0.permissions == x.permissions && g.0.individual == x.individual && (g.0.context ?? "") == (x.context ?? "") { g.1.push(name.clone()); found = true }
+        }
+        if !found { out.push((x.clone(), [name])) }
+    }
+    out
+}
+
+priv fn draw_prompt_part(s: State, mut v: ui.View<Msg>, key: str, label: str, text: str, copy: bool) needs { Theme } {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { min_h: if copy { 24.0 } else { 0.0 }, align: .Center }) { mut v =>
+            line_in(mut v, "label", label, 11.0, SANS, MUTED)
+            if copy { icon_button(s, mut v, "copy", if s.copied == text { "check_green" } else { "copy" }, "Copy permissions", .Copy(text.clone())) }
+        }
+        words_in(mut v, "text", text, 14.0, SANS, TEXT)
+    }
+}
+
+priv fn draw_prompt(s: State, mut v: ui.View<Msg>, user: PortalUser, prompt: Option<UserPrompt>, tab: u64) needs { Theme } {
+    words_in(mut v, "who", user.name, 14.0, SANS_MEDIUM, TEXT)
+    let .Some(p) = prompt else {
+        if s.set.error.len() > 0 { problem(s, mut v, s.set.error) } else { draw_waiting(mut v, 3, true, DIALOG_W - 40.0) }
+        return
+    }
+    let groups = prompt_groups(p)
+    v.col("prompt", ui.Box { gap: 18.0 }) { mut v =>
+        if groups.len() > 1 {
+            let labels = [(std.text.join([if n == "portal" { "Portal" } else { platform_name(n) } for n in g.1], " + "), if g.1.len() == 1 && g.1[0] != "portal" { g.1[0].clone() } else { "" }) for g in groups]
+            draw_segments(s, mut v, "tabs", DIALOG_W - 40.0, labels, tab) { i => Msg.Access(.PromptTab(i)) }
+        }
+        if tab < groups.len() {
+            let x = groups[tab].0.clone()
+            draw_prompt_part(s, mut v, "permissions", if x.individual { "Individual permissions" } else { "Team default permissions" }, x.permissions, true)
+            if x.context is .Some(about) && about.len() > 0 { draw_prompt_part(s, mut v, "context", "User context", about, false) }
+        } else { quiet(mut v, "none", "No permissions prompt configured.") }
+        if p.instructions is .Some(text) { draw_prompt_part(s, mut v, "team", "Team instructions", text, false) }
+    }
+}
+
+priv fn title_for(d: AccessDialog) -> str {
+    match d {
+        .User { user, .. } => if user is .Some(u) && u.status == "active" { "Manage user" } else { "Invite user" },
+        .Contact { contact, .. } => "${platform_name(contact.platform)} account",
+        .InviteLink { .. } => "Invite link",
+        .Revoke { .. } => "Revoke access?",
+        .Link { linked, .. } => if linked.len() > 0 { "Unlink account?" } else { "Link account" },
+        .Prompt { .. } => "User prompt",
+    }
+}
+
+priv fn action_for(d: AccessDialog) -> str {
+    match d {
+        .User { user, .. } => if user is .Some(u) && u.status == "active" { "Save role" } else { "Create invite link" },
+        .Contact { invite, .. } => if invite { "Create invite link" } else { "Link accounts" },
+        .Revoke { .. } => "Revoke",
+        .Link { linked, .. } => if linked.len() > 0 { "Unlink" } else { "Link" },
+        _ => "",
+    }
+}
+
+pub fn big_button(mut v: ui.View<Msg>, key: str, label: str, fill: u32, enabled: bool, move msg: Msg) needs { Theme } {
+    let st = v.style(ui.Style { focus_look: .Button, radius: 17.0, pad: ui.Insets.xy(16.0, 0.0), bg: button_ink(fill, CARD, enabled), hover_bg: if enabled { lit_button(fill) } else { .None }, pressed_bg: if enabled { held_button(fill) } else { .None } })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, style: st }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        v.text("text", label, v.style(ui.Style { color: button_ink(if fill == BUTTON { TEXT } else { 0xffffff }, CARD, enabled), font: ui.Font.sized(13.0, SANS_MEDIUM) }))
+    }
+}
+
+priv fn draw_access_foot(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme } {
+    if d is .Prompt { .. } { return }
+    v.col("foot", ui.Box { gap: 10.0, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+        if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+        v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            if d is .InviteLink { url } {
+                v.row("copy", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, bg: ink(BUTTON), hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON), radius: 17.0, pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v =>
+                    v.on_click(.Copy(url.clone()))
+                    icon_in(s, mut v, "icon", if s.copied == url { "check_green" } else { "copy" }, 16.0, 1.0)
+                    words_in(mut v, "text", if s.copied == url { "Copied" } else { "Copy" }, 13.0, SANS_MEDIUM, TEXT)
+                }
+                return
+            }
+            let destroys = d is .Revoke { .. } || (d is .Link { linked, .. } && linked.len() > 0)
+            big_button(mut v, "cancel", "Cancel", BUTTON, !s.set.busy, .CloseModal)
+            big_button(mut v, "confirm", action_for(d), if destroys { 0xdc2626 } else { PRIMARY }, !s.set.busy && is_ready(s, d), .Access(.Submit))
+        }
+    }
+}
+
+priv fn draw_body(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme } {
+    match d {
+        .User { user: .Some(u), role } => draw_member(s, mut v, u, role),
+        .User { role, .. } => { draw_invite_name(s, mut v); draw_choice(s, mut v, "role", "Role", role_name(role)) },
+        .Contact { contact, invite, target, role } => draw_contact(s, mut v, contact, invite, target, role),
+        .InviteLink { url } => {
+            quiet(mut v, "note", "Send this link privately. It works once and expires in one hour.")
+            line_in(mut v, "url", url, 13.0, SANS, TEXT)
+        },
+        .Revoke { user } => quiet(mut v, "note", "Sign ${user.name} out on every device, unlink their accounts and cancel their invites. Their Portal chats will be kept."),
+        .Link { user, platform, linked, .. } => {
+            let name = platform_name(platform)
+            if linked.len() > 0 { quiet(mut v, "note", "Unlink $name ID $linked from ${user.name}? This stops access through that account. Linking again starts a new chat history."); return }
+            quiet(mut v, "note", "Verify that this $name ID belongs to ${user.name}. It will use their Portal permissions.")
+            field_in(mut v, "id", "$name user ID", typed_in(s, "external-id")) { move text => Msg.TypeIn { key: "external-id", text } }
+        },
+        .Prompt { user, prompt, tab, .. } => draw_prompt(s, mut v, user, prompt, tab),
+    }
+}
+
+pub fn draw_access(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme } {
+    let back = d is .Prompt { .. }
+    v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(DIALOG_W), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .CloseModal)
+                v.row("head", ui.Box { gap: if back { 8.0 } else { 12.0 }, align: .Center, pad: ui.Insets { left: if back { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 15.0 } }) { mut v =>
+                    if back { icon_button(s, mut v, "back", "arrow_left", "Back", .CloseModal) }
+                    line_in(mut v, "title", title_for(d), 13.0, SANS_MEDIUM, TEXT)
+                    if !back { icon_button(s, mut v, "close", "close", "Close", .CloseModal, 1.0, false, .Last) }
+                }
+                let loose: f32 = if d is .Contact { .. } { 12.0 } else if back { 16.0 } else if d is .InviteLink { .. } { 0.0 } else { 12.0 }
+                v.col("body", ui.Box { gap: loose, pad: ui.Insets { left: 20.0, top: 2.0, right: 20.0, bottom: if back { 20.0 } else { 6.0 } } }) { mut v => draw_body(s, mut v, d) }
+                draw_access_foot(s, mut v, d)
+            }
+        }
+    }
+    if s.set.unfolded == "target" && d is .Contact { contact, target, .. } { draw_choices(s, mut v, link_targets(s, contact.platform), target) }
+    if s.set.unfolded == "role" {
+        let role: str = match d { .User { role, .. } => role.clone(), .Contact { role, .. } => role.clone(), _ => return }
+        draw_choices(s, mut v, [("user", "User"), ("admin", "Admin")], role)
+    }
+}

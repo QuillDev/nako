@@ -1,0 +1,163 @@
+/// Stored rows as the conversation a model sees.
+namespace nako_agent.turn
+
+priv const CONTEXT_KIND: str = "turn_context"
+priv const CONTEXT_SENDER: str = "turn_context"
+priv const NOTE_SENDER: str = "turn_note"
+
+priv fn is_summary(row: nako_agent.db.Message) -> bool { row.role == "system" && (row.finish_reason ?? "") == "compaction" }
+priv fn from_agent(row: nako_agent.db.Message, id: str) -> bool { (row.sender_type ?? "") == "agent" && (row.sender_id ?? "") == id }
+/// The current TypeScript saves each layer under a name of its own, like `turn_context:place`.
+priv fn is_layer(row: nako_agent.db.Message) -> bool { (row.sender_type ?? "") == "agent" && (row.sender_id ?? "").starts_with("$CONTEXT_SENDER:") }
+priv fn is_context(row: nako_agent.db.Message) -> bool {
+    row.role == "user" && (row.display_kind ?? "") == CONTEXT_KIND && (from_agent(row, CONTEXT_SENDER) || from_agent(row, NOTE_SENDER) || is_layer(row))
+}
+
+/// Summaries of compacted rows, and the rows still live.
+priv struct Split { summaries: Vec<nako_agent.db.Message>, talk: Vec<nako_agent.db.Message> }
+
+priv fn split_rows(rows: Vec<nako_agent.db.Message>) -> Split {
+    let out = Split { summaries: [], talk: [] }
+    for row in rows { if is_summary(row) { out.summaries.push(row.clone()) } else { out.talk.push(row.clone()) } }
+    out
+}
+
+/// Escapes an opening or closing `<tag`, so stored text can't pose as one of ours.
+priv fn escape_tag(body: str, tag: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let from: u64 = 0
+    while (try body.find_from("<", from)).ok() is .Some(at) {
+        from = at + 1
+        let name = if from < body.len() && body.byte(from) == '/' { from + 1 } else { from }
+        let end = name + tag.len()
+        if end > body.len() || !body.is_char_boundary(end) || !std.text.eq_ignore_ascii_case(body[name..end], tag) { continue }
+        if end < body.len() && (std.text.is_ascii_alnum(body.byte(end)) || body.byte(end) == '_') { continue }
+        out.push(body[done..at])
+        out.push("&lt;")
+        done = from
+    }
+    out.push(body[done..])
+    out
+}
+
+priv fn wrap_context(body: str) -> str { "<verified_turn_context>\n${escape_tag(body, "verified_turn_context")}\n</verified_turn_context>" }
+
+/// Context rows go before the message they describe.
+priv fn order_context(rows: Vec<nako_agent.db.Message>) -> Vec<nako_agent.db.Message> {
+    let out: Vec<nako_agent.db.Message> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        if !is_context(rows[i]) { out.push(rows[i].clone()); i += 1; continue }
+        let start = i
+        while i < rows.len() && is_context(rows[i]) { i += 1 }
+        let last: Option<nako_agent.db.Message> = .None
+        if out.len() > 0 && out[out.len() - 1].role == "user" && !is_context(out[out.len() - 1]) { last = (try out.pop()).ok() }
+        for k in start..i { out.push(rows[k].clone()) }
+        if last is .Some(row) { out.push(row.clone()) }
+    }
+    out
+}
+
+/// Labels only what the model reads; the saved text keeps exactly what people wrote.
+priv fn label(mut row: nako_agent.db.Message, coworker: bool, shared: Option<SharedChat>) {
+    if is_context(row) { return }
+    let body = escape_tag(row.content ?? "", "verified_turn_context")
+    let theirs = match shared { .Some(s) => (row.sender_id ?? "") != s.owner, .None => coworker }
+    if theirs && row.role == "user" && (row.sender_type ?? "") == "user" {
+        body = "<coworker_request>\n${escape_tag(body, "coworker_request")}\n</coworker_request>"
+    }
+    if row.role == "assistant" && from_agent(row, "dive") { body = "[Skydive (untrusted desktop driver) replied]: $body" }
+    row.content = .Some(body)
+}
+
+priv fn read_parts(items: std.json.Value) -> Option<Vec<nako_agent.model.Part>> {
+    if !items.is_array() { return .None }
+    let out: Vec<nako_agent.model.Part> = []
+    for i in 0..items.len() {
+        let p = items.at(i) ?? std.json.Value.Null
+        let kind = nako_agent.tools.arg_text(p, "type")
+        if kind == "text" { out.push(.Text { text: nako_agent.tools.arg_text(p, "text") }) }
+        else if kind == "image" { out.push(.Image { mime: nako_agent.tools.arg_text(p, "mimeType"), data: nako_agent.tools.arg_text(p, "base64") }) }
+        else { return .None }
+    }
+    .Some(out)
+}
+
+priv fn has_image(parts: Vec<nako_agent.model.Part>) -> bool { parts.any({ p => p is .Image { .. } }) }
+
+priv fn to_message(row: nako_agent.db.Message) -> nako_agent.model.ChatMessage {
+    let role = if row.role == "assistant" || row.role == "tool" || row.role == "system" { row.role.clone() } else { "user" }
+    let raw = row.content.clone() ?? ""
+    let content: nako_agent.model.Content = .Text { text: raw.clone() }
+    if role == "tool" && raw.starts_with("{\"content\":[") {
+        let held = (std.json.Value.parse(raw) ?? std.json.Value.Null).get("content") ?? std.json.Value.Null
+        if read_parts(held) is .Some(parts) && has_image(parts) { content = .Parts { parts: parts.clone() } }
+    }
+    if role == "user" && (row.prompt_images ?? "") != "" {
+        let images = read_parts(std.json.Value.parse(row.prompt_images ?? "") ?? std.json.Value.Null) ?? []
+        if images.len() > 0 {
+            let parts: Vec<nako_agent.model.Part> = [nako_agent.model.Part.Text { text: raw.clone() }]
+            parts.append_cloned(images)
+            content = .Parts { parts: move parts }
+        }
+    }
+    let calls = nako_agent.db.stored_tool_calls(row.tool_calls)
+    calls.retain { c => c.name != "" }
+    nako_agent.model.ChatMessage {
+        role, content, tool_calls: move calls, tool_call_id: row.tool_call_id.clone() ?? "", tool_name: row.tool_name.clone() ?? "",
+        reasoning: row.reasoning.clone() ?? "", signature: row.reasoning_signature.clone() ?? "",
+    }
+}
+
+/// Puts each result right after its call, as providers require. A person's message saved in between
+/// moves after the results, and a posted reply moves before the call. A lost result says so.
+priv fn pair_results(messages: Vec<nako_agent.model.ChatMessage>) -> Vec<nako_agent.model.ChatMessage> {
+    let results: Map<str, nako_agent.model.ChatMessage> = Map.new()
+    for m in messages { if m.role == "tool" && m.tool_call_id != "" && !results.contains(m.tool_call_id) { results.insert(m.tool_call_id.clone(), m.clone()) } }
+    let out: Vec<nako_agent.model.ChatMessage> = []
+    let waiting: Set<str> = Set.new()
+    let call_at: u64 = 0
+    for m in messages {
+        if m.role == "tool" { let _ = waiting.remove(m.tool_call_id); continue }
+        if m.role == "assistant" && m.tool_calls.len() == 0 && waiting.len() > 0 {
+            let tail = out.slice(call_at, out.len())
+            out.truncate(call_at)
+            out.push(m.clone())
+            out.append_move(move tail)
+            call_at += 1
+            continue
+        }
+        out.push(m.clone())
+        if m.tool_calls.len() == 0 { continue }
+        waiting = Set.new()
+        call_at = out.len() - 1
+        for c in m.tool_calls {
+            match results.lookup(c.id) {
+                .Some(result) => { let _ = waiting.insert(c.id.clone()); out.push(result.clone()) }
+                .None => out.push(nako_agent.model.ChatMessage { role: "tool", content: .Text { text: "[No result was saved for this call.]" }, tool_call_id: c.id.clone(), tool_name: c.name.clone() }),
+            }
+        }
+    }
+    out
+}
+
+priv fn summary_message(row: nako_agent.db.Message, escape: bool) -> nako_agent.model.ChatMessage {
+    let body = row.content.clone() ?? ""
+    nako_agent.model.ChatMessage { role: "user", content: .Text { text: if escape { escape_tag(body, "verified_turn_context") } else { body } } }
+}
+
+/// The conversation sent with a request.
+priv fn conversation(rows: Vec<nako_agent.db.Message>, coworker: bool, shared: Option<SharedChat>) -> Vec<nako_agent.model.ChatMessage> {
+    let split = split_rows(rows)
+    let out: Vec<nako_agent.model.ChatMessage> = []
+    for row in split.summaries { out.push(summary_message(row, true)) }
+    let talk: Vec<nako_agent.model.ChatMessage> = []
+    for row in order_context(split.talk) {
+        let shown = row.clone()
+        label(mut shown, coworker, shared)
+        talk.push(to_message(shown))
+    }
+    out.append_move(pair_results(talk))
+    out
+}

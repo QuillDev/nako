@@ -1,0 +1,81 @@
+/// The `session_search` tool: finds past chats, or reads one.
+namespace nako_agent.tools
+
+priv const MAX_PAST_MESSAGE: u64 = 20_000
+
+/// A past message as text: images become a placeholder and long ones keep their head and tail.
+priv fn readable_content(raw: str) -> str {
+    let body = raw.clone()
+    if raw.starts_with("{\"content\":[") {
+        let held = std.json.Value.parse(raw) ?? std.json.Value.Null
+        if is_parts(held) {
+            let parts = held.get("content") ?? std.json.Value.Null
+            let lines: Vec<str> = []
+            for i in 0..parts.len() {
+                let part = parts.at(i) ?? std.json.Value.Null
+                lines.push(if arg_text(part, "type") == "text" { arg_text(part, "text") } else { "[image ${arg_text(part, "mimeType")} omitted]" })
+            }
+            body = std.text.join(lines, "\n")
+        }
+    }
+    head_tail(body, MAX_PAST_MESSAGE, "")
+}
+
+priv fn text_or_null(s: Option<str>) -> std.json.Value { match s { .Some(v) => text(v), .None => .Null } }
+
+@derive(sql.Row)
+priv struct PastMessage { id: i64, role: str, content: Option<str>, tool_name: Option<str>, timestamp: f64 }
+
+priv fn read_session(id: str, args: std.json.Value, account: str, chat: str) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let missing = error("No session $id")
+    let s = nako_agent.db.get_session(id)? ?? return missing
+    let place = s.chat_id ?? ""
+    if s.account_id != account || (s.user_id ?? "") == "member" || (s.source == "portal" && place.starts_with("machine-")) || (s.temporary != 0 && place != chat) { return missing }
+    let limit = arg_int(args, "limit")
+    let offset = arg_int(args, "offset")
+    let total = sql"SELECT count(*) FROM messages WHERE session_id = $id".scalar_opt<i64>()? ?? 0
+    let messages: buf<std.json.Value> = std.buf.new()
+    for m in sql"SELECT id, role, content, tool_name, timestamp FROM messages WHERE session_id = $id ORDER BY id LIMIT $limit OFFSET $offset".query_as<PastMessage>()? {
+        let o = std.json.object()
+        o.push("id", int(m.id))
+        o.push("role", text(m.role))
+        o.push("content", match m.content { .Some(raw) => text(readable_content(raw)), .None => .Null })
+        o.push("tool_name", text_or_null(m.tool_name))
+        o.push("timestamp", std.json.Value.from_f64(m.timestamp))
+        messages.push(o.finish())
+    }
+    let about = std.json.object()
+    about.push("id", text(s.id))
+    about.push("title", text_or_null(s.title))
+    about.push("source", text(s.source))
+    about.push("started_at", std.json.Value.from_f64(s.started_at))
+    let o = std.json.object()
+    o.push("session", about.finish())
+    o.push("total", int(total))
+    o.push("messages", .List { items: move messages })
+    if offset < total - limit { o.push("next_offset", int(offset + limit)) }
+    o.finish()
+}
+
+/// Reads only `account`'s chats. `chat` is the caller's own, the one temporary chat it may see.
+pub fn session_search(args: std.json.Value, account: str, chat: str) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let id = arg_text(args, "session_id")
+    if id != "" { return read_session(id, args, account, chat)? }
+    let query = arg_text(args, "query")
+    if nako_agent.text.is_blank(query) { return error("Pass a query to search, or a session_id to read") }
+    let results: buf<std.json.Value> = std.buf.new()
+    for h in nako_agent.db.search_messages(query, nako_agent.db.SearchFilter { limit: arg_int(args, "limit"), include_archived: arg_bool(args, "include_archived"), account_id: account.clone(), exclude_machines: true, chat_id: chat.clone() })? {
+        let o = std.json.object()
+        o.push("session_id", text(h.session_id))
+        o.push("title", text_or_null(h.title))
+        o.push("source", text(h.source))
+        o.push("archived", yes_no(h.archived))
+        o.push("role", text(h.role))
+        o.push("snippet", text(h.snippet))
+        o.push("timestamp", std.json.Value.from_f64(h.timestamp))
+        results.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("results", .List { items: move results })
+    o.finish()
+}

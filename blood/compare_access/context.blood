@@ -1,0 +1,15 @@
+/// The Blood side of context.ts.
+namespace nako_compare_access
+
+priv fn context(c: std.json.Value) -> str needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+    let checked = nako_agent.tools.check_args("search_context", get(c, "args"), context_schema())
+    if checked.problem is .Some(why) { return nako_gateway.json_object(["error"], [nako_gateway.json_str(why)]).encode() }
+    let r = get(c, "reader")
+    let reader = nako_gateway.ContextReader { members: nako_gateway.json_flag(r, "members"), erp: nako_gateway.json_flag(r, "erp"), github: nako_gateway.json_flag(r, "github") }
+    try { nako_gateway.search_context(checked.value, need(c, "db"), need(c, "store"), need(c, "chat"), reader)?.encode() } catch { nako_gateway.Refused { why } => nako_gateway.json_object(["error"], [nako_gateway.json_str(why)]).encode() }
+}
+
+priv fn context_schema() -> std.json.Value {
+    for s in nako_agent.tools.builtin_specs() { if s.name == "search_context" { return std.json.Value.parse(s.schema) ?? std.json.Value.Null } }
+    .Null
+}

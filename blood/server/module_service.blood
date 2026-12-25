@@ -1,0 +1,145 @@
+/// The services custom modules let teammates connect with their own accounts. The modules only declare them; logins stay with Nako.
+namespace nako_server
+
+pub struct ServiceInfo { pub name: str, pub title: str, pub on: bool, pub service: ModuleService }
+
+/// Every module that declares a service, also while it is off, so accounts already connected to it still count. Asks no program.
+pub fn connected_services(site: Site, config: std.json.Value) -> Vec<ServiceInfo> needs { std.sys.Fs } {
+    let out: Vec<ServiceInfo> = []
+    for one in listed_modules(site.home) {
+        let m = one.own.clone() ?? continue
+        let service = m.service.clone() ?? continue
+        out.push(ServiceInfo { on: nako_gateway.json_flag(saved_module(config, m.name), "enabled"), name: m.name, title: m.title, service })
+    }
+    out
+}
+
+/// Whether a server's address is one of the service's hosts. Only the host counts, never text elsewhere in the address.
+pub fn ModuleService.reaches(s: ModuleService, url: str) -> bool {
+    let host = std.text.lower((std.url.parse(url) ?? return false).host)
+    s.matches.any({ m => if m.starts_with(".") { host == m[1..] || host.ends_with(m) } else { host == m } })
+}
+
+/// One request to a module's program about a teammate's account. `event` is the human message behind a call.
+pub enum ServiceAsk {
+    Register { back: str }, Page { client: str, back: str, state: str }, SignIn { client: str, grant: Exchange }, Application { id: str, secret: str },
+    Tools { token: str }, Call { token: str, tool: str, args: std.json.Value, event: str },
+}
+
+/// `changes` names the tools that change something. `Refused` means the service said no to a sign-in, and `BadToken` that it no longer takes the login.
+/// After `Down` with `sent` the request may have gone through, so it must not be repeated.
+pub enum ServiceSaid {
+    Client { id: str }, Page { url: str, verifier: str }, Login { login: WorkLogin }, Tools { specs: Vec<nako_agent.tools.ToolSpec>, changes: Vec<str> }, Result { value: std.json.Value },
+    Refused { why: str }, BadToken, Down { why: str, sent: bool },
+}
+
+/// What a program answers an error with when the service turned the login or the sign-in down.
+priv const LOGIN_TURNED_DOWN: i64 = 401
+priv const SERVICE_ODD: str = "The module's answer can't be used"
+
+priv fn not_asked(why: str) -> ServiceSaid { .Down { why: why.clone(), sent: false } }
+
+/// The method, what it carries, and the parts of it that must never be shown.
+priv fn service_request(ask: ServiceAsk, ctx: nako_agent.tools.ToolContext) -> (str, std.json.Value, Vec<str>) {
+    match ask {
+        .Register { back } => ("nako/service.register", own_text([("back", nako_agent.tools.text(back))]), []),
+        .Page { client, back, state } => ("nako/service.page", own_text([("client", nako_agent.tools.text(client)), ("back", nako_agent.tools.text(back)), ("state", nako_agent.tools.text(state))]), []),
+        .SignIn { client, grant } => {
+            let (fields, hide): (Vec<(str, std.json.Value)>, Vec<str>) = match grant {
+                .Code { code, back, verifier } => ([("code", nako_agent.tools.text(code)), ("back", nako_agent.tools.text(back)), ("verifier", nako_agent.tools.text(verifier))], [code.clone(), verifier.clone()]),
+                .Renewal { token } => ([("refresh", nako_agent.tools.text(token))], [token.clone()]),
+            }
+            ("nako/service.sign_in", own_text([("client", nako_agent.tools.text(client)), ("grant", own_text(fields))]), hide)
+        }
+        .Application { id, secret } => ("nako/service.application", own_text([("client", nako_agent.tools.text(id)), ("secret", nako_agent.tools.text(secret))]), [secret.clone()]),
+        .Tools { token } => ("nako/service.tools", own_text([("token", nako_agent.tools.text(token))]), [token.clone()]),
+        .Call { token, tool, args, event } => {
+            let meta = own_text([("nako/session", nako_agent.tools.text(ctx.session)), ("nako/event", nako_agent.tools.text(event))])
+            ("nako/service.call", own_text([("token", nako_agent.tools.text(token)), ("name", nako_agent.tools.text(tool)), ("arguments", args.clone()), ("_meta", meta)]), [token.clone()])
+        }
+    }
+}
+
+/// The login a program answered with, or none when it can't be trusted. Nako fills in what it already knows.
+priv fn read_module_login(v: std.json.Value, client: str, app: Option<WorkApplication>) -> Option<WorkLogin> {
+    let (id, label, access) = (nako_gateway.json_text(v, "id") ?? "", nako_gateway.json_text(v, "label") ?? "", nako_gateway.json_text(v, "access") ?? "")
+    if id == "" || label == "" || !is_bearer(access) { return .None }
+    let refresh = nako_gateway.json_text(v, "refresh")
+    if refresh is .Some(r) && !is_bearer(r) { return .None }
+    let expires: Option<i64> = .None
+    if !nako_gateway.json_get(v, "expires").is_null() {
+        let at = nako_gateway.json_get(v, "expires").as_i64() ?? 0
+        if at <= 0 { return .None }
+        expires = .Some(at)
+    }
+    .Some(WorkLogin { id, label, client_id: .Some(client.clone()), access, expires, refresh, application: app.clone() })
+}
+
+/// Every tool must carry the name of one of the service's own servers, so it can't stand in for anything else. One that isn't marked as reading counts as changing.
+priv fn read_member_tools(service: ModuleService, v: std.json.Value) -> Option<ServiceSaid> {
+    let all = nako_gateway.json_get(v, "tools")
+    if !all.is_array() { return .None }
+    let specs: Vec<nako_agent.tools.ToolSpec> = []
+    let changes: Vec<str> = []
+    for i in 0..all.len() {
+        let one = all.at(i) ?? std.json.Value.Null
+        let (name, server) = (nako_gateway.json_text(one, "name") ?? "", nako_gateway.json_text(one, "server") ?? "")
+        let schema = nako_gateway.json_get(one, "schema")
+        let start = nako_agent.mcp.tool_name(server, "")
+        if !service.servers.contains(server) || !name.starts_with(start) || name.len() == start.len() || !nako_gateway.text_matches("[A-Za-z0-9_-]+", name) { return .None }
+        if nako_gateway.json_text(schema, "type") != .Some("object") || specs.any({ s => s.name == name }) { return .None }
+        if !nako_gateway.json_flag(one, "reads") { changes.push(name.clone()) }
+        specs.push(nako_agent.tools.ToolSpec { name, description: nako_gateway.json_text(one, "description") ?? "", schema: schema.encode(), deferred: true, source: "mcp:$server" })
+    }
+    .Some(.Tools { specs, changes })
+}
+
+priv fn read_service_page(v: std.json.Value) -> Option<ServiceSaid> {
+    let (url, verifier) = (nako_gateway.json_text(v, "url") ?? "", nako_gateway.json_text(v, "verifier") ?? "")
+    // Browsers are sent there, so nothing but https, or this machine in a test.
+    let origin = web_origin_of(url)
+    if verifier == "" || !(origin.starts_with("https://") || (origin != "" && is_api_origin(origin))) { return .None }
+    .Some(.Page { url, verifier })
+}
+
+priv fn read_service_answer(ask: ServiceAsk, service: ModuleService, v: std.json.Value) -> Option<ServiceSaid> {
+    match ask {
+        .Register { .. } => { let id = nako_gateway.json_text(v, "client") ?? ""; if id == "" || id.len() > 4096 { .None } else { .Some(.Client { id }) } }
+        .Page { .. } => read_service_page(v),
+        .SignIn { client, .. } => match read_module_login(v, client, .None) { .Some(login) => .Some(.Login { login: login.clone() }), .None => .None },
+        .Application { id, secret } => match read_module_login(v, id, .Some(WorkApplication { client_id: id.clone(), client_secret: secret.clone() })) { .Some(login) => .Some(.Login { login: login.clone() }), .None => .None },
+        .Tools { .. } => read_member_tools(service, v),
+        .Call { .. } => .None,
+    }
+}
+
+/// Asks a module's program and waits, so never on the database thread. It is written to the program at most once. The caller checks who may ask.
+pub fn ask_service(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, service: str, ask: ServiceAsk, ctx: nako_agent.tools.ToolContext, until: u64) -> ServiceSaid
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState }
+{
+    let found = (wanted_own(site, service) ?? return not_asked("The module's settings can't be read")).find({ w => w.m.name == service })
+    let .Some(w) = found else { return not_asked("This module is off, or its settings need fixing") }
+    if w.block != "" { return not_asked(w.block) }
+    let about = w.m.service.clone() ?? return not_asked("This module connects no service")
+    let offers = match ask { .Application { .. } => about.app_sign_in, .Tools { .. } | .Call { .. } => about.member_tools, _ => about.signs_in }
+    if !offers { return not_asked("This module doesn't offer that") }
+    let (method, params, hide) = service_request(ask, ctx)
+    let id = realm.with_mutex({ mut r => r.own.hide(service, hide); r.own.ask(w, params.encode(), method) }) ?? return not_asked("The module isn't running right now")
+    let c = wait_own(realm, id, until, ctx)
+    let secrets = w.secrets.clone()
+    for one in hide { if one != "" { secrets.push(nako_agent.vault.Secret { name: "login", value: one.clone() }) } }
+    if !c.sent { return not_asked(nako_agent.vault.redact(c.error, secrets)) }
+    if c.error != "" {
+        let why = nako_agent.vault.redact(c.error, secrets)
+        if c.code == LOGIN_TURNED_DOWN { return if ask is .Tools { .. } || ask is .Call { .. } { ServiceSaid.BadToken } else { ServiceSaid.Refused { why } } }
+        return .Down { why, sent: true }
+    }
+    if ask is .Call { .. } { return .Result { value: read_own(c, secrets) } }
+    let said = read_service_answer(ask, about, std.json.Value.parse(c.result) ?? std.json.Value.Null) ?? return .Down { why: SERVICE_ODD.clone(), sent: true }
+    if said is .Login { login } {
+        let given: Vec<str> = [login.access.clone()]
+        if login.refresh is .Some(token) { given.push(token.clone()) }
+        realm.with_mutex { mut r => r.own.hide(service, given) }
+    }
+    said
+}

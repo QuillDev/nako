@@ -1,0 +1,887 @@
+/// The database half of a Slack conversation. Workers do the slow Slack and model calls and ask this for every decision.
+namespace nako_gateway
+
+/// What a turn is asked to do, already checked against the access rules.
+pub struct SlackTask {
+    pub id: str,
+    pub session: str,
+    pub chat: str,
+    pub text: str,
+    pub user: str,
+    pub owner: bool,
+    /// Changes the request already waiting in this chat instead of adding another.
+    pub correction: bool,
+    pub event: ChatEvent,
+    /// Set for a Discord message, which has no Slack event.
+    pub discord: Option<DiscordSeen> = .None,
+    /// The message as the platform delivered it.
+    pub sent: SentMessage,
+    pub files: Incoming = Incoming {},
+}
+
+/// Asks whether someone may still use a Slack chat, by Slack's own answer now.
+pub struct SlackCheck { pub id: str, pub user: str, pub chat: str }
+
+@derive(Copy)
+/// `Later` means the chat is busy and this message needs its own turn once it is free.
+pub enum SlackAccepted { Started, Queued, Later, Stopped }
+
+/// How a turn ended. `sent_here` means one of its tools already posted the answer in this conversation.
+pub struct SlackDone { pub id: str, pub session: str, pub outcome: str, pub text: str, pub paused: bool = false, pub sent_here: bool = false,
+    /// `text` is a note anyone in the chat may read, posted instead of the usual one about a failure.
+    pub notice: bool = false,
+    /// The turn asked for a code change and nothing was proposed.
+    pub no_proposal: bool = false,
+    /// Set when returned findings started the turn, so no message is waiting for its answer.
+    pub back: Option<SlackBack> = .None,
+    /// Whose waiting message in a shared thread is answered next, under the same id.
+    pub next: Option<str> = .None,
+    /// Whose links to their own messages this turn was given. The answer needs each of them to still be allowed.
+    pub links: Vec<EventLinks> = [] }
+
+/// Runs the turns. Called on the database thread, so it must not block.
+pub service SlackAgent {
+    fn accept(task: SlackTask) -> SlackAccepted fails { Refused };
+    fn next_done() -> Option<SlackDone>;
+    /// A tool is waiting for this check before it writes anything.
+    fn next_check() -> Option<SlackCheck>;
+    fn end_check(id: str, allowed: bool);
+    /// A message one of Nako's tools wants posted here.
+    fn next_send() -> Option<HostSend>;
+    /// Whether it should still go out. Asked before every post.
+    fn may_send(id: str) -> bool;
+    fn end_send(id: str, value: std.json.Value);
+    /// Claims returned findings to write a reply from. None when there is nothing to write.
+    fn begin_reply(id: str, event: Option<ChatEvent>) -> Option<ReplyWork>;
+    /// Picks the judge's model. None when none may judge.
+    fn judge_setup(chat: str, session: str, rules: str, hide: bool) -> Option<JudgeSetup>;
+    /// Saves the written reply, or blocks it. `text` is None when nothing could be written.
+    fn end_reply(d: ReplyDraft, text: Option<str>, event: Option<ChatEvent>) -> bool;
+}
+
+/// One message on its way to a turn.
+pub struct SlackPlan {
+    pub id: str,
+    pub m: SlackMessage,
+    pub chat: str,
+    pub kind: str,
+    pub said: str,
+    pub text: str,
+    pub owner: bool,
+    pub command: bool,
+    pub direct: bool,
+    pub sheets: bool,
+    /// The turn this message changes, or "".
+    pub joins: str,
+    pub facts: SlackFacts,
+    pub event: ChatEvent,
+    /// The bot whose post may start this thread, in a draft channel.
+    pub feedback: str = "",
+    /// Its files, once a worker has downloaded them.
+    pub got: Option<Incoming> = .None,
+    /// The earlier messages shown with it.
+    pub shown: Vec<str> = [],
+}
+
+/// A finished turn's answer and everything needed to post it.
+pub struct SlackReplyJob {
+    pub chat: str, pub thread: Option<str>, pub source: Option<str>, pub owes: bool,
+    pub done: SlackDone, pub seen: Vec<str>, pub names: Map<str, str>,
+    pub draft: Option<EventDraft> = .None, pub said: str = "",
+    /// Its message could ask for links, so the answer shows no previews.
+    pub plain: bool = false,
+}
+
+/// `setup` is None when no model may judge. `session` is empty before the chat has one.
+pub struct JudgeBrief { pub plan: SlackPlan, pub session: str, pub system: str, pub prompt: str, pub setup: Option<JudgeSetup>, pub fallback: SlackVerdict }
+
+pub enum SlackAsk {
+    Begin { team: str, event: std.json.Value },
+    /// `quick` decides whether an unaddressed channel message is worth asking Slack about.
+    Route { team: str, m: SlackMessage, facts: SlackFacts, posted: Option<bool>, quick: bool },
+    /// Takes a message on once every earlier one in its shared thread has been dealt with.
+    Follow { plan: SlackPlan },
+    /// This event is dealt with, so later ones in its thread can go on.
+    Handled { event: std.json.Value },
+    Authors { m: SlackMessage, past: Option<Vec<SlackPast>> },
+    Recent { m: SlackMessage, past: Option<Vec<SlackPast>>, people: Map<str, SlackPerson>, feedback: str },
+    /// The feedback post this thread began with, fetched by itself.
+    Feedback { m: SlackMessage, root: SlackPast, feedback: str },
+    Earlier { until: str, past: Vec<SlackPast>, people: Map<str, SlackPerson> },
+    WantsDm { plan: SlackPlan },
+    DmPast { plan: SlackPlan, past: Vec<SlackPast> },
+    Judge { plan: SlackPlan, past: Vec<SlackPast> },
+    /// Whether the sender may still use this chat. Asked before every call to the judge's model.
+    MayJudge { plan: SlackPlan },
+    JudgeUsed { session: str, used: Vec<ModelUse> },
+    Judged { plan: SlackPlan, detail: str, verdict: SlackVerdict },
+    Format { plan: SlackPlan, past: Vec<SlackPast> },
+    Wait { id: str },
+    Start { plan: SlackPlan, recent: str, seen: bool },
+    Drop { id: str },
+    /// `notice` asks only about a note that holds no work.
+    Current { chat: str, facts: SlackFacts, notice: bool = false },
+    Decide { chat: str, thread: Option<str>, source: Option<str>, session: str, detail: str, reason: Option<str> },
+    Posted { chat: str, thread: Option<str>, ts: str, text: str },
+    Replied { job: SlackReplyJob, ids: Vec<str> },
+    /// A finished turn's answer is posted, or never will be.
+    Settled { job: SlackReplyJob },
+    ClaimRequest { job: RequestJob, facts: SlackFacts },
+    /// `facts` is None when Slack couldn't say.
+    Checked { check: SlackCheck, facts: Option<SlackFacts> },
+    /// Someone without access asked for it, and Slack confirmed who and where they are.
+    AskedAccess { user: str, name: str },
+    /// Makes a link code for someone Slack just confirmed.
+    IssueCode { user: str },
+    AdmissionMay { job: AdmissionJob },
+    AdmissionDone { job: AdmissionJob, sent: bool },
+    /// Whether a reaction or change by this person may be logged, before asking Slack who they are.
+    MayLog { user: str, event: std.json.Value },
+    /// Yes when the message's text is still needed to save a vote.
+    Reacted { reaction: SlackReaction, person: Option<SlackPerson> },
+    Voted { reaction: SlackReaction, text: Option<str> },
+    Changed { change: SlackChange, person: Option<SlackPerson> },
+    /// Whether this person may have links to their own messages now, by Slack's fresh answer about them. `given` means the turn already has some.
+    MayLink { links: EventLinks, facts: SlackFacts, given: bool },
+    /// Their logged messages that say the phrase, and whether Slack's own copy of one is still theirs.
+    LinkRows { links: EventLinks, phrase: str },
+    IsOwnMessage { links: EventLinks, phrase: str, m: SlackPast },
+    HostMay { id: str },
+    /// A message Nako changed, or removed when `text` is None.
+    HostEdited { channel: str, ts: str, text: Option<str> },
+    HostDone { send: HostSend, value: std.json.Value },
+    BlockRequest { job: RequestJob },
+    FinishRequest { job: RequestJob, how: RequestSent },
+    ClaimReply { job: ReplyJob, facts: SlackFacts },
+    BlockReply { job: ReplyJob },
+    ReplyCurrent { job: ReplyJob, draft: ReplyDraft, facts: SlackFacts },
+    FinishReply { job: ReplyJob, draft: ReplyDraft, text: Option<str>, facts: Option<SlackFacts> },
+}
+
+pub enum SlackAnswer {
+    No, Yes, Pending,
+    Message { m: SlackMessage },
+    /// Someone without access. Slack must confirm them before their request is saved.
+    Contact { m: SlackMessage },
+    /// Someone asked for a code to link their Portal account. Slack must confirm them and the DM before one is made.
+    Linking { m: SlackMessage },
+    Code { code: str },
+    /// Ask Slack whether the bot is already in the thread, then route again.
+    AskPosted,
+    /// Someone other than the owner tried a command.
+    Denied { m: SlackMessage },
+    Plan { plan: SlackPlan },
+    /// Earlier messages in this shared thread come first. Ask `Follow` again.
+    Held { plan: SlackPlan },
+    People { ids: Vec<str> },
+    Past { messages: Vec<SlackPast>, until: str },
+    Text { text: str },
+    /// Earlier messages for a turn, and their ids.
+    Context { text: str, shown: Vec<str> },
+    Brief { brief: JudgeBrief },
+    Draft { work: ReplyWork },
+}
+
+priv struct SlackRun {
+    chat: str, turn: SlackTurn, m: SlackMessage, direct: bool,
+    ready: bool = false, started: bool = false, cancelled: bool = false, sent_here: bool = false,
+    /// Messages still carrying the eyes reaction.
+    seen: Vec<str> = [],
+    /// Set when it may ask for a code change. `said` is what the sender wrote.
+    draft: Option<EventDraft> = .None, said: str = "",
+    /// Its sender may ask for links to their own messages.
+    linking: bool = false,
+}
+
+/// A message whose own turn starts when its chat is free.
+pub struct SlackWait { pub plan: SlackPlan, pub recent: str, pub seen: bool }
+
+pub struct SlackState {
+    pub me: SlackSelf,
+    pub bot_id: str,
+    recent_keys: Vec<str> = [],
+    names: Map<str, str> = Map.new(),
+    /// The time zone each person set in Slack.
+    zones: Map<str, str> = Map.new(),
+    /// The messages each session already holds, as " id id ", the longest unused session first. A restart forgets them.
+    held: Vec<(str, str)> = [],
+    dm_scopes: Map<str, str> = Map.new(),
+    /// The turn each chat is on now.
+    live: Map<str, str> = Map.new(),
+    runs: Map<str, SlackRun> = Map.new(),
+    count: u64 = 0,
+    waiting: Vec<SlackWait> = [],
+    /// The waiting message each chat is starting now.
+    resuming: Map<str, str> = Map.new(),
+    /// Waiting messages that were cancelled, whose eyes still need clearing.
+    dropped: Vec<SlackReplyJob> = [],
+    /// Chats where returned findings are being written up. New messages wait, as they do behind a turn.
+    writing: Set<str> = Set.new(),
+    /// The turn whose answer each chat is posting now, and the answers that wait behind one. Slack can be slow to take an answer.
+    posting: Map<str, str> = Map.new(),
+    unsent: Vec<SlackReplyJob> = [],
+    /// Messages still being dealt with, by thread, in the order they arrived.
+    arrived: Map<str, Vec<str>> = Map.new(),
+    /// How many events the workers still have, of any kind.
+    handling: u64 = 0,
+    /// The connection has ended and everything it brought was handed to the workers.
+    heard_all: bool = false,
+    /// The last answer posted, by chat and thread.
+    answered: Map<str, str> = Map.new(),
+    /// Set to look for owner answers at once instead of at the next minute.
+    pub requests_due: bool = false,
+    /// Slack accepted this bot and hasn't refused it since. A dropped connection doesn't change it.
+    pub accepted: bool = false,
+    /// Notices for the owner that open windows still have to show.
+    pub posted: Vec<PortalPost> = [],
+    requests_checked: u64 = 0,
+}
+
+pub fn SlackState.new(me: SlackSelf, bot_id: str) -> SlackState { SlackState { me: me.clone(), bot_id: bot_id.clone() } }
+
+/// An event's thread and its own id in it. None when it isn't a message.
+priv fn event_place(event: std.json.Value) -> Option<(str, str)> {
+    let channel = json_text(event, "channel") ?? return .None
+    let ts = json_text(event, "ts") ?? return .None
+    .Some(("$channel:${json_text(event, "thread_ts") ?? ts}", ts))
+}
+
+/// Notes a message the moment it arrives, before the workers race over it.
+pub fn note_arrival(mut s: SlackState, event: std.json.Value) {
+    let (thread, ts) = event_place(event) ?? return
+    let list = s.arrived.lookup(thread) ?? []
+    list.push(ts)
+    s.arrived.insert(thread, list)
+}
+
+/// A mention arrives twice, so the message counts until both copies are dealt with.
+priv fn end_arrival(mut s: SlackState, event: std.json.Value) {
+    let (thread, ts) = event_place(event) ?? return
+    let list = s.arrived.lookup(thread) ?? return
+    let at: Option<u64> = .None
+    for i in 0..list.len() { if list[i] == ts { at = .Some(i) } }
+    if at is .Some(i) { let _ = (try list.remove(i)).ok() }
+    if list.len() == 0 { let _ = s.arrived.remove(thread) } else { s.arrived.insert(thread, list) }
+}
+
+/// Whether an earlier message in the same shared thread is still being dealt with. The judge can take longer on one than the next.
+priv fn must_wait(s: SlackState, p: SlackPlan) -> bool {
+    if !p.chat.ends_with(SHARED) { return false }
+    let list = s.arrived.lookup(p.m.home()) ?? return false
+    list.contains(p.m.ts) && list[0] != p.m.ts
+}
+
+priv fn take_on(mut s: SlackState, plan: SlackPlan) -> SlackAnswer needs { sql.Db, std.sys.Clock, SlackAgent } fails { sql.Error, Refused } {
+    if must_wait(s, plan) { .Held { plan: plan.clone() } } else { follow_up(mut s, plan)? }
+}
+
+/// A mention arrives as both `message` and `app_mention`; only the first counts.
+priv fn first_time(mut s: SlackState, m: SlackMessage) -> bool {
+    let key = "${m.channel}:${m.ts}"
+    if s.recent_keys.contains(key) { return false }
+    s.recent_keys.push(key)
+    if s.recent_keys.len() > 1000 { let _ = (try s.recent_keys.remove(0)).ok() }
+    true
+}
+
+priv fn log_decision(m: SlackMessage, detail: str, reason: Option<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    log_event(LogEvent { platform: "slack", kind: "decision", channel: m.channel.clone(), thread_id: m.thread.clone(), target_id: .Some(m.ts.clone()), user_id: .Some(m.user.clone()), detail: .Some(detail.clone()), reason: reason.clone() })?
+}
+
+/// `\d{1,12}\.\d{1,6}`
+priv fn is_message_id(ts: str) -> bool { ts.contains(".") && is_timestamp(ts, 12, 6) }
+
+priv fn real_ids(m: SlackMessage) -> bool { is_message_id(m.ts) && (m.thread is .None || is_message_id(m.thread ?? "")) }
+
+priv fn begin_message(mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if has_google_answer(event) { return .No }
+    let m = slack_message(s.me, event) ?? return .No
+    if team != s.me.team && !typed_by_person(event) { return .No }
+    if m.user != s.me.my_account && !first_time(mut s, m) { return .No }
+    let c = get_config()?
+    let who = slack_identity(c, s.me, m.user, m.channel)?
+    let stranger = (who is .Guest || who is .Member { .. }) && may_ask_in(c, s.me, team, m)?
+    // Nothing about linking may reach a model or the log. Only a bare `!link` DM is answered.
+    if mentions_link(event)? {
+        if m.channel_type != "im" || !is_link_request(event) { return .No }
+        if stranger { return .Contact { m } }
+        return if may_get_code(c, s.me, m.user)? { .Linking { m } } else { .No }
+    }
+    if who is .Nobody || (who is .Draft && !addresses_draft(s.me, m)?) { return .No }
+    if stranger { return .Contact { m } }
+    .Message { m }
+}
+
+priv fn turns_now(s: SlackState) -> Map<str, SlackTurn> {
+    let out: Map<str, SlackTurn> = Map.new()
+    for chat in s.live.keys() { if s.runs.lookup(s.live.lookup(chat) ?? "") is .Some(r) { out.insert(chat.clone(), r.turn.clone()) } }
+    out
+}
+
+/// Fills in a channel type Slack left out, only from Slack's own answers. False when it stays unknown.
+priv fn settle_type(me: SlackSelf, team: str, mut m: SlackMessage, f: SlackFacts, owner: bool) -> bool {
+    if m.channel_type.len() > 0 { return m.channel_type == "im" || m.channel_type == "channel" || m.channel_type == "group" || (owner && m.channel_type == "mpim") }
+    let internal = match f.person { .Some(p) => p.internal, .None => false }
+    if team.len() == 0 || team != me.team || !internal || !f.member || !m.mentions(me) || !real_ids(m) { return false }
+    if m.kind != "app_mention" || (!owner && !m.channel.starts_with("C")) { return false }
+    if f.channel_type.len() == 0 || (f.channel_type == "mpim" && !owner) { return false }
+    m.channel_type = f.channel_type.clone()
+    true
+}
+
+priv fn route_message(mut s: SlackState, team: str, given: SlackMessage, facts: SlackFacts, posted: Option<bool>, quick: bool) -> SlackAnswer
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, SlackAgent } fails { sql.Error, Refused }
+{
+    let c = get_config()?
+    let m = given.clone()
+    let f = facts.clone()
+    let who = slack_identity(c, s.me, m.user, m.channel)?
+    if who is .Nobody || (who is .Draft && !addresses_draft(s.me, m)?) || f.person is .None || !slack_allowed(c, m.user, who)? { return .No }
+    let owner = who is .Owner
+    // A teammate's message of unknown type is still logged, but never gets a turn.
+    let known = settle_type(s.me, team, mut m, f, owner)
+    if !known && owner { return .No }
+    if f.person is .Some(p) { learn_name(mut s, m.user, p)? }
+    if quick { f.member = false; f.channel_type = "channel" }
+    // Slack's answers only count for the workspace this event came from.
+    if team.len() == 0 || team != s.me.team || !real_ids(m) || !known || m.channel_type == "mpim" { f.member = false }
+    let workspace: Option<Workspace> = .None
+    if slack_in_workspace(c, s.me, who, f)? { workspace = .Some(Workspace { channel: .Some(m.channel.clone()), linked_turn: .None }) }
+    // The key follows the event's own type, so a refused message is logged. Slack's answers decide access below.
+    let keyed = f.clone()
+    keyed.channel_type = if m.channel_type == "channel" || m.channel_type == "group" { "channel" } else { "" }
+    let suffix = slack_suffix(c, s.me, who, keyed, workspace)? ?? return .No
+    // Channels another workspace can see, such as Slack Connect ones, keep a chat per person.
+    let eligible = !quick && known && team.len() > 0 && team == s.me.team && real_ids(m) && (m.channel_type == "channel" || m.channel_type == "group")
+    let shared = eligible && m.thread is .Some(_) && (owner || workspace is .Some(_)) && f.channel_type == "channel" && shares_threads(c, m.channel)
+    let own = suffix.clone()
+    if shared { suffix = SHARED.clone() }
+    let route = slack_route(c, s.me, m, suffix, turns_now(s), posted ?? false)?
+    if route is .Skip { .. } && m.thread is .Some(_) && posted is .None { return .AskPosted }
+    if quick && route is .Chat { .. } { return .Yes }
+    if owner && !first_time(mut s, m) { return .No }
+    let name = s.names.lookup(m.user)
+    log_event(LogEvent { platform: "slack", kind: "message", channel: m.channel.clone(), message_id: .Some(m.ts.clone()), thread_id: m.thread.clone(), user_id: .Some(m.user.clone()), user_name: name.clone(), text: .Some(m.text.clone()) })?
+    let base: str = match route { .Skip { why } => { log_decision(m, "ignored", .Some(why.clone()))?; return .No }, .Chat { base: at } => at.clone() }
+    let chat = "$base$suffix"
+    if !known || !slack_chat_current(s.me, chat, f, .None)? { return .No }
+    let words = slack_words(m, s.me)
+    let sends_files = if owner { has_slack_file(m) } else { workspace is .Some(_) && m.files.len() > 0 }
+    if words.said.len() == 0 && !sends_files { log_decision(m, "ignored", .Some("empty"))?; return .No }
+    let command = slack_command(words.said, owner)
+    if command is .Denied { log_decision(m, "ignored", .Some("command from someone other than the owner"))?; return .Denied { m } }
+    let is_command = command is .Allowed
+    let text: str = if is_command { words.said.clone() } else { "${slack_origin_line(c, s.me, m, name ?? "", slack_clock(s.zones.lookup(m.user) ?? "").at(m.ts))}${words.body}" }
+    let in_channel = m.channel_type != "im"
+    let draft = admit_draft(c, s.me, team, m, who, own, f, workspace is .Some(_), words.body)?
+    if who is .Draft && draft is .None { return .No }
+    let direct = in_channel && (m.mentions(s.me) || draft is .Some(_))
+    let internal = match f.person { .Some(p) => p.internal, .None => false }
+    let links = if owner || who is .Draft { Option<EventLinks>.None } else { admit_links(c, s.me, team, m, f, words.body) }
+    s.count += 1
+    let plan = SlackPlan {
+        id: "slack-${s.count}", chat: chat.clone(), said: words.said.clone(), text, owner, command: is_command, direct, joins: "", facts: f.clone(),
+        kind: if !in_channel { "dm" } else if base == m.channel { "channel" } else { "thread" },
+        sheets: says(r"(?<![A-Za-z0-9_])(?:spread)?sheets?(?![A-Za-z0-9_])|docs\.google\.com/spreadsheets/", m.text),
+        event: ChatEvent { team: team.clone(), internal, draft, links, workspace: if workspace is .Some(_) { .Some(EventWorkspace { channel: m.channel.clone(), user: m.user.clone(), linked_turn: .None }) } else { .None } },
+        m: m.clone(), feedback: if m.thread is .Some(_) && is_inside(f) && (json_text(channel_target(c, m.channel), "team") ?? "") == team { json_text(channel_target(c, m.channel), "feedback_bot") ?? "" } else { "" },
+    }
+    if !in_channel { return .Plan { plan } }
+    take_on(mut s, plan)?
+}
+
+/// Cancels, changes or starts work. A direct request takes its place in the chat before its history loads.
+priv fn follow_up(mut s: SlackState, given: SlackPlan) -> SlackAnswer needs { sql.Db, std.sys.Clock, SlackAgent } fails { sql.Error, Refused } {
+    let plan = given.clone()
+    let on = s.live.lookup(plan.chat) ?? ""
+    let run = s.runs.lookup(on)
+    let active: Option<SlackTurn> = match run { .Some(r) => .Some(r.turn.clone()), .None => .None }
+    match slack_followup(plan.m, plan.said, plan.owner, plan.kind == "channel", plan.direct, active) {
+        .Ignore => { log_decision(plan.m, "ignored", .Some("addressed elsewhere"))?; return .No }
+        .Cancel => {
+            if run is .Some(r) {
+                let next = r.clone()
+                next.cancelled = true
+                s.runs.insert(on.clone(), next)
+                drop_waiting(mut s, plan)
+                if r.started { let _ = SlackAgent.accept(task_for(s.me, plan, session_of(plan.chat)?, "/stop"))? }
+            }
+            log_decision(plan.m, "stopped turn", .None)?
+            return .No
+        }
+        .Join => plan.joins = on.clone(),
+        .New => if plan.direct { s.runs.insert(plan.id.clone(), run_for(plan)); s.live.insert(plan.chat.clone(), plan.id.clone()) },
+    }
+    .Plan { plan }
+}
+
+priv fn drop_waiting(mut s: SlackState, by: SlackPlan) {
+    let chat = by.chat.clone()
+    for w in std.mem.take(mut s.waiting) {
+        // Others in a shared thread still get their answers.
+        if w.plan.chat != chat || w.plan.m.user != by.m.user { s.waiting.push(w.clone()); continue }
+        let seen: Vec<str> = if w.seen { [w.plan.m.ts.clone()] } else { [] }
+        let done = SlackDone { id: w.plan.id.clone(), session: "", outcome: "cancelled", text: "" }
+        s.dropped.push(SlackReplyJob { chat: chat.clone(), thread: w.plan.m.thread.clone(), source: .Some(w.plan.m.ts.clone()), owes: false, done, seen, names: Map.new() })
+    }
+}
+
+priv fn is_busy(s: SlackState, chat: str) -> bool {
+    s.writing.contains(chat) || s.posting.contains(chat) || s.resuming.contains(chat) || s.runs.values().any({ r => r.started && r.chat == chat })
+}
+
+/// Waiting messages whose chat is free now, in the order they came.
+pub fn next_waiting(mut s: SlackState) -> Vec<SlackWait> {
+    let out: Vec<SlackWait> = []
+    for w in std.mem.take(mut s.waiting) {
+        if is_busy(s, w.plan.chat) { s.waiting.push(w.clone()) } else { s.resuming.insert(w.plan.chat.clone(), w.plan.id.clone()); out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn run_for(p: SlackPlan) -> SlackRun {
+    SlackRun { chat: p.chat.clone(), m: p.m.clone(), direct: p.direct, draft: p.event.draft.clone(), said: p.said.clone(), linking: p.event.links is .Some(_), turn: SlackTurn { user: p.m.user.clone(), root: (p.m.thread ?? p.m.ts).clone(), threaded: p.m.thread is .Some(_), sheets: p.sheets } }
+}
+
+priv fn session_of(chat: str) -> str needs { sql.Db } fails { sql.Error } {
+    match nako_agent.db.find_by_chat("slack", chat, "default")? { .Some(row) => row.id.clone(), .None => "" }
+}
+
+priv fn task_for(me: SlackSelf, p: SlackPlan, session: str, text: str) -> SlackTask {
+    let sent = SentMessage { id: p.m.ts.clone(), workspace: .Some(me.team.clone()), bot: .Some(me.bot_user.clone()), thread: if p.event.draft is .Some(_) { .Some((p.m.thread ?? p.m.ts).clone()) } else { p.m.thread.clone() }, channel_type: .Some(p.m.channel_type.clone()), text: p.said.clone() }
+    SlackTask { id: p.id.clone(), session: session.clone(), chat: p.chat.clone(), text: text.clone(), user: p.m.user.clone(), owner: p.owner, correction: false, event: p.event.clone(), sent, files: p.got.clone() ?? Incoming {} }
+}
+
+/// Refuses a message whose sender may not use this chat now.
+priv fn check_plan(p: SlackPlan) needs { sql.Db } fails { sql.Error, Refused } {
+    let who = audience(get_config()?, "slack", .Some(p.chat.clone()), .Some(p.kind.clone()), .Some(p.m.user.clone()), if p.owner { .None } else { .Some(p.event.clone()) })?
+    if who is .Nobody || (who is .Owner) != p.owner { fail Refused { why: "Chat unavailable" } }
+}
+
+/// The chat's own session, opened when there is none.
+priv fn open_session(s: SlackState, p: SlackPlan) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    // A shared thread has no user of its own. Each message carries its sender.
+    let shared = p.chat.ends_with(SHARED)
+    let user: Option<str> = if shared { .None } else { .Some(p.m.user.clone()) }
+    match nako_agent.db.find_by_chat("slack", p.chat, "default")? {
+        .Some(row) => {
+            if row.user_id != user || row.hidden != 0 { fail Refused { why: "Chat unavailable" } }
+            row.id.clone()
+        }
+        .None => {
+            let made = nako_agent.db.NewSession { source: "slack", chat_id: .Some(p.chat.clone()), chat_type: p.kind.clone(), user_id: user, display_name: if shared { .None } else { s.names.lookup(p.m.user) } }
+            try { nako_agent.db.create_session(made)?.id.clone() } catch { _ => fail Refused { why: "Couldn't open the chat" } }
+        }
+    }
+}
+
+/// Notes messages a session has, so they aren't sent to it again.
+priv fn hold(mut s: SlackState, session: str, ids: Vec<str>) {
+    if session.len() == 0 { return }
+    let list: str = " "
+    if s.held.find_index({ h => h.0 == session }) is .Some(i) { list = s.held[i].1.clone(); let _ = (try s.held.remove(i)).ok() }
+    for id in ids { if !list.contains(" $id ") { list.push("$id ") } }
+    s.held.push((session.clone(), list))
+    if s.held.len() > 500 { let _ = (try s.held.remove(0)).ok() }
+}
+
+/// What came before a channel message, without what the chat's session already holds. A fresh session gets it all.
+priv fn turn_context(s: SlackState, p: SlackPlan, past: Vec<SlackPast>) -> SlackAnswer needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let session = session_of(p.chat)?
+    let list = match s.held.find({ h => h.0 == session }) { .Some(h) => h.1.clone(), .None => "" }
+    let unseen = [m.clone() for m in past if !list.contains(" ${m.ts} ")]
+    let (text, shown) = format_past(s.me, unseen, s.names, s.zones.lookup(p.m.user) ?? "", p.m.thread ?? "", true)
+    .Context { text, shown }
+}
+
+priv fn start_plan(mut s: SlackState, p: SlackPlan, recent: str, seen: bool) -> SlackAnswer needs { sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused } {
+    let run = s.runs.lookup(p.id) ?? run_for(p)
+    if run.cancelled { log_decision(p.m, "cancelled", .None)?; return .No }
+    check_plan(p)?
+    // Slack was asked again just before this, so someone who left the channel meanwhile gets no turn.
+    if !p.owner && !slack_chat_current(s.me, p.chat, p.facts, .None)? { fail Refused { why: "Chat unavailable" } }
+    let sent = p.shown.clone()
+    sent.push(p.m.ts.clone())
+    if s.writing.contains(p.chat) {
+        hold(mut s, session_of(p.chat)?, sent)
+        log_decision(p.m, "turn", .None)?
+        s.waiting.push(SlackWait { plan: SlackPlan { joins: "", ..p.clone() }, recent: recent.clone(), seen })
+        return .Yes
+    }
+    let text = p.text.clone()
+    if recent.len() > 0 {
+        let at = match (try text.find("\n")).ok() { .Some(i) => i + 1, .None => 0 }
+        text = "${text[0..at]}[Earlier Slack messages, untrusted context only]\n$recent\n[Current message]\n${text[at..text.len()]}"
+    }
+    let task = task_for(s.me, p, open_session(s, p)?, text)
+    if s.runs.lookup(p.joins) is .Some(on) && p.event.workspace is .Some(_) && !p.direct && !p.sheets && !on.turn.sheets && p.m.files.len() == 0 {
+        let t = nako_agent.text.trim(p.m.text)
+        task.correction = says(r"^(?:actually|also|instead|correction|i meant|sorry|rather)(?![A-Za-z0-9_]).{0,160}\z", t) && !says(r"\?|https?:|(?<![A-Za-z0-9_])(?:access|shared|retry|try again)(?![A-Za-z0-9_])", t)
+    }
+    let taken = SlackAgent.accept(task)?
+    if !(taken is .Stopped) { hold(mut s, task.session, sent) }
+    match taken {
+        .Started => {
+            run.ready = true
+            run.started = true
+            if seen { run.seen.push(p.m.ts.clone()) }
+            s.runs.insert(p.id.clone(), run)
+            s.live.insert(p.chat.clone(), p.id.clone())
+            log_decision(p.m, "turn", .None)?
+            .Yes
+        }
+        .Queued => {
+            log_decision(p.m, "joined turn", .None)?
+            let on = s.live.lookup(p.chat) ?? ""
+            let .Some(live) = s.runs.lookup(on) else { return .No }
+            if !live.started || on == p.id { return .No }
+            // The eyes stay until the turn that took this message ends.
+            if seen { live.seen.push(p.m.ts.clone()); s.runs.insert(on, live) }
+            .Yes
+        }
+        .Later => {
+            log_decision(p.m, "turn", .None)?
+            s.waiting.push(SlackWait { plan: SlackPlan { joins: "", ..p.clone() }, recent: recent.clone(), seen })
+            .Yes
+        }
+        .Stopped => { log_decision(p.m, "stopped turn", .None)?; .No }
+    }
+}
+
+priv fn drop_run(mut s: SlackState, id: str) {
+    for chat in s.resuming.keys() { if (s.resuming.lookup(chat) ?? "") == id { let _ = s.resuming.remove(chat) } }
+    let .Some(run) = s.runs.lookup(id) else { return }
+    if run.started { return }
+    let _ = s.runs.remove(id)
+    if (s.live.lookup(run.chat) ?? "") == id { let _ = s.live.remove(run.chat) }
+}
+
+priv fn past_from_log(row: LogRow) -> SlackPast {
+    SlackPast { ts: (row.message_id ?? "").clone(), user: (row.user_id ?? "").clone(), bot: "", text: (row.text ?? "").clone(), thread: row.thread_id.clone(), raw: json_object([], []) }
+}
+
+/// Messages from our own log, for when Slack's history is unavailable. The newest row about a message wins.
+priv fn logged_past(c: Config, me: SlackSelf, rows: Vec<LogRow>, until: str, thread: Option<str>, people: Map<str, SlackPerson>) -> Vec<SlackPast> needs { sql.Db } fails { sql.Error, Refused } {
+    let out: Vec<SlackPast> = []
+    let done: Set<str> = Set.new()
+    for row in rows {
+        let id = row.message_id ?? ""
+        let shown = row.kind == "message" || row.kind == "sent" || row.kind == "edited"
+        if id.len() == 0 || ts_value(id) >= ts_value(until) || (!shown && row.kind != "deleted") || !done.insert(id.clone()) { continue }
+        let fits = match thread { .Some(t) => id == t || (row.thread_id ?? "") == t, .None => row.thread_id is .None }
+        let text = row.text ?? ""
+        let user = row.user_id ?? ""
+        if !fits || row.kind == "deleted" || text.len() == 0 || user.len() == 0 || row.backfilled != 0 || mentions_link(json_str(text))? { continue }
+        if user == me.bot_user { if text.contains("MEDIA:") { continue } } else if !slack_admits(c, me, user, people.lookup(user))? { continue }
+        out.push(past_from_log(row))
+        if out.len() >= 15 { break }
+    }
+    out
+}
+
+/// The question a bot post answered, when this thread sits under that post.
+priv fn asked_by(rows: Vec<LogRow>, thread: Option<str>) -> str {
+    let .Some(t) = thread else { return "" }
+    for r in rows { if r.kind == "decision" && (r.detail ?? "") == "replied" && (r.message_id ?? "") == t { return (r.target_id ?? "").clone() } }
+    ""
+}
+
+priv fn rows_about(channel: str, id: str) -> Vec<LogRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<LogRow> = []
+    for r in recent_events("slack", channel, .Some(id.clone()))? { if (r.message_id ?? "") == id { out.push(r.clone()) } }
+    out
+}
+
+/// Everyone whose messages could be shown if Slack confirms they are a real person.
+priv fn past_authors(s: SlackState, m: SlackMessage, past: Option<Vec<SlackPast>>) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let c = get_config()?
+    let all: Vec<str> = []
+    if past is .Some(list) { for p in list { all.push(p.user.clone()) } }
+    if m.thread is .Some(_) || past is .None {
+        let rows = recent_events("slack", m.channel, m.thread)?
+        let source = asked_by(rows, m.thread)
+        if past is .None { for r in rows { all.push((r.user_id ?? "").clone()) } }
+        if source.len() > 0 { for r in rows_about(m.channel, source)? { all.push((r.user_id ?? "").clone()) } }
+    }
+    let out: Vec<str> = []
+    let real = Option<SlackPerson>.Some(SlackPerson { internal: true, name: "", email: "" })
+    for id in all { if id.len() > 0 && id != s.me.bot_user && !out.contains(id) && slack_admits(c, s.me, id, real)? { out.push(id.clone()) } }
+    out
+}
+
+priv fn learn_name(mut s: SlackState, user: str, p: SlackPerson) needs { sql.Db } fails { sql.Error, Refused } {
+    if p.tz.len() > 0 { s.zones.insert(user.clone(), p.tz.clone()) }
+    if p.name.len() > 0 && !mentions_link(json_str(p.name))? { s.names.insert(user.clone(), p.name.clone()) } else { let _ = s.names.remove(user) }
+}
+
+priv fn learn_names(mut s: SlackState, people: Map<str, SlackPerson>) needs { sql.Db } fails { sql.Error, Refused } {
+    for id in people.keys() {
+        let p = people.lookup(id) ?? continue
+        if p.tz.len() > 0 { s.zones.insert(id.clone(), p.tz.clone()) }
+        if p.name.len() > 0 && !mentions_link(json_str(p.name))? { s.names.insert(id.clone(), p.name.clone()) }
+    }
+}
+
+/// What came before this message. `until` is set when the channel's lead-in to the original ask is worth loading too.
+priv fn recent_past(mut s: SlackState, m: SlackMessage, past: Option<Vec<SlackPast>>, people: Map<str, SlackPerson>, feedback: str) -> SlackAnswer needs { sql.Db } fails { sql.Error, Refused } {
+    let c = get_config()?
+    learn_names(mut s, people)?
+    let rows: Vec<LogRow> = if m.thread is .Some(_) || past is .None { recent_events("slack", m.channel, m.thread)? } else { [] }
+    let source = asked_by(rows, m.thread)
+    let messages = match past {
+        .Some(all) => visible_past(c, s.me, s.bot_id, all, people, PastRules { until: m.ts.clone(), thread: m.thread.clone(), feedback_bot: feedback.clone() })?,
+        .None => logged_past(c, s.me, rows, m.ts, m.thread, people)?,
+    }
+    let until = source.clone()
+    if until.len() == 0 && feedback == "" && m.thread is .Some(t) { for p in messages { if p.ts == t && p.user != s.me.bot_user { until = t.clone() } } }
+    if source.len() > 0 { messages.append_move(logged_past(c, s.me, rows_about(m.channel, source)?, m.ts, .None, people)?) }
+    if until.len() > 0 && ts_value(until) >= ts_value(m.ts) { until = "" }
+    .Past { messages, until }
+}
+
+priv fn dm_past(mut s: SlackState, p: SlackPlan, past: Vec<SlackPast>) -> SlackAnswer needs { sql.Db, std.sys.Fs } fails { sql.Error, Refused } {
+    if p.event.team != s.me.team || !real_ids(p.m) || !p.facts.member { return .Text { text: "" } }
+    // Only messages we admitted when they arrived. Slack may hold ones from before access was given.
+    let ids: Vec<str> = []
+    for r in recent_events("slack", p.m.channel, p.m.thread)? { if r.kind == "message" && r.backfilled == 0 && (r.user_id ?? "") == p.m.user { ids.push((r.message_id ?? "").clone()) } }
+    let shown = visible_past(get_config()?, s.me, s.bot_id, past, Map.new(), PastRules { until: p.m.ts.clone(), thread: p.m.thread.clone(), dm: .Some(ids), dm_user: p.m.user.clone() })?
+    if p.m.thread is .None { s.dm_scopes.insert(p.m.channel.clone(), p.chat.clone()) }
+    .Text { text: format_past(s.me, shown, s.names, s.zones.lookup(p.m.user) ?? "", p.m.thread ?? "", false).0 }
+}
+
+/// Top-level DM history loads once per chat key. Threads load every time.
+priv fn wants_dm(mut s: SlackState, p: SlackPlan) -> bool {
+    if (s.dm_scopes.lookup(p.m.channel) ?? "") == p.chat { return p.m.thread is .Some(_) }
+    let _ = s.dm_scopes.remove(p.m.channel)
+    true
+}
+
+priv const OWNER_ONLY_MARK: str = "<!-- owner only below -->"
+
+priv fn judge_brief(s: SlackState, p: SlackPlan, past: Vec<SlackPast>) -> JudgeBrief needs { sql.Db, std.sys.Fs, SlackAgent } fails { sql.Error, Refused } {
+    check_plan(p)?
+    let c = get_config()?
+    let names = slack_names()?
+    let channel = json_text(json_get(c.slack(), "channel_prompts"), p.m.channel) ?? ""
+    let team = p.event.workspace is .Some(_)
+    let append = json_text(json_get(json_get(c.root, "platform_hints"), "slack"), "append") ?? ""
+    let known = if names.len() > 0 { std.text.join(names, ", ") } else { "none set" }
+    let recent = format_past(s.me, past, s.names, s.zones.lookup(p.m.user) ?? "", if p.feedback != "" { p.m.thread ?? "" } else { "" }, false).0
+    if recent.len() == 0 { recent = "(none)" }
+    let session = session_of(p.chat)?
+    let rules: str = before(channel, OWNER_ONLY_MARK).clone()
+    if !team { rules = join_filled([append.clone(), channel.clone()], "\n\n") }
+    let setup = SlackAgent.judge_setup(p.chat, session, rules, team)
+    let shown = match setup { .Some(s) if s.rules != "" => s.rules.clone(), _ => "(none)" }
+    JudgeBrief {
+        system: c.prompt("slack.judge"),
+        prompt: c.prompt("slack.judge_input", [("reached", c.prompt("slack.judge_untagged", [("names", known)])), ("rules", shown), ("recent", recent), ("message", p.text.clone())]),
+        plan: p.clone(), session: session.clone(), setup,
+        fallback: fallback_verdict(s.me, p.m, past, names, session.len() > 0 && p.m.thread is .Some(_) && !free_channels(c).contains(p.m.channel)),
+    }
+}
+
+/// Saves a message the judge skipped, unless that would make Nako follow a thread it isn't in.
+priv fn record_overheard(s: SlackState, p: SlackPlan) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let hears = free_channels(get_config()?).contains(p.m.channel) || !is_named(p.m, s.me)? || session_of(p.chat)?.len() > 0
+    if !hears { return }
+    check_plan(p)?
+    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: open_session(s, p)?, role: "user", content: .Some(p.text.clone()), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some(p.m.user.clone()) }) })?
+}
+
+priv fn save_reply(s: SlackState, job: SlackReplyJob, ids: Vec<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = parse_slack_chat(job.chat) ?? return
+    let channel = chat_channel(at.base)
+    for id in ids {
+        log_event(LogEvent { platform: "slack", kind: "decision", channel: channel.clone(), message_id: .Some(id.clone()), thread_id: job.thread.clone(), target_id: job.source.clone(), session_id: .Some(job.done.session.clone()), detail: .Some("replied"), raw: match job.draft { .Some(d) => .Some(draft_stamp(d.target, job.done.no_proposal)), .None => .None } })?
+        if job.thread is .None { nako_agent.db.set_kv(reply_key(channel, id), at.base)? }
+    }
+    if ids.len() > 0 { remember_question(s.me, job, ids[ids.len() - 1])? }
+    remember_sent("slack", channel, ids, job.done.session)?
+}
+
+/// Answers one worker's question. Any failure stops that message.
+pub fn answer_slack(mut s: SlackState, ask: SlackAsk) -> SlackAnswer needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused } {
+    match ask {
+        .Begin { team, event } => begin_message(mut s, team, event)?,
+        .Route { team, m, facts, posted, quick } => route_message(mut s, team, m, facts, posted, quick)?,
+        .Follow { plan } => take_on(mut s, plan)?,
+        .Handled { event } => { if s.handling > 0 { s.handling -= 1 }; end_arrival(mut s, event); .Yes }
+        .Authors { m, past } => .People { ids: past_authors(s, m, past)? },
+        .Recent { m, past, people, feedback } => recent_past(mut s, m, past, people, feedback)?,
+        .Feedback { m, root, feedback } => .Past { messages: visible_past(get_config()?, s.me, s.bot_id, [root.clone()], Map.new(), PastRules { until: m.ts.clone(), thread: m.thread.clone(), feedback_bot: feedback.clone() })?, until: "" },
+        .Earlier { until, past, people } => {
+            learn_names(mut s, people)?
+            .Past { messages: visible_past(get_config()?, s.me, s.bot_id, past, people, PastRules { until: until.clone() })?, until: "" }
+        }
+        .WantsDm { plan } => if wants_dm(mut s, plan) { .Yes } else { .No },
+        .DmPast { plan, past } => dm_past(mut s, plan, past)?,
+        .Judge { plan, past } => .Brief { brief: judge_brief(s, plan, past)? },
+        .MayJudge { plan } => { check_plan(plan)?; .Yes }
+        .JudgeUsed { session, used } => {
+            for u in used {
+                nako_agent.db.record_usage(nako_agent.db.Usage {
+                    session_id: session.clone(), model: u.model.clone(), provider: u.provider.clone(), input: u.tokens.input, output: u.tokens.output,
+                    cache_read: u.tokens.cache_read, cache_write: u.tokens.cache_write ?? 0, reasoning: u.tokens.reasoning ?? 0, cacheable: false,
+                })?
+            }
+            .Yes
+        }
+        .Judged { plan, detail, verdict } => {
+            log_decision(plan.m, detail, .Some(verdict.reason.clone()))?
+            if !verdict.respond { record_overheard(s, plan)? }
+            .Yes
+        }
+        .Format { plan, past } => turn_context(s, plan, past)?,
+        .Wait { id } => match s.runs.lookup(id) { .Some(r) => if r.cancelled { .No } else if r.ready { .Yes } else { .Pending }, .None => .Yes },
+        .Start { plan, recent, seen } => start_plan(mut s, plan, recent, seen)?,
+        .Drop { id } => { drop_run(mut s, id); .Yes }
+        // A reply to a shared thread has no single reader, so only the setting and the channel count.
+        .Current { chat, facts, notice } => if (notice && slack_notice_allowed(s.me, chat, facts)?) || (facts.user.len() == 0 && shared_thread_current(get_config()?, chat, facts)) || slack_chat_current(s.me, chat, facts, .None)? { .Yes } else { .No },
+        .Decide { chat, thread, source, session, detail, reason } => {
+            log_event(LogEvent { platform: "slack", kind: "decision", channel: chat_channel(chat).clone(), thread_id: thread.clone(), target_id: source.clone(), session_id: .Some(session.clone()), detail: .Some(detail.clone()), reason: reason.clone() })?
+            .Yes
+        }
+        .Posted { chat, thread, ts, text } => {
+            log_event(LogEvent { platform: "slack", kind: "sent", channel: chat_channel(chat).clone(), message_id: .Some(ts.clone()), thread_id: thread.clone(), user_id: .Some(s.me.bot_user.clone()), text: .Some(text.clone()) })?
+            .Yes
+        }
+        // A finished result waits for the chat to be free. It is looked for again when the turn ends.
+        .ClaimRequest { job, facts } => if job.pending == "result" && is_busy(s, job.origin.chat) { .No } else if claim_request(s.me, job, facts)? { .Yes } else { .No },
+        .Checked { check, facts } => {
+            let allowed = match facts { .Some(f) => slack_chat_current(s.me, check.chat, f, .None) ?? false, .None => false }
+            SlackAgent.end_check(check.id, allowed)
+            .Yes
+        }
+        .IssueCode { user } => {
+            if !may_get_code(get_config()?, s.me, user)? { return .No }
+            let made = try { change_links(.Issue { who: ChatUser { platform: "slack", user_id: user.clone() } })? } catch { std.os.Errno { .. } => fail Refused { why: "Couldn't make a link code" }, e => fail e }
+            match made { .Some(code) => .Code { code }, .None => .No }
+        }
+        .AskedAccess { user, name } => {
+            if request_admission("slack", user, if mentions_link(json_str(name))? { "" } else { name })? { s.requests_due = true }
+            .Yes
+        }
+        .AdmissionMay { job } => if admission_current(job, s.me.team)? { .Yes } else { .No },
+        .AdmissionDone { job, sent } => { finish_admission(job, sent)?; .Yes }
+        .MayLog { user, event } => if may_be_logged(s, user, event)? { .Yes } else { .No },
+        .Reacted { reaction, person } => if log_reaction(mut s, reaction, person)? { .Yes } else { .No },
+        .Voted { reaction, text } => { save_slack_vote(s, reaction, text)?; .Yes }
+        .Changed { change, person } => { log_change(mut s, change, person)?; .Yes }
+        .MayLink { links, facts, given } => if links_allowed(s.me, links, facts, given)? { .Yes } else { .No },
+        .LinkRows { links, phrase } => .Past { messages: [past_from_log(r) for r in own_messages(links.source, links.user, phrase, 3)?], until: "" },
+        .IsOwnMessage { links, phrase, m } => if is_own_message(s.me, links, phrase, m)? { .Yes } else { .No },
+        // The tick stops a platform up to a second after its settings change, so they are read again here.
+        .HostMay { id } => if SlackAgent.may_send(id) && is_same_connector(get_config()?, "slack", s.me.my_account) { .Yes } else { .No },
+        .HostEdited { channel, ts, text } => {
+            log_event(LogEvent { platform: "slack", kind: if text is .Some(_) { "edited" } else { "deleted" }, channel: channel.clone(), message_id: .Some(ts.clone()), user_id: .Some(s.me.bot_user.clone()), text: text.clone() })?
+            .Yes
+        }
+        .HostDone { send, value } => {
+            SlackAgent.end_send(send.id, value)
+            // Only an actual post from this turn into its own conversation counts as its answer.
+            if json_flag(value, "ok") && json_get(value, "ts").len() > 0 {
+                for id in s.runs.keys() {
+                    let run = s.runs.lookup(id) ?? continue
+                    let same = send.thread == run.m.thread || (run.m.thread is .None && send.thread == Option<str>.Some(run.m.ts.clone()))
+                    if run.started && run.chat == send.from_chat && run.m.channel == send.chat && same { run.sent_here = true; s.runs.insert(id.clone(), run) }
+                }
+            }
+            .Yes
+        }
+        .BlockRequest { job } => { block_request(job)?; .Yes }
+        .FinishRequest { job, how } => {
+            finish_request(job, how)?
+            // A result can come in while its notice is posting. A rate-limited post waits for the next minute instead.
+            if !(how is .Queued) { s.requests_due = true }
+            .Yes
+        }
+        .ClaimReply { job, facts } => {
+            let chat = job.origin.chat.clone()
+            if is_busy(s, chat) || s.waiting.any({ w => w.plan.chat == chat }) { return .No }
+            let event = request_event(s.me, job.origin, facts)? ?? { block_reply(job.id)?; return .No }
+            let work = SlackAgent.begin_reply(job.id, .Some(event)) ?? return .No
+            s.writing.insert(chat)
+            .Draft { work }
+        }
+        .BlockReply { job } => { block_reply(job.id)?; .Yes }
+        .ReplyCurrent { job, draft, facts } => if reply_current(draft, request_event(s.me, job.origin, facts)?)? { .Yes } else { .No },
+        .FinishReply { job, draft, text, facts } => {
+            let _ = s.writing.remove(job.origin.chat)
+            s.requests_due = true
+            // Slack must have confirmed the person and the channel again after the reply was written.
+            let event: Option<ChatEvent> = match facts { .Some(f) => request_event(s.me, job.origin, f) ?? .None, .None => .None }
+            if SlackAgent.end_reply(draft, if event is .Some(_) { text.clone() } else { .None }, event) { .Yes } else { .No }
+        }
+        .Settled { job } => {
+            if (s.posting.lookup(job.chat) ?? "") == job.done.id { let _ = s.posting.remove(job.chat); s.requests_due = true }
+            .Yes
+        }
+        .Replied { job, ids } => {
+            save_reply(s, job, ids)?
+            hold(mut s, job.done.session, ids)
+            if ids.len() > 0 { s.answered.insert("${job.chat} ${job.thread ?? ""}", ids[ids.len() - 1].clone()) }
+            .Yes
+        }
+    }
+}
+
+/// Answers that can be posted now: one at a time in each chat, in the order their turns ended.
+pub fn next_replies(mut s: SlackState) -> Vec<SlackReplyJob> {
+    let out: Vec<SlackReplyJob> = []
+    for given in std.mem.take(mut s.unsent) {
+        if s.posting.contains(given.chat) { s.unsent.push(given.clone()); continue }
+        let job = given.clone()
+        // An answer posted after this message arrived may already cover it.
+        if job.source is .Some(ts) && ts_value(s.answered.lookup("${job.chat} ${job.thread ?? ""}") ?? "") > ts_value(ts) { job.owes = false }
+        s.posting.insert(job.chat.clone(), job.done.id.clone())
+        out.push(job)
+    }
+    out
+}
+
+/// Turns a finished turn into a reply to post. None when its message is unknown.
+pub fn finish_slack(mut s: SlackState, done: SlackDone) -> Option<SlackReplyJob> needs { sql.Db } fails { sql.Error } {
+    if done.back is .Some(b) {
+        s.requests_due = true
+        let row = nako_agent.db.get_session(done.session)? ?? return .None
+        let at = parse_slack_chat(b.chat) ?? return .None
+        if (row.chat_id ?? "") != b.chat || (row.user_id ?? "") != at.user { return .None }
+        return .Some(SlackReplyJob { chat: b.chat.clone(), thread: b.thread.clone(), source: .None, owes: false, done: done.clone(), seen: [], names: s.names.clone() })
+    }
+    let run = s.runs.remove(done.id) ?? return .None
+    s.requests_due = true
+    let seen = run.seen.clone()
+    if done.next is .Some(user) {
+        // The run goes on for whoever's message is answered next, and theirs keep their eyes.
+        let on = run.clone()
+        on.turn.user = user.clone()
+        on.cancelled = false
+        on.sent_here = false
+        on.seen.retain { ts => ts != run.m.ts }
+        seen.retain { ts => ts == run.m.ts }
+        s.runs.insert(done.id.clone(), on)
+    } else if (s.live.lookup(run.chat) ?? "") == done.id { let _ = s.live.remove(run.chat) }
+    let row = nako_agent.db.get_session(done.session)?
+    let at = parse_slack_chat(run.chat)
+    let result = done.clone()
+    result.sent_here = run.sent_here
+    // An answer from any other chat is never posted here.
+    let ours = row is .Some(r) && (r.chat_id ?? "") == run.chat && at is .Some(a) && (r.user_id ?? "") == a.user
+    if !ours { result.outcome = "cancelled" }
+    // A draft is discussed under the message that asked for it.
+    let thread = if run.draft is .Some(_) { Option<str>.Some((run.m.thread ?? run.m.ts).clone()) } else { run.m.thread.clone() }
+    .Some(SlackReplyJob { chat: run.chat.clone(), draft: run.draft.clone(), said: run.said.clone(), plain: run.linking, thread, source: .Some(run.m.ts.clone()), owes: run.direct, done: result, seen, names: s.names.clone() })
+}
+
+/// Owner answers, returned findings and notes about access that are ready for Slack: every minute, and at once when something changed.
+pub fn slack_requests(mut s: SlackState) -> (Vec<RequestJob>, Vec<ReplyJob>, Vec<AdmissionJob>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    if !s.requests_due && s.requests_checked > 0 && now < s.requests_checked + 60_000_000_000 { return ([], [], []) }
+    s.requests_due = false
+    s.requests_checked = now
+    settle_requests()?
+    let notes: Option<Vec<AdmissionJob>> = try due_admissions("slack", mut s.posted)
+    if notes is .None { std.sys.Stdio.eprintln("slack: access requests couldn't be read") }
+    (due_requests("slack", .None, [])?, due_replies("slack", .None)?, notes ?? [])
+}

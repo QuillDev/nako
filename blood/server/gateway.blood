@@ -1,0 +1,74 @@
+/// What the Portal asks of the gateway, and what the gateway tells the Portal.
+/// LocalAgent answers from this process until the gateway port can.
+namespace nako_server
+
+/// A refusal the person should read, with its HTTP status.
+pub struct Refused { pub status: u16, pub message: str }
+
+pub fn refuse(message: str) -> Refused { Refused { status: 400, message: message.clone() } }
+pub fn offline() -> Refused { Refused { status: 503, message: "Nako is offline right now" } }
+
+/// `photo` is set once a teammate's file was checked: the picture the model gets, or "" for any other file. It never comes from outside.
+pub struct Upload { pub filename: str, pub content_type: str, pub data: Vec<u8>, pub photo: Option<str> = .None }
+
+pub struct Inbound {
+    pub session: str,
+    pub chat: str,
+    pub text: str,
+    pub files: Vec<Upload>,
+    pub id: Option<str>,
+    pub sender: nako_agent.db.Sender,
+    /// Set only when someone signed in typed this to a computer they share right now. A private desktop chat takes nothing else.
+    pub desktop: Option<MachineSeat> = .None,
+    /// Set for a Dive chat. Without it the turn gets only what Dive's own words would.
+    pub dive: Option<DiveSeat> = .None,
+}
+
+/// What Nako may do on a shared computer.
+pub struct MachineSeat { pub terminal: bool }
+
+pub enum Ack {
+    Started { id: str, row_id: i64, timestamp: f64 },
+    Queued { id: str, text: str, timestamp: f64 },
+    Stopped,
+}
+
+/// Turn news, in the order it happened. The Portal applies it on its own thread.
+pub enum AgentEvent {
+    TurnStarted { chat: str },
+    TurnFinished { chat: str, outcome: str },
+    Outgoing { chat: str, id: str, text: str },
+    Tool { session: str, tool: LiveTool },
+    Ask { chat: str, request: PortalRequest },
+    Settled { id: str },
+    Steered { chat: str, id: str, row_id: Option<i64> },
+    /// A reply in a Dive chat as far as it is written.
+    Draft { chat: str, text: str },
+    /// The chat list changed outside a request.
+    SessionsChanged,
+    SecretsChanged,
+}
+
+pub service Gateway {
+    fn online() -> bool;
+    /// Whether a turn runs here in this session.
+    fn is_running(session: str) -> bool;
+    /// Whether the turn running in a private desktop chat may still act.
+    fn may_drive(session: str) -> bool;
+    fn inbound(message: Inbound) -> Ack fails { Refused, sql.Error };
+    /// Sends a queued message into the running reply. None when it can't go now, else a ticket for `send_result`.
+    fn send_now(session: str, id: str, timestamp: f64) -> Option<u64>;
+    /// Whether the provider accepted it. None while it hasn't answered. The answer is given once.
+    fn send_result(ticket: u64) -> Option<bool>;
+    /// Answers an open question. `result` is the answer's JSON.
+    fn resolve(request: PortalRequest, result: str) fails { Refused };
+    /// Ends a chat's running turn and forgets what it was going to say.
+    fn abandon(session: str);
+    /// The background jobs a session started.
+    fn session_jobs(session: str) -> Vec<nako_agent.tools.Job>;
+    /// The last `lines` lines a job printed. None when the session has no such job.
+    fn job_log(session: str, job: str, lines: u64) -> Option<nako_agent.tools.JobLog> fails { Refused };
+    fn next_event() -> Option<AgentEvent>;
+    /// Everything running here that a restart would cut off.
+    fn busy() -> Vec<nako_gateway.BusyWork>;
+}

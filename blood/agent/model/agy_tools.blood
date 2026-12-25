@@ -1,0 +1,220 @@
+/// Nako's tools for Antigravity. The command starts this program as an MCP server, which passes calls back to the running turn.
+namespace nako_agent.model
+
+priv const RESULT_PAGE: str = "result_page"
+/// The command cuts the middle out of results over 10,240 bytes, so longer text goes out in pages.
+priv const PAGE_BYTES: u64 = 8_000
+priv const PAGE_SCHEMA: str = r#"{"type":"object","properties":{"id":{"type":"string"},"page":{"type":"integer","minimum":1}},"required":["id","page"]}"#
+
+/// Splits on a line break where one is near, and never inside a character.
+pub fn agy_pages(text: str) -> Vec<str> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while b.len() - start > PAGE_BYTES {
+        let end = start + PAGE_BYTES
+        while !text.is_char_boundary(end) { end -= 1 }
+        let line = end
+        while line > start + PAGE_BYTES / 2 { if b[line - 1] == '\n' { end = line; break }; line -= 1 }
+        out.push(text[start..end].clone())
+        start = end
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+priv fn page_text(id: str, pages: Vec<str>, page: u64) -> str {
+    let next = if page < pages.len() { "The rest is not shown. Call result_page with {\"id\":\"$id\",\"page\":${page + 1}} for the next page." } else { "End of result." }
+    "${pages[page - 1]}\n\n[page $page of ${pages.len()}. $next]"
+}
+
+priv fn mcp_text(body: str, failed: bool) -> std.json.Value {
+    obj([("content", list([obj([("type", t("text")), ("text", t(body))])])), ("isError", .Bool { value: failed })])
+}
+
+priv fn read_page(token: str, args: std.json.Value) -> std.json.Value needs { AgyDesk } {
+    let id = field(args, "id")
+    let .Some(pages) = AgyDesk.pages(token, id) else { return mcp_text("That result is no longer kept. Call the original tool again.", true) }
+    let page = count(args, "page")
+    if page < 1 || page > pages.len().to_i64() { return mcp_text("This result has pages 1 to ${pages.len()}.", true) }
+    mcp_text(page_text(id, pages, page.to_u64()), false)
+}
+
+priv fn mcp_result(token: str, name: str, value: std.json.Value) -> std.json.Value needs { AgyDesk } {
+    let failed = nako_agent.tools.tool_failure(name, value).is_some()
+    let body = value.as_str() ?? value.encode()
+    if nako_agent.tools.is_parts(value) {
+        let parts = at(value, "content")
+        let texts: Vec<str> = []
+        let shown: Vec<std.json.Value> = []
+        let image = false
+        for i in 0..parts.len() {
+            let p = parts.at(i) ?? std.json.Value.Null
+            if field(p, "type") == "image" { image = true; shown.push(obj([("type", t("image")), ("mimeType", t(field(p, "mimeType"))), ("data", t(field(p, "base64")))])) }
+            else { texts.push(field(p, "text")); shown.push(p) }
+        }
+        if image { return obj([("content", list(shown)), ("isError", .Bool { value: failed })]) }
+        body = std.text.join(texts, "\n")
+    }
+    let pages = agy_pages(body)
+    if pages.len() == 1 { return mcp_text(body, failed) }
+    let id = AgyDesk.keep_pages(token, pages)
+    mcp_text(page_text(id, pages, 1), failed)
+}
+
+/// Answers one request from a tool server. Null refuses it.
+priv fn answer_tool(ask: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, AgyDesk }
+{
+    let token = field(ask, "token")
+    let .Some(b) = AgyDesk.bridge(token) else { return .Null }
+    let name = field(ask, "name")
+    if name == "" {
+        // Listed between turns too: the command looks at the server before the first prompt.
+        let tools = match b.turn { .Some(now) => now.tools.clone(), .None => b.tools.clone() }
+        let out: Vec<std.json.Value> = []
+        for s in tools { out.push(obj([("name", t(s.name)), ("description", t(s.description)), ("inputSchema", schema_of(s))])) }
+        out.push(obj([("name", t(RESULT_PAGE)), ("description", t("Read another page of a tool result that was too long to return at once.")), ("inputSchema", std.json.Value.parse(PAGE_SCHEMA) ?? .Null)]))
+        return obj([("tools", list(out))])
+    }
+    let .Some(now) = b.turn.clone() else { return .Null }
+    if nako_agent.tools.ToolState.stopped(now.context.turn) { return .Null }
+    let args = at(ask, "arguments")
+    if args.is_null() { args = obj([]) }
+    if name == RESULT_PAGE { return read_page(token, args) }
+    if !now.tools.any({ s => s.name == name }) { return mcp_text("Tool unavailable for this turn", true) }
+    mcp_result(token, name, nako_agent.tools.call_tool(name, args, now.context))
+}
+
+/// Reads up to the line break, or to the end.
+priv fn read_wire(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    while true {
+        let from = raw.len()
+        if std.sys.Net.recv_upto(fd, mut raw, 65_536)? == 0 { break }
+        if std.bytes.find_byte(raw.view_of(), from, raw.len(), '\n') < raw.len() { break }
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Tool calls that always have a thread. More run at once while threads are free, and the rest wait their turn.
+pub const AGY_CALLS: u64 = 2
+
+priv fn serve_calls(calls: std.sync.Channel<std.os.Fd>, over: str)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, AgyDesk }
+{
+    while !nako_agent.tools.ToolState.stopped(over) { if !serve_next(calls) { std.sys.Clock.sleep(std.time.millis(10)) } }
+}
+
+priv fn serve_extra(calls: std.sync.Channel<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, AgyDesk }
+{
+    while serve_next(calls) {}
+    nako_agent.tools.ToolState.give_thread()
+}
+
+/// Answers one waiting call. False when there is none.
+priv fn serve_next(calls: std.sync.Channel<std.os.Fd>) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, AgyDesk }
+{
+    match move calls.try_recv() {
+        .Ok(fd) => {
+            let _ = try {
+                let reply = answer_tool(std.json.Value.parse(read_wire(fd)?) ?? .Null)
+                std.sys.Net.send(fd, std.bytes.of_str("${reply.encode()}\n"))?
+            }
+            let _ = (try std.sys.Net.close(move fd)).ok()
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Opens the address tool servers call back on. Only this machine can reach it, and each call needs its process's token.
+pub fn listen_agy() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    if set is .Err(std.sys.IoError { kind, path }) { let _ = (try std.sys.Net.close(move fd)).ok(); fail std.sys.IoError { kind, path: path.clone() } }
+    fd
+}
+
+/// Runs tool calls from every Antigravity process, and closes conversations nobody used for a while. Ends once `over` is stopped.
+pub fn serve_agy(listener: std.os.Fd, over: str)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, AgyDesk }
+{
+    let calls: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+    defer calls.close_drain({ move fd => { let _ = (try std.sys.Net.close(move fd)).ok() } })
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        for _ in 0..AGY_CALLS { crew.push_linear(fork { serve_calls(calls, over) }) }
+        while !nako_agent.tools.ToolState.stopped(over) {
+            match move (try std.sys.Net.accept(listener)) {
+                .Ok(fd) => {
+                    let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
+                    match move calls.send(move fd) { .Ok(_) => {}, .Err(.Full { item }) => { let _ = (try std.sys.Net.close(move item)).ok() }, .Err(.Closed { item }) => { let _ = (try std.sys.Net.close(move item)).ok() } }
+                    if nako_agent.tools.ToolState.take_thread() { crew.push_linear(fork { serve_extra(calls) }) }
+                }
+                .Err(_) => {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    if move AgyDesk.take_idle(std.sys.Clock.now()) is .Some(w) { close_warm(move w) }
+                }
+            }
+        }
+    }
+}
+
+priv fn close_warm(move w: AgyWarm) needs { std.sys.Process, std.sys.Fs, AgyDesk } {
+    let AgyWarm { key: _, session, seen: _, images: _, until: _ } = move w
+    close_agy(move session)
+}
+
+priv fn ask_host(address: str, ask: std.json.Value) -> std.json.Value needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(address)?, .None)?
+        defer { let _ = (try std.sys.Net.close(move fd)).ok() }
+        std.sys.Net.send(fd, std.bytes.of_str("${ask.encode()}\n"))?
+        std.json.Value.parse(read_wire(fd)?)?
+    } catch { _ => .Null }
+}
+
+priv fn pass_on(address: str, token: str, asks: std.sync.Channel<std.json.Value>, out: std.sync.Mutex<bool>) needs { std.sys.Net, std.sys.Stdio } {
+    let .Ok(ask) = asks.try_recv() else { return }
+    let method = field(ask, "method")
+    let wire: Vec<(str, std.json.Value)> = [("token", t(token))]
+    if method == "tools/call" { wire.push(("name", t(field(at(ask, "params"), "name")))); wire.push(("arguments", at(at(ask, "params"), "arguments"))) }
+    let said = match method {
+        "initialize" => obj([("protocolVersion", t(field(at(ask, "params"), "protocolVersion"))), ("capabilities", obj([("tools", obj([]))])), ("serverInfo", obj([("name", t("nako")), ("version", t("1"))]))]),
+        "ping" => obj([]),
+        "tools/list" | "tools/call" => ask_host(address, obj(wire)),
+        _ => std.json.Value.Null,
+    }
+    let known = method == "tools/list" || method == "tools/call"
+    let reply = if !said.is_null() { ("result", said) } else if known { ("error", obj([("code", std.json.Value.from_i64(-32603)), ("message", t("Nako tool host returned HTTP 403"))])) }
+        else { ("error", obj([("code", std.json.Value.from_i64(-32601)), ("message", t("Method not found"))])) }
+    let line = "${obj([reply, ("jsonrpc", t("2.0")), ("id", at(ask, "id"))]).encode()}\n"
+    out.with { mut ok => if (try std.sys.Stdio.write_out(line)) is .Err(_) { ok = false } }
+}
+
+/// Speaks MCP on stdin and stdout. Calls run side by side, so a long one doesn't hold up the rest.
+pub fn serve_agy_tools(address: str, token: str) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    let asks: std.sync.Channel<std.json.Value> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move asks)
+    let out: std.sync.Mutex<bool> = std.sync.Mutex.new(true)
+    defer { let _ = std.sync.Mutex.into_inner(move out) }
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        while true {
+            let end = std.bytes.find_byte(raw.view_of(), 0, raw.len(), '\n')
+            if end == raw.len() { if (std.sys.Stdio.read_in(mut raw) ?? 0) == 0 { break }; continue }
+            let line = std.text.from_utf8_lossy(raw.view_of()[..end])
+            raw.consume(end + 1)
+            let ask = std.json.Value.parse(line) ?? continue
+            if ask.get_view("id").is_none() { continue }
+            let _ = asks.send(ask)
+            crew.push_linear(fork { pass_on(address, token, asks, out) })
+        }
+    }
+}

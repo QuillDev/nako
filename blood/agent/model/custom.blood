@@ -1,0 +1,177 @@
+/// Saving a custom provider: an OpenAI-compatible address with its own key, name and models.
+namespace nako_agent.model
+
+/// What someone typed. `api_key` is none to keep the saved one and "" to clear it.
+pub struct CustomDraft { pub slug: str, pub label: str, pub base_url: str, pub models: Vec<str>, pub icon: str, pub api_key: Option<str> }
+
+priv fn has_field(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+/// Whether every field has the right type. Their contents are checked by `read_custom`.
+pub fn is_custom_shape(v: std.json.Value) -> bool {
+    if !v.is_object() || !section(v, "label").is_str() || !section(v, "base_url").is_str() { return false }
+    for key in ["slug", "icon", "api_key"] { if has_field(v, key) && !section(v, key).is_str() { return false } }
+    if !has_field(v, "models") { return true }
+    let models = section(v, "models")
+    if !models.is_array() { return false }
+    for i in 0..models.len() { if !(models.at(i) ?? std.json.Value.Null).is_str() { return false } }
+    true
+}
+
+/// The address as it is saved, or "" when it isn't a plain web address. The key's vault name depends on every byte of it.
+pub fn custom_address(raw: str) -> str {
+    if nako_agent.text.units(raw) > 2048 || !like(r"(?i)^https?://", raw) || raw.contains("?") || raw.contains("#") { return "" }
+    let u = std.url.parse(raw) ?? return ""
+    if u.userinfo != "" { return "" }
+    let out = u.href()
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// A PNG of at most 64 KiB and 512 by 512, in base64, or nothing.
+priv fn is_icon(raw: str) -> bool {
+    if raw == "" { return true }
+    if raw.len() > 87_384 { return false }
+    let png = std.enc.base64_decode_vec(raw, .Standard) ?? return false
+    if png.len() < 33 || png.len() > 65_536 || std.enc.base64_str(png, .Standard) != raw { return false }
+    let magic: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    for i in 0..8 { if png[i] != magic[i] { return false } }
+    for at in [16u64, 20u64] {
+        let side: u64 = 0
+        for i in at..at + 4 { side = side * 256 + png[i].to_u64() }
+        if side > 512 { return false }
+    }
+    true
+}
+
+pub fn read_custom(v: std.json.Value) -> Option<CustomDraft> {
+    if !is_custom_shape(v) { return .None }
+    let slug = text_at(v, "slug")
+    if has_field(v, "slug") && !like(r"^custom-[0-9a-f]{20}\z", slug) { return .None }
+    let label = nako_agent.text.trim(text_at(v, "label"))
+    let base_url = custom_address(nako_agent.text.trim(text_at(v, "base_url")))
+    if label == "" || nako_agent.text.units(label) > 100 || base_url == "" || !is_icon(text_at(v, "icon")) { return .None }
+    let given = section(v, "models")
+    if given.len() > 256 { return .None }
+    let models: Vec<str> = []
+    for i in 0..given.len() {
+        let id = nako_agent.text.trim((given.at(i) ?? std.json.Value.Null).as_str() ?? "")
+        if id == "" || nako_agent.text.units(id) > 512 { return .None }
+        if !models.contains(id) { models.push(id) }
+    }
+    let api_key: Option<str> = if has_field(v, "api_key") { .Some(nako_agent.text.trim(text_at(v, "api_key"))) } else { .None }
+    if api_key is .Some(key) { if key.len() > 8192 { return .None }; for c in key.chars() { if c < 0x21 || c > 0x7e { return .None } } }
+    .Some(CustomDraft { slug, label, base_url, models, icon: text_at(v, "icon"), api_key })
+}
+
+/// The provider as it is saved in the settings or in a member's list.
+pub fn custom_row(p: CustomProvider) -> std.json.Value {
+    let o = std.json.object()
+    o.push("label", nako_agent.tools.text(p.label))
+    o.push("base_url", nako_agent.tools.text(p.base_url))
+    o.push("models", json_list([nako_agent.tools.text(m) for m in p.models]))
+    o.push("icon", nako_agent.tools.text(p.icon))
+    o.push("slug", nako_agent.tools.text(p.slug))
+    if p.key_id != "" { o.push("key_id", nako_agent.tools.text(p.key_id)) }
+    o.finish()
+}
+
+/// The name of its key in the vault, or "" without one.
+pub fn custom_secret(p: CustomProvider) -> str { if p.key_id == "" { "" } else { custom_key_name(p) } }
+
+/// Where its model list is kept. `scope` is "default", or a member's own folder.
+pub fn custom_catalog_key(p: CustomProvider, scope: str, api_key: str) -> str {
+    let parts: Vec<str> = [scope.clone(), p.base_url.clone(), api_key.clone()]
+    catalog_key(p.slug, std.json.encode(parts))
+}
+
+/// The saved rows with this one in its place, or at the end.
+pub fn rows_with(rows: std.json.Value, p: CustomProvider) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let placed = false
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? std.json.Value.Null
+        if !placed && text_at(row, "slug") == p.slug { out.push(custom_row(p)); placed = true } else { out.push(row) }
+    }
+    if !placed { out.push(custom_row(p)) }
+    json_list(out)
+}
+
+/// A member's saved providers as they are in the file.
+pub fn member_custom_rows(home: str) -> std.json.Value needs { std.sys.Fs } fails { BadSignIns } {
+    let _ = own_custom(home)?
+    if !(std.sys.Fs.exists("$home/providers.json") ?? true) { return json_list([]) }
+    std.json.Value.parse(std.sys.Fs.read_text("$home/providers.json") ?? fail BadSignIns {}) ?? fail BadSignIns {}
+}
+
+/// A changed provider moves to the end of a member's list, as in the TypeScript.
+pub fn save_member_custom(home: str, rows: std.json.Value, p: CustomProvider) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    save_json("$home/providers.json", rows_with(rows_without(rows, p.slug), p))?
+}
+
+// Where a member's provider may be
+
+priv fn in_net(ip: u32, a: u32, b: u32, c: u32, bits: u32) -> bool { (ip >> (32 - bits)) == (((a << 24) | (b << 16) | (c << 8)) >> (32 - bits)) }
+
+priv fn is_reserved4(ip: u32) -> bool {
+    let nets: [(u32, u32, u32, u32); 17] = [
+        (0, 0, 0, 8), (10, 0, 0, 8), (100, 64, 0, 10), (127, 0, 0, 8), (169, 254, 0, 16), (172, 16, 0, 12), (192, 0, 0, 24), (192, 0, 2, 24), (192, 31, 196, 24),
+        (192, 52, 193, 24), (192, 88, 99, 24), (192, 168, 0, 16), (192, 175, 48, 24), (198, 18, 0, 15), (198, 51, 100, 24), (203, 0, 113, 24), (224, 0, 0, 3),
+    ]
+    for n in nets { if in_net(ip, n.0, n.1, n.2, n.3) { return true } }
+    // Azure's own services.
+    ip == 0xa83f8110
+}
+
+/// Only global unicast, without special assignments, documentation and 6to4.
+priv fn is_reserved6(o: [u8; 16]) -> bool {
+    let first = (o[0].to_u32() << 8) | o[1].to_u32()
+    let second = (o[2].to_u32() << 8) | o[3].to_u32()
+    let third = (o[4].to_u32() << 8) | o[5].to_u32()
+    (first >> 13) != 1 || (first == 0x2001 && (second < 0x200 || second == 0xdb8)) || first == 0x2002 || (first == 0x2620 && second == 0x4f && third == 0x8000) || (first == 0x3fff && second < 0x1000)
+}
+
+/// This machine's own addresses, from Linux's /proc.
+priv fn own_addresses() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let last = ""
+    for line in (std.sys.Fs.read_text("/proc/net/fib_trie") ?? "").split("\n") {
+        if line.contains("/32 host LOCAL") { out.push(last.clone()) }
+        if (try line.find("|-- ")).ok() is .Some(at) { last = nako_agent.text.trim(line[at + 4..]) }
+    }
+    for line in (std.sys.Fs.read_text("/proc/net/if_inet6") ?? "").split("\n") { if line.len() >= 32 { out.push(line[..32].clone()) } }
+    out
+}
+
+/// Whether a name's address is one a member's provider may be dialed at.
+priv fn is_public_ip(address: str, own: Vec<str>) -> bool {
+    if (try std.sys.Ipv4Addr.parse(address)).ok() is .Some(ip) { return !is_reserved4(ip.bits()) && !own.contains(ip.text()) }
+    let ip = std.sys.Ipv6Addr.parse(address) ?? return false
+    let octets = ip.octets()
+    !is_reserved6(octets) && !own.contains(std.enc.hex_str(octets))
+}
+
+/// Looks a name up once and refuses it when any of its addresses isn't public. The connection goes only to what this returns, so a
+/// name that changes its answer in between leads nowhere else.
+pub layer PublicHosts: http.HostLookup needs { http.HostLookup, std.sys.Fs } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = http.HostLookup.resolve(host)?
+        let own = own_addresses()
+        for a in found { if !is_public_ip(a, own) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: a.clone() } } }
+        found
+    }
+}
+
+/// Whether a member may use this address: public, over HTTPS, and never this machine or its network.
+pub fn is_member_address(url: str) -> bool needs { std.sys.Fs } {
+    let u = std.url.parse(url) ?? return false
+    if u.scheme != "https" || u.port == .Some(0u16) { return false }
+    if u.host.starts_with("[") {
+        let ip = std.sys.Ipv6Addr.parse(u.host[1..u.host.len() - 1]) ?? return false
+        let octets = ip.octets()
+        return !is_reserved6(octets) && !own_addresses().contains(std.enc.hex_str(octets))
+    }
+    if (try std.sys.Ipv4Addr.parse(u.host)).ok() is .Some(ip) { return !is_reserved4(ip.bits()) && !own_addresses().contains(ip.text()) }
+    let name = if u.host.ends_with(".") { u.host[..u.host.len() - 1].clone() } else { u.host.clone() }
+    if name.len() > 253 || !name.contains(".") || !like(r"(?i)^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\z", name) { return false }
+    !like(r"(^|\.)(localhost|local|internal|home\.arpa)\z", name)
+}

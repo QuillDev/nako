@@ -1,0 +1,618 @@
+/// The window: chats on the left, the open chat on the right.
+namespace nako_desktop
+
+pub const COLUMN_W: f32 = 732.0
+pub const LINE_H: f32 = 22.4
+
+/// Font slots this app fills itself. Without its font files they show the system's sans face.
+pub const SERIF: u8 = 16
+pub const SANS: u8 = 17
+pub const SANS_MEDIUM: u8 = 18
+pub const SANS_BOLD: u8 = 19
+pub const SERIF_ITALIC: u8 = 20
+/// Inter has no italic here. These are its regular and semibold faces leaned 12 degrees, as the Rust app leans them.
+pub const SANS_SLANT: u8 = 21
+pub const SANS_BOLD_SLANT: u8 = 22
+
+pub const BG: u32 = 0x09090b
+pub const CARD: u32 = 0x111114
+pub const FLOAT: u32 = 0x131317
+pub const SECOND: u32 = 0x17171b
+pub const RAISED: u32 = 0x1b1b20
+pub const BUBBLE: u32 = 0x1c1c22
+pub const TEXT: u32 = 0xececef
+pub const MUTED: u32 = 0x8e8e99
+pub const FAINT: u32 = 0x63636e
+pub const PRIMARY: u32 = 0xdb2777
+pub const DANGER: u32 = 0xf87171
+pub const WARNING: u32 = 0xf59e0b
+pub const SUCCESS: u32 = 0x10b981
+pub const INFO: u32 = 0x0ea5e9
+pub const BUTTON: u32 = 0x121215
+pub const BUTTON_HOVER: u32 = 0x26262c
+pub const STOP_HOVER: u32 = 0x3a1d22
+pub const TAG: u32 = 0x232328
+pub const TAG_ON: u32 = 0x2c2c32
+pub const TAG_KEY: u32 = 0xa6a6b0
+pub const DOCK: u32 = 0x151518
+pub const DOCK_EDGE: u32 = 0x1d1d20
+
+priv fn shade(rgb: u32) -> ui.Color needs { Theme } { ui.Color.from_rgb(if Theme.light() { light_of(rgb) } else { rgb }, 1.0) }
+priv fn laid_on(fill: u32, over: ui.Color, alpha: f32) -> Option<ui.Color> needs { Theme } { .Some(ui.Color.over_srgb(shade(fill), over, alpha)) }
+
+pub fn ink(rgb: u32) -> Option<ui.Color> needs { Theme } { .Some(shade(rgb)) }
+
+/// `rgb` laid over the background at `alpha`. The window blends in linear light, which would come out too bright.
+pub fn tint(rgb: u32, alpha: f32) -> Option<ui.Color> needs { Theme } { laid_on(BG, shade(rgb), alpha) }
+pub fn veil(alpha: f32) -> Option<ui.Color> needs { Theme } { edge_on(BG, alpha) }
+
+/// Selected text in the message box, with a pill laid over it at `pill`.
+pub fn chosen_ink(pill: Option<f32>) -> Option<ui.Color> needs { Theme } {
+    let base = ui.Color.over_srgb(shade(CARD), shade(PRIMARY), 0.3)
+    let .Some(alpha) = pill else { return .Some(base) }
+    .Some(if Theme.light() { ui.Color.over_srgb(base, ui.Color.from_rgb(0, 1.0), light_alpha(alpha)) } else { ui.Color.over_srgb(base, ui.Color.from_rgb(0xffffff, 1.0), alpha) })
+}
+
+/// A border drawn over a surface filled with `fill`.
+pub fn edge_on(fill: u32, alpha: f32) -> Option<ui.Color> needs { Theme } { if Theme.light() { laid_on(fill, ui.Color.from_rgb(0, 1.0), light_alpha(alpha)) } else { laid_on(fill, ui.Color.from_rgb(0xffffff, 1.0), alpha) } }
+
+/// A filled button under the pointer, and while it's held down.
+pub fn lit_button(fill: u32) -> Option<ui.Color> needs { Theme } { if fill == BUTTON { edge_on(BUTTON, 0.06) } else { laid_on(fill, ui.Color.from_rgb(0xffffff, 1.0), 0.1) } }
+pub fn held_button(fill: u32) -> Option<ui.Color> needs { Theme } { if fill == BUTTON { edge_on(BUTTON, 0.10) } else { laid_on(fill, ui.Color.from_rgb(if Theme.light() { 0xffffff } else { 0x777777 }, 1.0), 0.2) } }
+
+/// A button's color: `rgb`, or when it can't be pressed, `rgb` faded into the surface `on`.
+pub fn button_ink(rgb: u32, on: u32, enabled: bool) -> Option<ui.Color> needs { Theme } { if enabled { ink(rgb) } else { laid_on(on, shade(rgb), if rgb == TEXT || rgb == BUTTON || rgb == RAISED { 0.5 } else { 0.4 }) } }
+
+/// The black laid over the window behind a dialog.
+pub fn scrim(alpha: f32) -> Option<ui.Color> needs { Theme } { .Some(ui.Color.from_rgb(0, if Theme.light() && alpha > 0.0 { std.num.min(alpha * 1.1, 1.0) } else { alpha })) }
+
+/// How wide a line of the transcript may be in a pane `w` points wide.
+pub fn column_room(w: f32) -> f32 { std.num.max(std.num.min(w - 48.0, COLUMN_W), 200.0) }
+
+pub fn transcript_id() -> ui.Id { ui.Id.root().child("all").child("root").child("pane").child("transcript") }
+pub fn column_id() -> ui.Id { transcript_id().child("center").child("column") }
+pub fn draft_id(s: State) -> ui.Id { (if s.replying.len() > 0 { reply_id(s) } else { ui.Id.root().child("all").child("root").child("pane").child("dock").child("pill") }).child("composer").child("body").child("draft") }
+
+pub fn words_in(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) needs { Theme } {
+    let st = v.style(ui.Style { color: ink(rgb), font: ui.Font.sized(size, face) })
+    v.text(key, text, st)
+}
+
+/// One line that shortens with an ellipsis instead of wrapping.
+pub fn line_in(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) needs { Theme } {
+    let st = v.style(ui.Style { color: ink(rgb), font: ui.Font.sized(size, face) })
+    v.text_box(key, text, .Fill, .Fixed(size * 1.5), st)
+}
+
+pub fn icon_in(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32, opacity: f32) needs { Theme } {
+    let id = s.icons.lookup(name) ?? ui.ImageId.none()
+    v.image_styled(key, ui.Size { w: size, h: size }, id, v.style(ui.Style { opacity: dim(opacity) }))
+}
+
+/// An icon that goes from `opacity` to `over` while the pointer is on its button.
+pub fn icon_lit(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32, opacity: f32, over: f32) needs { Theme } {
+    let st = v.style(ui.Style { opacity: dim(opacity), hover_opacity: .Some(dim(over)), inherit_hover: true })
+    v.image_styled(key, ui.Size { w: size, h: size }, s.icons.lookup(name) ?? ui.ImageId.none(), st)
+}
+
+/// An icon on a pink button, white in both themes.
+pub fn white_icon(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32) needs { Theme } {
+    v.image_styled(key, ui.Size { w: size, h: size }, s.icons.lookup("white $name") ?? ui.ImageId.none(), v.style(ui.Style {}))
+}
+
+/// The window blends in linear light, so a faded icon needs less opacity to look as faded as it should, and a dark one needs more.
+priv fn dim(opacity: f32) -> f32 needs { Theme } { if Theme.light() { 1.0 - (1.0 - opacity) * (1.0 - opacity) } else { opacity * opacity * (0.8 + 0.2 * opacity) } }
+
+pub fn icon_button(s: State, mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg, opacity: f32 = 1.0, on: bool = false, stop: ui.TabStop = .Auto) needs { Theme } {
+    let st = v.style(ui.Style { focus_look: .Button, tab_stop: stop, radius: 12.0, bg: if on { veil(0.10) } else { .None }, hover_bg: veil(0.06), pressed_bg: veil(0.10) })
+    v.row(key, ui.Box { style: st, w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        icon_in(s, mut v, "icon", name, 16.0, opacity)
+    }
+}
+
+/// Whether an input event presses a button that needs to know where it is.
+pub fn presses(e: ui.InputEvent) -> bool { match e.kind { .Down { button, .. } => button is .Left, .Key { key, repeat } => !repeat && (key is .Enter || key is .Space), _ => false } }
+
+/// A button that can't be pressed. A bare text box would leave out its fill and border.
+pub fn still_button(mut v: ui.View<Msg>, key: str, label: str, h: f32, look: ui.Style) {
+    let words = v.style(ui.Style { color: look.color, font: look.font })
+    let frame = v.style(ui.Style { radius: look.radius, pad: ui.Insets.xy(look.pad.left, 0.0), bg: look.bg, border_w: look.border_w, border: look.border })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(h), align: .Center, style: frame }) { mut v => v.text("text", label, words) }
+}
+
+pub fn pill_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, enabled: bool, move msg: Msg) needs { Theme } {
+    let look = ui.Style {
+        focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 5.0), font: ui.Font.aligned(13.0, SANS_MEDIUM, .Center)
+        color: button_ink(if primary { 0xffffff } else { TEXT }, BG, enabled), bg: button_ink(if primary { PRIMARY } else { BUTTON }, BG, enabled)
+        hover_bg: if enabled { lit_button(if primary { PRIMARY } else { BUTTON }) } else { .None }, pressed_bg: if enabled { held_button(if primary { PRIMARY } else { BUTTON }) } else { .None }
+    }
+    if enabled { v.button_box(key, label, .Hug, .Fixed(28.0), v.style(look), move msg) } else { still_button(mut v, key, label, 28.0, look) }
+}
+
+/// The smaller button settings rows use. `on` is the surface behind it, and `edged` gives it an outline.
+pub fn small_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg, on: u32 = BG, edged: bool = false) needs { Theme } {
+    let look = ui.Style {
+        focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: button_ink(TEXT, on, enabled)
+        border_w: if edged { 1.0 } else { 0.0 }, border: if edged { edge_on(on, if enabled { 0.04 } else { 0.02 }) } else { .None }
+        bg: button_ink(BUTTON, on, enabled), hover_bg: if enabled { lit_button(BUTTON) } else { .None }, pressed_bg: if enabled { held_button(BUTTON) } else { .None }
+    }
+    if enabled { v.button_box(key, label, .Hug, .Fixed(24.0), v.style(look), move msg) } else { still_button(mut v, key, label, 24.0, look) }
+}
+
+pub fn field_edge() -> Option<ui.Color> needs { Theme } { if Theme.light() { edge_on(BG, 0.08) } else { ink(BUTTON) } }
+
+/// The edge of a field that has the keyboard. Its style needs `focus_look: .Fill`.
+pub fn typing_edge() -> Option<ui.Color> needs { Theme } { .Some(ui.Color.from_rgb(if Theme.light() { 0xd8d8d8 } else { 0x2c2c2d }, 1.0)) }
+
+pub fn field_in(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) needs { Theme } {
+    let st = v.style(ui.Style {
+        focus_look: .Fill, pressed_border: typing_edge(), radius: 17.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), hover_bg: veil(0.06), pressed_bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if value.len() == 0 { FAINT } else { TEXT })
+        font: ui.Font.sized(13.0, SANS)
+    })
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed(34.0), style: st }, send)
+}
+
+/// A field with a magnifier in it.
+pub fn search_in(s: State, mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) needs { Theme } {
+    let typed = v.scope_id().child(key).child("typed")
+    v.row(key, ui.Box { h: .Fixed(34.0), gap: 0.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), focus_for: typed, radius: 17.0, bg: ink(BG), border_w: 1.0, border: field_edge(), pad: ui.Insets { left: 14.0, top: 0.0, right: 4.0, bottom: 0.0 } }) }) { mut v =>
+        icon_in(s, mut v, "icon", "search", 16.0, 0.6)
+        v.field("typed", label, value, ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(BG), color: ink(if value.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }, send)
+    }
+}
+
+pub fn dot_in(mut v: ui.View<Msg>, key: str, rgb: u32, size: f32) needs { Theme } {
+    v.rect(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { bg: ink(rgb), radius: size / 2.0 }) })
+}
+
+pub fn group_ink(name: str) -> u32 {
+    match name {
+        "blue" => 0x3b82f6,
+        "green" => 0x22c55e,
+        "yellow" => 0xeab308,
+        "orange" => 0xf97316,
+        "red" => 0xef4444,
+        "teal" => 0x14b8a6,
+        "purple" => 0xa855f7,
+        _ => 0x71717a,
+    }
+}
+
+priv fn status_ink(c: Chat, selected: bool) -> Option<u32> {
+    let status = c.status ?? ""
+    let group = c.group_status ?? ""
+    if status == "working" { return .Some(PRIMARY) }
+    if status == "needs you" { return .Some(WARNING) }
+    if status == "failed" { return .Some(DANGER) }
+    if group == "needs_you" { return .Some(WARNING) }
+    if group == "working" { return .Some(PRIMARY) }
+    if group == "waiting" { return .Some(INFO) }
+    if (c.finished && !selected) || (c.notifications && c.unread) { return .Some(SUCCESS) }
+    .None
+}
+
+pub fn draw_nav(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, hint: str, picked: bool, move msg: Msg, count: u64 = 0) needs { Theme } {
+    let st = v.style(ui.Style { focus_look: if key == "find" { .Ring } else if key == "new" { .RingFill } else { .Fill }, tab_stop: list_stop(s, "tab:$key"), radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), bg: if picked { veil(0.10) } else { .None } })
+    v.row(key, ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        if in_list(key) { list_keys(mut v) }
+        icon_in(s, mut v, "icon", icon, 16.0, if picked { 1.0 } else { 0.6 })
+        line_in(mut v, "label", label, 13.0, SANS, if picked { TEXT } else { MUTED })
+        if hint.len() > 0 { words_in(mut v, "hint", hint, 11.0, SANS, FAINT) }
+        if count > 0 {
+            v.row("count", ui.Box { w: .Hug, min_w: 20.0, h: .Fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: ink(PRIMARY), radius: 10.0, pad: ui.Insets.xy(5.0, 0.0) }) }) { mut v => words_in(mut v, "text", "$count", 11.0, SANS, 0xffffff) }
+        }
+    }
+    if in_list(key) { v.on_input { move e => if typed_on_row(e) is .Some(msg) { .Send(msg) } else { .Pass } } }
+}
+
+priv fn draw_chat_row(s: State, mut v: ui.View<Msg>, c: Chat, depth: u64) needs { Theme } {
+    let selected = (c.id == s.open && s.tab.len() == 0) || c.id == s.menu.session
+    let row_id = v.scope_id().child("chat-${c.id}")
+    // `hover_bg` stops at the part under the pointer, and the whole row should light up.
+    let hovered = v.hover_within(row_id)
+    let st = v.style(ui.Style { focus_look: .Fill, focus_for: row_id.child("open"), pressed_bg: veil(if selected { 0.155 } else { 0.06 }), radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), bg: if selected { veil(0.10) } else if hovered { veil(0.06) } else { .None } })
+    let title = if c.notifications { "Notifications" } else if c.title.trim().len() == 0 { "New chat" } else { c.title.replace("\n", " ") }
+    v.row("chat-${c.id}", ui.Box { h: .Fixed(if depth > 0 { 28.0 } else { 32.0 }), gap: 6.0, align: .Center, style: st }) { mut v =>
+        if c.notifications { icon_in(s, mut v, "bell", "bell", 16.0, if selected { 1.0 } else { 0.6 }) }
+        if c.temporary { icon_in(s, mut v, "temporary", "temporary", 16.0, if selected { 1.0 } else { 0.6 }) }
+        v.row("open", ui.Box { h: .Fill, align: .Center, style: v.style(ui.Style { focus_look: .Fill, tab_stop: list_stop(s, "chat:${c.id}") }) }) { mut v =>
+            v.on_click(.Pick(c.id.clone()))
+            list_keys(mut v)
+            line_in(mut v, "title", title, 13.0, SANS, if selected { TEXT } else { MUTED })
+        }
+        v.on_input { move e => menu_reply(c.id, e) }
+        if status_ink(c, c.id == s.open) is .Some(rgb) { dot_in(mut v, "dot", rgb, 7.0) }
+    }
+    v.on_input { move e => menu_reply(c.id, e) }
+}
+
+/// How deep row `i` is set in. Labels, groups and rows past the end count as 0.
+priv fn depth_at(rows: Vec<Row>, i: u64) -> u64 { if i < rows.len() && rows[i] is .Chat { depth, .. } { depth } else { 0 } }
+
+/// A spawned chat, set in under its parent beside a line for each of the first three levels.
+/// `before` and `after` are the depths of the rows around it, so each line starts and ends with its own level.
+priv fn draw_nested(s: State, mut v: ui.View<Msg>, c: Chat, depth: u64, before: u64, after: u64) needs { Theme } {
+    if depth == 0 { draw_chat_row(s, mut v, c, 0); return }
+    let lines = std.num.min(depth, 3)
+    let below = std.num.min(after, 3)
+    let opens = depth > before && depth <= 3
+    // The list already leaves a gap between a top row and its first child.
+    let gap: f32 = if before == 0 { 0.0 } else { 2.0 }
+    let above = gap + if opens { 1.0 } else { 0.0 }
+    let ends: f32 = if lines > below { (lines - below).to_f32() } else { 0.0 }
+    v.row("nest-${c.id}", ui.Box { h: .Fixed(above + 28.0 + ends) }) { mut v =>
+        for i in 0..lines {
+            let from = if opens && i + 1 == lines { gap } else { 0.0 }
+            let to = above + 28.0 + if i >= below { (lines - i).to_f32() } else { ends }
+            v.spacer("in-$i", .Fixed(10.0), .Fixed(1.0))
+            v.col("by-$i", ui.Box { w: .Fixed(1.0), pad: ui.Insets { left: 0.0, top: from, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(to - from), style: v.style(ui.Style { bg: veil(0.08) }) }) }
+            v.spacer("after-$i", .Fixed(5.0), .Fixed(1.0))
+        }
+        v.col("row", ui.Box { pad: ui.Insets { left: 0.0, top: above, right: 0.0, bottom: 0.0 } }) { mut v => draw_chat_row(s, mut v, c, depth) }
+    }
+}
+
+priv fn row_gap(mut v: ui.View<Msg>, key: str) needs { Theme } { v.spacer("gap-$key", .Fill, .Fixed(2.0)) }
+
+priv fn menu_reply(session: str, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => if button is .Right { .Send(.OpenMenu { session: session.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass },
+        _ => if typed_on_row(e) is .Some(msg) { .Send(msg) } else { .Pass },
+    }
+}
+
+priv fn group_reply(group: str, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => if button is .Right { .Send(.GroupMenu { group: group.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass },
+        _ => if typed_on_row(e) is .Some(msg) { .Send(msg) } else { .Pass },
+    }
+}
+
+priv fn draw_places(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !has_connections(s) {
+        draw_nav(s, mut v, "requests", "inbox", "Requests", "", s.tab == "requests", .Tab("requests"), std.num.max(s.pending, 0).to_u64())
+        row_gap(mut v, "requests")
+    }
+    draw_nav(s, mut v, "desktops", "monitor", "Desktops", "", s.tab == "desktops", .Tab("desktops"))
+    row_gap(mut v, "desktops")
+}
+
+priv fn draw_rows(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let placed = false
+    for i in 0..s.rows.len() {
+        let bell = s.rows[i] is .Chat { ix, .. } && ix < s.chats.len() && s.chats[ix].notifications
+        // The inbox is the owner's.
+        if bell && has_connections(s) { continue }
+        if !placed && !bell { placed = true; draw_places(s, mut v) }
+        match s.rows[i] {
+            .Label { text } => v.row("label-$text", ui.Box { h: .Fixed(25.0), gap: 5.0, align: .Center, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                if text == "pinned" { icon_in(s, mut v, "pin", "pin", 11.0, 0.4) }
+                words_in(mut v, "text", text, 11.0, SANS, FAINT)
+            },
+            .Chat { ix, depth } => if ix < s.chats.len() { draw_nested(s, mut v, s.chats[ix], depth, if i > 0 { depth_at(s.rows, i - 1) } else { 0 }, depth_at(s.rows, i + 1)) },
+            .Group { id, name, color, open, count, needs_you, working, unread, members } => {
+                let picked = (members.contains(s.open) && s.tab.len() == 0) || s.menu.group == id
+                let row_id = v.scope_id().child("group-$open")
+                let hovered = v.hover_within(row_id)
+                let st = v.style(ui.Style { focus_look: .Fill, focus_for: row_id.child("open"), pressed_bg: veil(if picked { 0.155 } else { 0.06 }), radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), bg: if picked { veil(0.10) } else if hovered { veil(0.06) } else { .None } })
+                v.row("group-$open", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+                    v.row("open", ui.Box { h: .Fill, gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, tab_stop: list_stop(s, "group:$open") }) }) { mut v =>
+                        v.on_click(.Pick(open.clone()))
+                        list_keys(mut v)
+                        v.row("mark", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v => v.rect("swatch", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: ink(group_ink(color)), radius: 3.0 }) }) }
+                        line_in(mut v, "name", name, 13.0, SANS_MEDIUM, if picked { TEXT } else { MUTED })
+                        if needs_you { dot_in(mut v, "needs", WARNING, 6.0) }
+                        if working { dot_in(mut v, "working", PRIMARY, 6.0) }
+                        if unread && !needs_you && !working { dot_in(mut v, "unread", SUCCESS, 6.0) }
+                        if count > 0 { words_in(mut v, "count", "$count", 11.0, SANS, MUTED) }
+                    }
+                    v.on_input { move e => group_reply(id, e) }
+                }
+                v.on_input { move e => group_reply(id, e) }
+            },
+        }
+        if depth_at(s.rows, i) == 0 || depth_at(s.rows, i + 1) == 0 { row_gap(mut v, "$i") }
+    }
+    if !placed { draw_places(s, mut v) }
+    if !s.started { draw_rows_waiting(mut v, side_width(s, v.width()) - 15.0) } else if s.chats.len() == 0 {
+        v.col("none", ui.Box { pad: ui.Insets.xy(8.0, 10.0) }) { mut v => words_in(mut v, "text", "no chats yet", 11.0, SANS, MUTED) }
+    }
+    if s.snoozed.len() == 0 { return }
+    draw_nav(s, mut v, "snoozed", if s.expanded.contains("snoozed") { "chevron_down" } else { "chevron_right" }, "Snoozed", "", false, .Toggle("snoozed"))
+    if !s.expanded.contains("snoozed") { return }
+    for c in s.snoozed {
+        v.row("snoozed-${c.id}", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+            v.row("open", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Pick(c.id.clone()))
+                line_in(mut v, "title", c.title, 13.0, SANS, MUTED)
+            }
+            icon_button(s, mut v, "wake", "sun", "Wake now", .Wake(c.id.clone()))
+        }
+    }
+}
+
+priv fn in_settings(s: State) -> bool { s.tab.len() > 0 && s.tab != "requests" && s.tab != "desktops" }
+
+priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("side", ui.Box { w: .Fixed(side_width(s, v.width())), h: .Fill, gap: 4.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 7.0, bottom: 8.0 } }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => icon_button(s, mut v, "hide", "panel_left", "Hide chats", .ToggleSide, 1.0, false, .Last) }
+        drags_window(s, mut v)
+        draw_nav(s, mut v, "new", "plus", "New chat", "", false, .NewChat)
+        draw_nav(s, mut v, "find", "search", "Find", "Ctrl+K", false, .OpenSearch)
+        v.stack("list", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("chats", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v => draw_rows(s, mut v) }
+            let edge = shade(BG)
+            if s.rows_above > 0.0 { v.rect("above", ui.Box { h: .Fixed(32.0), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: edge.with_alpha(s.rows_above / 15.0), to: edge.with_alpha(0.0), vertical: true }) }) }) }
+            if s.rows_below > 0.0 {
+                v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("below", ui.Box { h: .Fixed(16.0), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: edge.with_alpha(0.0), to: edge.with_alpha(s.rows_below / 15.0), vertical: true }) }) }) }
+            }
+        }
+        v.col("foot", ui.Box {}) { mut v =>
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
+            v.row("bar", ui.Box { h: .Fixed(33.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, top: 5.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                draw_side_foot(s, mut v)
+                let on = in_settings(s)
+                v.row("settings", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, bg: if on { veil(0.10) } else { .None }, hover_bg: veil(if on { 0.10 } else { 0.06 }) }) }) { mut v =>
+                    v.on_click(.Tab("general"))
+                    v.describe(0, "Settings")
+                    icon_in(s, mut v, "icon", "settings", 16.0, 1.0)
+                }
+            }
+        }
+    }
+}
+
+priv const TILE: f32 = 120.0
+
+/// How much taller the attached files make the message box.
+pub fn attached_height(s: State) -> f32 { if s.attached.len() == 0 { 0.0 } else { TILE + 8.0 } }
+
+/// The files in one line. The wheel moves along it.
+priv fn draw_attached(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.attached.len() == 0 { return }
+    let from = std.num.min(s.attached_from, s.attached.len() - 1)
+    v.row("files", ui.Box { h: .Fixed(TILE + 8.0), gap: 6.0, pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in from..s.attached.len() { draw_attachment(s, mut v, i, s.attached[i]) }
+    }
+    let more = (s.attached.len() - from).to_f32() * (TILE + 6.0) - 6.0 > edit_room(s, v.width()) + 2.0 * EDIT_PAD - 10.0
+    v.on_input { move e => if e.kind is .Wheel { dy, .. } { if dy > 0.0 && !more { .Pass } else { .Send(Msg.MoveAttached(dy > 0.0)) } } else { .Pass } }
+}
+
+priv fn tile_icon(path: str) -> str {
+    let name = lower(path)
+    for end in [".csv", ".tsv", ".xlsx", ".xls"] { if name.ends_with(end) { return "table" } }
+    for end in [".pptx", ".ppt", ".key"] { if name.ends_with(end) { return "presentation" } }
+    "file_text"
+}
+
+/// A file about to be sent: its picture, its first lines, or its kind.
+priv fn draw_attachment(s: State, mut v: ui.View<Msg>, i: u64, path: str) needs { Theme } {
+    // The tile draws the ring, since it cuts off what its parts draw outside it.
+    let part = v.scope_id().index(i).child(if s.pictures.get_view(path) is .Some(_) { "picture" } else { "words" })
+    v.stack_ix(i, ui.Box { w: .Fixed(TILE), h: .Fixed(TILE), style: v.style(ui.Style { focus_for: part, bg: ink(CARD), radius: 12.0, border_w: 1.0, border: veil(0.08), clip_children: true }) }) { mut v =>
+        if s.pictures.get_view(path) is .Some(p) {
+            let scale = std.num.min(TILE / p.w, TILE / p.h)
+            v.row("picture", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Fill }) }) { mut v =>
+                v.on_click(.View { files: [FileRef { session: "", path: path.clone(), row: .None }], at: 0 })
+                v.image("image", ui.Size { w: p.w * scale, h: p.h * scale }, p.id)
+            }
+        } else {
+            v.col("words", ui.Box { h: .Fill, style: v.style(ui.Style { focus_look: .Fill }) }) { mut v =>
+                let file = FileRef { session: "", path: path.clone(), row: .None }
+                // The server lets a page frame its own files only, so a PDF not sent yet opens in a tab of its own.
+                v.on_click(if !is_pdf(path) { .Preview(file) } else if s.in_tab { .OpenLink(path.clone()) } else { .View { files: [file], at: 0 } })
+                let start = s.snippets.lookup(path) ?? ""
+                if start.trim().len() > 0 {
+                    v.col("start", ui.Box { h: .Fixed(TILE - 30.0), pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        let lines = start.split("\n")
+                        for n in 0..std.num.min(lines.len(), 10) { v.row("line-$n", ui.Box { h: .Fixed(8.6), align: .Center }) { mut v => words_in(mut v, "text", lines[n], 7.0, ui.FACE_MONO, MUTED) } }
+                    }
+                } else {
+                    v.row("kind", ui.Box { h: .Fixed(TILE - 30.0), align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "icon", tile_icon(path), 28.0, 0.4) }
+                }
+                v.row("name", ui.Box { h: .Fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: ink(SECOND) }) }) { mut v =>
+                    icon_in(s, mut v, "icon", tile_icon(path), 12.0, 0.6)
+                    line_in(mut v, "text", file_name(path), 11.0, SANS, TEXT)
+                }
+            }
+        }
+        v.row("corner", ui.Box { justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
+            v.row("remove", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { tab_stop: .Skip, radius: 10.0, bg: .Some(ui.Color.from_rgb(0, 0.87)), hover_bg: .Some(ui.Color.from_rgb(0, 0.97)) }) }) { mut v =>
+                v.on_click(.Detach(i))
+                v.describe(0, "Remove ${file_name(path)}")
+                white_icon(s, mut v, "icon", "close", 10.0)
+            }
+        }
+    }
+}
+
+priv fn draw_composer(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let box = v.style(ui.Style { radius: 22.0, bg: ink(CARD), border_w: 1.0, border: edge_on(CARD, 0.14), clip_children: true, pad: ui.Insets.all(1.0) })
+    v.col("pill", ui.Box { max_w: 780.0, style: box }) { mut v =>
+        draw_group_dock(s, mut v)
+        v.col("composer", ui.Box { gap: 6.0, pad: ui.Insets { left: 9.0, top: if dock_height(s) > 0.0 { 6.0 } else { 5.0 }, right: 6.0, bottom: 6.0 } }) { mut v =>
+            v.col("body", ui.Box {}) { mut v =>
+                draw_attached(s, mut v)
+                draw_editor(s, mut v, "draft", draft_hint(s))
+            }
+            draw_controls(s, mut v)
+        }
+    }
+}
+
+/// How wide a line of the message box is in a window `w` points wide.
+pub fn edit_room(s: State, w: f32) -> f32 {
+    if s.replying.len() > 0 { return std.num.max(requests_room(s, w) - 20.0 - 2.0 * EDIT_PAD, 120.0) }
+    let pane = w - side_width(s, w) - files_width(s, w)
+    std.num.max(std.num.min(pane - 32.0, 780.0) - 20.0 - 2.0 * EDIT_PAD, 120.0)
+}
+
+priv fn draft_hint(s: State) -> str {
+    if s.speech.phase is .Recording { return "Listening…" }
+    if s.speech.phase is .Transcribing { return "Transcribing…" }
+    if s.linked && !s.me.connected { return "Nako is offline..." }
+    if s.replying.len() > 0 { return "Tell nako what to do" }
+    if mini_thread(s) is .Some(t) { return "Message ${t.title}…" }
+    if s.page.running { return "Steer or queue a message" }
+    if s.open.len() == 0 { "what are we working on?" } else { "Message" }
+}
+
+priv fn draw_controls(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let ready = can_send(s)
+    v.row("controls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        if s.speech.phase is .Recording { draw_recording(s, mut v) } else { if can_attach(s) { icon_button(s, mut v, "attach", "paperclip", "Attach files", .Attach) }; draw_model_button(s, mut v); if s.open.len() == 0 && s.replying.len() == 0 && s.me.role == "owner" { draw_temporary(s, mut v) } }
+        v.spacer("space", .Fill, .Fixed(1.0))
+        if box_running(s) {
+            let stop = v.style(ui.Style { focus_look: .Button, radius: 15.0, bg: ink(SECOND), border_w: 1.0, border: veil(0.14), hover_bg: ink(STOP_HOVER) })
+            v.row("stop", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: stop }) { mut v =>
+                v.on_click(.Stop)
+                icon_in(s, mut v, "icon", "stop_square", 12.0, 1.0)
+            }
+        }
+        v.row("mic-place", ui.Box { w: .Hug, pad: ui.Insets { left: if box_running(s) { 2.0 } else { 0.0 }, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v => draw_microphone(s, mut v) }
+        draw_send(s, mut v, "send", if s.replying.len() > 0 { "Send to Nako privately" } else { "Send message" }, ready, .Edit(.Send))
+    }
+}
+
+/// The round button with the arrow.
+pub fn draw_send(s: State, mut v: ui.View<Msg>, key: str, label: str, ready: bool, move msg: Msg) needs { Theme } {
+    let look = v.style(ui.Style { focus_look: .Button, radius: 15.0, bg: ink(if ready { PRIMARY } else { SECOND }), hover_bg: if ready { lit_button(PRIMARY) } else { ink(SECOND) }, pressed_bg: if ready { held_button(PRIMARY) } else { ink(SECOND) } })
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        if ready { v.on_click(move msg) }
+        v.describe(0, label)
+        if ready { white_icon(s, mut v, "icon", "arrow_up", 15.0) } else { icon_in(s, mut v, "icon", "arrow_up", 15.0, 0.4) }
+    }
+}
+
+priv fn source_name(source: str) -> str {
+    match source { "slack" => "Slack", "discord" => "Discord", "cron" => "Cron", "cli" => "CLI", "telegram" => "Telegram", _ => source.clone() }
+}
+
+/// Takes the message box's place in a chat that is answered somewhere else.
+priv fn draw_read_only(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let from = s.page.source.clone()
+    let card = v.style(ui.Style { radius: 20.0, bg: ink(CARD), border_w: 1.0, border: edge_on(CARD, 0.08) })
+    v.row("read-only", ui.Box { max_w: 780.0, h: .Fixed(43.0), gap: 8.0, align: .Center, justify: .Center, style: card }) { mut v =>
+        if from == "slack" || from == "discord" || from == "github" { icon_in(s, mut v, "mark", "source_$from", 14.0, 0.6) }
+        words_in(mut v, "text", if from == "google-private" { "Read-only private Google chat" } else { "Read-only, from ${source_name(from)}" }, 13.0, SANS, MUTED)
+    }
+}
+
+priv fn draw_dock(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("dock", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, top: if dock_height(s) > 0.0 && !read_only(s) { 9.0 } else { 8.0 }, right: 16.0, bottom: 12.0 } }) { mut v =>
+        for r in s.page.requests { if r.method == "secret" && r.answerable { draw_secret(s, mut v, r); return } }
+        if read_only(s) { draw_read_only(s, mut v) } else { draw_composer(s, mut v) }
+    }
+}
+
+priv const GREETING_H: f32 = 86.0
+
+/// A new chat keeps its message box a little above the middle of the window.
+priv fn greeting_top(s: State, h: f32) -> f32 { std.num.max((h * 0.84 - 46.0 - GREETING_H - box_height(s, 0.0) - 20.0) / 2.0 - 3.0, 0.0) }
+
+/// How tall the message box is, without the space around it.
+priv fn box_height(s: State, attached: f32) -> f32 { 49.0 + edit_height(s.edit) + dock_height(s) + attached }
+
+/// How far the top of the message box is from the bottom of a window `w` by `h` points.
+pub fn box_rise(s: State, w: f32, h: f32) -> f32 {
+    if s.replying.len() > 0 { return h - s.reply_at.y }
+    let tall = box_height(s, attached_height(s))
+    if s.open.len() > 0 || s.loading { return tall + 12.0 }
+    // An error or a note above the greeting moves the box down.
+    if s.reply_at.h > 0.0 { h - s.reply_at.y } else { std.num.max(h - 46.0 - greeting_top(s, h) - GREETING_H - 8.0, tall + 12.0) }
+}
+
+pub fn draw_files_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let open = files_shown(s)
+    v.row("files", ui.Box { w: .Hug, h: .Fixed(34.0), min_w: 44.0, gap: 5.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06), bg: if open { veil(0.10) } else { .None } }) }) { mut v =>
+        v.on_click(.ShowFiles(!open))
+        if s.folder is .Some(id) { v.image("stack", ui.Size { w: 32.0, h: 32.0 }, id) } else { icon_in(s, mut v, "icon", "folder", 18.0, 1.0) }
+        words_in(mut v, "text", "Files", 13.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+priv fn draw_pane(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let edge = v.style(ui.Style { bg: ink(BG) })
+    v.col("pane", ui.Box { h: .Fill, style: edge }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, top: 1.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            if !side_shown(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
+            line_in(mut v, "title", if s.open.len() == 0 { "New chat" } else { title_of(s, s.open).replace("\n", " ") }, 14.0, SANS_MEDIUM, TEXT)
+            draw_head_buttons(s, mut v)
+            if !files_shown(s) { draw_captions(s, mut v, 1.0) }
+        }
+        drags_window(s, mut v)
+        if s.error.len() > 0 {
+            let fill = tint(DANGER, 0.14) ?? ui.Color.clear()
+            v.row("error", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(fill), pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 7.0 } }) }) { mut v =>
+                v.col("words", ui.Box {}) { mut v => words_in(mut v, "text", s.error, 13.0, SANS, DANGER) }
+                icon_button(s, mut v, "dismiss", "close", "Dismiss error", .DismissError)
+            }
+            v.rect("error-edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(fill, shade(DANGER), 0.32)) }) })
+        }
+        if s.note.len() > 0 {
+            v.row("note", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: ink(SECOND), pad: ui.Insets.xy(16.0, 4.0) }) }) { mut v =>
+                line_in(mut v, "text", s.note, 13.0, SANS, MUTED)
+                icon_button(s, mut v, "dismiss", "close", "Dismiss", .DismissNote)
+            }
+        }
+        draw_find(s, mut v)
+        if s.open.len() == 0 && s.loading == false {
+            v.spacer("above", .Fill, .Fixed(greeting_top(s, v.height())))
+            v.row("greeting", ui.Box { h: .Fixed(GREETING_H), justify: .Center }) { mut v =>
+                words_in(mut v, "good", "good ", 46.0, SERIF, TEXT)
+                words_in(mut v, "part", s.part, 46.0, SERIF_ITALIC, PRIMARY)
+                if s.me.name.len() > 0 { words_in(mut v, "name", ", ${s.me.name}", 46.0, SERIF, TEXT) }
+            }
+        } else {
+            v.scroll("transcript", ui.Box { h: .Fill }) { mut v =>
+                v.col("center", ui.Box { align: .Center }) { mut v => draw_transcript(s, mut v) }
+                v.on_input { move e => pick_reply(e, s.sel.dragging) }
+            }
+        }
+        draw_dock(s, mut v)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.stack("all", ui.Box { h: .Fill }) { mut v =>
+        if s.screen != .Main { draw_auth(s, mut v); draw_titlebar(s, mut v); draw_edges(s, mut v); return }
+        if updating(s) { draw_updating(s, mut v); draw_titlebar(s, mut v); draw_edges(s, mut v); return }
+        v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: ink(BG) }) }) { mut v =>
+            // A click on nothing closes the Context page's tag menu. Adding this only while the menu is open would take the keyboard from the box.
+            if s.tab == "context" { v.on_click(.Context(.Cancel)); v.decorative() }
+            if side_shown(s, v.width()) {
+                draw_side(s, mut v)
+                v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
+            }
+            if s.tab == "requests" { draw_requests(s, mut v) } else if s.tab == "desktops" { draw_desktops(s, mut v) } else if s.tab.len() > 0 { draw_settings(s, mut v) } else { draw_pane(s, mut v) }
+            if files_shown(s) { draw_chat_files(s, mut v) }
+        }
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenSearch)
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewChat)
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .ToggleFind)
+        v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSide)
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Tab("general"))
+        if s.tab.len() == 0 && (s.dock.open || s.dock.mini.len() > 0) { v.key(.Escape, ui.Mods {}, .StepDock) }
+        draw_bars(s, mut v, false)
+        draw_dividers(s, mut v)
+        draw_live(s, mut v)
+        draw_hints(s, mut v)
+        draw_picker(s, mut v)
+        draw_model_menu(s, mut v)
+        draw_service_menu(s, mut v)
+        draw_context_menu(s, mut v)
+        draw_jobs(s, mut v)
+        draw_load(s, mut v)
+        draw_version_pop(s, mut v)
+        draw_menu(s, mut v)
+        draw_modal(s, mut v)
+        draw_snoozed_menu(s, mut v)
+        draw_drop(s, mut v)
+        draw_viewer(s, mut v)
+        draw_bars(s, mut v, true)
+        draw_edges(s, mut v)
+    }
+}

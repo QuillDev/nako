@@ -1,0 +1,125 @@
+/// `nako front`: a small process that stays up while Nako restarts. It holds Slack's and Discord's connections for Nako, and takes
+/// GitHub's and Google's webhooks, answers them at once and passes them on until Nako has them.
+namespace nako_server
+
+/// One webhook call, as it came. Nako checks its signature or token.
+priv struct Hook { path: str, headers: Vec<(str, str)>, body: Vec<u8>, came: u64, due: u64, wait: u64 = 1, unknown: u64 = 0 }
+
+pub struct Hooks { waiting: Vec<Hook> = [] }
+
+/// Anyone can call these, so what can wait is limited.
+priv const MAX_HOOKS: u64 = 2000
+priv const MAX_HOOK_BYTES: u64 = 268_435_456
+priv const HOOK_LIFE_NS: u64 = 3_600_000_000_000
+
+priv const HOOK_HEADERS: [str; 7] = ["Content-Type", "X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery", "X-Goog-Channel-Token", "X-Goog-Channel-ID", "X-Goog-Resource-ID"]
+
+priv const FRONT_ROUTES: [str; 3] = ["/news/{platform}/{took}", "/modules/review/github", "/modules/drive_comments/changes"]
+
+/// False when too much is waiting already.
+priv fn Hooks.take(mut h: Hooks, hook: Hook) -> bool {
+    let size = hook.body.len()
+    for w in h.waiting { size += w.body.len() }
+    if h.waiting.len() >= MAX_HOOKS || size > MAX_HOOK_BYTES { return false }
+    h.waiting.push(hook.clone())
+    true
+}
+
+priv fn Hooks.next_due(mut h: Hooks, now: u64) -> Option<Hook> {
+    let i = h.waiting.find_index({ w => w.due <= now }) ?? return .None
+    (try h.waiting.remove(i)).ok()
+}
+
+/// How often Nako may answer 404 to one call. It does until it has read its settings, and always while the module is off.
+priv const MAX_UNKNOWN: u64 = 6
+
+/// Nako's answer, or 0 without one.
+priv fn pass_hook(hook: Hook, port: u16) -> u16 needs { nako_gateway.ChatWire } {
+    try {
+        let req = http.ClientRequest.post("http://127.0.0.1:$port${hook.path}").with_bytes_body(hook.body.clone()).with_timeout(http.ClientTimeout { total_ms: 60_000 })
+        for (name, value) in hook.headers { req = req.with_header(name, value)? }
+        nako_gateway.ChatWire.ask(req)?.status
+    } catch { _ => 0 }
+}
+
+/// Passes webhooks on to Nako. It gets one again after an error, which is safe because it acts on each delivery once. Waits longer after each failure, up to 30 seconds.
+priv fn pass_hooks(hooks: std.sync.Shared<std.sync.Mutex<Hooks>>, port: u16, over: std.tasks.CancelToken) needs { nako_gateway.ChatWire, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while !over.is_cancelled() {
+        let hook = hooks.with_mutex({ mut h => h.next_due(std.sys.Clock.now()) }) ?? { if over.wait_timeout(50_000_000) { return }; continue }
+        let status = pass_hook(hook, port)
+        let unknown = hook.unknown + (if status == 404 { 1u64 } else { 0u64 })
+        if (status > 0 && status < 500 && status != 404) || unknown >= MAX_UNKNOWN { continue }
+        let now = std.sys.Clock.now()
+        if now > hook.came + HOOK_LIFE_NS { std.sys.Stdio.eprintln("front: Nako didn't take a call to ${hook.path} within an hour, so it was dropped"); continue }
+        hooks.with_mutex { mut h => h.waiting.push(Hook { due: now + hook.wait * 1_000_000_000, wait: std.num.min<u64>(hook.wait * 2, 30), unknown, ..hook.clone() }) }
+    }
+}
+
+priv layer FrontApi(token: str, slack: std.sync.Shared<std.sync.Mutex<nako_gateway.FrontLine>>, slack_news: std.sync.Channel<nako_gateway.SlackNews>, discord: std.sync.Shared<std.sync.Mutex<nako_gateway.FrontLine>>, discord_news: std.sync.Channel<nako_gateway.DiscordNews>, hooks: std.sync.Shared<std.sync.Mutex<Hooks>>): http.Exchange needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..FRONT_ROUTES.len() { b.add_with_plan(.Post, FRONT_ROUTES[i], i.to_u32(), http.BodyPlan.Buffer { max_bytes: .Some(if i == 1 { MAX_BODY } else { 4096 }) })? }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { if meta.match_status == 200 && meta.route_id == 0 && !has_token(req, token) { .Reply(bad_token()) } else { .Proceed } }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status != 200 { return .Reply(refusal(Refused { status: meta.match_status, message: "" })) }
+        if meta.route_id == 0 {
+            let platform = req.param(0) ?? ""
+            let took = req.param(1) ?? ""
+            if platform != "slack" && platform != "discord" { return .Reply(refusal(Refused { status: 404, message: "" })) }
+            let upto: Option<u64> = if took == "off" { .None } else { .Some(std.num.parse_u64(took) ?? 0) }
+            let said = if platform == "slack" { slack.with_mutex { mut l => l.gather_slack(slack_news); l.reply(upto) } } else { discord.with_mutex { mut l => l.gather_discord(discord_news); l.reply(upto) } }
+            if upto is .None { nako_gateway.end_link(platform) }
+            return .Reply(http.Response.text(200, said).with_content_type("application/json; charset=utf-8"))
+        }
+        let headers: Vec<(str, str)> = []
+        for name in HOOK_HEADERS { if req.header(name) is .Some(value) { headers.push((name.clone(), value.clone())) } }
+        let now = std.sys.Clock.now()
+        let taken = hooks.with_mutex { mut h => h.take(Hook { path: FRONT_ROUTES[meta.route_id.to_u64()].clone(), headers, body: req.body_bytes().to_vec(), came: now, due: now }) }
+        .Reply(if taken { http.Response.text(200, "ok") } else { http.Response.text(503, "Too much is waiting") })
+    }
+}
+
+/// The port the front has, or none when this Nako runs without one.
+pub fn front_port() -> Option<u16> needs { std.sys.Env } fails { Missing } {
+    let said = std.sys.Env.var("NAKO_BLOOD_FRONT_PORT") ?? ""
+    if said == "" { return .None }
+    let port = std.num.parse_u64(said) ?? 0
+    if port == 0 || port > 65_535 { fail Missing { name: "NAKO_BLOOD_FRONT_PORT to a port" } }
+    .Some(port.to_u16())
+}
+
+/// Runs until the process is stopped. Without a port there is nothing to do, so the service just ends.
+pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.ConnectorProxies)
+    needs { nako_tls.C, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    fails { Missing, std.sys.IoError, http.RouteConflict }
+{
+    let port = front_port()? ?? return
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, tick_ms: .Some(1000), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
+    defer http.ServerHandle.release(move handle)
+    let start = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let slack = std.sync.Shared.new_mutex(nako_gateway.FrontLine.new(start))
+    defer std.sync.Shared.release_mutex(move slack)
+    let discord = std.sync.Shared.new_mutex(nako_gateway.FrontLine.new(start))
+    defer std.sync.Shared.release_mutex(move discord)
+    let slack_news: std.sync.Channel<nako_gateway.SlackNews> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move slack_news)
+    let discord_news: std.sync.Channel<nako_gateway.DiscordNews> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move discord_news)
+    let hooks = std.sync.Shared.new_mutex(Hooks {})
+    defer std.sync.Shared.release_mutex(move hooks)
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    std.sys.Stdio.eprintln("nako front on http://127.0.0.1:$port")
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move t => t.join_ok() })
+        crew.push_linear(fork { nako_gateway.hold_slack(slack, slack_news, at, home, over.token()) })
+        crew.push_linear(fork { nako_gateway.hold_discord(discord, discord_news, at, home, over.token()) })
+        provide { nako_gateway.ChatWire.Live("") } { crew.push_linear(fork { pass_hooks(hooks, main_port, over.token()) }) }
+        // Only a failed server gets here. A stop signal ends the process as it is.
+        defer { over.cancel(); nako_gateway.end_link("slack"); nako_gateway.end_link("discord") }
+        provide { FrontApi(token, slack, slack_news, discord, discord_news, hooks), http.Ticker.None, http.PipeLane.None, http.WorkerLane.None, http.SseHub.None } { http.BoundServer.run(move server)? }
+    }
+}

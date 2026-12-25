@@ -1,0 +1,313 @@
+/// Where a turn's time goes, in the rows the TypeScript saves, so `nako trace` and the timings page read both.
+namespace nako_agent.turn
+
+pub struct TraceSpan { pub name: str, pub round: u64, pub start: f64, pub ms: f64, pub attrs: Option<std.json.Value> = .None, pub count: u64 = 1, pub longest: Option<f64> = .None }
+
+/// A step that hasn't ended.
+priv struct OpenSpan { name: str, start: f64, attrs: Option<std.json.Value> = .None }
+
+pub struct TurnTrace {
+    /// Wall clock seconds and the monotonic clock when the turn began.
+    pub at: f64 = 0.0, pub origin: u64 = 0,
+    pub spans: Vec<TraceSpan> = [],
+    /// The chat the turn began in, and what began it: message, cron, process or resume. Both stay when it moves to a fresh thread.
+    pub session: str = "", pub started_by: str = "message",
+    pub status: str = "",
+    round: u64 = 0,
+    /// Rounds and tokens of an earlier turn this one goes on with.
+    earlier: u64 = 0, used: nako_agent.model.TokenUse = nako_agent.model.TokenUse {},
+    note: Option<OpenSpan> = .None, compaction: Option<OpenSpan> = .None, before: nako_agent.model.TokenUse = nako_agent.model.TokenUse {},
+    /// When each tool the provider runs itself began.
+    theirs: Vec<(str, f64)> = [],
+    reply: Option<OpenSpan> = .None, first_token: Option<OpenSpan> = .None, first_byte: Option<OpenSpan> = .None, block: Option<OpenSpan> = .None,
+    tools: Vec<Option<OpenSpan>> = [],
+}
+
+priv const DETAIL_LIMIT: u64 = 500
+priv const TELLING: [str; 13] = ["command", "CommandLine", "path", "Path", "file_path", "url", "urls", "query", "queries", "pattern", "name", "action", "title"]
+
+priv fn short_detail(v: std.json.Value) -> str {
+    let all = v.as_str() ?? v.encode()
+    if nako_agent.text.units(all) > DETAIL_LIMIT { "${nako_agent.text.head(all, DETAIL_LIMIT - 1)}…" } else { all }
+}
+
+priv fn trace_match(pattern: str, text: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? return false
+    m.find_bytes_at(std.bytes.of_str(text), 0) is .Some(_)
+}
+
+/// The argument that says what a call did. Google calls say nothing, since theirs name private mail and files.
+pub fn call_detail(name: str, args: std.json.Value) -> Option<str> {
+    if name.starts_with("google_drive_") || name.starts_with("google_gmail_") || name.starts_with("google_calendar_") || !args.is_object() { return .None }
+    if name == "tool_call" && args.get_view("calls") is .Some(calls) && calls is .List { .. } {
+        let parts: Vec<str> = []
+        for i in 0..calls.len() {
+            let c = calls.at(i) ?? continue
+            let inner = nako_agent.tools.arg_text(c, "name")
+            parts.push(match call_detail(inner, c.get("arguments") ?? std.json.Value.Null) { .Some(d) if d != "" => "$inner: $d", _ => inner.clone() })
+        }
+        return .Some(short_detail(nako_agent.tools.text(std.text.join(parts, " | "))))
+    }
+    if name == "skill_view" && nako_agent.tools.arg_text(args, "name") != "" {
+        let file = nako_agent.tools.arg_text(args, "file_path")
+        return .Some(short_detail(nako_agent.tools.text(if file == "" { nako_agent.tools.arg_text(args, "name") } else { "${nako_agent.tools.arg_text(args, "name")}/$file" })))
+    }
+    if name == "process_manage" {
+        let parts = [p.clone() for p in [nako_agent.tools.arg_text(args, "action"), nako_agent.tools.arg_text(args, "session_id")] if p != ""]
+        return .Some(short_detail(nako_agent.tools.text(std.text.join(parts, " "))))
+    }
+    for key in TELLING { if args.get_view(key) is .Some(v) && v.as_str() != .Some("") { return .Some(short_detail(v)) } }
+    .None
+}
+
+priv fn shell_wait(command: str) -> str {
+    let words = nako_agent.text.trim(command)
+    let alone = trace_match(r"^[\w ./=:@-]+$", words) && (trace_match(r"^gh +run +watch(?: |$)", words) || (trace_match(r"^gh +pr +checks(?: |$)", words) && trace_match(r"(?:^| )--watch(?: |$)", words)))
+    if alone || trace_match(r"gh pr checks[^|;&]*--watch", command) { return "ci watch" }
+    if trace_match(r"\b(while|until|for)\b[\s\S]*\bsleep \d", command) {
+        if trace_match(r"\bgh (pr|run|api)\b", command) { return "poll: ci or review" }
+        if trace_match(r"systemctl|journalctl", command) { return "poll: systemd unit" }
+        if trace_match(r"curl|nc -z|ss -l|pg_isready", command) { return "poll: server or port" }
+        if trace_match(r"pgrep|kill -0|\bps -", command) { return "poll: process" }
+        return "poll: file or log"
+    }
+    if trace_match(r"(^|[;&|\n]\s*)sleep \d", command) { "fixed sleep" } else { "" }
+}
+
+/// What a call sleeps or polls on, or "" for ordinary work.
+pub fn waiting_on(name: str, args: std.json.Value) -> str {
+    if name == "terminal" { return if nako_agent.tools.arg_bool(args, "background") { "" } else { shell_wait(nako_agent.tools.arg_text(args, "command")) } }
+    if name == "process_manage" { return if nako_agent.tools.arg_text(args, "action") == "wait" { "background job" } else { "" } }
+    if name == "tool_call" && args.get_view("calls") is .Some(calls) && calls is .List { .. } {
+        for i in 0..calls.len() {
+            let c = calls.at(i) ?? continue
+            let found = waiting_on(nako_agent.tools.arg_text(c, "name"), c.get("arguments") ?? std.json.Value.Null)
+            if found != "" { return found }
+        }
+    }
+    ""
+}
+
+/// Why a call failed, as `nako trace` groups it.
+pub fn failure_kind(reason: str) -> str {
+    if trace_match(r"Invalid arguments for |Unknown tool |is missing required argument|isn't available here|cannot be called through tool_call", reason) { return "arguments" }
+    if trace_match(r"^Error: (interrupted|stopped because Nako restarted)", reason) { return "interrupted" }
+    if trace_match(r"(?i)timed out", reason) { return "timeout" }
+    if trace_match(r"Process exited with code|Traceback \(most recent call last\)", reason) { return "exit" }
+    if trace_match(r"MCP error|HTTP [45]\d\d|API error", reason) { "upstream" } else { "tool" }
+}
+
+priv fn first_line(reason: str) -> str {
+    for line in reason.split("\n") { if !nako_agent.text.is_blank(line) { return nako_agent.text.head(nako_agent.text.trim(line), 160) } }
+    ""
+}
+
+priv fn trace_ms(tr: TurnTrace) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - tr.origin).to_f64() / 1_000_000.0 }
+
+priv fn open_span(tr: TurnTrace, name: str, attrs: Option<std.json.Value> = .None) -> Option<OpenSpan> needs { std.sys.Clock } { .Some(OpenSpan { name: name.clone(), start: trace_ms(tr), attrs: attrs.clone() }) }
+
+/// Records a step that ends now. Nothing for one that never began or has already ended.
+priv fn end_span(mut tr: TurnTrace, span: Option<OpenSpan>, more: Option<std.json.Value> = .None) needs { std.sys.Clock } {
+    let s = span ?? return
+    let attrs = more.clone()
+    if s.attrs is .Some(a) { attrs = .Some(match more { .Some(b) => joined(a, b), .None => a.clone() }) }
+    tr.spans.push(TraceSpan { name: s.name.clone(), round: tr.round, start: s.start, ms: trace_ms(tr) - s.start, attrs })
+}
+
+priv fn joined(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for from in [a.clone(), b.clone()] { if from is .Object { keys, values } { for i in 0..keys.len() { o.push(keys[i].clone(), values[i].clone()) } } }
+    o.finish()
+}
+
+pub fn TurnTrace.new(session: str, started_by: str) -> TurnTrace needs { std.sys.Clock } {
+    TurnTrace { at: nako_agent.db.now(), origin: std.sys.Clock.now(), session: session.clone(), started_by: started_by.clone() }
+}
+
+/// Records a step the caller ran that began at `began` on the monotonic clock.
+pub fn TurnTrace.step(mut tr: TurnTrace, name: str, began: u64) needs { std.sys.Clock } {
+    let start = (began - tr.origin).to_f64() / 1_000_000.0
+    tr.spans.push(TraceSpan { name: name.clone(), round: tr.round, start, ms: trace_ms(tr) - start })
+}
+
+priv fn attr_object(all: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for a in all { o.push(a.0, a.1) }
+    o.finish()
+}
+
+priv fn count_of(n: u64) -> std.json.Value { nako_agent.tools.int(n.to_i64()) }
+
+/// Folds one write into the round's row for all of them.
+priv fn count_write(mut tr: TurnTrace, began: u64) needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - began).to_f64() / 1_000_000.0
+    let round = tr.round
+    if tr.spans.find_index({ s => s.name == "db write" && s.round == round }) is .Some(i) {
+        tr.spans[i].count += 1
+        tr.spans[i].ms += ms
+        tr.spans[i].longest = .Some(std.num.max(tr.spans[i].longest ?? 0.0, ms))
+        return
+    }
+    tr.spans.push(TraceSpan { name: "db write", round, start: (began - tr.origin).to_f64() / 1_000_000.0, ms, longest: .Some(ms) })
+}
+
+priv fn save_row(mut t: Turn, m: nako_agent.db.NewMessage) -> nako_agent.db.Message needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let began = std.sys.Clock.now()
+    let row = nako_agent.db.append_message(m)?
+    count_write(mut t.trace, began)
+    row
+}
+
+priv fn end_compaction(mut tr: TurnTrace) needs { std.sys.Clock } { let c = std.mem.take(mut tr.compaction); end_span(mut tr, c) }
+
+/// `text.length` in JavaScript, counted from the bytes: every byte that starts a character, and the longest ones twice.
+priv fn traced_units(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) { n += (if (b & 0xc0) != 0x80 { 1u64 } else { 0u64 }) + (if b >= 0xf0 { 1u64 } else { 0u64 }) }
+    n
+}
+
+priv fn traced_chars(m: nako_agent.model.ChatMessage) -> u64 {
+    let n = traced_units(m.reasoning)
+    match m.content {
+        .Text { text } => n += traced_units(text),
+        .Parts { parts } => for p in parts { n += match p { .Text { text } => traced_units(text), .Image { data, .. } => data.len() } },
+    }
+    if m.tool_calls.len() > 0 { n += traced_units(nako_agent.db.encode_tool_calls(m.tool_calls)) }
+    n
+}
+
+priv fn open_round(mut t: Turn, r: nako_agent.model.Request) needs { std.sys.Clock } {
+    let chars: u64 = 0
+    for m in r.messages { chars += traced_chars(m) }
+    t.trace.round = t.trace.earlier + t.rounds
+    t.trace.before = t.used.clone()
+    t.trace.reply = open_span(t.trace, "model round", .Some(attr_object([("messages", count_of(r.messages.len())), ("historyChars", count_of(chars)), ("systemChars", count_of(nako_agent.text.units(r.system))), ("tools", count_of(r.tools.len()))])))
+    t.trace.first_token = open_span(t.trace, "time to first token")
+    t.trace.first_byte = open_span(t.trace, "model first byte")
+    t.trace.block = .None
+}
+
+priv fn end_block(mut tr: TurnTrace) needs { std.sys.Clock } { let b = std.mem.take(mut tr.block); end_span(mut tr, b) }
+priv fn end_first(mut tr: TurnTrace) needs { std.sys.Clock } { let f = std.mem.take(mut tr.first_token); end_span(mut tr, f) }
+
+/// What a round used, or nothing when none is open.
+priv fn end_round(mut t: Turn, error: str) needs { std.sys.Clock } {
+    let round = std.mem.take(mut t.trace.reply)
+    if round is .None { return }
+    end_first(mut t.trace)
+    end_block(mut t.trace)
+    t.trace.first_byte = .None
+    let was = t.trace.before.clone()
+    let all: Vec<(str, std.json.Value)> = []
+    if t.last_route is .Some(r) { all.push(("provider", nako_agent.tools.text(r.provider))); all.push(("model", nako_agent.tools.text(r.model))) }
+    all.push(("inputTokens", nako_agent.tools.int(t.used.input - was.input)))
+    all.push(("outputTokens", nako_agent.tools.int(t.used.output - was.output)))
+    all.push(("cacheReadTokens", nako_agent.tools.int((t.used.cache_read ?? 0) - (was.cache_read ?? 0))))
+    all.push(("cacheWriteTokens", nako_agent.tools.int((t.used.cache_write ?? 0) - (was.cache_write ?? 0))))
+    all.push(("textChars", count_of(nako_agent.text.units(t.heard.text))))
+    all.push(("reasoningChars", count_of(nako_agent.text.units(t.heard.reasoning))))
+    all.push(("calls", count_of(t.heard.calls.len())))
+    all.push(("finishReason", nako_agent.tools.text(t.heard.reason)))
+    if error != "" && !t.options.private_tools { all.push(("error", nako_agent.tools.text(nako_agent.text.head(error, 300)))) }
+    end_span(mut t.trace, round, .Some(attr_object(all)))
+}
+
+priv fn time_event(mut t: Turn, event: nako_agent.model.StreamEvent) needs { std.sys.Clock } {
+    match event {
+        .Accepted => { let f = std.mem.take(mut t.trace.first_byte); end_span(mut t.trace, f) }
+        .BlockStart { kind, name } => {
+            end_block(mut t.trace)
+            let span = if kind == "thinking" { "model thinking" } else if kind == "tool" { "model tool call" } else { "model text" }
+            t.trace.block = open_span(t.trace, span, if name == "" { .None } else { .Some(attr_object([("tool", nako_agent.tools.text(name))])) })
+        }
+        .BlockEnd => end_block(mut t.trace),
+        .Text { .. } | .Reasoning { .. } | .Call { .. } => end_first(mut t.trace),
+        .ToolStart { call } => { end_first(mut t.trace); let at = trace_ms(t.trace); t.trace.theirs.push((call.id.clone(), at)) }
+        .ToolEnd { call, content, failed } => {
+            let start = trace_ms(t.trace)
+            for c in t.trace.theirs { if c.0 == call.id { start = c.1 } }
+            t.trace.theirs.retain { c => c.0 != call.id }
+            let all: Vec<(str, std.json.Value)> = [("inProvider", nako_agent.tools.yes_no(true)), ("callId", nako_agent.tools.text(call.id))]
+            all.append_cloned(detail_attrs(call))
+            all.push(("resultChars", count_of(nako_agent.text.units(content))))
+            all.push(("isError", nako_agent.tools.yes_no(failed)))
+            if failed {
+                let value = std.json.Value.parse(content) ?? nako_agent.tools.text(content)
+                let why = nako_agent.tools.tool_failure(call.name, value)
+                all.push(("errorKind", nako_agent.tools.text(match why { .Some(w) => failure_kind(w), .None => "tool" })))
+                all.push(("error", nako_agent.tools.text(first_line(why ?? content.clone()))))
+            }
+            t.trace.spans.push(TraceSpan { name: "tool ${call.name}", round: t.trace.round, start, ms: trace_ms(t.trace) - start, attrs: .Some(attr_object(all)) })
+        }
+        _ => {}
+    }
+}
+
+priv fn detail_attrs(call: nako_agent.db.ToolCall) -> Vec<(str, std.json.Value)> {
+    let all: Vec<(str, std.json.Value)> = []
+    if call.name.starts_with("google_drive_") || call.name.starts_with("google_gmail_") || call.name.starts_with("google_calendar_") { return all }
+    if call_detail(call.name, call.arguments) is .Some(d) { all.push(("detail", nako_agent.tools.text(d))) }
+    if call.name == "tool_call" && call.arguments.get_view("calls") is .Some(_) { return all }
+    let limit = call.arguments.get("timeout") ?? std.json.Value.Null
+    if limit is .Number { .. } { all.push(("timeoutS", limit.clone())) }
+    if nako_agent.tools.arg_bool(call.arguments, "background") { all.push(("background", nako_agent.tools.yes_no(true))) }
+    all
+}
+
+priv fn open_tool(t: Turn, call: nako_agent.db.ToolCall) -> Option<OpenSpan> needs { std.sys.Clock } {
+    let all: Vec<(str, std.json.Value)> = []
+    if !t.options.private_tools {
+        all.push(("callId", nako_agent.tools.text(call.id)))
+        all.append_cloned(detail_attrs(call))
+        all.push(("argsChars", count_of(nako_agent.text.units(call.arguments.encode()))))
+        let waits = waiting_on(call.name, call.arguments)
+        if waits != "" { all.push(("waitingOn", nako_agent.tools.text(waits))) }
+    }
+    open_span(t.trace, "tool ${call.name}", .Some(attr_object(all)))
+}
+
+priv fn end_tool(mut t: Turn, index: u64, call: nako_agent.db.ToolCall, result: std.json.Value) needs { std.sys.Clock } {
+    if index >= t.trace.tools.len() { return }
+    let why = nako_agent.tools.tool_failure(call.name, result)
+    let all: Vec<(str, std.json.Value)> = []
+    if !t.options.private_tools { all.push(("resultChars", count_of(nako_agent.text.units(result_text(result))))) }
+    all.push(("isError", nako_agent.tools.yes_no(why.is_some())))
+    if !t.options.private_tools {
+        if nako_agent.tools.exit_code_of(result) is .Some(code) { all.push(("exitCode", nako_agent.tools.int(code))) }
+        if why is .Some(w) { all.push(("errorKind", nako_agent.tools.text(failure_kind(w)))); all.push(("error", nako_agent.tools.text(first_line(w)))) }
+    }
+    let span = t.trace.tools[index].clone()
+    t.trace.tools[index] = .None
+    end_span(mut t.trace, span, .Some(attr_object(all)))
+}
+
+/// Goes on with an earlier turn's timings, as one turn: its rounds and tokens count too.
+pub fn Turn.follow(mut t: Turn, was: Turn) {
+    t.trace = was.trace.clone()
+    t.trace.earlier += was.rounds
+    add_use(mut t.trace.used, was.used)
+}
+
+/// A finished turn's timings, to be saved once its own writes are done.
+pub fn Turn.trace_record(t: Turn, outcome: str) -> nako_agent.db.SavedTrace needs { std.sys.Clock } {
+    let used = t.trace.used.clone()
+    add_use(mut used, t.used)
+    // An answered command never reached the model, so the TypeScript saves no status for it.
+    let ran = t.options.command.is_none() || t.rounds > 0
+    let row = nako_agent.db.SavedTrace {
+        session: t.trace.session.clone(), started_by: t.trace.started_by.clone(), at: t.trace.at, ms: trace_ms(t.trace), outcome: outcome.clone(), status: if ran { t.trace.status.clone() } else { "" },
+        rounds: (t.trace.earlier + t.rounds).to_i64(), input: if ran { used.input } else { 0 }, output: if ran { used.output } else { 0 }, cache_read: if ran { used.cache_read ?? 0 } else { 0 }, cache_write: if ran { used.cache_write ?? 0 } else { 0 },
+        error: if ran && !t.options.private_tools { nako_agent.text.head(t.error, 300) } else { "" },
+        spans: [nako_agent.db.SavedSpan { round: s.round.to_i64(), name: s.name.clone(), start: s.start, ms: s.ms, count: s.count.to_i64(), longest: s.longest, attrs: match s.attrs { .Some(a) => .Some(a.encode()), .None => .None } } for s in t.trace.spans],
+    }
+    let first = true
+    for s in t.trace.spans {
+        if s.name != "model round" { continue }
+        let attrs = s.attrs.clone() ?? std.json.Value.Null
+        if first { row.history = nako_agent.tools.arg_int(attrs, "messages"); first = false }
+        row.provider = nako_agent.tools.arg_text(attrs, "provider")
+        row.model = nako_agent.tools.arg_text(attrs, "model")
+    }
+    row
+}

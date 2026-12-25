@@ -1,0 +1,187 @@
+/// `browser_sign_in` and `browser_register_passkey`: the owner's saved logins and passkeys used on a hosted desktop, held private meanwhile.
+/// Ported from gateway/auth/tools.ts.
+namespace nako_server
+
+pub const SIGN_IN_ABOUT: str = r#"Sign in privately with Nakopass. Pass desktop, destination url (or current tab), and the exact account from owner context if known. Automatically selects credentials and verifies the destination account. Ask on ambiguity; never retry a pending challenge."#
+pub const SIGN_IN_SCHEMA: str = r#"{"type":"object","properties":{"desktop":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,30}$","description":"Named desktop to sign in on (opened with the desktop tool)."},"provider":{"description":"Credential provider ID from browser_list_logins (e.g. 'nakopass' for passwords and TOTP, 'nako' for passkeys).","type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,31}$"},"login_id":{"description":"Login ID or PASSKEY_* name from browser_list_logins. Omit to auto-match a unique login for url or the current tab.","type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},"url":{"description":"Target HTTPS URL to open before signing in (e.g. https://www.youtube.com/). Omit to sign in on the current tab.","type":"string","format":"uri"},"account":{"description":"Expected account email/username to disambiguate or verify before autofill and after sign-in.","type":"string","minLength":1,"maxLength":200},"selector":{"description":"Optional CSS selector for a passkey sign-in button.","type":"string","minLength":1,"maxLength":300},"click_text":{"description":"Optional visible button text for a passkey sign-in button.","type":"string","minLength":1,"maxLength":120},"timeout_s":{"default":30,"description":"Maximum seconds for the automated portion.","type":"integer","minimum":5,"maximum":120}},"required":["desktop"],"additionalProperties":false}"#
+pub const REGISTER_ABOUT: str = r#"Register a new Nako agent passkey on a site's Add Passkey page on a privately held Nako task desktop, save it encrypted in the secrets vault under PASSKEY_*, and clear it from Chrome immediately. Navigate to the site's add-passkey page first (or pass url), then provide selector or click_text for the add-passkey button."#
+pub const REGISTER_SCHEMA: str = r#"{"type":"object","properties":{"desktop":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,30}$","description":"Named Nako task desktop opened with the desktop tool (never main)."},"url":{"description":"Optional HTTPS URL to open first. Omit to use the current tab.","type":"string","format":"uri"},"selector":{"description":"CSS selector for the Add Passkey / Register button to click.","type":"string","minLength":1,"maxLength":300},"click_text":{"description":"Visible button text to click if selector is omitted.","type":"string","minLength":1,"maxLength":120},"account":{"description":"Account email/username to label the saved passkey.","type":"string","minLength":1,"maxLength":200},"name":{"description":"Optional PASSKEY_* secret name in the vault (auto-generated if omitted).","type":"string","pattern":"^PASSKEY_[A-Za-z0-9_]{1,56}$"},"label":{"default":"nako agent","description":"Human-readable label for the passkey note.","type":"string","minLength":1,"maxLength":100},"timeout_s":{"default":30,"description":"Maximum seconds to wait for registration.","type":"integer","minimum":5,"maximum":120}},"required":["desktop"],"additionalProperties":false}"#
+
+@derive(std.Json)
+priv struct NoLogin { status: str, reason: str, url: str, @std.Json(omit_empty: true) candidates: Option<Vec<LoginSummary>> = .None, message: str }
+
+/// The login to use, or why there isn't one.
+priv enum Picked { Use(LoginSummary), Nothing(NoLogin) }
+
+priv fn is_sign_in_url(raw: str) -> bool {
+    let u = std.url.parse(raw) ?? return false
+    u.scheme == "https" || (u.scheme == "http" && (u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]"))
+}
+
+priv fn no_login(status: str, reason: str, url: str, message: str) -> Picked { .Nothing(NoLogin { status: status.clone(), reason: reason.clone(), url: clean_uri(url), message: message.clone() }) }
+
+/// Everything that can sign in on `site`, best first.
+priv fn sign_in_choices(home: str, provider: str, site: str) -> Vec<LoginSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<LoginSummary> = []
+    if provider != LOGINS_ID { for e in passkeys_for(home, site)? { out.push(passkey_summary(e)) } }
+    if provider != PASSKEYS_ID { out.append_move(login_summaries(home)?) }
+    out
+}
+
+priv fn pick_by_id(home: str, provider: str, id: str, url: str) -> Picked needs { std.sys.Fs } fails { bsqlite.Error } {
+    for l in sign_in_choices(home, provider, "")? { if l.id == id { return .Use(l.clone()) } }
+    no_login("not_found", "login_not_found", url, "No Nakopass login or passkey found for \"$id\".")
+}
+
+/// The one login for this address. More than one is never guessed at, unless they are the same account.
+priv fn pick_by_site(home: str, provider: str, url: str, account: str) -> Picked needs { std.sys.Fs } fails { bsqlite.Error } {
+    let site = std.url.parse(url) ?? return no_login("not_found", "missing_selector", "", "Specify login_id or url, or open a site on the desktop first.")
+    let found = sign_in_choices(home, provider, site.origin())?
+    found.retain { l => (account == "" || same_account(l.username ?? "", account)) && matches_site(site, l.uris, l.passkey_rp_ids) }
+    if found.len() == 0 { return no_login("not_found", "login_not_found", url, "No saved login or passkey found for ${site.host}${if account == "" { "" } else { " ($account)" }}.") }
+    if found.len() == 1 { return .Use(found[0].clone()) }
+    let logins = [l.clone() for l in found if l.provider == LOGINS_ID]
+    let sites: Vec<str> = []
+    for l in found { for rp in l.passkey_rp_ids.clone() ?? [] { if !sites.contains(rp) { sites.push(rp.clone()) } } }
+    if logins.len() <= 1 && sites.len() <= 1 && found.all({ l => same_account(l.username ?? "", found[0].username ?? "") }) { return .Use(if logins.len() == 1 { logins[0].clone() } else { found[0].clone() }) }
+    .Nothing(NoLogin { status: "ambiguous", reason: "multiple_logins", url: clean_uri(url), candidates: .Some(found), message: "Multiple logins match ${site.host}. Use the exact account from the owner’s messages or ask which one." })
+}
+
+/// The desktop these tools may use now. Dive's own chats wait until it hands the desktop over.
+priv fn sign_in_desktop(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> (DesktopRoot, HostedDesktop)
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
+{
+    if !nako_gateway.is_owner_turn(calls, ctx) { fail refuse(OWNER_ONLY) }
+    let name = nako_agent.tools.arg_text(args, "desktop")
+    if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
+    let found: Option<(DesktopRoot, HostedDesktop)> = try { provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, true, realm)? } } catch {
+        Refused { status, message } => fail Refused { status, message },
+        _ => fail refuse("The database failed."),
+    }
+    let (r, d) = found ?? fail refuse("No desktop \"$name\"; open it with the desktop tool first.")
+    if ctx.platform == "portal" && is_dive_chat(ctx.chat_id) && !has_dive_desktop(realm, r, d, ctx) { fail refuse("Wait for the desktop handoff before using sign-in tools.") }
+    try { use_seat(r, d, ctx)? } catch { Refused { status, message } => fail Refused { status, message }, _ => fail refuse("The desktop's files can't be changed") }
+    (r, d)
+}
+
+/// Connects to the desktop's Chrome and runs `work`, with the desktop private where it can be. `strict` is for passkeys, which need that.
+priv fn on_desktop(r: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.ToolContext, label: str, wanted: str, strict: bool, wait: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, told: |std.json.Value| -> str, work: |mut SignInTab, mut PrivateHold| -> std.json.Value) -> std.json.Value
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+{
+    if strict && (d.name == "main" || d.pinned) { return nako_agent.tools.error("Nako passkeys cannot run on the main or pinned desktop; use a task desktop.") }
+    let key = chrome_key(r, d)
+    if !claim_for_sign_in(realm, key, ctx.turn) { return nako_agent.tools.error("Desktop busy or changed. Try again.") }
+    defer free_chrome(realm, key)
+    if is_private_seat(d) && private_host(r) {
+        let end = with_private_desktop(r, d, ctx.turn, label, realm, told, { mut h => in_chrome(d, ctx.turn, wanted, wait, mut h, work) })
+        // What happened is told even when sharing it again failed. The desktop is refused from then on.
+        return end.result ?? nako_agent.tools.error(end.problem)
+    }
+    if strict && private_host(r) { return nako_agent.tools.error("Desktop \"${d.name}\" does not support a private hold; stop and restart it or use a fresh task desktop.") }
+    try { with_plain_desktop(r, d, ctx.turn, { mut h => in_chrome(d, ctx.turn, wanted, wait, mut h, work) })? } catch { Refused { message, .. } => nako_agent.tools.error(message) }
+}
+
+/// What Dive is told of a sign-in.
+pub fn sign_in_notice(got: std.json.Value) -> str {
+    let status = nako_gateway.json_text(got, "status") ?? ""
+    if status == "" { return "Sign-in failed." }
+    if status == "signed_in" || status == "already_signed_in" { let who = nako_gateway.json_text(got, "account") ?? ""; return if who == "" { "Signed in." } else { "Signed in as $who." } }
+    let words = nako_gateway.json_text(got, "message") ?? ""
+    if status == "needs_user_action" && words != "" { words } else { "Sign-in did not complete." }
+}
+
+/// The same for a new passkey.
+pub fn passkey_notice(got: std.json.Value) -> str {
+    match nako_gateway.json_text(got, "status") ?? "" { "" => "Sign-in failed.", "registered" => "Passkey saved.", _ => "Passkey registration did not complete." }
+}
+
+priv fn in_chrome(d: HostedDesktop, turn: str, wanted: str, wait: u64, mut h: PrivateHold, work: |mut SignInTab, mut PrivateHold| -> std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+{
+    try {
+        await_chrome(d.cdp_port, turn, std.sys.Clock.now() + std.num.min(wait, 10_000 * MS))?
+        keep_hold(mut h)?
+        let t = open_sign_in_tab(d.cdp_port, wanted, turn)?
+        defer SignInTab.close(move t)
+        work(mut t, mut h)
+    } catch { Snag { why } => nako_agent.tools.error(why) }
+}
+
+priv fn time_for(args: std.json.Value) -> u64 {
+    let asked = nako_agent.tools.arg_int(args, "timeout_s")
+    std.num.clamp(if asked == 0 { 30 } else { asked }, 5, 120).to_u64() * 1_000 * MS
+}
+
+priv fn sign_in_there(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
+    needs { nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+{
+    let (r, d) = try { sign_in_desktop(site, calls, args, ctx, realm)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
+    let url = nako_agent.text.trim(nako_agent.tools.arg_text(args, "url"))
+    let account = nako_agent.text.trim(nako_agent.tools.arg_text(args, "account"))
+    let provider = nako_agent.tools.arg_text(args, "provider")
+    let id = nako_agent.tools.arg_text(args, "login_id")
+    if url != "" && !is_sign_in_url(url) { return nako_agent.tools.error("Target URL must use https (or localhost http for local testing)") }
+    if provider != "" && !login_providers(site.home).any({ p => p.id == provider }) { return as_json(NoLogin { status: "failed", reason: "provider_unavailable", url: clean_uri(url), message: NAKOPASS_ONLY.clone() }) }
+    let broken = nako_agent.tools.error("The saved logins can't be read")
+    let picked: Option<LoginSummary> = .None
+    if id != "" || url != "" {
+        let choice = try { if id != "" { pick_by_id(site.home, provider, id, url)? } else { pick_by_site(site.home, provider, url, account)? } } catch { _ => return broken }
+        match choice { .Use(l) => picked = .Some(l.clone()), .Nothing(why) => return as_json(why) }
+    }
+    let direct = provider == PASSKEYS_ID || (match picked { .Some(l) => l.provider == PASSKEYS_ID, .None => false })
+    let passkeys = d.name != "main" && !d.pinned && (is_private_seat(d) || !private_host(r))
+    let address = match (try std.url.parse(url)).ok() { .Some(u) => u.href(), .None => "" }
+    let wait = time_for(args)
+    on_desktop(r, d, ctx, "Signing in…", address, direct, wait, realm, { got => sign_in_notice(got) }, { mut t, mut h =>
+        try {
+            let l = match picked {
+                .Some(l) => l.clone(),
+                .None => {
+                    let choice = pick_by_site(site.home, provider, t.address()?, account) ?? return nako_agent.tools.error("The saved logins can't be read")
+                    match choice { .Use(l) => l.clone(), .Nothing(why) => return as_json(why) }
+                }
+            }
+            if l.provider == PASSKEYS_ID && !passkeys { return nako_agent.tools.error("Nako passkeys require a private task desktop.") }
+            let began = std.sys.Clock.now()
+            let (login, entry) = unlock_login(site.home, l)?
+            let plan = SignInPlan {
+                home: site.home.clone(), login, entry, passkeys, url: address.clone(), account: account.clone(), selector: nako_agent.tools.arg_text(args, "selector"), click_text: nako_agent.tools.arg_text(args, "click_text"),
+                until: std.num.min(ctx.until, std.sys.Clock.now() + wait),
+            }
+            let result = run_sign_in(plan, l.username ?? "", ms_from(began), mut t, mut h)?
+            result.viewer = .Some(d.viewer.clone())
+            as_json(result)
+        } catch { Snag { why } => nako_agent.tools.error(why) }
+    })
+}
+
+/// Reads the chosen login's secrets, once the desktop is private.
+priv fn unlock_login(home: str, l: LoginSummary) -> (SignInLogin, Option<PasskeyEntry>) needs { std.sys.Fs } fails { Snag } {
+    let none = "No such saved login."
+    if l.provider == PASSKEYS_ID {
+        let entry = (find_passkey(home, l.id) ?? fail Snag { why: "The saved logins can't be read" }) ?? fail Snag { why: "No such saved passkey." }
+        let s = passkey_summary(entry)
+        return (SignInLogin { provider: PASSKEYS_ID.clone(), username: s.username ?? "", password: "", totp: "", uris: s.uris, rp_ids: s.passkey_rp_ids }, .Some(entry))
+    }
+    let e = (find_login(home, l.id) ?? fail Snag { why: "The saved logins can't be read" }) ?? fail Snag { why: none }
+    (SignInLogin { provider: LOGINS_ID.clone(), username: e.login.username ?? "", password: e.login.password ?? "", totp: e.login.totp_secret ?? "", uris: e.login.uris.clone(), rp_ids: .None }, .None)
+}
+
+priv fn register_there(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
+    needs { nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+{
+    let (r, d) = try { sign_in_desktop(site, calls, args, ctx, realm)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
+    let url = nako_agent.text.trim(nako_agent.tools.arg_text(args, "url"))
+    if url != "" && (try passkey_page(url)).is_err() { return nako_agent.tools.error("Target URL must use https (or http://localhost for local testing)") }
+    let address = match (try std.url.parse(url)).ok() { .Some(u) => u.href(), .None => "" }
+    let label = nako_agent.text.trim(nako_agent.tools.arg_text(args, "label"))
+    let wait = time_for(args)
+    on_desktop(r, d, ctx, "Registering passkey…", address, true, wait, realm, { got => passkey_notice(got) }, { mut t, mut h =>
+        let ask = RegisterAsk {
+            home: site.home.clone(), url: address.clone(), selector: nako_agent.tools.arg_text(args, "selector"), click_text: nako_agent.tools.arg_text(args, "click_text"),
+            account: nako_agent.text.trim(nako_agent.tools.arg_text(args, "account")), name: nako_agent.tools.arg_text(args, "name"), label: if label == "" { "nako agent" } else { label.clone() },
+            until: std.num.min(ctx.until, std.sys.Clock.now() + wait),
+        }
+        try { as_json(register_passkey(ask, mut t, mut h)?) } catch { Snag { why } => nako_agent.tools.error(why), Refused { message, .. } => nako_agent.tools.error(message) }
+    })
+}

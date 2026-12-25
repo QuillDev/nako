@@ -1,0 +1,360 @@
+/// Scripts that run in the page during a sign-in. They are the TypeScript's own from gateway/auth/flows.ts, cdp.ts and passkeys.ts, unchanged except that values come in as parameters.
+namespace nako_server
+
+/// What the page in front shows. With `passkeyUrl` it presses the one passkey button instead.
+priv const SIGN_IN_PAGE: str = r##"(expected, passkeyUrl) => {
+  const visible = (el) => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const ariaOf = (el) => (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  const textOf = (el) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+  const matchesLabel = (el, re) => re.test(ariaOf(el)) || re.test(textOf(el));
+  const firstVisible = (selectors, pred) => {
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (visible(el) && (!pred || pred(el))) return sel;
+      }
+    }
+    return null;
+  };
+  const bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 6000);
+  const lower = bodyText.toLowerCase();
+  const path = location.pathname.toLowerCase();
+  const hasOktaForm = Boolean(document.querySelector('[data-se="o-form"], #okta-sign-in, [data-se="authenticator-button"], input[name="credentials.passcode"]'));
+  const hasGoogleForm = Boolean(document.querySelector('#identifierId, #identifierNext, #passwordNext, input[name="Passwd"], input[name="totpPin"], [data-profile-identifier]'));
+
+  const passwordSelector = firstVisible([
+    'input[name="Passwd"][type="password"]',
+    'input[name="credentials.passcode"][type="password"]',
+    'input#okta-signin-password[type="password"]',
+    'input[autocomplete="current-password"][type="password"]',
+    'input[type="password"]',
+  ], (el) => el instanceof HTMLInputElement && el.type === 'password' && !el.readOnly);
+
+  const isTotpContext = /(?:authenticator|verification code|one-time|2-step|two-factor|enter (?:the |a )?code|6-digit|totp)/i.test(bodyText)
+    || Boolean(document.querySelector('input#totpPin, input[name="totpPin"], input[autocomplete="one-time-code"]'));
+  const totpSelector = passwordSelector ? null : firstVisible(
+    isTotpContext
+      ? ['input#totpPin', 'input[name="totpPin"]', 'input[autocomplete="one-time-code"]', 'input[name="credentials.passcode"]:not([type="password"])', 'input[name="answer"]', 'input[name="otp"]', 'input[name="code"]', 'input[name="pin"]', 'input[inputmode="numeric"]']
+      : ['input#totpPin', 'input[name="totpPin"]', 'input[autocomplete="one-time-code"]'],
+    (el) => el instanceof HTMLInputElement && el.type !== 'hidden' && el.type !== 'password' && !el.readOnly,
+  );
+  const identifierSelector = totpSelector ? null : firstVisible(
+    ['input#identifierId', 'input[name="identifier"]', 'input#okta-signin-username', 'input[name="username"]', 'input[name="email"]', 'input[autocomplete="username"]', 'input[type="email"]'],
+    (el) => el instanceof HTMLInputElement && el.type !== 'hidden' && el.type !== 'password' && !el.readOnly,
+  );
+
+  let displayedAccount = null;
+  for (const el of document.querySelectorAll('[data-profile-identifier], #profileIdentifier, [data-se="identifier"], .user-identifier, .identifier, [data-account-email]')) {
+    if (!visible(el)) continue;
+    const txt = (el.getAttribute('data-profile-identifier') || el.getAttribute('data-account-email') || el.textContent || '').trim();
+    const match = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.exec(txt);
+    if (match) { displayedAccount = match[0]; break; }
+    if (txt && txt.length <= 120 && !/\s/.test(txt)) { displayedAccount = txt; break; }
+  }
+
+  let signedInAccount = null;
+  const googleAcctBtn = document.querySelector('a[aria-label*="Google Account:"], a[href*="SignOutOptions"][aria-label], button[aria-label*="Google Account:"]');
+  if (visible(googleAcctBtn)) {
+    const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.exec(googleAcctBtn.getAttribute('aria-label') || '');
+    if (m) signedInAccount = m[0];
+  }
+  if (!signedInAccount) {
+    const explicit = document.querySelector('[data-signed-in-account], [data-se="user-menu"]');
+    if (visible(explicit)) {
+      const raw = explicit.getAttribute('data-signed-in-account') || explicit.getAttribute('aria-label') || explicit.textContent || '';
+      const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.exec(raw);
+      if (m) signedInAccount = m[0];
+      else if (raw.trim() && raw.trim().length <= 120 && explicit.hasAttribute('data-signed-in-account')) signedInAccount = raw.trim();
+    }
+  }
+
+  const ytLoggedIn = Boolean(window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('LOGGED_IN'));
+  const avatarBtn = document.querySelector('button#avatar-btn');
+  const hasYoutubeAvatar = ytLoggedIn && visible(avatarBtn);
+  if (ytLoggedIn || location.hostname === 'www.youtube.com' || location.hostname === 'youtube.com') signedInAccount = null;
+  const signedInHint = Boolean(
+    signedInAccount || ytLoggedIn || hasYoutubeAvatar ||
+    document.querySelector('[data-signed-in="true"], [data-se="user-menu"], .okta-dashboard, a[href*="logout" i], button[aria-label*="Account menu" i]')
+  );
+
+  const clickables = Array.from(document.querySelectorAll('a, button, [role="button"], [role="link"], [data-identifier]')).filter(visible);
+  const hasSignInLink = !identifierSelector && !passwordSelector && !totpSelector && !signedInHint && clickables.some((el) =>
+    matchesLabel(el, /^(?:sign in|log in)$/i) || (el instanceof HTMLAnchorElement && /accounts\.google\.com\/ServiceLogin/i.test(el.href))
+  );
+
+  const chooserItems = Array.from(document.querySelectorAll('[data-identifier], li[data-authuser]')).filter(visible);
+  const hasAccountChooser = !identifierSelector && !passwordSelector && !totpSelector && chooserItems.length > 0;
+  const chooserHasExpected = Boolean(expected && chooserItems.some((el) =>
+    ((el, expected) => {
+  const id = el.getAttribute('data-identifier');
+  if (id) return id.trim().toLowerCase() === expected;
+  return el.innerText.toLowerCase().split(/\s+/).includes(expected);
+})(el, expected)
+  ));
+  const hasUseAnotherAccount = hasAccountChooser && clickables.some((el) => matchesLabel(el, /use another account/i));
+
+  const optionMatches = (re) => clickables.some((el) => {
+    const container = el.closest('[data-se], .authenticator-row, li');
+    const scope = container ? ((container.getAttribute('data-se') || '') + ' ' + (container.textContent || '')).replace(/\s+/g, ' ').trim() : '';
+    return matchesLabel(el, re) || re.test(scope);
+  });
+  const isPickerPage = !passwordSelector && !totpSelector && (
+    Boolean(document.querySelector('[data-se="authenticator-button"], [data-se="okta_password"], [data-se="google_otp"]')) ||
+    /(?:choose how you want to sign in|select from the following options|verify it.?s you|2-step verification|select an authenticator)/i.test(bodyText)
+  );
+  const hasPasswordOption = isPickerPage && optionMatches(/\b(?:enter your password|password|okta_password)\b/i);
+  const hasTotpOption = isPickerPage && optionMatches(/(?:google authenticator|google_otp|authenticator app|verification code from.*authenticator)/i);
+  const hasTryAnotherWay = clickables.some((el) => matchesLabel(el, /^(?:try another way|verify with something else|more ways to verify)$/i));
+
+  const hasCaptcha = Boolean(firstVisible(['iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], #captchaimg'],
+    el => el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })))
+    || /(?:verify you are human|type the text you hear or see|i.?m not a robot)/i.test(bodyText);
+  const pickerHasSavedFactor = isPickerPage && (hasPasswordOption || hasTotpOption);
+  const passkeyLabel = /^(?:passkey|(?:(?:sign in|log in|continue) with|use) (?:(?:a|your) )?passkey)$/i;
+  const passkeyOptions = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"], [role="link"]')).filter((el) => {
+    if (!visible(el)) return false;
+    const label = ariaOf(el);
+    const text = el instanceof HTMLInputElement ? el.value.trim() : textOf(el);
+    return passkeyLabel.test(label || text) && (!text || passkeyLabel.test(text));
+  });
+  const hasPasskeyOption = passkeyOptions.length > 0 && !signedInHint && !hasAccountChooser;
+  const hasPasskeyPrompt = !identifierSelector && !passwordSelector && !totpSelector && !pickerHasSavedFactor && (
+    hasPasskeyOption || /\/challenge\/(?:pk|sk)\b/.test(path) ||
+    /(?:use your passkey|sign in with a passkey|touch your security key|insert your security key|confirm it.?s you with your passkey|windows hello|use a passkey)/i.test(bodyText)
+  );
+  const hasDevicePrompt = !passwordSelector && !totpSelector && !pickerHasSavedFactor && (
+    /\/challenge\/dp\b/.test(path) ||
+    /(?:check your phone|tap yes on your phone|google sent a notification|open the (?:gmail|youtube|google) app|push notification sent|waiting for.*push|approve.*on your device)/i.test(bodyText)
+  );
+  const nudgeKeywords = /(?:add a selfie|simplify your sign-in|faster way to sign in|protect your account|confirm your recovery|add recovery|home address|stay signed in|passkeys.*faster|with passkeys)/i;
+  const hasDismissButton = clickables.some((el) => /^(?:not now|skip|no thanks|maybe later|cancel)$/i.test(ariaOf(el)) || /^(?:not now|skip|no thanks|maybe later)$/i.test(textOf(el)));
+  const hasPostAuthNudge = !identifierSelector && !passwordSelector && !totpSelector && !hasAccountChooser && hasDismissButton && nudgeKeywords.test(bodyText);
+
+  let errorSummary = null;
+  const errEl = document.querySelector('[role="alert"], .okta-form-infobox-error, [data-se="callout"] .error, [aria-live="assertive"], .o-form-has-errors');
+  if (errEl && visible(errEl)) {
+    const txt = textOf(errEl);
+    if (txt && txt.length <= 240 && /(?:wrong|incorrect|invalid|couldn.?t|unable|failed|denied|expired|locked|try again)/i.test(txt)) errorSummary = txt;
+  }
+  if (!errorSummary && /(?:wrong password|couldn.?t find your google account|invalid passcode|unable to sign in|incorrect code|wrong code)/i.test(lower)) {
+    const m = /(?:wrong password[^.]*|couldn.?t find your google account[^.]*|invalid passcode[^.]*|unable to sign in[^.]*|incorrect code[^.]*|wrong code[^.]*)/i.exec(bodyText);
+    errorSummary = m ? m[0].slice(0, 200) : 'Authentication error';
+  }
+
+  if (passkeyUrl) {
+    if (location.href !== passkeyUrl || !hasPasskeyOption || passkeyOptions.length !== 1) return false;
+    if (hasCaptcha || hasDevicePrompt || hasPostAuthNudge || errorSummary) return false;
+    if (displayedAccount && displayedAccount.toLowerCase() !== expected) return false;
+    if (identifierSelector && Array.from(document.querySelectorAll(identifierSelector)).some(el => visible(el) && el.value && el.value.trim().toLowerCase() !== expected)) return false;
+    const option = passkeyOptions[0];
+    if (option instanceof HTMLAnchorElement && option.hasAttribute('href') && option.origin !== location.origin) return false;
+    if (option.form && option.type === 'submit' && new URL(option.getAttribute('formaction') || option.form.action, document.baseURI).origin !== location.origin) return false;
+    option.click();
+    return true;
+  }
+  return {
+    url: location.href, origin: location.origin, hostname: location.hostname, pathname: location.pathname,
+    title: document.title, readyState: document.readyState, displayedAccount, signedInAccount, signedInHint,
+    hasYoutubeAvatar, hasSignInLink, hasAccountChooser, chooserHasExpected, hasUseAnotherAccount,
+    identifierSelector, passwordSelector, totpSelector, hasOktaForm, hasGoogleForm, hasPasswordOption,
+    hasTotpOption, hasTryAnotherWay, hasPasskeyOption, hasPasskeyPrompt, hasDevicePrompt, hasCaptcha, hasPostAuthNudge,
+    hasError: Boolean(errorSummary), errorSummary,
+  };
+}"##
+
+/// Presses one kind of button.
+priv const CLICK_KIND: str = r##"(kind, expected) => {
+  const visible = (el) => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const ariaOf = (el) => (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  const textOf = (el) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+  const matchesLabel = (el, re) => re.test(ariaOf(el)) || re.test(textOf(el));
+  const click = (el) => { el.scrollIntoView({ block: 'center', inline: 'center' }); el.click(); return true; };
+
+  if (kind === 'chooser_account' && expected) {
+    const items = Array.from(document.querySelectorAll('[data-identifier], li[data-authuser]')).filter(visible);
+    const hit = items.find((el) => ((el, expected) => {
+  const id = el.getAttribute('data-identifier');
+  if (id) return id.trim().toLowerCase() === expected;
+  return el.innerText.toLowerCase().split(/\s+/).includes(expected);
+})(el, expected));
+    return hit ? click(hit) : false;
+  }
+  const clickables = Array.from(document.querySelectorAll('a, button, input[type="submit"], [role="button"], [role="link"]')).filter(visible);
+  if (kind === 'signin') {
+    const hit = clickables.find((el) => el instanceof HTMLAnchorElement && /accounts\.google\.com\/ServiceLogin/i.test(el.href))
+      || clickables.find((el) => matchesLabel(el, /^(?:sign in|log in)$/i));
+    return hit ? click(hit) : false;
+  }
+  if (kind === 'another_account') {
+    const hit = clickables.find((el) => matchesLabel(el, /use another account/i));
+    return hit ? click(hit) : false;
+  }
+  if (kind === 'password_option') {
+    for (const sel of ['[data-se="okta_password"] a', '[data-se="okta_password"] button', '[data-se="okta_password"] [role="button"]', '[data-se="okta_password"]']) {
+      const okta = document.querySelector(sel);
+      if (okta && visible(okta)) return click(okta);
+    }
+    const hit = clickables.find((el) => {
+      const container = el.closest('[data-se], .authenticator-row, li');
+      const scope = container ? ((container.getAttribute('data-se') || '') + ' ' + (container.textContent || '')).replace(/\s+/g, ' ').trim() : (ariaOf(el) + ' ' + textOf(el));
+      return /\b(?:enter your password|password|okta_password)\b/i.test(scope) && !/passkey|push|okta verify/i.test(scope);
+    });
+    return hit ? click(hit) : false;
+  }
+  if (kind === 'totp_option') {
+    for (const sel of ['[data-se="google_otp"] a', '[data-se="google_otp"] button', '[data-se="google_otp"] [role="button"]', '[data-se="google_otp"]']) {
+      const okta = document.querySelector(sel);
+      if (okta && visible(okta)) return click(okta);
+    }
+    const hit = clickables.find((el) => {
+      const container = el.closest('[data-se], .authenticator-row, li');
+      const scope = container ? ((container.getAttribute('data-se') || '') + ' ' + (container.textContent || '')).replace(/\s+/g, ' ').trim() : (ariaOf(el) + ' ' + textOf(el));
+      return /(?:google authenticator|google_otp|authenticator app|verification code from.*authenticator)/i.test(scope) && !/okta verify/i.test(scope);
+    });
+    return hit ? click(hit) : false;
+  }
+  if (kind === 'try_another_way') {
+    const hit = clickables.find((el) => matchesLabel(el, /^(?:try another way|verify with something else|more ways to verify)$/i));
+    return hit ? click(hit) : false;
+  }
+  if (kind === 'dismiss_nudge') {
+    const hit = clickables.find((el) => /^(?:not now|skip|no thanks|maybe later|cancel)$/i.test(ariaOf(el)) || /^(?:not now|skip|no thanks|maybe later)$/i.test(textOf(el)));
+    return hit ? click(hit) : false;
+  }
+  if (kind === 'submit') {
+    const passkey = (el) => matchesLabel(el, /passkey/i) || /passkey/i.test(el.value || '');
+    for (const sel of ['#identifierNext button', '#identifierNext', '#passwordNext button', '#passwordNext', '#totpNext button', '#totpNext', 'input[type="submit"]', 'button[type="submit"]']) {
+      const el = Array.from(document.querySelectorAll(sel)).find((el) => visible(el) && !passkey(el));
+      if (el) return click(el);
+    }
+    const hit = clickables.find((el) => !passkey(el) && matchesLabel(el, /^(?:next|sign in|log in|verify|continue|submit)$/i));
+    if (hit) return click(hit);
+    // Enter can implicitly submit the first button, including a passkey action.
+    return Array.from(document.querySelectorAll('button, input[type="submit"]')).some(passkey);
+  }
+  return false;
+}"##
+
+/// The account YouTube's own menu shows.
+priv const YOUTUBE_ACCOUNT: str = r##"(pageUrl, opened, switchedView) => {
+        if (location.href !== pageUrl || !window.ytcfg?.get('LOGGED_IN')) return null;
+        const visible = el => el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && el.getClientRects().length;
+        const menus = Array.from(document.querySelectorAll('ytd-multi-page-menu-renderer, ytd-account-section-list-renderer, #account-header')).filter(visible);
+        if (!menus.length && !opened) {
+          document.querySelector('button#avatar-btn')?.click();
+          return 'opened';
+        }
+        const emails = new Set(menus.flatMap(menu => menu.innerText.toLowerCase().match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? []));
+        if (emails.size) return emails.size === 1 ? [...emails][0] : 'ambiguous';
+        if (!switchedView) {
+          const link = menus.flatMap(menu => [...menu.querySelectorAll('ytd-compact-link-renderer')])
+            .find(el => visible(el) && el.innerText.trim() === 'Switch account');
+          if (link) { link.click(); return 'switcher'; }
+        }
+        return null;
+      }"##
+
+/// Focuses and empties a field.
+priv const FOCUS_FIELD: str = r##"(selector, passwordOnly) => {
+      const list = Array.from(document.querySelectorAll(selector));
+      const visible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.disabled || el.readOnly) return false;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const el = list.find((candidate) => {
+        if (!visible(candidate)) return false;
+        if (passwordOnly && candidate instanceof HTMLInputElement && candidate.type !== 'password') return false;
+        return true;
+      });
+      if (!el) return false;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.focus();
+      if ('select' in el && typeof el.select === 'function') el.select();
+      if ('value' in el) el.value = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return document.activeElement === el;
+    }"##
+
+/// Presses what a selector finds.
+priv const CLICK_SELECTOR: str = r##"(selector) => {
+      const visible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        const s = getComputedStyle(el);
+        if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const el = Array.from(document.querySelectorAll(selector)).find(visible);
+      if (!el) return false;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.click();
+      return true;
+    }"##
+
+/// Presses the one button with that text, given trimmed and in lower case.
+priv const CLICK_TEXT: str = r##"(text) => {
+      const want = text;
+      const visible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        const s = getComputedStyle(el);
+        if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const labelOf = (el) => ((el.innerText || el.textContent || el.getAttribute('aria-label') || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase());
+      const els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')).filter(visible);
+      const exact = els.filter((el) => labelOf(el) === want);
+      const matches = exact.length ? exact : els.filter((el) => labelOf(el).includes(want));
+      if (matches.length !== 1) return { clicked: false, ambiguous: matches.length > 1 };
+      matches[0].scrollIntoView({ block: 'center', inline: 'center' });
+      matches[0].click();
+      return { clicked: true };
+    }"##
+
+/// Presses the one passkey button.
+priv const CLICK_PASSKEY: str = r##"(pattern) => {
+      const re = new RegExp(pattern, 'i');
+      const visible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        const s = getComputedStyle(el);
+        if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const labelOf = (el) => ((el.innerText || el.textContent || el.getAttribute('aria-label') || el.value || '').replace(/\s+/g, ' ').trim());
+      const els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')).filter(visible);
+      const matches = els.filter((el) => re.test(labelOf(el)));
+      if (matches.length !== 1) return false;
+      matches[0].scrollIntoView({ block: 'center', inline: 'center' });
+      matches[0].click();
+      return true;
+    }"##
+
+priv const ADD_PASSKEY_LABELS: str = r##"^(?:add(?: a)? passkey|create(?: a)? passkey|register(?: a)? passkey|new passkey|set up passkey|register)$"##
+
+priv const USE_PASSKEY_LABELS: str = r##"^(?:sign in with(?: a)? passkey|log in with(?: a)? passkey|use(?: a| your)? passkey|continue with(?: a)? passkey|passkey|authenticate)$"##
+
+/// The Nakopass extension keeps passkey requests for a click. This lets them reach the made-up authenticator, also one that already waits.
+priv const NATIVE_ON: str = r##"globalThis[Symbol.for("nako.pk.native")] = true; window.dispatchEvent(new Event("nakopass:native"));"##
+
+priv const NATIVE_OFF: str = r##"delete globalThis[Symbol.for("nako.pk.native")];"##

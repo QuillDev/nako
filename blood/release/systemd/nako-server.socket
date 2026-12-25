@@ -1,0 +1,10 @@
+[Unit]
+Description=Nako's ports, held open while it restarts
+
+[Socket]
+ListenStream=127.0.0.1:8797
+ListenStream=127.0.0.1:8798
+Backlog=1024
+
+[Install]
+WantedBy=sockets.target

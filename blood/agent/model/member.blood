@@ -1,0 +1,284 @@
+/// The model a Portal member chose, out of the providers they connected themselves. Everything is read from the member's own
+/// folder: never the owner's keys, settings or environment.
+namespace nako_agent.model
+
+/// A member's saved sign-ins that can't be trusted.
+pub struct BadSignIns {}
+
+/// `seed` names the provider's saved model list. It is "" when the login needs connecting again.
+priv struct MemberLogin { id: str, label: str, icon: Option<str>, seed: str, typed: Vec<str> }
+
+@derive(std.Json)
+pub struct ModelProvider {
+    pub provider: str, pub label: str,
+    @std.Json(omit_empty: true) pub icon: Option<str>,
+    pub models: Vec<str>, pub catalog: Vec<CatalogModel>,
+}
+
+@derive(std.Json)
+priv struct MemberPick {
+    provider: str = "", model: str = "", effort: str = "", speed: str = "",
+    @std.Json(rename: "presetId", omit_empty: true) preset: Option<str> = .None,
+}
+
+/// A chat's model has `overridden`, and the member's default has `providers`.
+@derive(std.Json)
+pub struct ModelView {
+    pub provider: str, pub model: str,
+    @std.Json(rename: "presetId", omit_empty: true) pub preset: Option<str>,
+    @std.Json(omit_empty: true) pub effort: Option<str>,
+    pub speed: str, pub efforts: Vec<str>, pub speeds: Vec<str>,
+    @std.Json(rename: "contextWindow") pub context_window: i64,
+    @std.Json(rename: "cacheRates6h") pub cache_rates: Vec<nako_agent.db.CacheRate>,
+    @std.Json(omit_empty: true) pub overridden: Option<bool>,
+    @std.Json(omit_empty: true) pub providers: Option<Vec<ModelProvider>>,
+}
+
+/// A JSON object in a member's folder. A missing file reads as an empty one, and a broken file is refused.
+priv fn read_own(path: str) -> std.json.Value needs { std.sys.Fs } fails { BadSignIns } {
+    if !(std.sys.Fs.exists(path) ?? true) { return .Null }
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? fail BadSignIns {}) ?? fail BadSignIns {}
+    if !v.is_object() { fail BadSignIns {} }
+    v
+}
+
+/// None when not connected, and "" when the login needs connecting again. The same goes for the two below.
+priv fn own_codex(home: str) -> Option<str> needs { std.sys.Fs } fails { BadSignIns } {
+    let auth = read_own("$home/auth.json")?
+    let pool = section(section(auth, "credential_pool"), "openai-codex")
+    if !pool.is_null() && !pool.is_array() { fail BadSignIns {} }
+    let found = text_at(section(section(section(auth, "providers"), "openai-codex"), "tokens"), "access_token") != ""
+    for i in 0..pool.len() { if text_at(pool.at(i) ?? std.json.Value.Null, "access_token") != "" { found = true } }
+    if !found { return .None }
+    let login = codex_login(home) ?? return .Some("")
+    .Some(std.json.encode(if login.account != "" { login.account } else { login.key }))
+}
+
+priv fn own_claude(home: str) -> Option<str> needs { std.sys.Fs, nako_agent.tools.ToolState } fails { BadSignIns } {
+    let root = "$home/claude-logins"
+    if !(std.sys.Fs.exists(root) ?? true) { return .None }
+    let found = false
+    let folders = std.sys.Fs.list(root) ?? fail BadSignIns {}
+    for e in folders {
+        if !(e.kind is .Dir) { continue }
+        let _ = read_own("$root/${e.name}/.claude.json")?
+        if text_at(section(read_own("$root/${e.name}/.credentials.json")?, "claudeAiOauth"), "accessToken") != "" { found = true }
+    }
+    if !found { return .None }
+    let logins = folder_logins(home, .Null)
+    .Some(if logins.len() == 0 { "" } else { std.json.encode(folder_identity(logins[0].source)) })
+}
+
+/// The command signs in by itself, so only a login saved for this member counts, never the one of this machine.
+priv fn own_agy(home: str) -> Option<str> needs { std.sys.Fs, nako_agent.tools.ToolState } fails { BadSignIns } {
+    let dir = std.sys.Fs.lstat("$home/antigravity") ?? return .None
+    let file = std.sys.Fs.lstat("$home/antigravity/account") ?? return .None
+    if !(dir.kind is .Dir) || !(file.kind is .File) { return .None }
+    let command = nako_agent.tools.which("agy")
+    if command == "" { return .None }
+    let parts: Vec<str> = [command, std.sys.Fs.read_text("$home/antigravity/account") ?? fail BadSignIns {}]
+    .Some(std.json.encode(parts))
+}
+
+priv fn own_custom(home: str) -> Vec<CustomProvider> needs { std.sys.Fs } fails { BadSignIns } {
+    let path = "$home/providers.json"
+    if !(std.sys.Fs.exists(path) ?? true) { return [] }
+    let rows = std.json.Value.parse(std.sys.Fs.read_text(path) ?? fail BadSignIns {}) ?? fail BadSignIns {}
+    if !rows.is_array() { fail BadSignIns {} }
+    let o = std.json.object()
+    o.push("custom_providers", rows)
+    let out = custom_providers(o.finish())
+    // A name outside this form could stand in for a built-in provider.
+    for p in out { if !like(r"^custom-[0-9a-f]{20}\z", p.slug) || !like(r"^https?://", p.base_url) || nako_agent.text.is_blank(p.label) { fail BadSignIns {} } }
+    out
+}
+
+priv fn value_of(keys: Vec<nako_agent.vault.Secret>, name: str) -> str { match keys.find({ k => k.name == name }) { .Some(k) => k.value.clone(), .None => "" } }
+
+priv fn own_logins(home: str) -> Vec<MemberLogin> needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { BadSignIns, nako_agent.vault.BadToken } {
+    let keys = nako_agent.vault.read_values(home)?
+    let out: Vec<MemberLogin> = []
+    for p in all_providers() {
+        let who: Option<str> = match p.id {
+            "openai-codex" => own_codex(home)?, "claude-subscription" => own_claude(home)?, "antigravity" => own_agy(home)?,
+            _ => {
+                let key = ""
+                for name in key_names(p.id) { if key == "" { key = value_of(keys, name) } }
+                if key == "" { .None } else { .Some(std.json.encode(key)) }
+            }
+        }
+        let id = who ?? continue
+        out.push(MemberLogin { id: p.id.clone(), label: p.label.clone(), icon: .None, seed: if id == "" { "" } else { "[[\"member\",${std.json.encode(home)}],$id]" }, typed: [] })
+    }
+    for p in own_custom(home)? {
+        let parts: Vec<str> = [home.clone(), p.base_url.clone(), if p.key_id == "" { "" } else { value_of(keys, custom_key_name(p)) }]
+        out.push(MemberLogin { id: p.slug.clone(), label: p.label.clone(), icon: .Some(p.icon.clone()), seed: std.json.encode(parts), typed: p.models.clone() })
+    }
+    out
+}
+
+/// What the connected providers offer, from the lists saved for this member. Nothing is fetched here.
+priv fn own_models(logins: Vec<MemberLogin>) -> Vec<ModelProvider> needs { sql.Db } fails { sql.Error, NoChoice } {
+    let out: Vec<ModelProvider> = []
+    for l in logins {
+        if l.seed == "" { fail NoChoice { why: "Reconnect your provider" } }
+        let catalog = saved_models(l.id, l.seed, l.typed)?
+        if catalog.len() > 0 { out.push(ModelProvider { provider: l.id.clone(), label: l.label.clone(), icon: l.icon.clone(), models: [m.id.clone() for m in catalog], catalog }) }
+    }
+    out
+}
+
+priv fn offered_row(all: Vec<ModelProvider>, pick: MemberPick) -> Option<CatalogModel> {
+    let from = all.find({ p => p.provider == pick.provider }) ?? return .None
+    let row = from.catalog.find({ m => m.id == pick.model }) ?? return .None
+    if pick.effort != "" && !row.efforts.contains(pick.effort) { return .None }
+    if pick.speed != "" && pick.speed != "normal" && !row.speeds.contains(pick.speed) { return .None }
+    .Some(row.clone())
+}
+
+priv fn need_offered(all: Vec<ModelProvider>, pick: MemberPick) -> CatalogModel fails { NoChoice } {
+    offered_row(all, pick) ?? fail NoChoice { why: "Choose a model and options from a connected provider" }
+}
+
+/// The efforts and speeds of one model that the member's own providers offer.
+pub fn member_model_options(home: str, provider: str, model: str) -> ModelOptions
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, BadSignIns, nako_agent.vault.BadToken }
+{
+    let logins = own_logins(home)?
+    logins.retain { l => l.id == provider }
+    let row = need_offered(own_models(logins)?, MemberPick { provider: provider.clone(), model: model.clone() })?
+    ModelOptions { efforts: row.efforts.clone(), speeds: row.speeds.clone(), context_window: row.context_window }
+}
+
+priv fn pick_key(account: str, session: Option<str>) -> str { "member_model:[${std.json.encode(account)},${match session { .Some(id) => std.json.encode(id), .None => "null" }}]" }
+
+priv fn saved_pick(account: str, session: Option<str>) -> Option<MemberPick> needs { sql.Db } fails { sql.Error, BadSignIns } {
+    let raw = nako_agent.db.get_kv(pick_key(account, session))? ?? return .None
+    .Some(std.json.decode<MemberPick>(raw) ?? fail BadSignIns {})
+}
+
+/// The pick a change asks for, or none for a reset.
+priv fn changed_pick(account: str, c: ModelChange, now: MemberPick, all: Vec<ModelProvider>) -> Option<MemberPick> needs { sql.Db } fails { sql.Error, NoChoice } {
+    if c.speed is .Some(s) && !["", "normal", "fast", "ultrafast"].any({ k => k == s }) { fail NoChoice { why: "Invalid model choice" } }
+    if c.reset ?? false { return .None }
+    if c.preset is .Some(id) {
+        let p = presets_at("member:$account:portal:model_presets")?.find({ p => p.id == id }) ?? fail NoChoice { why: "Preset not found" }
+        return .Some(MemberPick { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone(), speed: p.speed.clone(), preset: .Some(p.id.clone()) })
+    }
+    let provider = c.provider.clone() ?? now.provider.clone()
+    let first = match all.find({ p => p.provider == provider }) { .Some(p) => p.models[0].clone(), .None => "" }
+    let model = c.model.clone() ?? if provider == now.provider { now.model.clone() } else { first }
+    if model == "" { fail NoChoice { why: "Choose a model" } }
+    let kept = if provider == now.provider && model == now.model && offered_row(all, now).is_some() { now.clone() } else { MemberPick {} }
+    .Some(MemberPick { provider, model, effort: c.effort.clone() ?? kept.effort.clone(), speed: c.speed.clone() ?? kept.speed.clone() })
+}
+
+/// The member's model for one of their chats, or their default without one, after saving `change` when there is one.
+/// The flag says the owner's shared model answers instead. A chat that ever used a personal provider never goes to the shared one.
+pub fn member_model(home: str, account: str, session: Option<str>, change: Option<ModelChange>) -> (ModelView, bool)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, BadSignIns, nako_agent.vault.BadToken }
+{
+    let logins = own_logins(home)?
+    let all = own_models(logins)?
+    let usual: Option<MemberPick> = if session.is_some() { saved_pick(account, .None)? } else { .None }
+    let choice = saved_pick(account, session)?
+    let standard = usual.clone() ?? if all.len() > 0 { MemberPick { provider: all[0].provider.clone(), model: all[0].models[0].clone() } } else { MemberPick {} }
+    if change is .Some(c) {
+        choice = changed_pick(account, c, choice.clone() ?? standard.clone(), all)?
+        if choice is .Some(p) {
+            let _ = need_offered(all, p)?
+            nako_agent.db.set_kv(pick_key(account, session), std.json.encode(p))?
+        } else { nako_agent.db.delete_kv(pick_key(account, session))? }
+    }
+    let personal = match session { .Some(id) => nako_agent.db.get_kv("member_personal_chat:$id")?.is_some(), .None => false }
+    let shares = choice.is_none() && usual.is_none() && logins.len() == 0 && !personal
+    let pick = choice.clone() ?? standard
+    let row = offered_row(all, pick)
+    if row.is_none() { pick = MemberPick {} }
+    let found = row ?? CatalogModel { id: "", name: "", context_window: context_window_for(""), efforts: [], speeds: [] }
+    let out = ModelView {
+        provider: pick.provider.clone(), model: pick.model.clone(), preset: pick.preset.clone(), effort: unless_blank(pick.effort), speed: pick.speed.clone(),
+        efforts: found.efforts.clone(), speeds: found.speeds.clone(), context_window: found.context_window, cache_rates: [],
+        overridden: if session.is_some() { .Some(choice.is_some()) } else { .None }, providers: if session.is_some() { .None } else { .Some(all) },
+    }
+    (out, shares)
+}
+
+/// A member's custom provider. It is always dialed directly, as in the TypeScript: a proxy would look its name up again, unchecked.
+priv fn own_custom_route(reach: Reach, home: str, provider: str, model: str) -> Route needs { std.sys.Fs, std.sys.Clock } fails { nako_agent.vault.BadToken } {
+    let all = own_custom(home) ?? []
+    let .Some(p) = all.find({ p => p.slug == provider }) else { return stuck(provider, model, "Reconnect your provider") }
+    if !reach.secure.on { return stuck(provider, model, "Custom providers aren't available on this server yet") }
+    if !is_member_address(p.base_url) { return stuck(provider, model, "Use a public HTTPS URL for a custom provider.") }
+    Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: p.base_url.clone(), key: custom_key(home, p)?, secure: reach.secure.clone(), context_window: context_window_for(model), guarded: true }
+}
+
+/// How one of the member's own logins answers. Nothing of the owner's or of this machine's is used, not even as a fallback.
+priv fn own_route(reach: Reach, home: str, provider: str, model: str) -> Route
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    if provider.starts_with("custom-") { return own_custom_route(reach, home, provider, model)? }
+    let route = Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: "", key: "", secure: reach.secure.clone(), context_window: context_window_for(model) }
+    if provider == "claude-subscription" {
+        let logins = [ClaudeLogin { member: true, ..l.clone() } for l in folder_logins(home, .Null)]
+        if logins.len() == 0 { return stuck(provider, model, "Reconnect your provider") }
+        route.claude = .Some(ClaudePlan { home: home.clone(), logins })
+        return route
+    }
+    if provider == "antigravity" {
+        let command = nako_agent.tools.which("agy")
+        if command == "" { return stuck(provider, model, "Antigravity CLI (agy) is not installed") }
+        route.agy = .Some(AgyPlan { command, home: home.clone(), member: true })
+        return route
+    }
+    let login = if provider == "openai-codex" { codex_login(home) } else {
+        let keys = nako_agent.vault.read_values(home)?
+        let key = first_of([value_of(keys, name) for name in key_names(provider)])
+        if key == "" { Option<Login>.None } else { Option<Login>.Some(Login { key }) }
+    }
+    let .Some(own) = login else { return stuck(provider, model, "Reconnect your provider") }
+    let problem = if provider == "openai-codex" { codex_problem(reach, own) } else { login_problem(reach, own) }
+    if problem != "" { return stuck(provider, model, problem) }
+    if reach.proxy == "" && !reach.secure.on { return stuck(provider, model, "$provider needs the provider proxy") }
+    route.base_url = if reach.proxy != "" { "${reach.proxy}/$provider" } else { provider_home(provider) }
+    route.key = own.key.clone()
+    route.account = own.account.clone()
+    renew_through(mut route, reach, own)
+    route.wire = match provider { "anthropic" => .Anthropic, "openai" => .Responses, "openai-codex" => .Codex, "gemini" => .Gemini, _ => .Chat }
+    route
+}
+
+/// Whether the member still has a working login for this provider.
+pub fn member_connected(home: str, provider: str) -> bool needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let logins = own_logins(home) ?? return false
+    logins.any({ l => l.id == provider && l.seed != "" })
+}
+
+/// The member's own model for one turn, or none when the owner's shared model answers. Using their own marks the chat for good.
+pub fn member_turn_model(reach: Reach, home: str, account: str, session: str) -> Option<TurnModel>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, BadSignIns, nako_agent.vault.BadToken }
+{
+    let saved = saved_pick(account, .Some(session.clone()))?
+    if saved.is_none() { saved = saved_pick(account, .None)? }
+    let logins = own_logins(home)?
+    let marker = "member_personal_chat:$session"
+    if saved.is_none() && logins.len() == 0 && nako_agent.db.get_kv(marker)?.is_none() { return .None }
+    // The message is already saved, so a stale pick must not send it to a shared model after a reset.
+    nako_agent.db.set_kv(marker, "1")?
+    if saved is .Some(p) { logins.retain { l => l.id == p.provider } }
+    let all = own_models(logins)?
+    let pick = saved.clone() ?? if all.len() > 0 { MemberPick { provider: all[0].provider.clone(), model: all[0].models[0].clone() } } else { MemberPick {} }
+    let row = need_offered(all, pick)?
+    if saved.is_none() {
+        let (key, value) = (pick_key(account, .None), std.json.encode(pick))
+        let _ = sql"INSERT INTO kv(key, value) VALUES($key, $value) ON CONFLICT(key) DO NOTHING".exec()?
+    }
+    let route = own_route(reach, home, pick.provider, pick.model)?
+    route.context_window = row.context_window
+    if pick.speed == "fast" { route.speed = "priority" } else if pick.speed == "ultrafast" { route.speed = pick.speed.clone() }
+    let out = TurnModel { routes: [route], effort: pick.effort.clone() }
+    if pick.preset is .Some(id) {
+        for p in presets_at("member:$account:portal:model_presets")? { if p.id == id && p.provider == pick.provider && p.model == pick.model { out.instructions = p.instructions.clone() } }
+    }
+    .Some(out)
+}

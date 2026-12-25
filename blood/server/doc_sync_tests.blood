@@ -1,0 +1,36 @@
+/// When the owner hears about a failing document sync, and the names documents get on disk.
+namespace nako_server
+
+test "the third failure in a row is told once, again after half an hour, and so is the recovery" {
+    let health = std.json.Value.Null
+    let told: Vec<bool> = []
+    let passes: Vec<(f64, bool)> = [(1000.0, true), (1100.0, true), (1200.0, true), (1300.0, true), (3100.0, true), (3200.0, false), (3300.0, false)]
+    for (at, bad) in passes {
+        let errors: Vec<str> = if bad { ["work: no"] } else { [] }
+        let (next, alert) = sync_health("Google Drive", health, errors, "2026-12-01T00:00:00.000Z", at + 10_000.0)
+        health = next
+        told.push(alert != "")
+    }
+    assert told == [false, false, true, false, true, true, false]
+}
+
+test "a drive sync leaves the other provider's health in the file" {
+    let file = std.json.Value.parse(r#"{"providers":{"erp_context":{"consecutive_failures":4,"alerting":true,"last_error":"erp down"}}}"#)?
+    let (mine, _) = sync_health("Google Drive", std.json.Value.Null, [], "2026-12-01T00:00:00.000Z", 1.0)
+    let all = all_health(file, "gdrive", mine)
+    assert nako_gateway.json_flag(all, "alerting") && nako_gateway.json_text(all, "last_error") == .Some("erp down")
+    assert nako_gateway.json_has(nako_gateway.json_get(all, "providers"), "gdrive")
+}
+
+test "a document's folder never leaves the store" {
+    for part in drive_dir("../x", "../..//a", "../../etc", "id/..").split("/") { assert part != ".." && part != "." && part != "" }
+    assert path_segment(" a/b:c. ", 80) == "a_b_c" && path_segment("..", 80) == "untitled"
+}
+
+test "a name that starts or ends with an accent or emoji is still one folder name" {
+    assert path_segment("École budget", 80) == "École budget"
+    assert path_segment("📊 Q4 plan", 80) == "📊 Q4 plan"
+    assert path_segment("résumé", 80) == "résumé"
+    assert path_segment(" .. ", 80) == "untitled"
+    assert path_segment("../../etc", 80) == "_.._etc"
+}

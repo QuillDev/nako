@@ -1,0 +1,249 @@
+/// Updating this app: finding a newer build, checking who signed it, and putting it in place.
+namespace nako_desktop
+
+/// Where newer Blood builds are listed. Empty until some are published, which leaves the updater off.
+/// `NAKO_BLOOD_UPDATE_URL` names another list, and `NAKO_BLOOD_UPDATE_KEY` another key.
+priv const UPDATE_LIST: str = ""
+/// Whose builds are trusted: the key in `clients/pubkey.txt`.
+priv const UPDATE_KEY: str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU1N0MwMzQzQUJENkM5MDAKUldRQXlkYXJRd044VmRKRFFxQk5teUpjL1VjMXlzTE9XM095c1ZQa1Q3bjNUR3loVUVjL21MT0oK"
+/// The Rust app's builds are signed with the same key, so ours have a name of their own, in the list and in the archive.
+priv const PLATFORM: str = "blood-linux-x64"
+priv const PROGRAM: str = "nako-desktop-blood"
+priv const MOST_UPDATE: u64 = 268_435_456
+priv const FIRST_CHECK_NS: u64 = 5_000_000_000
+priv const CHECK_EVERY_NS: u64 = 900_000_000_000
+/// What the window's exit code is when the new build should take over.
+pub const RELAUNCH: u8 = 75
+
+pub enum AppUpdate { Idle, Checking, Latest, Downloading, Ready { version: str, notes: str, path: str }, Installing { version: str, path: str }, Failed(str) }
+
+pub enum UpdateAsk { Check, Install { path: str } }
+
+@derive(std.Json)
+priv struct Build { version: Option<str>, url: str, signature: str, size: Option<u64>, notes: Option<str> }
+
+@derive(std.Json)
+priv struct BuildList { version: str, notes: Option<str>, platforms: Map<str, Build> = Map.new() }
+
+/// Where this program is, and what it may take updates from.
+pub struct Install { pub list: str, pub key: str, pub program: str, pub auto: bool, pub test_tls: bool }
+
+pub fn this_install(test_tls: bool) -> Install needs { std.sys.Env, std.sys.Fs } {
+    Install {
+        list: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? UPDATE_LIST.clone(), key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
+        program: (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "", auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
+    }
+}
+
+/// A version's numbers, and what comes after its dash.
+priv fn version_parts(version: str) -> Option<(Vec<u64>, Vec<str>)> {
+    let v = version.trim().split("+")[0].clone()
+    if v.starts_with("v") || v.starts_with("V") { v = cut(v, 1, v.len()) }
+    let dash = v.find("-") ?? v.len()
+    let nums = [number_of(p) for p in cut(v, 0, dash).split(".")]
+    if nums.len() != 3 { return .None }
+    let core: Vec<u64> = []
+    for n in nums { if n is .Some(x) { core.push(x) } else { return .None } }
+    .Some((core, if dash + 1 < v.len() { cut(v, dash + 1, v.len()).split(".") } else { [] }))
+}
+
+priv fn number_of(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 18 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() { let c = text.byte(i); if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u64() }
+    .Some(n)
+}
+
+/// Whether `a` comes after `b`. A build with a dash comes before the release it leads to.
+pub fn is_newer(a: str, b: str) -> bool {
+    let .Some(x) = version_parts(a) else { return false }
+    let .Some(y) = version_parts(b) else { return false }
+    for i in 0..3u64 { if x.0[i] != y.0[i] { return x.0[i] > y.0[i] } }
+    if x.1.len() == 0 || y.1.len() == 0 { return x.1.len() == 0 && y.1.len() > 0 }
+    for i in 0..std.num.min(x.1.len(), y.1.len()) {
+        if x.1[i] == y.1[i] { continue }
+        let m = number_of(x.1[i])
+        let n = number_of(y.1[i])
+        if m is .Some(p) && n is .Some(q) { return p > q }
+        // A number comes before a word.
+        if m is .Some(_) || n is .Some(_) { return m is .None }
+        return x.1[i] > y.1[i]
+    }
+    x.1.len() > y.1.len()
+}
+
+priv fn on_this_machine(url: str) -> bool { may_dial(url, true) }
+
+/// Reads a public file. It carries no login, and only follows https links.
+priv fn fetch(url: str, most: u64, test_tls: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused } {
+    let at = url.clone()
+    for _ in 0..6u64 {
+        if !may_dial(at, test_tls) || !(at.starts_with("https://") || on_this_machine(at)) { fail Refused { message: "The update's address isn't allowed" } }
+        let ask = http.ClientRequest.get(at).with_max_response_bytes(most).with_timeout(http.ClientTimeout { headers_ms: 30_000, total_ms: 600_000, idle_ms: 30_000 })
+        let next = try {
+            let stream = nako_tls.open(ask, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move stream)
+            if stream.is_redirect() { stream.header("Location") ?? "" } else {
+                if !stream.is_ok() { fail Refused { message: "The update server answered HTTP ${stream.status()}" } }
+                return stream.read_all_bytes()?
+            }
+        } catch {
+            Refused { message, .. } => fail Refused { message },
+            _ => fail Refused { message: "Couldn't reach the update server" },
+        }
+        if next.starts_with("/") && !next.starts_with("//") {
+            let host = at.find_from("/", 8) ?? at.len()
+            next = "${cut(at, 0, host)}$next"
+        }
+        at = next
+    }
+    fail Refused { message: "The update's address leads nowhere" }
+}
+
+priv fn number_at(zip: Vec<u8>, at: u64, wide: u64) -> u64 fails { Refused } {
+    if at + wide > zip.len() { fail Refused { message: "The update is damaged" } }
+    let n: u64 = 0
+    for i in 0..wide { n += zip[at + i].to_u64() << (8 * i) }
+    n
+}
+
+/// The file called `name` in a zip archive, wherever it is in there.
+pub fn unzip_one(zip: Vec<u8>, name: str) -> Vec<u8> fails { Refused } {
+    let damaged = "The update is damaged"
+    if zip.len() < 22 { fail Refused { message: damaged } }
+    let end = zip.len() - 22
+    let last = end - std.num.min(end, 65_535)
+    while number_at(zip, end, 4)? != 0x06054b50 { if end == last { fail Refused { message: damaged } }; end -= 1 }
+    let many = number_at(zip, end + 10, 2)?
+    let at = number_at(zip, end + 16, 4)?
+    for _ in 0..many {
+        if number_at(zip, at, 4)? != 0x02014b50 { fail Refused { message: damaged } }
+        let named = number_at(zip, at + 28, 2)?
+        let here = at
+        let _ = number_at(zip, at + 46 + named, 0)?
+        let path = std.text.from_utf8_lossy(zip.view_of()[at + 46..at + 46 + named])
+        at += 46 + named + number_at(zip, at + 30, 2)? + number_at(zip, at + 32, 2)?
+        if path != name && !path.ends_with("/$name") { continue }
+        let small = number_at(zip, here + 20, 4)?
+        let full = number_at(zip, here + 24, 4)?
+        let from = number_at(zip, here + 42, 4)?
+        if full > MOST_UPDATE || number_at(zip, from, 4)? != 0x04034b50 { fail Refused { message: damaged } }
+        from += 30 + number_at(zip, from + 26, 2)? + number_at(zip, from + 28, 2)?
+        let _ = number_at(zip, from + small, 0)?
+        let packed = zip.view_of()[from..from + small]
+        let way = number_at(zip, here + 10, 2)?
+        let out: Vec<u8> = if way == 0 { packed.to_vec() } else if way == 8 { (try std.compress.deflate.inflate_raw(packed, full)).ok() ?? [] } else { [] }
+        if out.len() != full || std.hash.crc32(out).to_u64() != number_at(zip, here + 16, 4)? { fail Refused { message: damaged } }
+        return out
+    }
+    fail Refused { message: "The update has no $name in it" }
+}
+
+priv fn staged_name(version: str) -> str {
+    let out: str = ""
+    for i in 0..version.len() { let c = cut(version, i, i + 1); out.push(if all_of(lower(c), "abcdefghijklmnopqrstuvwxyz0123456789.-_") { c } else { "_" }) }
+    ".nako-blood-update-$out"
+}
+
+/// Removes builds left beside the program, except `keep`.
+priv fn tidy(folder: str, keep: str) needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(folder)).ok() ?? [] { if e.name.starts_with(".nako-blood-update-") && e.name != keep { let _ = try std.sys.Fs.remove(std.path.join(folder, e.name)) } }
+}
+
+/// Looks for a newer build. Downloads it, checks its signature and leaves it beside the program.
+priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: std.sync.Channel<News>) -> AppUpdate
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
+{
+    let list = try { std.json.decode<BuildList>(std.text.from_utf8_lossy(fetch(own.list, 1_048_576, own.test_tls)?))? } catch {
+        Refused { message, .. } => fail Refused { message },
+        std.json.Bad { .. } => fail Refused { message: "The update server sent something unexpected" },
+    }
+    let .Some(build) = list.platforms.lookup(PLATFORM) else { return .Latest }
+    let version = (build.version ?? list.version).trim().clone()
+    if !is_newer(version, APP_VERSION) { return .Latest }
+    let notes = build.notes ?? list.notes ?? ""
+    if had is .Some(.Ready { version: old, path, .. }) && old == version && ((try std.sys.Fs.exists(path)).ok() ?? false) { return .Ready { version, notes, path: path.clone() } }
+    let folder = std.path.parent(own.program) ?? fail Refused { message: "Couldn't find where this app is installed" }
+    let _ = news.send(News.AppUpdated(AppUpdate.Downloading))
+    let zip = fetch(build.url, MOST_UPDATE, own.test_tls)?
+    if build.size is .Some(size) && size != zip.len() { fail Refused { message: "The update didn't download in full" } }
+    // Nothing in the archive is read before its signature is checked.
+    let note = nako_tls.signed_note(zip.view_of(), build.signature, own.key) ?? fail Refused { message: "The update isn't signed by Nako" }
+    // The list isn't signed, so the version in the signed note must be the one it offers. That stops an old build passing as a new one.
+    if !note.split("\t").contains("version:$version") { fail Refused { message: "The update was signed for another version" } }
+    let program = unzip_one(zip, PROGRAM)?
+    let name = staged_name(version)
+    let to = std.path.join(folder, name)
+    tidy(folder, "")
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$to.part"), .CreateNew, 0o755)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, program)?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.rename("$to.part", to)?
+    } catch { std.sys.IoError { .. } => fail Refused { message: "Can't write to $folder, where this app is installed" } }
+    .Ready { version, notes, path: to }
+}
+
+pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<News>)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+{
+    if own.list.len() == 0 { return }
+    tidy(std.path.parent(own.program) ?? return, "")
+    let had: Option<AppUpdate> = .None
+    let wait = FIRST_CHECK_NS
+    loop {
+        let ask: Option<UpdateAsk> = match asks.recv_timeout(wait) {
+            .Ok(next) => .Some(next.clone()),
+            .Err(why) => if why is .Closed { return } else { .None },
+        }
+        wait = CHECK_EVERY_NS
+        if ask is .Some(.Install { path }) {
+            let done = (try std.sys.Fs.rename(path, own.program)).ok() is .Some(_)
+            let _ = news.send(if done { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't put the update in place")) })
+            continue
+        }
+        let manual = ask is .Some(_)
+        if !manual && !own.auto { continue }
+        if manual { let _ = news.send(News.AppUpdated(AppUpdate.Checking)) }
+        let found = try { find_update(own, manual, had, news)? } catch { Refused { message, .. } => AppUpdate.Failed(message) }
+        if found is .Ready { .. } { had = .Some(found.clone()) }
+        // A check nobody asked for keeps quiet about what it couldn't do.
+        if manual || found is .Ready { .. } { let _ = news.send(News.AppUpdated(move found)) } else { let _ = news.send(News.AppUpdated(AppUpdate.Idle)) }
+    }
+}
+
+pub fn app_ready(s: State) -> bool { s.app is .Ready { .. } }
+
+pub fn check_app(mut s: State) {
+    if !s.updates_on || s.app is .Checking || s.app is .Downloading || s.app is .Installing { .. } || app_ready(s) { return }
+    s.update_asks.push(.Check)
+}
+
+pub fn heard_update(mut s: State, move update: AppUpdate) needs { std.sys.Clock } {
+    if s.app is .Installing { .. } { if update is .Failed(why) { s.error = why.clone() } else { return } }
+    s.app_at = std.sys.Clock.now()
+    s.app = move update
+}
+
+/// Starts putting the new build in place. A server update that began with it goes first.
+pub fn install_app(mut s: State) {
+    let .Ready { version, path, .. } = s.app else { return }
+    s.app = .Installing { version: version.clone(), path: path.clone() }
+    s.app_at = 0
+    s.app_sent = false
+}
+
+pub fn poll_app(mut s: State) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.app is .Latest && now - s.app_at > 3_000_000_000 { s.app = .Idle; return true }
+    let .Installing { path, .. } = s.app else { return false }
+    if s.app_sent { return false }
+    if s.app_at == 0 { s.app_at = now; return true }
+    let spent = now - s.app_at
+    // The window says what is going on before it closes.
+    if spent < 300_000_000 || (server_busy(s) && spent < 90_000_000_000) { return false }
+    s.app_sent = true
+    s.update_asks.push(.Install { path: path.clone() })
+    false
+}

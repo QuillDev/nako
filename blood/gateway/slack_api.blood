@@ -1,0 +1,119 @@
+/// Calls to Slack's Web API, over https or through a local proxy that adds it.
+namespace nako_gateway
+
+/// `files` is where `https://files.slack.com` is reached. Without it no file can be sent or read.
+pub struct SlackKeys { pub api: str, pub bot: str, pub app: str, pub files: str = "", pub secure: nako_agent.model.Secure = nako_agent.model.Secure {} }
+
+pub const SLACK_API: str = "https://slack.com/api"
+
+/// One request and its whole answer. Redirects are never followed.
+pub shareable service ChatWire { fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError }; }
+
+pub layer ChatWire.Live(test_ca: str): ChatWire needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { provide { nako_tls.OpenSsl(test_ca) } { nako_tls.ask(req)? } }
+}
+
+pub struct SlackReply { pub status: u16, pub retry_after: u64, pub body: std.json.Value }
+
+/// One request to Slack. Tasks can share it, so slow calls stay off the database thread.
+pub shareable service SlackWeb {
+    fn send(method: str, body: std.json.Value, as_app: bool) -> SlackReply fails { Refused };
+    /// Reads the files a text names.
+    fn attached(text: str) -> Attached;
+    /// Sends a file's bytes to the address Slack gave for it.
+    fn put_file(url: str, data: Vec<u8>) fails { Refused };
+    /// Downloads a file Slack holds, of at most `most` bytes.
+    fn get_file(url: str, most: u64, ms: u64) -> FetchedFile fails { Refused };
+}
+
+/// Slack rejects a JSON body on these; they only read form fields.
+priv fn takes_form(method: str) -> bool {
+    match method {
+        "files.getUploadURLExternal" | "files.info" | "conversations.members" | "conversations.info" | "conversations.history" |
+            "conversations.replies" | "users.list" | "users.info" => true,
+        _ => false,
+    }
+}
+
+/// Plain http carries the bot's token in clear text, so only a proxy on this machine may receive it.
+pub fn is_local_api(url: str) -> bool { text_matches("http://(?:127\\.0\\.0\\.1|localhost):[0-9]{1,5}(?:/[A-Za-z0-9._/-]*)?", url) }
+
+/// Whether a token may go to `url`: a proxy on this machine, or with https on exactly the platform's own address, `home`.
+pub fn may_carry(secure: nako_agent.model.Secure, url: str, home: str) -> bool { is_local_api(url) || (url == home && secure.on && nako_agent.model.may_dial(secure, url)) }
+
+priv fn form_body(body: std.json.Value) -> str {
+    let out: str = ""
+    if body is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if i > 0 { out.push("&") }
+            let value: std.json.Value = values.get(i).clone()
+            std.url.push_query(mut out, keys.get(i), value.as_str() ?? value.encode())
+        }
+    }
+    out
+}
+
+pub layer SlackWeb.Http(keys: SlackKeys): SlackWeb needs { ChatWire, std.sys.Fs } {
+    fn attached(text: str) -> Attached { read_attached(text, keys.files != "") }
+
+    fn get_file(url: str, most: u64, ms: u64) -> FetchedFile fails { Refused } { fetch_file(keys.secure, keys.files, SLACK_FILES, url, keys.bot, most, ms)? }
+
+    /// The address itself is the permission, so the bot's token is never sent with it.
+    fn put_file(url: str, data: Vec<u8>) fails { Refused } {
+        let home = SLACK_FILES.clone()
+        if !url.starts_with(home) || !is_plain_path(url[home.len()..]) || !may_carry(keys.secure, keys.files, before_slash(home)) { fail Refused { why: "Slack upload unavailable" } }
+        let status = try {
+            let req = http.ClientRequest.post("${keys.files}/${url[home.len()..]}").with_bytes_body(data.clone()).with_header("Content-Type", "application/octet-stream")?.with_timeout(http.ClientTimeout { total_ms: 120_000 })
+            ChatWire.ask(req)?.status
+        } catch { _ => fail Refused { why: "Couldn't reach Slack to upload a file" } }
+        if status < 200 || status >= 300 { fail Refused { why: "Slack file upload failed: HTTP $status" } }
+    }
+
+    fn send(method: str, body: std.json.Value, as_app: bool) -> SlackReply fails { Refused } {
+        if !may_carry(keys.secure, keys.api, SLACK_API) { fail Refused { why: "Slack must go over https or through a proxy on this machine" } }
+        let form = takes_form(method)
+        let kind = if form { "application/x-www-form-urlencoded" } else { "application/json; charset=utf-8" }
+        try {
+            let req = http.ClientRequest.post("${keys.api}/$method")
+                .with_text_body(if form { form_body(body) } else { body.encode() })
+                .with_header("Content-Type", kind)?
+                .with_bearer(if as_app { keys.app } else { keys.bot })?
+                .with_timeout(http.ClientTimeout { total_ms: 10_000 })
+            let res = ChatWire.ask(req)?
+            // A redirect could carry the token elsewhere, so it counts as a failure.
+            if res.status >= 300 && res.status < 400 { fail Refused { why: "Slack $method was redirected" } }
+            let wait = std.num.parse_u64(res.header("retry-after") ?? "1") ?? 1
+            let json = std.json.Value.parse_bytes(res.bytes()) ?? std.json.Value.Null
+            SlackReply { status: res.status, retry_after: wait, body: json }
+        } catch {
+            Refused { why } => fail Refused { why },
+            // The error can hold the request, so only the method is reported.
+            _ => fail Refused { why: "Couldn't reach Slack for $method" },
+        }
+    }
+}
+
+priv fn checked_reply(method: str, r: SlackReply) -> std.json.Value fails { Refused } {
+    let ok = json_get(r.body, "ok").as_bool() ?? fail Refused { why: "Slack $method answered HTTP ${r.status}" }
+    if !ok { fail Refused { why: "Slack $method failed: ${json_text(r.body, "error") ?? "${r.status}"}" } }
+    r.body.clone()
+}
+
+/// Reads once. None means Slack is rate limiting.
+pub fn slack_read(method: str, body: std.json.Value) -> Option<std.json.Value> needs { SlackWeb } fails { Refused } {
+    let r = SlackWeb.send(method, body, false)?
+    if r.status == 429 { .None } else { .Some(checked_reply(method, r)?) }
+}
+
+/// Writes, waiting out rate limits. `allowed` is asked again before every attempt, because access can change during the wait.
+pub fn slack_write(method: str, body: std.json.Value, allowed: () -> bool from { allowed }) -> std.json.Value
+    needs { SlackWeb, std.sys.Clock } fails { Refused }
+{
+    for _ in 0..5 {
+        if !allowed() { fail Refused { why: "Slack chat unavailable" } }
+        let r = SlackWeb.send(method, body, false)?
+        if r.status != 429 { return checked_reply(method, r)? }
+        std.sys.Clock.sleep(std.time.seconds(std.num.min<u64>(r.retry_after, 60).to_i64()))
+    }
+    fail Refused { why: "Slack $method stayed rate limited" }
+}

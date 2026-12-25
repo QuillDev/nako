@@ -1,0 +1,11 @@
+/// The tray icon and its menu. Only one thread may use it.
+namespace nako_tray
+
+pub shareable extern service C {
+    /// Joins the session bus with a square icon of `side` pixels, as ARGB bytes. Returns 0 when there is no bus.
+    pub fn open(argb: [u8], side: i32) -> i32 = "nako_tray_open";
+    /// Waits for a press. 0 is none, 1 the icon, 2 Show, 3 New Chat, 4 Sign Out, 5 Quit, and -1 that the bus is gone.
+    /// `token` gets the text that lets the window come forward, ended by a zero.
+    pub fn wait(ms: i32, mut token: [u8]) -> i32 = "nako_tray_wait";
+    pub fn close() -> i32 = "nako_tray_close";
+}

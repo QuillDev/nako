@@ -1,0 +1,17 @@
+namespace nako_gateway
+
+test "crews always fit their threads, never drop below the smallest that works, and are refused when they can't" {
+    for on in [(0u64, false), (1u64, false), (2u64, false), (2u64, true)] {
+        let least = crew_tasks(LEAST, on.0, on.1)
+        for room in 0..260 {
+            match size_crews(room, on.0, on.1) {
+                .None => assert room < least,
+                .Some(c) => {
+                    assert room >= least && crew_tasks(c, on.0, on.1) <= room
+                    assert c.workers >= 4 && c.readers >= 4 && c.chat.chat >= 2 && c.chat.turns >= 2 && c.cron.runners >= 1 && c.cron.turns > c.cron.runners
+                }
+            }
+        }
+        assert size_crews(235, on.0, on.1) == Option<Crews>.Some(MOST)
+    }
+}

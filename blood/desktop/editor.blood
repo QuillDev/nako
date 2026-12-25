@@ -1,0 +1,650 @@
+/// The message box: a multi-line editor with its own wrapping, selection, undo and clipboard. Blood's fields hold one line.
+namespace nako_desktop
+
+pub const EDIT_PT: f32 = 13.0
+pub const EDIT_LINE: f32 = 17.5
+pub const EDIT_PAD: f32 = 12.0
+priv const MOST_UNDO: u64 = 200
+priv const GROUP_NS: u64 = 750_000_000
+priv const BLINK_NS: u64 = 530_000_000
+/// The caret stays lit after this long without input, so an idle window stops redrawing.
+priv const BLINK_FOR_NS: u64 = 10_000_000_000
+
+@derive(Copy, std.Eq)
+pub enum Motion { Left, Right, WordLeft, WordRight, Up, Down, PageUp, PageDown, LineStart, LineEnd, Start, End }
+
+/// One input to the box. They wait in order until the window can measure text.
+pub enum EditOp {
+    Type(str),
+    Mark(str),
+    Newline,
+    Send,
+    /// Takes the marked suggestion, or sends when there is none.
+    Enter,
+    /// Takes the marked suggestion.
+    Tab,
+    Take(u64),
+    /// Moves the caret, keeping the other end of the selection when `extend` is set.
+    Go { step: Motion, extend: bool },
+    /// Deletes the selection, or up to where `step` leads.
+    Erase(Motion),
+    All,
+    Copy,
+    Cut,
+    Paste,
+    Insert(str),
+    Undo,
+    Redo,
+    Press { x: f32, y: f32, clicks: u32, extend: bool },
+    Drag { x: f32, y: f32 },
+    Release,
+    Wheel(f32),
+    /// Puts a line first in view.
+    TopLine(u64),
+    Focus(bool),
+}
+
+/// The bytes of the text on one line of the box.
+@derive(Copy)
+pub struct EditSpan { pub from: u64, pub to: u64 }
+
+/// One line as drawn, with the selected part from `left` to `right`.
+pub struct EditLine { pub runs: Vec<Run>, pub chosen: Vec<u64> = [], pub left: f32 = 0.0, pub right: f32 = 0.0 }
+
+pub struct Saved { pub text: str, pub anchor: u64, pub caret: u64, pub pills: Vec<Pill> }
+
+pub struct Editor {
+    /// A box in a dialog: Enter starts a line, and there are no suggestions.
+    pub plain: bool = false,
+    /// How many lines it is tall, empty and full.
+    pub least: u64 = 2,
+    pub most: u64 = 8,
+    pub ops: Vec<EditOp> = [],
+    pub anchor: u64 = 0,
+    pub caret: u64 = 0,
+    /// The mentions shown by name. The text keeps their ids.
+    pub pills: Vec<Pill> = [],
+    /// Set when a chat or group got another name.
+    pub renamed: bool = false,
+    /// Text an input method is still composing, shown at the caret.
+    pub mark: str = "",
+    pub focused: bool = false,
+    pub pressed: bool = false,
+    /// Where moving up and down aims, or below zero.
+    pub goal: f32 = -1.0,
+    pub undo: Vec<Saved> = [],
+    pub redo: Vec<Saved> = [],
+    pub typing: bool = false,
+    pub typed_at: u64 = 0,
+    /// The text and width `spans` were made for.
+    pub laid: str = "",
+    pub room: f32 = 0.0,
+    pub spans: Vec<EditSpan> = [EditSpan { from: 0, to: 0 }],
+    /// The first line in view.
+    pub top: u64 = 0,
+    pub lines: Vec<EditLine> = [],
+    pub caret_line: Option<u64> = .None,
+    pub caret_x: f32 = 0.0,
+    pub blink_from: u64 = 0,
+    pub lit: bool = true,
+}
+
+/// Puts new text in the box with the caret after it.
+pub fn set_draft(mut s: State, move text: str) {
+    s.draft = move text
+    let end = s.draft.len()
+    s.edit = Editor { ops: std.mem.replace(mut s.edit.ops, []), anchor: end, caret: end, focused: s.edit.focused, pills: mentions_in(s.refs, s.draft) }
+}
+
+/// How wide the bytes from `from` to `to` are drawn. Neither may be inside a pill.
+priv fn span_wide(sh: ui.Window, text: str, pills: Vec<Pill>, from: u64, to: u64, pt: f32 = EDIT_PT, face: u8 = SANS) -> f32 needs { ui.WindowHost } {
+    let wide: f32 = 0.0
+    let at = from
+    for p in pills {
+        if p.from < at || p.to > to { continue }
+        if p.from > at { wide += sh.measure_text(text[at..p.from], pt, face, "") }
+        wide += p.wide
+        at = p.to
+    }
+    if at < to { wide += sh.measure_text(text[at..to], pt, face, "") }
+    wide
+}
+
+/// How many bytes of a word with pills in it fit `room`, at least one character or pill.
+priv fn fit_pills(mut w: Widths, sh: ui.Window, text: str, pills: Vec<Pill>, from: u64, to: u64, room: f32) -> u64 needs { ui.WindowHost } {
+    let at = from
+    let left = room
+    while at < to {
+        let end = to
+        let whole = false
+        for p in pills { if p.from == at { end = p.to; whole = true } else if p.from > at && p.from < end { end = p.from } }
+        let wide = span_wide(sh, text, pills, at, end)
+        if wide > left {
+            if at > from { return at - from }
+            return if whole { end - from } else { fit(mut w, sh, cut(text, at, end), room, EDIT_PT, SANS) }
+        }
+        left -= wide
+        at = end
+    }
+    to - from
+}
+
+/// Splits text into the lines that fit `room`.
+priv fn break_lines(mut w: Widths, sh: ui.Window, text: str, room: f32, pt: f32 = EDIT_PT, face: u8 = SANS, pills: Vec<Pill> = []) -> Vec<EditSpan> needs { ui.WindowHost } {
+    let out: Vec<EditSpan> = []
+    let from: u64 = 0
+    let used: f32 = 0.0
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        if text.byte(at) == '\n' {
+            out.push(EditSpan { from, to: at })
+            at += 1
+            from = at
+            used = 0.0
+            continue
+        }
+        let end = at
+        while end < n && text.byte(end) != ' ' && text.byte(end) != '\n' { end += 1 }
+        let start = at
+        let tagged = pills.any({ p => p.from >= start && p.from < end })
+        let solid = if tagged { span_wide(sh, text, pills, at, end, pt, face) } else { width_of(mut w, sh, cut(text, at, end), pt, face) }
+        let word_end = end
+        while end < n && text.byte(end) == ' ' { end += 1 }
+        if used > 0.0 && used + solid > room {
+            out.push(EditSpan { from, to: at })
+            from = at
+            used = 0.0
+        }
+        if solid > room {
+            let piece = if tagged { fit_pills(mut w, sh, text, pills, at, word_end, room) } else { fit(mut w, sh, cut(text, at, end), room, pt, face) }
+            at += piece
+            out.push(EditSpan { from, to: at })
+            from = at
+            continue
+        }
+        // Spaces may hang past the edge.
+        used += if tagged { span_wide(sh, text, pills, at, end, pt, face) } else { width_of(mut w, sh, cut(text, at, end), pt, face) }
+        at = end
+    }
+    out.push(EditSpan { from, to: n })
+    out
+}
+
+priv fn line_of(spans: Vec<EditSpan>, at: u64) -> u64 {
+    let i = spans.len()
+    while i > 1 { i -= 1; if spans[i].from <= at { return i } }
+    0
+}
+
+priv fn x_of(sh: ui.Window, text: str, pills: Vec<Pill>, span: EditSpan, at: u64) -> f32 needs { ui.WindowHost } {
+    if at <= span.from { return 0.0 }
+    span_wide(sh, text, pills, span.from, std.num.min(at, span.to))
+}
+
+/// The place one character or pill after `at`.
+priv fn next_at(text: str, pills: Vec<Pill>, at: u64) -> u64 {
+    for p in pills { if p.from == at { return p.to } }
+    std.text.next_grapheme(text, at)
+}
+
+priv fn prev_at(text: str, pills: Vec<Pill>, at: u64) -> u64 {
+    for p in pills { if p.to == at { return p.from } }
+    std.text.prev_grapheme(text, at)
+}
+
+/// The place between characters nearest to `x` on a line.
+priv fn at_x(sh: ui.Window, text: str, pills: Vec<Pill>, span: EditSpan, x: f32) -> u64 needs { ui.WindowHost } {
+    let at = span.from
+    let left: f32 = 0.0
+    while at < span.to {
+        let next = std.num.min(next_at(text, pills, at), span.to)
+        let right = x_of(sh, text, pills, span, next)
+        if x < (left + right) / 2.0 { return at }
+        left = right
+        at = next
+    }
+    at
+}
+
+/// The last place on a line. The end of a wrapped line is the start of the next, so stay before its space.
+priv fn end_of(text: str, pills: Vec<Pill>, spans: Vec<EditSpan>, line: u64) -> u64 {
+    let span = spans[line]
+    if line + 1 < spans.len() && spans[line + 1].from == span.to && span.to > span.from { prev_at(text, pills, span.to) } else { span.to }
+}
+
+priv fn kind_at(text: str, i: u64) -> u8 {
+    let c = text.byte(i)
+    if c == ' ' || c == '\n' || c == '\t' { 0 } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 { 1 } else { 2 }
+}
+
+priv fn word_left(text: str, from: u64) -> u64 {
+    let at = from
+    while at > 0 && kind_at(text, at - 1) == 0 { at -= 1 }
+    if at == 0 { return 0 }
+    let kind = kind_at(text, at - 1)
+    while at > 0 && kind_at(text, at - 1) == kind { at -= 1 }
+    at
+}
+
+priv fn word_right(text: str, from: u64) -> u64 {
+    let at = from
+    let n = text.len()
+    while at < n && kind_at(text, at) == 0 { at += 1 }
+    if at == n { return n }
+    let kind = kind_at(text, at)
+    while at < n && kind_at(text, at) == kind { at += 1 }
+    at
+}
+
+/// Like `word_left`, with each pill a word of its own.
+priv fn pill_word_left(text: str, pills: Vec<Pill>, from: u64) -> u64 {
+    let at = word_left(text, from)
+    for p in pills { if p.to == from { return p.from } else if p.to < from && p.to > at { at = p.to } }
+    at
+}
+
+priv fn pill_word_right(text: str, pills: Vec<Pill>, from: u64) -> u64 {
+    let start = from
+    while start < text.len() && kind_at(text, start) == 0 { start += 1 }
+    let at = word_right(text, from)
+    for p in pills { if p.from == start { return p.to } else if p.from > start && p.from < at { at = p.from } }
+    at
+}
+
+/// Shows the mentions in the draft as pills. One that was typed or pasted can be undone to its text.
+priv fn find_pills(mut s: State) {
+    // While there is something to redo, an undone pill stays text.
+    if s.edit.plain || s.edit.mark.len() > 0 || s.edit.redo.len() > 0 { return }
+    // A pill stays one whatever is typed against it, and follows its chat's name.
+    let all = [p.clone() for p in s.edit.pills]
+    if s.edit.renamed { for p in mut all { for now in mentions_in(s.refs, cut(s.draft, p.from, p.to)) { p.name = now.name.clone(); p.run = now.run.clone() } } }
+    let fresh = [f.clone() for f in mentions_in(s.refs, s.draft) if !all.any({ p => f.from < p.to && p.from < f.to })]
+    if fresh.len() > 0 { keep(mut s); s.edit.typing = false }
+    for f in fresh {
+        if s.edit.anchor > f.from && s.edit.anchor < f.to { s.edit.anchor = f.to }
+        if s.edit.caret > f.from && s.edit.caret < f.to { s.edit.caret = f.to }
+        let at: u64 = 0
+        while at < all.len() && all[at].from < f.from { at += 1 }
+        let _ = (try all.insert(at, f.clone())).ok()
+    }
+    if fresh.len() == 0 && !s.edit.renamed { return }
+    s.edit.pills = move all
+    s.edit.room = 0.0
+}
+
+priv fn low(e: Editor) -> u64 { std.num.min(e.anchor, e.caret) }
+priv fn high(e: Editor) -> u64 { std.num.max(e.anchor, e.caret) }
+
+priv fn keep(mut s: State) {
+    s.edit.undo.push(Saved { text: s.draft.clone(), anchor: s.edit.anchor, caret: s.edit.caret, pills: s.edit.pills.clone() })
+    if s.edit.undo.len() > MOST_UNDO { s.edit.undo.drop_front(1) }
+    s.edit.redo = []
+}
+
+/// Puts `text` over the bytes from `from` to `to`.
+priv fn put(mut s: State, from: u64, to: u64, text: str) {
+    let next = cut(s.draft, 0, from)
+    next.push(text)
+    let at = next.len()
+    next.push(s.draft[to..s.draft.len()])
+    s.draft = move next
+    let pills: Vec<Pill> = []
+    for p in s.edit.pills { if p.to <= from { pills.push(p.clone()) } else if p.from >= to { pills.push(Pill { from: p.from - to + at, to: p.to - to + at, ..p.clone() }) } }
+    s.edit.pills = move pills
+    s.edit.anchor = at
+    s.edit.caret = at
+    s.edit.goal = -1.0
+    s.hint = 0
+}
+
+priv fn insert(mut s: State, text: str) {
+    keep(mut s)
+    let from = low(s.edit)
+    let to = high(s.edit)
+    put(mut s, from, to, text.replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+/// Puts suggestion `i` in the box. Returns whether there was one.
+priv fn take_hint(mut s: State, i: u64) -> bool {
+    if s.edit.plain { return false }
+    let hints = hints_of(s)
+    if hints.len() == 0 { return false }
+    let h = hints[std.num.min(i, hints.len() - 1)].clone()
+    keep(mut s)
+    let end = s.draft.len()
+    put(mut s, h.from, end, h.insert)
+    // Undoing goes back to what was typed.
+    for f in mentions_in(s.refs, s.draft) { if f.from == h.from { s.edit.pills.push(f.clone()) } }
+    s.edit.room = 0.0
+    true
+}
+
+/// Moves the mark through the suggestions, around both ends. Returns whether there were any.
+priv fn move_hint(mut s: State, up: bool) -> bool {
+    if s.edit.plain { return false }
+    let n = hints_of(s).len()
+    if n == 0 { return false }
+    let at = std.num.min(s.hint, n - 1)
+    s.hint = if up { (at + n - 1) % n } else { (at + 1) % n }
+    true
+}
+
+/// Text typed without a pause undoes in one step.
+priv fn type_in(mut s: State, text: str, now: u64) {
+    if !s.edit.typing || now - s.edit.typed_at > GROUP_NS || s.edit.anchor != s.edit.caret { keep(mut s) }
+    let from = low(s.edit)
+    let to = high(s.edit)
+    put(mut s, from, to, text)
+    s.edit.typing = true
+    s.edit.typed_at = now
+}
+
+priv fn swap(mut s: State, back: bool) {
+    let taken = if back { (try s.edit.undo.pop()).ok() } else { (try s.edit.redo.pop()).ok() }
+    let .Some(was) = taken else { return }
+    let here = Saved { text: s.draft.clone(), anchor: s.edit.anchor, caret: s.edit.caret, pills: s.edit.pills.clone() }
+    if back { s.edit.redo.push(move here) } else { s.edit.undo.push(move here) }
+    s.draft = was.text.clone()
+    s.edit.anchor = was.anchor
+    s.edit.caret = was.caret
+    s.edit.pills = was.pills.clone()
+    s.edit.room = 0.0
+    s.edit.goal = -1.0
+}
+
+priv fn lay_draft(mut s: State, mut w: Widths, sh: ui.Window, room: f32) needs { ui.WindowHost } {
+    if s.edit.room == room && s.edit.laid == s.draft { return }
+    let most = room - BOX_TAG_LEFT - TAG_RIGHT
+    for p in mut s.edit.pills {
+        p.run.text = p.name.clone()
+        if sh.measure_text(p.run.text, EDIT_PT, SANS_MEDIUM, "") > most { p.run.text = "${cut(p.run.text, 0, fit(mut w, sh, p.run.text, most - 12.0, EDIT_PT, SANS_MEDIUM))}…" }
+        p.wide = sh.measure_text(p.run.text, EDIT_PT, SANS_MEDIUM, "") + BOX_TAG_LEFT + TAG_RIGHT
+    }
+    s.edit.spans = break_lines(mut w, sh, s.draft, room, EDIT_PT, SANS, s.edit.pills)
+    s.edit.laid = s.draft.clone()
+    s.edit.room = room
+}
+
+/// Where `step` leads from the caret. Moving by line needs the lines to be up to date.
+priv fn target(mut s: State, sh: ui.Window, step: Motion) -> u64 needs { ui.WindowHost } {
+    let at = s.edit.caret
+    let n = s.draft.len()
+    let rows: u64 = match step {
+        .Left => return if at == 0 { 0 } else { prev_at(s.draft, s.edit.pills, at) },
+        .Right => return if at == n { n } else { next_at(s.draft, s.edit.pills, at) },
+        .WordLeft => return pill_word_left(s.draft, s.edit.pills, at),
+        .WordRight => return pill_word_right(s.draft, s.edit.pills, at),
+        .Start => return 0,
+        .End => return n,
+        .LineStart => return s.edit.spans[line_of(s.edit.spans, at)].from,
+        .LineEnd => return end_of(s.draft, s.edit.pills, s.edit.spans, line_of(s.edit.spans, at)),
+        .Up | .Down => 1,
+        .PageUp | .PageDown => s.edit.most,
+    }
+    let line = line_of(s.edit.spans, at)
+    if s.edit.goal < 0.0 { s.edit.goal = x_of(sh, s.draft, s.edit.pills, s.edit.spans[line], at) }
+    let up = step == .Up || step == .PageUp
+    if up && line == 0 { return 0 }
+    if !up && line + 1 == s.edit.spans.len() { return n }
+    let to = if up { line - std.num.min(rows, line) } else { std.num.min(line + rows, s.edit.spans.len() - 1) }
+    std.num.min(at_x(sh, s.draft, s.edit.pills, s.edit.spans[to], s.edit.goal), end_of(s.draft, s.edit.pills, s.edit.spans, to))
+}
+
+/// The line of the text at `y` in the box.
+priv fn line_at(s: State, y: f32) -> u64 {
+    let row = std.num.max(((y - EDIT_PAD) / EDIT_LINE).floor(), -1.0) + s.edit.top.to_f32()
+    std.num.min(std.num.max(row, 0.0).to_u64(), s.edit.spans.len() - 1)
+}
+
+priv fn hit(s: State, sh: ui.Window, x: f32, y: f32) -> u64 needs { ui.WindowHost } {
+    let line = line_at(s, y)
+    std.num.min(at_x(sh, s.draft, s.edit.pills, s.edit.spans[line], x - EDIT_PAD), end_of(s.draft, s.edit.pills, s.edit.spans, line))
+}
+
+/// The ends of the pill under the pointer.
+priv fn pill_under(s: State, sh: ui.Window, x: f32, y: f32) -> Option<(u64, u64)> needs { ui.WindowHost } {
+    let span = s.edit.spans[line_at(s, y)]
+    for p in s.edit.pills {
+        if p.from < span.from || p.from >= span.to { continue }
+        let left = x_of(sh, s.draft, s.edit.pills, span, p.from) + EDIT_PAD
+        if x >= left && x < left + p.wide { return .Some((p.from, p.to)) }
+    }
+    .None
+}
+
+/// Applies the waiting inputs and works out what to draw. Returns whether anything changed, and what to ask the server for.
+pub fn run_editor(mut s: State, mut w: Widths, mut sh: ui.Window, room: f32) -> (bool, Vec<Ask>) needs { ui.WindowHost, std.sys.Clock } {
+    let ops = std.mem.replace(mut s.edit.ops, [])
+    let asks: Vec<Ask> = []
+    let now = std.sys.Clock.now()
+    let lit = !s.edit.focused || now - s.edit.blink_from > BLINK_FOR_NS || (now - s.edit.blink_from) / BLINK_NS % 2 == 0
+    if s.edit.renamed { find_pills(mut s); s.edit.renamed = false }
+    if ops.len() == 0 && s.edit.laid == s.draft && s.edit.room == room && s.edit.lines.len() > 0 {
+        let changed = s.edit.lit != lit
+        s.edit.lit = lit
+        return (changed, asks)
+    }
+    // A dialog's box shows its start until it is typed in.
+    let follow = s.edit.laid != s.draft && (s.edit.focused || !s.edit.plain)
+    for op in ops {
+        lay_draft(mut s, mut w, sh, room)
+        let typing = false
+        let was = s.draft.clone()
+        if !(op is .Wheel(_)) && !(op is .TopLine(_)) && !(op is .Release) { follow = true }
+        match op {
+            .Type(text) => { s.edit.mark = ""; type_in(mut s, text, now); typing = true },
+            .Mark(text) => s.edit.mark = text.clone(),
+            .Newline => { keep(mut s); let from = low(s.edit); let to = high(s.edit); put(mut s, from, to, "\n") },
+            .Send => asks.append_move(act(mut s, .Submit)),
+            .Enter => if s.edit.plain { insert(mut s, "\n") } else { let at = s.hint; if !take_hint(mut s, at) { asks.append_move(act(mut s, .Submit)) } },
+            .Tab => { let at = s.hint; let _ = take_hint(mut s, at) },
+            .Take(i) => { let _ = take_hint(mut s, i) },
+            .Go { step, extend } => {
+                if !extend && (step == .Up || step == .Down) && move_hint(mut s, step == .Up) { continue }
+                if !extend && s.edit.anchor != s.edit.caret && (step == .Left || step == .Right) {
+                    s.edit.caret = if step == .Left { low(s.edit) } else { high(s.edit) }
+                } else { s.edit.caret = target(mut s, sh, step) }
+                if !extend { s.edit.anchor = s.edit.caret }
+                if !(step == .Up || step == .Down || step == .PageUp || step == .PageDown) { s.edit.goal = -1.0 }
+            },
+            .Erase(step) => {
+                if s.edit.anchor == s.edit.caret { s.edit.anchor = target(mut s, sh, step) }
+                let from = low(s.edit)
+                let to = high(s.edit)
+                if from < to { keep(mut s); put(mut s, from, to, "") }
+            },
+            .All => { s.edit.anchor = 0; s.edit.caret = s.draft.len(); follow = false },
+            .Copy => if low(s.edit) < high(s.edit) { let _ = sh.clipboard_write(cut(s.draft, low(s.edit), high(s.edit))) },
+            .Cut => if low(s.edit) < high(s.edit) {
+                let from = low(s.edit)
+                let to = high(s.edit)
+                if sh.clipboard_write(cut(s.draft, from, to)) { keep(mut s); put(mut s, from, to, "") }
+            },
+            .Paste => {
+                let text = sh.clipboard_read() ?? ""
+                // Copied files come with their paths as text.
+                if s.edit.plain { insert(mut s, text) } else if text.len() == 0 || text.starts_with("/") || text.starts_with("file://") { s.files_for = box_name(s); s.file_asks.push(.Paste { text }) } else { insert(mut s, text) }
+            },
+            .Insert(text) => insert(mut s, text),
+            .Undo => swap(mut s, true),
+            .Redo => swap(mut s, false),
+            .Press { x, y, clicks, extend } => {
+                let at = hit(s, sh, x, y)
+                s.edit.pressed = clicks == 1
+                s.edit.goal = -1.0
+                s.edit.caret = at
+                if clicks == 2 && pill_under(s, sh, x, y) is .Some(ends) {
+                    s.edit.anchor = ends.0
+                    s.edit.caret = ends.1
+                } else if clicks == 2 {
+                    let kind_from = if at < s.draft.len() && kind_at(s.draft, at) == 1 { at + 1 } else { at }
+                    s.edit.anchor = pill_word_left(s.draft, s.edit.pills, std.num.min(kind_from, s.draft.len()))
+                    s.edit.caret = pill_word_right(s.draft, s.edit.pills, s.edit.anchor)
+                } else if clicks > 2 {
+                    let span = s.edit.spans[line_of(s.edit.spans, at)]
+                    s.edit.anchor = span.from
+                    s.edit.caret = span.to
+                } else if !extend { s.edit.anchor = at }
+            },
+            .Drag { x, y } => if s.edit.pressed { s.edit.caret = hit(s, sh, x, y) },
+            .Release => s.edit.pressed = false,
+            .TopLine(line) => s.edit.top = line,
+            .Wheel(dy) => {
+                let most = s.edit.spans.len() - std.num.min(s.edit.spans.len(), s.edit.most)
+                if dy > 0.0 { s.edit.top = std.num.min(s.edit.top + 2, most) } else { s.edit.top -= std.num.min(s.edit.top, 2) }
+            },
+            .Focus(on) => { s.edit.focused = on; s.edit.pressed = false; if !on { s.edit.mark = "" } },
+        }
+        if !typing { s.edit.typing = false }
+        if was != s.draft { find_pills(mut s) }
+    }
+    lay_draft(mut s, mut w, sh, room)
+    s.edit.blink_from = now
+    s.edit.lit = true
+    show_draft(mut s, mut w, sh, room, follow)
+    (true, asks)
+}
+
+/// The text and pills on a line, without the space it ends in.
+priv fn line_runs(text: str, pills: Vec<Pill>, span: EditSpan) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let at = span.from
+    for p in pills {
+        if p.from < at || p.to > span.to { continue }
+        if p.from > at { out.push(Run { text: cut(text, at, p.from).replace("\t", " ") }) }
+        out.push(p.run.clone())
+        at = p.to
+    }
+    let rest = cut(text, at, span.to).replace("\t", " ").trim_end()
+    if rest.len() > 0 { out.push(Run { text: rest }) }
+    out
+}
+
+/// Picks the lines in view and places the caret and the selection on them.
+priv fn show_draft(mut s: State, mut w: Widths, sh: ui.Window, room: f32, follow: bool) needs { ui.WindowHost } {
+    let text = s.draft.clone()
+    let caret = s.edit.caret
+    let spans = s.edit.spans.clone()
+    let pills = s.edit.pills.clone()
+    if s.edit.mark.len() > 0 {
+        text = "${s.draft[0..caret]}${s.edit.mark}${s.draft[caret..s.draft.len()]}"
+        for p in mut pills { if p.from >= caret { p.from += s.edit.mark.len(); p.to += s.edit.mark.len() } }
+        caret += s.edit.mark.len()
+        spans = break_lines(mut w, sh, text, room, EDIT_PT, SANS, pills)
+    }
+    let shown = std.num.min(spans.len(), s.edit.most)
+    let at = line_of(spans, caret)
+    if follow {
+        if at < s.edit.top { s.edit.top = at }
+        if at >= s.edit.top + shown { s.edit.top = at + 1 - shown }
+    }
+    s.edit.top = std.num.min(s.edit.top, spans.len() - shown)
+    let from = if s.edit.mark.len() > 0 { caret } else { low(s.edit) }
+    let to = if s.edit.mark.len() > 0 { caret } else { high(s.edit) }
+    s.edit.lines = []
+    for i in s.edit.top..s.edit.top + shown {
+        let span = spans[i]
+        let line = EditLine { runs: line_runs(text, pills, span) }
+        if from < to && from <= span.to && to > span.from {
+            line.left = std.num.min(x_of(sh, text, pills, span, std.num.max(from, span.from)), room)
+            line.right = std.num.min(x_of(sh, text, pills, span, to), room)
+            let nth: u64 = 0
+            for r in 0..line.runs.len() {
+                if line.runs[r].tag.len() == 0 { continue }
+                let on = [p.clone() for p in pills if (p.from >= span.from && p.to <= span.to)]
+                if on[nth].from >= from && on[nth].to <= to { line.chosen.push(r) }
+                nth += 1
+            }
+            // A selected line break shows as a sliver.
+            if to > span.to { line.right = std.num.min(line.right + 4.0, room) }
+        }
+        s.edit.lines.push(move line)
+    }
+    s.edit.caret_line = if at >= s.edit.top && at < s.edit.top + shown { .Some(at - s.edit.top) } else { .None }
+    s.edit.caret_x = std.num.min(x_of(sh, text, pills, spans[at], caret), room)
+}
+
+/// How tall the box is.
+pub fn edit_height(e: Editor) -> f32 { std.num.max(e.lines.len(), e.least).to_f32() * EDIT_LINE + 2.0 * EDIT_PAD }
+
+priv fn op_for(key: ui.KeyIn, m: ui.Mods) -> Option<EditOp> {
+    let word = m.cmd || m.opt
+    match key {
+        .Enter => .Some(if m.shift || m.opt { EditOp.Newline } else { EditOp.Enter }),
+        .Space => if m.cmd || m.ctrl { .None } else { .Some(EditOp.Type(" ")) },
+        .Backspace => .Some(EditOp.Erase(if word { .WordLeft } else { .Left })),
+        .Delete => .Some(EditOp.Erase(if word { .WordRight } else { .Right })),
+        .Left => .Some(EditOp.Go { step: if word { .WordLeft } else { .Left }, extend: m.shift }),
+        .Right => .Some(EditOp.Go { step: if word { .WordRight } else { .Right }, extend: m.shift }),
+        .Up => .Some(EditOp.Go { step: .Up, extend: m.shift }),
+        .Down => .Some(EditOp.Go { step: .Down, extend: m.shift }),
+        .PageUp => .Some(EditOp.Go { step: .PageUp, extend: m.shift }),
+        .PageDown => .Some(EditOp.Go { step: .PageDown, extend: m.shift }),
+        .Home => .Some(EditOp.Go { step: if m.cmd { .Start } else { .LineStart }, extend: m.shift }),
+        .End => .Some(EditOp.Go { step: if m.cmd { .End } else { .LineEnd }, extend: m.shift }),
+        .Char { ch } => {
+            if !m.cmd { return .None }
+            match ch {
+                'a' => .Some(EditOp.All),
+                'c' => .Some(EditOp.Copy),
+                'x' => .Some(EditOp.Cut),
+                'v' => .Some(EditOp.Paste),
+                'z' => .Some(if m.shift { EditOp.Redo } else { EditOp.Undo }),
+                'y' => .Some(EditOp.Redo),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Sends `op` to the message box, or to the dialog box called `of`.
+priv fn box_msg(of: str, move op: EditOp) -> Msg { if of.len() == 0 { .Edit(op) } else if of == PRESET_BOX { .Preset(.Note(op)) } else { .Module(.Edit { key: of.clone(), op }) } }
+
+priv fn edit_reply(of: str, e: ui.InputEvent, pressed: bool, hints: bool) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if button is .Left { .Send(box_msg(of, .Press { x: e.x, y: e.y, clicks, extend: e.mods.shift })) } else { .Pass },
+        .Move => if pressed { .Send(box_msg(of, .Drag { x: e.x, y: e.y })) } else { .Pass },
+        .Up { .. } | .Cancel => .Send(box_msg(of, .Release)),
+        .Wheel { dy, .. } => .Send(box_msg(of, .Wheel(dy))),
+        .Key { key, .. } => if key is .Tab { if hints && !e.mods.shift { .Send(box_msg(of, .Tab)) } else { .Pass } } else if op_for(key, e.mods) is .Some(op) { .Send(box_msg(of, op)) } else { .Pass },
+        .Text { text } => .Send(box_msg(of, .Type(text.clone()))),
+        .Composing { text, .. } => .Send(box_msg(of, .Mark(text.clone()))),
+        .Focus => .Send(box_msg(of, .Focus(true))),
+        .Blur => .Send(box_msg(of, .Focus(false))),
+        _ => .Pass,
+    }
+}
+
+pub fn draw_editor(s: State, mut v: ui.View<Msg>, key: str, hint: str) needs { Theme } { draw_text_box(s, mut v, key, "", s.draft, s.edit, hint, hints_of(s).len() > 0) }
+
+pub fn draw_text_box(s: State, mut v: ui.View<Msg>, key: str, of: str, text: str, edit: Editor, hint: str, hints: bool) needs { Theme } {
+    v.col(key, ui.Box { h: .Fixed(edit_height(edit)), pad: ui.Insets.all(EDIT_PAD), style: v.style(ui.Style { tab_stop: .Stop }) }) { mut v =>
+        for i in 0..edit.lines.len() {
+            let line = edit.lines[i].clone()
+            v.stack_ix(i, ui.Box { h: .Fixed(EDIT_LINE) }) { mut v =>
+                if line.right > line.left {
+                    v.row("chosen", ui.Box { h: .Fill }) { mut v =>
+                        v.spacer("before", .Fixed(line.left), .Fixed(1.0))
+                        v.rect("fill", ui.Box { w: .Fixed(line.right - line.left), h: .Fill, style: v.style(ui.Style { bg: chosen_ink(.None) }) })
+                    }
+                }
+                v.row("words", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    if text.len() + edit.mark.len() == 0 { words_in(mut v, "hint", hint, EDIT_PT, SANS, FAINT) } else {
+                        for r in 0..line.runs.len() { if line.runs[r].tag.len() > 0 { draw_box_tag(s, mut v, r, line.runs[r], line.chosen.contains(r)) } else { words_in(mut v, "text $r", line.runs[r].text, EDIT_PT, SANS, TEXT) } }
+                    }
+                }
+                if edit.focused && edit.lit && edit.caret_line == .Some(i) {
+                    v.row("caret", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                        v.spacer("before", .Fixed(edit.caret_x), .Fixed(1.0))
+                        v.rect("bar", ui.Box { w: .Fixed(1.5), h: .Fixed(16.0), style: v.style(ui.Style { bg: ink(TEXT) }) })
+                    }
+                }
+            }
+        }
+    }
+    let pressed = edit.pressed
+    let to = of.clone()
+    v.on_input { move e => edit_reply(to, e, pressed, hints) }
+}

@@ -1,0 +1,38 @@
+namespace nako_server
+
+priv fn try_drive(site: Site, name: str, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error } {
+    try { if may_drive(site, name, ctx, true, realm)? is .Some(_) { "yes" } else { "none" } } catch { Refused { message, .. } => message, err => fail err }
+}
+
+test "a desktop is driven by its own chat, and never by a teammate once it holds the owner's Nakopass" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, nako_agent.tools.ToolState.Memory([]) } {
+        nako_agent.db.migrate()?
+        let site = Site {
+            background: false, db: "", server: "", peer_token: "", read_only: false, origin: "", home: "/home", user_home: "/user", own_host: "", preview_host: "",
+            rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: "", speech: SpeechRules.compile()?, doc_store: "", doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?,
+            environments: .None, reach: nako_agent.model.Reach { home: "/home" }, hex: .None, proxies: nako_gateway.ConnectorProxies {},
+        }
+        let mine = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some("C1:1"), title: .None })?.id
+        std.sys.Fs.make_dir_all("/home/desktops/reports")?
+        std.sys.write_text("/home/desktops/reports/env", "KIND=wayland\nCDP_PORT=5\nOWNER_SESSION=$mine\n")?
+        let owner = nako_agent.tools.ToolContext { session: mine.clone(), root_home: "/home", cwd: "/", platform: "slack", chat_id: "C1:1" }
+        let mate = nako_agent.tools.ToolContext { coworker: true, ..owner.clone() }
+        assert try_drive(site, "reports", owner, realm)? == "Desktops is off"
+        nako_agent.db.set_kv("config:default", "{\"modules\":{\"desktops\":{\"enabled\":true}}}")?
+        assert try_drive(site, "reports", owner, realm)? == "yes" && try_drive(site, "reports", mate, realm)? == "yes" && try_drive(site, "other", owner, realm)? == "none"
+        assert try_drive(site, "reports", nako_agent.tools.ToolContext { session: "else", ..owner.clone() }, realm)? == "reports belongs to another chat"
+        std.sys.write_text("/home/desktops/reports/nakopass-owner", "")?
+        assert try_drive(site, "reports", owner, realm)? == "yes"
+        assert try_drive(site, "reports", mate, realm)? == "reports holds the owner's Nakopass and is only for owner chats"
+        // A teammate's list and info leave it out too, whoever's desktop it is.
+        let r = desktops_on(site)?
+        assert visible_desktops(r, true).len() == 0 && visible_desktops(r, false).len() == 1
+        let theirs: Option<Option<(DesktopRoot, HostedDesktop)>> = try may_drive(site, "reports", mate, false, realm)
+        assert theirs is .None && may_drive(site, "reports", nako_agent.tools.ToolContext { session: "else", ..owner.clone() }, false, realm)?.is_some()
+        let _ = nako_agent.db.hand_off(mine, .Keep)?
+        let next = nako_agent.db.live_session(mine)? ?? fail refuse("no next chat")
+        assert next.id != mine && try_drive(site, "reports", nako_agent.tools.ToolContext { session: next.id.clone(), ..owner.clone() }, realm)? == "yes"
+    }
+}

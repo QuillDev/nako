@@ -1,0 +1,637 @@
+/// Draws the open chat: messages, tool calls and whatever Nako is waiting on.
+namespace nako_desktop
+
+/// The room a match's bar takes.
+pub const BAR_W: f32 = 12.0
+
+priv fn draw_line(s: State, mut v: ui.View<Msg>, ix: u64, line: Line, size: f32, height: f32, heading: bool, base: u32, on: u32 = BG) needs { Theme } {
+    if s.sel.marks.lookup(v.scope_id().index(ix).bits) is .Some(mark) {
+        v.stack_ix(ix, ui.Box { h: .Fixed(height) }) { mut v =>
+            v.row("chosen", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("before", .Fixed(mark.left), .Fixed(1.0))
+                v.rect("fill", ui.Box { w: .Fixed(mark.right - mark.left), h: .Fill, style: v.style(ui.Style { bg: tint(PRIMARY, 0.3) }) })
+            }
+            v.row("words", ui.Box { h: .Fill, align: .Center }) { mut v => draw_runs(s, mut v, line, size, heading, base, false, on) }
+        }
+        return
+    }
+    v.row_ix(ix, ui.Box { h: .Fixed(height), align: .Center }) { mut v => draw_runs(s, mut v, line, size, heading, base, height == LINE_H || height == 20.0, on) }
+}
+
+/// `chips` puts a background behind inline code. On a selected line it is see-through, so the selection shows.
+priv fn draw_runs(s: State, mut v: ui.View<Msg>, line: Line, size: f32, heading: bool, base: u32, chips: bool, on: u32) needs { Theme } {
+    for i in 0..line.runs.len() {
+        let run = line.runs[i].clone()
+        if run.tag.len() > 0 { draw_tag(s, mut v, i, run, size, !chips, on); continue }
+        let rgb = if run.ink != 0 { run.ink } else if run.link.len() > 0 { PRIMARY } else if run.faded { FAINT } else { base }
+        let st = v.style(ui.Style {
+            color: ink(rgb), font: ui.Font.sized(run_size(run, size), run_face(run, heading))
+            hover_color: if run.link.len() > 0 { ink(0xf472b6) } else { .None }
+        })
+        if run.chip {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: v.style(ui.Style { bg: if chips { tint(TEXT, 0.08) } else { .Some(shade(TEXT).with_alpha(if Theme.light() { 0.12 } else { 0.0095 })) }, radius: 3.5, pad: ui.Insets.xy(CHIP_PAD, 0.0) }) }) { mut v =>
+                if run.link.len() > 0 { v.on_click(.OpenLink(run.link.clone())) }
+                v.text("text", run.text, st)
+            }
+        } else if run.link.len() > 0 {
+            v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
+                // Here, so the whole link takes the press and not just its underline.
+                v.on_click(.OpenLink(run.link.clone()))
+                v.text("text", run.text, st)
+                v.rect("under", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: tint(PRIMARY, 0.4) }) })
+            }
+        } else { v.text("$i", run.text, st) }
+    }
+}
+
+priv fn language_name(lang: str) -> str {
+    match lower(lang) {
+        "" | "text" | "txt" | "plain" | "plaintext" => "Plain text",
+        "yaml" | "yml" => "YAML", "sql" => "SQL", "json" => "JSON", "html" => "HTML", "css" => "CSS",
+        "js" | "javascript" => "JavaScript", "ts" | "typescript" => "TypeScript", "py" | "python" => "Python",
+        "md" | "markdown" => "Markdown", "rs" | "rust" => "Rust", "bash" => "Bash",
+        _ => lang.clone(),
+    }
+}
+
+priv fn draw_code(s: State, mut v: ui.View<Msg>, ix: u64, lang: str, lines: Vec<Line>, text: str) needs { Theme } {
+    let frame = v.style(ui.Style { bg: ink(SECOND), radius: 12.0, border_w: 1.0, border: edge_on(SECOND, 0.08), pad: ui.Insets.all(5.0) })
+    v.col_ix(ix, ui.Box { gap: 4.0, style: frame }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            line_in(mut v, "lang", language_name(lang), 11.0, SANS_MEDIUM, MUTED)
+            v.row("copy", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 7.0, hover_bg: ink(CARD) }) }) { mut v =>
+                v.on_click(.Copy(text.clone()))
+                v.describe(0, "Copy code")
+                icon_lit(s, mut v, "icon", if s.copied == text { "check_green" } else { "copy" }, 16.0, if s.copied == text { 1.0 } else { 0.6 }, 1.0)
+            }
+        }
+        v.col("code", ui.Box { pad: ui.Insets.all(13.0), style: v.style(ui.Style { bg: ink(CARD), radius: 7.0 }) }) { mut v =>
+            for i in 0..lines.len() { draw_line(s, mut v, i, lines[i], CODE_PT / 0.9, 20.0, false, TEXT) }
+        }
+    }
+}
+
+/// The space a part keeps above and below itself. Muted text sits closer together.
+priv fn margins(part: Laid, muted: bool) -> (f32, f32) {
+    match part {
+        .Text { size, indent, quote, heading, .. } => {
+            if heading {
+                if muted { return if size > 16.0 { (12.0, 4.0) } else if size > 14.0 { (10.0, 4.0) } else { (8.0, 4.0) } }
+                return if size > 16.0 { (28.0, 12.0) } else if size > 14.0 { (24.0, 10.0) } else { (20.0, 8.0) }
+            }
+            if quote { (16.0, 16.0) } else if indent > 0.0 { (8.0, 12.0) } else { (0.0, if muted { 8.0 } else { 12.0 }) }
+        },
+        .Code { .. } => (12.0, 24.0),
+        .Rule => (32.0, 32.0),
+        .Table { .. } => (12.0, 16.0),
+    }
+}
+
+/// The space between two parts: the larger of what each one asks for.
+pub fn space_between(above: Laid, below: Laid, muted: bool) -> f32 {
+    if above is .Text { indent: a, .. } && below is .Text { indent: b, fresh, .. } && a > 0.0 && b > 0.0 && !fresh { return if muted { 3.0 } else { 4.0 } }
+    let bottom = margins(above, muted).1
+    // What follows a heading keeps to the heading's own space.
+    if above is .Text { heading, .. } && heading && !(below is .Rule) && !(below is .Text { heading: next, .. } && next) { return bottom }
+    std.num.max(bottom, margins(below, muted).0)
+}
+
+/// A bullet, a number, or the box of a task.
+priv fn draw_marker(s: State, mut v: ui.View<Msg>, marker: str, size: f32) needs { Theme } {
+    if marker == "•" { dot_in(mut v, "dot", MUTED, 4.5); return }
+    if marker != "☑" && marker != "☐" { if marker.len() > 0 { words_in(mut v, "text", marker, size, SANS, MUTED) }; return }
+    let done = marker == "☑"
+    v.row("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: if done { ink(CARD) } else { .None }, border_w: 1.0, border: veil(if done { 0.14 } else { 0.08 }) }) }) { mut v =>
+        if done { icon_in(s, mut v, "check", "check", 10.0, 0.6) }
+    }
+}
+
+pub fn draw_laid(s: State, mut v: ui.View<Msg>, parts: Vec<Laid>, base: u32, line_h: f32 = LINE_H, on: u32 = BG) needs { Theme } {
+    for i in 0..parts.len() {
+        if i > 0 { v.spacer("space-$i", .Fill, .Fixed(space_between(parts[i - 1], parts[i], base == MUTED))) }
+        match parts[i] {
+            .Text { lines, size, indent, marker, quote, heading, .. } => v.row_ix(i, ui.Box { gap: 0.0 }) { mut v =>
+                if quote {
+                    v.rect("rule", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: ink(RAISED) }) })
+                    v.spacer("gap", .Fixed(12.0), .Fixed(1.0))
+                }
+                if indent > 0.0 {
+                    let step = list_step(size)
+                    v.row("marker", ui.Box { w: .Fixed(indent), h: .Fixed(line_h), align: .Center, justify: .Center, pad: ui.Insets { left: indent - step, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => draw_marker(s, mut v, marker, size) }
+                }
+                v.col("lines", ui.Box {}) { mut v =>
+                    for l in 0..lines.len() { draw_line(s, mut v, l, lines[l], size, if !heading { line_h } else if size > 14.0 { 24.0 } else { 20.0 }, heading, base, on) }
+                }
+            },
+            .Code { lang, lines, text } => draw_code(s, mut v, i, lang, lines, text),
+            .Rule => v.row_ix(i, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) }) { mut _v => () },
+            .Table { rows, columns } => v.col_ix(i, ui.Box { w: .Hug, style: v.style(ui.Style { radius: 6.0, clip_children: true, border_w: 1.0, border: veil(0.08), pad: ui.Insets.all(1.0) }) }) { mut v =>
+                for r in 0..rows.len() {
+                    if r > 0 { v.rect("rule-$r", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) }) }
+                    v.row_ix(r, ui.Box { w: .Hug, style: v.style(ui.Style { bg: if r == 0 { ink(CARD) } else { .None } }) }) { mut v =>
+                        for c in 0..rows[r].len() {
+                            v.col_ix(c, ui.Box { w: .Fixed(columns[c]), pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 5.5 } }) { mut v =>
+                                for l in 0..rows[r][c].len() { draw_line(s, mut v, l, rows[r][c][l], BODY_PT, LINE_H, r == 0, TEXT) }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn draw_toggle(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, open: bool, small: bool = false) needs { Theme } {
+    v.row("toggle", ui.Box { h: .Fixed(if small { 24.0 } else { 28.0 }), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 6.0 }) }) { mut v =>
+        v.on_click(.Toggle(key.clone()))
+        if icon.len() > 0 { icon_in(s, mut v, "icon", icon, 14.0, 0.6) }
+        words_in(mut v, "label", label, if small { 11.0 } else { 13.0 }, SANS_MEDIUM, MUTED)
+        v.row("arrow", ui.Box { w: .Fixed(if small { 16.0 } else { 20.0 }), h: .Fixed(if small { 16.0 } else { 20.0 }), align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "icon", if open { "chevron_down" } else { "chevron_right" }, 12.0, 0.6) }
+    }
+}
+
+priv fn draw_divider(mut v: ui.View<Msg>, label: str, h: f32 = 20.0) needs { Theme } {
+    v.row("divider", ui.Box { h: .Fixed(h), gap: 12.0, align: .Center }) { mut v =>
+        let rule = v.style(ui.Style { bg: veil(0.08) })
+        v.rect("left", ui.Box { h: .Fixed(1.0), style: rule })
+        words_in(mut v, "label", label, 11.0, SANS, FAINT)
+        v.rect("right", ui.Box { h: .Fixed(1.0), style: rule })
+    }
+}
+
+/// Says who took over the shared desktop. `text` is "from → to", or a note.
+priv fn draw_dive(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
+    let at = (try b.text.find(" → ")).ok()
+    v.row("divider", ui.Box { h: .Fixed(if at is .Some(_) { 15.0 } else { 13.0 }), gap: 12.0, align: .Center }) { mut v =>
+        let rule = v.style(ui.Style { bg: veil(0.08) })
+        v.rect("left", ui.Box { h: .Fixed(1.0), style: rule })
+        v.row("words", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            words_in(mut v, "from", cut(b.text, 0, at ?? b.text.len()), 11.0, SANS_MEDIUM, MUTED)
+            if at is .Some(i) {
+                icon_in(s, mut v, "arrow", "arrow_right", 15.0, 0.6)
+                words_in(mut v, "to", cut(b.text, i + " → ".len(), b.text.len()), 11.0, SANS_MEDIUM, MUTED)
+            }
+            if b.time.len() > 0 { words_in(mut v, "time", b.time, 11.0, SANS, FAINT) }
+        }
+        v.rect("right", ui.Box { h: .Fixed(1.0), style: rule })
+    }
+}
+
+priv fn draw_foot(s: State, mut v: ui.View<Msg>, b: Block, note: str) needs { Theme } {
+    v.row("foot", ui.Box { w: .Hug, h: .Fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
+        if note.len() > 0 { words_in(mut v, "note", note, 11.0, SANS, FAINT) }
+        if b.time.len() > 0 { words_in(mut v, "time", b.time, 11.0, SANS, FAINT) }
+        if b.time.len() > 0 && b.text.len() > 0 {
+            v.row("copy", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 8.0, hover_bg: veil(0.08) }) }) { mut v =>
+                v.on_click(.Copy(b.text.clone()))
+                icon_lit(s, mut v, "icon", "copy", 12.0, 0.42, 0.68)
+            }
+        }
+    }
+}
+
+/// Slack messages from before this one, folded into a single line.
+priv fn draw_earlier(s: State, mut v: ui.View<Msg>, b: Block, open: bool) needs { Theme } {
+    v.col("earlier", ui.Box {}) { mut v =>
+        draw_toggle(s, mut v, b.key, "", if b.earlier.len() == 1 { "1 earlier Slack message" } else { "${b.earlier.len()} earlier Slack messages" }, open, true)
+        if !open { return }
+        v.col("list", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+            for i in 0..std.num.min(b.earlier.len(), b.earlier_laid.len()) {
+                v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                    v.row("name", ui.Box { h: .Fixed(19.5), align: .Center }) { mut v => words_in(mut v, "text", b.earlier[i].name, 13.0, SANS_BOLD, TEXT) }
+                    v.col("body", ui.Box {}) { mut v => draw_laid(s, mut v, b.earlier_laid[i], MUTED, 20.0) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_block(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
+    let open = s.expanded.contains(b.key)
+    match b.body {
+        .Day => draw_divider(mut v, b.text),
+        .User { note } => v.col("user", ui.Box { gap: 4.0, align: .End }) { mut v =>
+            let waits = is_waiting(b)
+            if b.earlier.len() > 0 { draw_earlier(s, mut v, b, open) }
+            if b.speaker.len() > 0 { v.row("speaker", ui.Box { w: .Hug, h: .Fixed(19.5), align: .Center }) { mut v => words_in(mut v, "text", b.speaker, 13.0, SANS, MUTED) } }
+            let bubble = v.style(ui.Style { bg: if waits { laid_on(BG, shade(BUBBLE), 0.75) } else { ink(BUBBLE) }, radius: 18.0, border_w: if is_found(s, b) { 1.5 } else { 0.0 }, border: ink(PRIMARY), pad: ui.Insets.xy(14.0, 10.0) })
+            v.col("bubble", ui.Box { w: .Fixed((if can_send_now(s, b) { std.num.max(bubble_width(b), STATUS_W) } else { bubble_width(b) }) + 28.0), gap: if waits { 4.0 } else { 8.0 }, style: bubble }) { mut v =>
+                draw_laid(s, mut v, b.laid, TEXT, if has_links(b.laid) { LINE_H } else { 21.0 }, BUBBLE)
+                draw_files(s, mut v, b)
+                if can_send_now(s, b) {
+                    let id = cut(b.key, "q-".len(), b.key.len())
+                    let pending = s.hurried.lookup(b.of)
+                    v.row("status", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        words_in(mut v, "note", note, 11.0, SANS, MUTED)
+                        small_button(mut v, "now", if pending is .Some(p) && p == id { "Sending…" } else { "Send now" }, pending is .None, .SendNow(id), SECOND, true)
+                    }
+                } else if waits { v.row("status", ui.Box { w: .Hug, h: .Fixed(12.0), align: .Center }) { mut v => words_in(mut v, "note", note, 11.0, SANS, MUTED) } }
+            }
+            if !waits { draw_foot(s, mut v, b, note) }
+        },
+        .Reply { thought } => {
+            if b.label.len() > 0 {
+                badge(mut v, "label", b.label, MUTED)
+            }
+            if thought.len() > 0 {
+                draw_toggle(s, mut v, b.key, "brain", "Thought for a few seconds", open)
+                if open { v.col("thought", ui.Box { pad: ui.Insets { left: 20.0, top: 0.0, right: 0.0, bottom: 3.0 } }) { mut v => draw_laid(s, mut v, b.thought, MUTED, 20.0) } }
+            }
+            if b.text.len() > 0 { v.col("body", ui.Box {}) { mut v => draw_laid(s, mut v, b.laid, TEXT) } }
+            draw_files(s, mut v, b)
+            draw_shared(s, mut v, b)
+            if b.time.len() > 0 { draw_foot(s, mut v, b, "") }
+        },
+        .Tools { steps } => {
+            draw_toggle(s, mut v, b.key, "hammer", if steps.len() == 1 { "1 tool call" } else { "${steps.len()} tool calls" }, open)
+            if !open { return }
+            v.col("steps", ui.Box { gap: 6.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                for i in 0..steps.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(13.0), gap: 8.0, align: .Center }) { mut v =>
+                        icon_in(s, mut v, "state", if steps[i].state == "failed" { "close_red" } else if steps[i].state == "running" { "loader_pink" } else { "check" }, 13.0, if steps[i].state == "done" { 0.6 } else { 1.0 })
+                        words_in(mut v, "name", steps[i].name, 11.0, SANS_MEDIUM, if steps[i].state == "running" { TEXT } else { MUTED })
+                        line_in(mut v, "context", steps[i].context, 11.0, SANS, FAINT)
+                    }
+                }
+            }
+        },
+        .System => {
+            v.row("toggle", ui.Box { h: .Fixed(13.0), gap: 6.0, align: .Center }) { mut v =>
+                v.on_click(.Toggle(b.key.clone()))
+                words_in(mut v, "label", b.label, 11.0, SANS, MUTED)
+                if b.time.len() > 0 { words_in(mut v, "time", "· ${b.time}", 11.0, SANS, FAINT) }
+            }
+            if open && b.text.len() > 0 { v.col("body", ui.Box {}) { mut v => draw_laid(s, mut v, b.laid, MUTED, 13.0) } }
+        },
+        .Printed => draw_laid(s, mut v, b.laid, MUTED, 18.0),
+        .Dive => draw_dive(s, mut v, b),
+        .Handoff => {
+            v.col("mark", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v => draw_divider(mut v, "new thread", 13.0) }
+            draw_toggle(s, mut v, b.key, "", "handoff note", open, true)
+            if open {
+                v.row("note", ui.Box { gap: 10.0 }) { mut v =>
+                    v.rect("rule", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
+                    v.col("body", ui.Box {}) { mut v => draw_laid(s, mut v, b.laid, MUTED, 20.0) }
+                }
+            }
+        },
+    }
+}
+
+/// Names a message's files, for folding them and moving along them.
+priv fn files_key(b: Block) -> str { "files ${b.of} ${b.key}" }
+
+/// The size of one file of several, or of a lone one that isn't a picture.
+priv fn tile_size(b: Block) -> ui.Size { if b.body is .User { .. } { ui.Size { w: 117.0, h: 78.0 } } else { ui.Size { w: 156.0, h: 104.0 } } }
+
+/// The files of a message: one picture by itself, or a row of tiles that folds away. The wheel moves along the row.
+priv fn draw_files(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
+    let n = b.files.len()
+    if n == 0 { return }
+    let key = files_key(b)
+    v.col("files", ui.Box { gap: 6.0 }) { mut v =>
+        if n > 1 {
+            let folded = s.expanded.contains(key)
+            v.row("fold", ui.Box { w: .Hug, h: .Fixed(FOLD_H), gap: 6.0, align: .Center }) { mut v =>
+                v.on_click(.Toggle(key.clone()))
+                words_in(mut v, "label", "$n ${if b.files.any({ f => !is_picture(f) || s.broken.contains(f) }) { "files" } else { "images" }}", 13.0, SANS, MUTED)
+                icon_in(s, mut v, "arrow", if folded { "chevron_right" } else { "chevron_down" }, 13.0, 0.6)
+            }
+            if folded { return }
+        } else if is_video(b.files[0]) || (is_picture(b.files[0]) && !s.broken.contains(b.files[0])) {
+            draw_sent_tile(s, mut v, b, 0, ui.Size { w: 220.0, h: 150.0 }, false)
+            return
+        }
+        let size = tile_size(b)
+        let all = n.to_f32() * (size.w + 7.0) - 7.0
+        let room = if b.body is .User { .. } { bubble_width(b) } else { b.room }
+        let named = b.files.any({ f => !is_picture(f) || s.broken.contains(f) })
+        // The last step ends with the last tile whole.
+        let fit = std.num.max(((room + 7.0) / (size.w + 7.0)).to_u64(), 1)
+        let from = std.num.min(s.reels.lookup(key) ?? 0, n - std.num.min(fit, n))
+        let wide = std.num.min(all, room)
+        let tall = size.h + if named { NAME_H + 4.0 } else { 0.0 }
+        v.stack("reel", ui.Box { w: .Fixed(wide), h: .Fixed(tall) }) { mut v =>
+            v.row("tiles", ui.Box { h: .Fill, gap: 7.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                for i in from..n { draw_sent_tile(s, mut v, b, i, size, true) }
+            }
+            if from + fit < n {
+                let edge = shade(if b.body is .User { .. } { BUBBLE } else { BG })
+                v.row("fade", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    v.rect("shade", ui.Box { w: .Fixed(20.0), h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: edge.with_alpha(0.0), to: edge }) }) })
+                }
+            }
+        }
+        if n > fit {
+            let more = from + fit < n
+            v.on_input { move e => if e.kind is .Wheel { dy, .. } { if (dy > 0.0 && !more) || (dy < 0.0 && from == 0) { .Pass } else { .Send(Msg.MoveFiles { key: key.clone(), on: dy > 0.0 }) } } else { .Pass } }
+        }
+    }
+}
+
+priv const FOLD_H: f32 = 23.5
+priv const NAME_H: f32 = 19.5
+
+/// One file of a message, with its name below when it has no picture.
+priv fn draw_sent_tile(s: State, mut v: ui.View<Msg>, b: Block, i: u64, size: ui.Size, cover: bool) needs { Theme } {
+    let path = b.files[i].clone()
+    let file = FileRef { session: b.of.clone(), path: path.clone(), row: b.row }
+    v.col_ix(i, ui.Box { w: .Fixed(size.w), gap: 4.0 }) { mut v =>
+        // A click belongs to the node declared last, so attach it before the children.
+        if s.pictures.contains(path) || !b.key.starts_with("out-") { v.on_click(open_file(s, file, [FileRef { session: b.of.clone(), path: f.clone(), row: b.row } for f in b.files])) }
+        draw_file_art(s, mut v, path, size, cover)
+        if !is_picture(path) || s.broken.contains(path) { v.row("name", ui.Box { h: .Fixed(NAME_H), align: .Center }) { mut v => line_in(mut v, "text", file_name(path), 13.0, SANS, MUTED) } }
+    }
+}
+
+/// What stands for a file: its picture, first lines, sound or a page, with a play mark on what can be played.
+pub fn draw_file_art(s: State, mut v: ui.View<Msg>, path: str, size: ui.Size, cover: bool) needs { Theme } {
+    if !is_video(path) && !is_audio(path) { draw_still(s, mut v, path, size, cover); return }
+    v.stack("media", ui.Box { h: .Fixed(size.h) }) { mut v =>
+        draw_still(s, mut v, path, size, false)
+        v.row("mark", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("play", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)), radius: 16.0 }) }) { mut v => white_icon(s, mut v, "icon", "play", 16.0) }
+        }
+    }
+}
+
+/// `cover` crops the picture to fill the tile.
+priv fn draw_still(s: State, mut v: ui.View<Msg>, path: str, size: ui.Size, cover: bool) needs { Theme } {
+    let edge = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: veil(0.08) })
+    if s.pictures.get_view(path) is .Some(p) {
+        // A PDF's tile shows the top of its first page.
+        let paper = is_pdf(path)
+        let scale = if paper { size.w / p.w } else if cover { std.num.max(size.w / p.w, size.h / p.h) } else { std.num.min(size.w / p.w, size.h / p.h) }
+        let art = ui.Size { w: p.w * scale, h: p.h * scale }
+        v.stack("art", ui.Box { h: .Fixed(size.h), style: v.style(ui.Style { bg: if is_video(path) || paper { ink(CARD) } else { .None }, radius: 8.0, clip_children: true }) }) { mut v =>
+            v.row("place", ui.Box { h: .Fill, align: if paper { .Start } else { .Center }, justify: .Center }) { mut v =>
+                v.stack("round", ui.Box { w: .Fixed(art.w), h: .Fixed(art.h), style: v.style(ui.Style { radius: if cover { 0.0 } else { 8.0 }, clip_children: true }) }) { mut v => v.image("picture", art, p.id) }
+            }
+            if !cover { v.rect("frame", ui.Box { h: .Fill, style: edge }) }
+        }
+        return
+    }
+    let start = s.snippets.lookup(path) ?? ""
+    let wave = s.waves.lookup(path)
+    let playable = is_video(path) || is_audio(path)
+    let waiting = playable && wave is .None && !s.broken.contains(path)
+    v.stack("page", ui.Box { h: .Fixed(size.h), style: v.style(ui.Style { bg: ink(if waiting { SECOND } else { CARD }), radius: 8.0, clip_children: true }) }) { mut v =>
+        if wave is .Some(levels) && levels.len() > 0 { draw_wave(mut v, levels, size.w, size.w - 20.0, size.h * 0.6) } else if start.len() > 0 { draw_page(mut v, path, start, size) } else if !playable { v.row("kind", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "icon", "file_text", 22.0, 0.6) } }
+        v.rect("frame", ui.Box { h: .Fill, style: edge })
+    }
+}
+
+/// How loud a sound is along its length, as bars centered in a tile `tile` wide.
+pub fn draw_wave(mut v: ui.View<Msg>, levels: Vec<u8>, tile: f32, w: f32, h: f32, played: f32 = 0.0) needs { Theme } {
+    let n = std.num.max(std.num.min((w / 4.0).to_u64(), levels.len()), 1)
+    let step = w / n.to_f32()
+    v.row("wave", ui.Box { w: .Fixed(tile), h: .Fill, gap: 1.0, align: .Center, pad: ui.Insets.xy((tile - w) / 2.0, 0.0) }) { mut v =>
+        for i in 0..n {
+            let from = i * levels.len() / n
+            let to = (i + 1) * levels.len() / n
+            let sum: f32 = 0.0
+            for k in from..to { let l = levels[k].to_f32() / 255.0; sum += l * l }
+            v.rect("bar-$i", ui.Box { w: .Fixed(step - 1.0), h: .Fixed(std.num.max(h * std.f32.pow(sum / (to - from).to_f32(), 0.85), 3.0)), style: v.style(ui.Style { bg: ink(if i.to_f32() * step < w * played { PRIMARY } else { MUTED }), radius: 1.5 }) })
+        }
+    }
+}
+
+/// The first eight lines of a file, in up to three columns for a table.
+priv fn draw_page(mut v: ui.View<Msg>, path: str, start: str, size: ui.Size) needs { Theme } {
+    let name = lower(path)
+    let mark: str = if name.ends_with(".csv") { "," } else if name.ends_with(".tsv") || name.ends_with(".xlsx") { "\t" } else { "" }
+    let lines = start.trim_end().split("\n")
+    let line_h = size.h / 8.0
+    let columns: u64 = 1
+    if mark.len() > 0 { for l in lines { columns = std.num.max(columns, std.num.min(l.split(mark).len(), 3)) } }
+    v.col("lines", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..std.num.min(lines.len(), 8) {
+            v.row_ix(i, ui.Box { h: .Fixed(line_h), align: .Center, style: v.style(ui.Style { bg: if i % 2 == 0 { ink(SECOND) } else { .None } }) }) { mut v =>
+                let cells: Vec<str> = if mark.len() > 0 { [c.clone() for c in lines[i].split(mark)] } else { [lines[i].clone()] }
+                for c in 0..std.num.min(cells.len(), columns) {
+                    v.row_ix(c, ui.Box { w: .Fixed(size.w / columns.to_f32()), pad: ui.Insets.xy(2.0, 0.0) }) { mut v => line_in(mut v, "text", cells[c], line_h * 0.53, SANS, TEXT) }
+                }
+            }
+        }
+    }
+}
+
+/// The room "Queued" and its button take.
+priv const STATUS_W: f32 = 118.0
+
+priv fn can_send_now(s: State, b: Block) -> bool { b.key.starts_with("q-") && b.of == s.page.session && can_hurry(s) }
+
+/// How wide the files in a bubble are. Several take the whole line.
+priv fn files_wide(b: Block) -> f32 {
+    if b.files.len() == 0 { return 0.0 }
+    if b.files.len() > 1 { return b.room }
+    if is_video(b.files[0]) { return b.room }
+    if is_picture(b.files[0]) { 220.0 } else { tile_size(b).w }
+}
+
+/// Whether any line holds a link or a pill.
+priv fn has_links(parts: Vec<Laid>) -> bool { parts.any({ p => p is .Text { lines, .. } && lines.any({ l => l.runs.any({ r => r.link.len() > 0 }) }) }) }
+
+/// A bubble is as wide as its longest line, so short messages stay small.
+priv fn bubble_width(b: Block) -> f32 { std.num.min(std.num.max(std.num.max(b.wide, files_wide(b)), 8.0), 552.0) }
+
+/// Everything a block's drawing depends on, so an unchanged one is reused.
+priv fn block_rev(s: State, b: Block) -> u64 {
+    let h = b.rev * 2048
+    if b.files.len() > 1 { h += std.num.min(s.reels.lookup(files_key(b)) ?? 0, 31) * 64; if s.expanded.contains(files_key(b)) { h += 32 } }
+    if can_send_now(s, b) { h += if s.hurried.contains(b.of) { 24 } else { 8 } }
+    if is_found(s, b) { h += 4 }
+    if s.expanded.contains(b.key) { h += 1 }
+    if s.copied.len() > 0 && b.text.contains(s.copied) { h += 2 }
+    if is_light(s) { h + (1 << 60) } else { h }
+}
+
+pub fn draw_transcript(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let more = s.page.session.len() > 0 && (s.page.cursor ?? s.page.start) > 0
+    if more {
+        v.col("older", ui.Box { max_w: 780.0, pad: ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(.Older)
+            draw_bones(mut v, 2, column_room(v.width() - side_width(s, v.width()) - files_width(s, v.width())))
+        }
+    }
+    v.col("column", ui.Box { max_w: 780.0, pad: ui.Insets { left: 24.0, top: if more { 0.0 } else { 16.0 }, right: 24.0, bottom: 19.0 } }) { mut v =>
+        if s.page.session.len() == 0 {
+            if s.loading && s.open.len() > 0 { draw_bones(mut v, 3, column_room(v.width() - side_width(s, v.width()) - files_width(s, v.width()))) }
+            return
+        }
+        let tail = first_waiting(s)
+        for i in 0..s.blocks.len() {
+            if i == tail { draw_working(mut v, s.page, s.blocks, tail) }
+            if i > 0 || more || (i == tail && s.page.running) { v.spacer("above-${s.blocks[i].key}", .Fill, .Fixed(if i > 0 && is_live(s.blocks[i]) && is_live(s.blocks[i - 1]) { 10.0 } else { 16.0 })) }
+            if has_bar(s, s.blocks[i]) {
+                v.row("found-${s.blocks[i].key}", ui.Box { gap: BAR_W - 2.0 }) { mut v =>
+                    v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: ink(PRIMARY) }) })
+                    v.col_rev(s.blocks[i].key, block_rev(s, s.blocks[i]), ui.Box { gap: block_gap(s.blocks[i]) }) { mut v => draw_block(s, mut v, s.blocks[i]) }
+                }
+                continue
+            }
+            v.col_rev(s.blocks[i].key, block_rev(s, s.blocks[i]), ui.Box { gap: block_gap(s.blocks[i]) }) { mut v => draw_block(s, mut v, s.blocks[i]) }
+        }
+        if tail == s.blocks.len() { draw_working(mut v, s.page, s.blocks, tail) }
+        for r in s.page.requests { if r.method != "secret" { v.spacer("above-${r.id}", .Fill, .Fixed(16.0)); draw_request(s, mut v, r) } }
+    }
+}
+
+/// Whether a message hasn't reached Nako's turn yet.
+priv fn is_waiting(b: Block) -> bool { b.body is .User { note } && (note == "Queued" || note == "Sending") }
+
+pub fn is_live(b: Block) -> bool { b.key.starts_with("live-") }
+
+/// Where the messages still waiting start, after everything the turn has done so far.
+priv fn first_waiting(s: State) -> u64 {
+    for i in 0..s.blocks.len() { if is_waiting(s.blocks[i]) { return i } }
+    s.blocks.len()
+}
+
+/// Says Nako is working, unless its reply is already being written above.
+pub fn draw_working(mut v: ui.View<Msg>, page: Page, blocks: Vec<Block>, tail: u64, apart: f32 = 16.0) needs { Theme } {
+    if !page.running || (tail > 0 && is_live(blocks[tail - 1]) && blocks[tail - 1].body is .Reply { .. }) { return }
+    let moving = page.live is .Some(live) && live.tools.any({ t => t.id == "handoff" && t.state == "running" })
+    if tail > 0 { v.spacer("above-working", .Fill, .Fixed(if is_live(blocks[tail - 1]) { 10.0 } else { apart })) }
+    v.row("working", ui.Box { h: .Fixed(21.0), align: .Center }) { mut v => words_in(mut v, "text", if moving { "starting a new thread…" } else { "working…" }, BODY_PT, SANS, MUTED) }
+}
+
+/// The space between a block's own parts.
+priv fn block_gap(b: Block) -> f32 { match b.body { .Tools { .. } => 4.0, .System | .Handoff => 4.0, _ => 8.0 } }
+
+priv fn choice_label(choice: str) -> str {
+    match choice {
+        "once" => "Allow once",
+        "thread_read" => "Always allow this read in thread",
+        "session" => "Allow this session",
+        "always" => "Always allow",
+        "deny" => "Deny",
+        _ => choice.clone(),
+    }
+}
+
+priv fn answer_to(s: State, request: str, qid: str) -> str {
+    for a in s.answers { if a.request == request && a.qid == qid { return a.text.clone() } }
+    ""
+}
+
+/// The text of the open requests in lines, and which button starts each row. `of` is what they were made from.
+pub struct AskedLines { pub of: str = "", pub lines: Map<str, Vec<str>> = Map.new(), pub rows: Map<str, Vec<u64>> = Map.new() }
+
+priv fn lines_in(mut w: Widths, sh: ui.Window, raw: str, room: f32, pt: f32, face: u8) -> Vec<str> needs { ui.WindowHost } {
+    let text = raw.replace("\r", "").replace("\t", "    ")
+    // The space a line broke at would make a full line too wide to draw.
+    [cut(text, span.from, span.to).trim_end() for span in break_lines(mut w, sh, text, room, pt, face)]
+}
+
+priv fn rows_in(mut w: Widths, sh: ui.Window, labels: Vec<str>, room: f32, gap: f32) -> Vec<u64> needs { ui.WindowHost } {
+    let out: Vec<u64> = [0]
+    let used: f32 = 0.0
+    for i in 0..labels.len() {
+        let wide = width_of(mut w, sh, labels[i], 11.0, SANS_MEDIUM) + 22.0
+        if used > 0.0 && used + wide > room { out.push(i); used = 0.0 }
+        used += wide + gap
+    }
+    out
+}
+
+/// Breaks what the open requests say into lines. Blood's own wrapping can leave out the end of a long command.
+pub fn prepare_asked(mut s: State, mut w: Widths, sh: ui.Window, width: f32) -> bool needs { ui.WindowHost } {
+    let of = if s.page.requests.len() == 0 { "" } else { "$width ${std.json.encode(s.page.requests)}" }
+    if of == s.asked_lines.of { return false }
+    let room = width - 28.0
+    let out = AskedLines { of }
+    for r in s.page.requests {
+        out.lines.insert("${r.id} description", lines_in(mut w, sh, r.params.description, room, 13.0, SANS))
+        out.lines.insert("${r.id} command", lines_in(mut w, sh, r.params.command, room - 20.0, 12.0, ui.FACE_MONO))
+        out.rows.insert(r.id.clone(), rows_in(mut w, sh, [choice_label(c) for c in r.params.choices], room, 8.0))
+        for q in r.params.questions {
+            out.lines.insert("${r.id} q ${q.qid}", lines_in(mut w, sh, q.question, room, 13.0, SANS_MEDIUM))
+            out.rows.insert("${r.id} q ${q.qid}", rows_in(mut w, sh, q.choices, room, 6.0))
+        }
+    }
+    s.asked_lines = move out
+    true
+}
+
+priv fn draw_lines(mut v: ui.View<Msg>, key: str, lines: Vec<str>, pt: f32, face: u8, tall: f32) needs { Theme } {
+    v.col(key, ui.Box {}) { mut v => for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed(tall), align: .Center }) { mut v => words_in(mut v, "text", lines[i], pt, face, TEXT) } } }
+}
+
+/// Buttons in the rows `starts` gives.
+@inline
+priv fn button_rows(mut v: ui.View<Msg>, n: u64, starts: Vec<u64>, gap: f32, draw: |mut ui.View<Msg>, u64| -> ()) {
+    v.col("choices", ui.Box { gap }) { mut v =>
+        for r in 0..starts.len() {
+            v.row_ix(r, ui.Box { gap }) { mut v => for i in starts[r]..(if r + 1 < starts.len() { starts[r + 1] } else { n }) { draw(mut v, i) } }
+        }
+    }
+}
+
+priv fn draw_request(s: State, mut v: ui.View<Msg>, r: Request) needs { Theme } {
+    let approval = r.method == "approval"
+    // Nothing can be allowed before all of it can be read.
+    let .Some(about) = s.asked_lines.lines.lookup("${r.id} description") else { return }
+    let .Some(command) = s.asked_lines.lines.lookup("${r.id} command") else { return }
+    let card = v.style(ui.Style {
+        bg: ink(CARD), radius: 14.0, pad: ui.Insets.all(14.0), border_w: 1.0
+        border: if approval { .Some(ui.Color.over_srgb(shade(CARD), shade(WARNING), 0.32)) } else { edge_on(CARD, 0.14) }
+    })
+    v.col("request-${r.id}", ui.Box { gap: if approval { 10.0 } else { 12.0 }, style: card }) { mut v =>
+        if approval {
+            v.row("ask", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v => words_in(mut v, "text", "Needs your ok.", 13.0, SANS_MEDIUM, WARNING) }
+            if r.params.description.len() > 0 { draw_lines(mut v, "description", about, 13.0, SANS, 20.0) }
+            if r.params.command.len() > 0 {
+                v.col("command", ui.Box { style: v.style(ui.Style { bg: ink(SECOND), radius: 8.0, pad: ui.Insets.all(10.0) }) }) { mut v => draw_lines(mut v, "text", command, 12.0, ui.FACE_MONO, 18.0) }
+            }
+            let choices = r.params.choices.clone()
+            button_rows(mut v, choices.len(), (s.asked_lines.rows.lookup(r.id) ?? [0]).clone(), 8.0) { mut v, i =>
+                let c = choices[i].clone()
+                let msg = Msg.Approve { request: r.id.clone(), choice: c.clone() }
+                if c == "deny" { small_button(mut v, c, choice_label(c), r.answerable, msg, CARD, true) } else { submit_button(mut v, c, choice_label(c), r.answerable, msg) }
+            }
+            return
+        }
+        for q in r.params.questions {
+            let said = answer_to(s, r.id, q.qid)
+            let key = "${r.id} q ${q.qid}"
+            v.col("q-${q.qid}", ui.Box { gap: 8.0 }) { mut v =>
+                draw_lines(mut v, "question", (s.asked_lines.lines.lookup(key) ?? []).clone(), 13.0, SANS_MEDIUM, 20.0)
+                let choices = q.choices.clone()
+                if choices.len() > 0 {
+                    button_rows(mut v, choices.len(), (s.asked_lines.rows.lookup(key) ?? [0]).clone(), 6.0) { mut v, i =>
+                        let c = choices[i].clone()
+                        let msg = Msg.Reply { request: r.id.clone(), qid: q.qid.clone(), text: c.clone() }
+                        if said == c { submit_button(mut v, c, c, r.answerable, msg) } else { small_button(mut v, c, c, r.answerable, msg, CARD, true) }
+                    }
+                }
+                field_in(mut v, "answer", "Type your answer...", said) { move text => Msg.Reply { request: r.id.clone(), qid: q.qid.clone(), text } }
+                v.on_key(.Enter, ui.Mods {}, .SendAnswers(r.id.clone()))
+            }
+        }
+        v.row("send", ui.Box { justify: .End }) { mut v => submit_button(mut v, "go", "Send answers", r.answerable, .SendAnswers(r.id.clone())) }
+    }
+}
+
+/// Takes the composer's place while Nako waits for a secret.
+pub fn draw_secret(s: State, mut v: ui.View<Msg>, r: Request) needs { Theme } {
+    let box = v.style(ui.Style { radius: 22.0, bg: ink(CARD), border_w: 1.0, border: tint(PRIMARY, 0.5), pad: ui.Insets.xy(16.0, 12.0) })
+    v.col("secret", ui.Box { max_w: 780.0, gap: 8.0, style: box }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            icon_in(s, mut v, "key", "key_round_pink", 15.0, 1.0)
+            words_in(mut v, "name", r.params.name, 12.0, ui.FACE_MONO, TEXT)
+            if r.params.replace { words_in(mut v, "new", "new value", 11.0, SANS, MUTED) }
+            line_in(mut v, "note", r.params.note, 11.0, SANS, MUTED)
+            icon_button(s, mut v, "decline", "close", "Not now", .SaveSecret { request: r.id.clone(), value: .None })
+        }
+        v.row("entry", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if s.secret_shown { field_in(mut v, "value", "Paste the secret", s.secret) { move text => Msg.Secret(move text) } } else {
+                let st = v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), radius: 17.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if s.secret.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
+                v.text_field("hidden", "Paste the secret", s.secret_dots, ui.FieldSpec { h: .Fixed(34.0), style: st }) { move change => Msg.Hidden(move change) }
+            }
+            v.on_key(.Enter, ui.Mods {}, .SaveSecret { request: r.id.clone(), value: .Some(s.secret.clone()) })
+            icon_button(s, mut v, "eye", if s.secret_shown { "eye_off" } else { "eye" }, if s.secret_shown { "Hide secret" } else { "Show secret" }, .ShowSecret)
+            draw_send(s, mut v, "save", "Save secret", s.secret.len() > 0, .SaveSecret { request: r.id.clone(), value: .Some(s.secret.clone()) })
+        }
+    }
+}

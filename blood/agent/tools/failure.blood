@@ -1,0 +1,39 @@
+/// Tool APIs can return a failure as data. This says whether one did, and why.
+namespace nako_agent.tools
+
+priv const EXIT_OUTPUT_TAIL: u64 = 400
+
+priv fn output_tail(output: Option<view std.json.Value>) -> str {
+    let .Some(value) = output else { return "" }
+    let trimmed = nako_agent.text.trim(value.as_str() ?? "")
+    if nako_agent.text.units(trimmed) > EXIT_OUTPUT_TAIL { "…${nako_agent.text.tail(trimmed, EXIT_OUTPUT_TAIL)}" } else { trimmed }
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) { .Some(found) => found.as_str(), .None => .None }
+}
+
+/// The exit code a shell result reported, when it has one.
+pub fn exit_code_of(value: std.json.Value) -> Option<i64> {
+    match value.get_view("exit_code") { .Some(code) => code.as_i64(), .None => .None }
+}
+
+pub fn tool_failure(name: str, value: std.json.Value) -> Option<str> {
+    if value is .Str { value: text } { return if text.starts_with("Error: ") { .Some(text.clone()) } else { .None } }
+    if !value.is_object() { return .None }
+    if text_of(value, "error") is .Some(error) && !nako_agent.text.is_blank(error) { return .Some(error.clone()) }
+    // How a background process ended is the report's content; the call itself worked.
+    let report = text_of(value, "session_id").is_some() && text_of(value, "status").is_some()
+    if !report && exit_code_of(value) is .Some(code) && code != 0 {
+        let tail = output_tail(value.get_view("output"))
+        return .Some(if tail == "" { "Process exited with code $code" } else { "Process exited with code $code\n$tail" })
+    }
+    if name == "tool_call" && value.get_view("results") is .Some(results) {
+        let failed: Vec<str> = []
+        for i in 0..results.len() {
+            if results.at_view(i) is .Some(item) && tool_failure("", item) is .Some(reason) { failed.push("Call ${i + 1}: $reason") }
+        }
+        if failed.len() > 0 { return .Some(std.text.join(failed, "\n")) }
+    }
+    .None
+}

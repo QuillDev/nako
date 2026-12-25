@@ -1,0 +1,327 @@
+/// Hosted desktops: the list, and what each one is doing.
+namespace nako_desktop
+
+/// `up` is how long it has been running, worked out here from `since`.
+@derive(std.Json)
+pub struct DesktopInfo {
+    pub name: str,
+    pub state: str,
+    pub since: Option<f64>,
+    pub instance: str = "",
+    pub owner_chat: Option<str>,
+    pub task: str = "",
+    pub stack: str = "",
+    pub preview: str = "",
+    pub up: str = "",
+}
+
+@derive(std.Json)
+pub struct ChatDesktops { pub rows: Vec<DesktopInfo>, pub active: Option<str> }
+
+/// The desktops loaded for one place: a chat, or every desktop when `of` is "*".
+pub struct Desks {
+    pub of: str = "",
+    pub rows: Option<Vec<DesktopInfo>> = .None,
+    /// The one the chat is using now.
+    pub active: str = "",
+    pub loading: bool = false,
+    pub loaded_at: u64 = 0,
+    pub busy: Vec<str> = [],
+    pub error: str = "",
+    /// Why the last start, stop or delete didn't work.
+    pub failed: str = "",
+}
+
+pub enum DeskAsk {
+    Load { of: str, preview: bool },
+    /// `verb` is start, stop or purge, or empty to create.
+    Do { name: str, verb: str },
+    LoadMachines,
+    /// `verb` is stop or forget.
+    DoMachine { id: str, verb: str },
+}
+
+priv const SLOW: u64 = 90_000
+
+priv fn shot_of(key: str, jpeg: str) -> Option<Pixels> {
+    let .Some(bytes) = (try std.enc.base64_decode_vec(jpeg, .Standard)).ok() else { return .None }
+    let .Some(art) = (try image.decode(bytes, image.Caps {})).ok() else { return .None }
+    .Some(Pixels { path: key.clone(), w: art.w, h: art.h, rgba: art.pixels.clone() })
+}
+
+priv fn uptime(since: f64) -> str needs { std.sys.Clock } {
+    let minutes = (std.num.max(now_secs() - since, 0.0) / 60.0).to_u64()
+    if minutes < 1 { return "<1m" }
+    if minutes < 60 { return "${minutes}m" }
+    let hours = minutes / 60
+    if hours < 48 { "${hours}h ${minutes % 60}m" } else { "${hours / 24}d" }
+}
+
+priv fn load_desks(server: Server, of: str, preview: bool) -> News
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    let got = if of == "*" { ChatDesktops { rows: read<Vec<DesktopInfo>>(server, "/api/desktops")?, active: .None } } else {
+        read<ChatDesktops>(server, "/api/sessions/${segment(of)}/desktops${if preview { "?preview=1" } else { "" }}")?
+    }
+    let rows: Vec<DesktopInfo> = []
+    let shots: Vec<Pixels> = []
+    for d in got.rows {
+        if shot_of(d.name, d.preview) is .Some(shot) { shots.push(shot.clone()) }
+        rows.push(DesktopInfo { preview: "", up: if d.since is .Some(at) { uptime(at) } else { "" }, ..d.clone() })
+    }
+    News.Desktops { of: of.clone(), rows, active: got.active ?? "", shots }
+}
+
+pub fn answer_desks(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<DeskAsk>, news: std.sync.Channel<News>)
+    needs { Wire, std.sys.Clock }
+{
+    while (try asks.recv()).ok() is .Some(ask) {
+        let server = server_on(line)
+        let item = match ask {
+            .Load { of, preview } => try { load_desks(server, of, preview)? } catch {
+                // Older servers don't have a chat's own desktops.
+                Refused { message } => if message == MISSING && of != "*" { News.Desktops { of: of.clone(), rows: [], active: "", shots: [] } } else { News.NoDesktops { of: of.clone(), error: if message == MISSING { "404: Not Found" } else { message } } },
+            },
+            .Do { name, verb } => try {
+                let to = if verb.len() == 0 { http.ClientRequest.post("${server.url}/api/desktops").with_json_body("{\"name\":${std.json.encode<str>(name)}}") } else {
+                    http.ClientRequest.post("${server.url}/api/desktops/${segment(name)}/$verb").with_json_body("{}")
+                }
+                // Starting one waits for its browser.
+                let _ = call(server, to.with_timeout(http.ClientTimeout { headers_ms: SLOW, total_ms: SLOW, idle_ms: SLOW }))?
+                News.DesktopDone { name: name.clone(), error: "" }
+            } catch { Refused { message } => News.DesktopDone { name: name.clone(), error: message } },
+            .LoadMachines => try { News.MachinesRead { rows: .Some(read<Vec<Machine>>(server, "/api/machines")?), error: "" } } catch { Refused { message } => News.MachinesRead { rows: .None, error: if message == MISSING { "Update the server to use local desktops." } else { message } } },
+            .DoMachine { id, verb } => try {
+                let _ = call(server, http.ClientRequest.post("${server.url}/api/machines/${segment(id)}/$verb").with_json_body("{}"))?
+                News.MachineChanged { id: id.clone(), verb: verb.clone(), error: "" }
+            } catch { Refused { message } => News.MachineChanged { id: id.clone(), verb: verb.clone(), error: message } },
+        }
+        tell(line, server, news, move item)
+    }
+}
+
+/// Opens a running desktop or starts a stopped one.
+pub fn primary_of(d: DesktopInfo) -> Option<(str, Msg)> {
+    if d.state == "stopped" { return .Some(("Start", Msg.DoDesktop { name: d.name.clone(), verb: "start" })) }
+    if d.state == "running" && d.instance.len() > 0 { return .Some(("Open", Msg.OpenDesktop { name: d.name.clone(), instance: d.instance.clone() })) }
+    .None
+}
+
+pub fn state_ink(d: DesktopInfo) -> u32 { if d.state == "running" { SUCCESS } else if d.state == "starting" { WARNING } else { MUTED } }
+
+/// The desktop's last picture, scaled to fit, or what state it is in.
+pub fn draw_shot(s: State, mut v: ui.View<Msg>, d: DesktopInfo, w: f32) needs { Theme } { draw_shot_in(s, mut v, d, w, false) }
+
+priv fn draw_shot_in(s: State, mut v: ui.View<Msg>, d: DesktopInfo, w: f32, small: bool) needs { Theme } {
+    let h = w * 9.0 / 16.0
+    v.row("shot", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: ink(CARD), radius: if small { 6.0 } else { 10.0 }, border_w: 1.0, border: edge_on(CARD, 0.08), clip_children: true }) }) { mut v =>
+        if primary_of(d) is .Some(does) { if !s.desks.busy.contains(d.name) { v.on_click(does.1.clone()) } }
+        if d.state == "running" && s.shots.lookup(d.name) is .Some(p) {
+            let scale = std.num.min(w / p.w, h / p.h)
+            v.image("picture", ui.Size { w: p.w * scale, h: p.h * scale }, p.id)
+            return
+        }
+        v.col("none", ui.Box { w: .Hug, gap: if small { 4.0 } else { 8.0 }, align: .Center }) { mut v =>
+            icon_in(s, mut v, "icon", if d.state == "stopped" { "monitor_off" } else { "monitor" }, if small { 18.0 } else { 28.0 }, 0.6)
+            words_in(mut v, "text", if d.state == "stopped" { "Stopped" } else if d.state == "starting" { "Starting" } else { "No preview" }, if small { 11.0 } else { 13.0 }, SANS, MUTED)
+        }
+    }
+}
+
+priv fn meta(s: State, mut v: ui.View<Msg>, key: str, icon: str, text: str) needs { Theme } {
+    v.row(key, ui.Box { h: .Fixed(14.0), gap: 5.0, align: .Center }) { mut v =>
+        icon_in(s, mut v, "icon", icon, 13.0, 0.6)
+        line_in(mut v, "text", text, 11.0, SANS, MUTED)
+    }
+}
+
+/// In a narrow window each desktop is a row with a small picture.
+priv fn draw_desktop_row(s: State, mut v: ui.View<Msg>, d: DesktopInfo, w: f32) needs { Theme } {
+    let shot = std.num.min(w * 0.39, 210.0)
+    v.col("desktop-${d.name}", ui.Box { w: .Fixed(w) }) { mut v =>
+        v.row("row", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 17.0 } }) { mut v =>
+            draw_shot_in(s, mut v, d, shot, true)
+            draw_desktop_details(s, mut v, d, true)
+        }
+        rule(mut v, "line")
+    }
+}
+
+priv fn draw_desktop(s: State, mut v: ui.View<Msg>, d: DesktopInfo, w: f32) needs { Theme } {
+    v.col("desktop-${d.name}", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v =>
+        draw_shot(s, mut v, d, w)
+        draw_desktop_details(s, mut v, d, false)
+    }
+}
+
+priv fn draw_desktop_details(s: State, mut v: ui.View<Msg>, d: DesktopInfo, small: bool) needs { Theme } {
+    v.row("details", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("title", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                dot_in(mut v, "dot", state_ink(d), 7.0)
+                line_in(mut v, "name", d.name, 13.0, SANS_MEDIUM, TEXT)
+            }
+            if d.task.len() > 0 { meta(s, mut v, "task", "calendar_clock", d.task) }
+            if d.owner_chat is .Some(id) {
+                v.row("chat", ui.Box { h: .Fixed(14.0), gap: 5.0, align: .Center }) { mut v =>
+                    v.on_click(.Pick(id.clone()))
+                    icon_in(s, mut v, "icon", "message_square", 13.0, 0.6)
+                    let title = title_of(s, id)
+                    line_in(mut v, "text", if title.len() > 0 { title } else { "Open chat" }, 11.0, SANS, MUTED)
+                }
+            }
+            if d.stack.len() > 0 { meta(s, mut v, "stack", "boxes", "Stack · ${d.stack}") }
+            if small || (d.task.len() == 0 && d.stack.len() == 0 && d.owner_chat is .None) {
+                line_in(mut v, "status", if d.state == "running" { if d.up.len() > 0 { "Running · ${d.up}" } else { "Running" } } else if d.state == "starting" { "Starting" } else { "Stopped" }, 11.0, SANS, MUTED)
+            }
+        }
+        if s.desks.busy.contains(d.name) { icon_in(s, mut v, "busy", "loader", 16.0, 0.6); return }
+        if !small && primary_of(d) is .Some(does) {
+            if d.state == "running" {
+                v.row("main", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, bg: ink(BUTTON), hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON), pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
+                    v.on_click(does.1.clone())
+                    words_in(mut v, "text", does.0, 13.0, SANS_MEDIUM, TEXT)
+                    icon_in(s, mut v, "icon", "expand", 13.0, 1.0)
+                }
+            } else { pill_button(mut v, "main", does.0, false, true, does.1.clone()) }
+        }
+        v.row("more", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, radius: 14.0, hover_bg: veil(0.06) }) }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
+        v.on_input { move e => if presses(e) { .Send(.DesktopMenu { name: d.name.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
+    }
+}
+
+priv fn draw_new(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let ready = s.linked && s.me.connected
+    v.row("new", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, border_w: 1.0, border: veil(0.08), hover_bg: if ready { veil(0.06) } else { .None }, opacity: if ready { 1.0 } else { 0.5 }, pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
+        if ready { v.on_click(.NewDesktop) }
+        icon_in(s, mut v, "icon", "plus", 14.0, 1.0)
+        words_in(mut v, "text", "New", 13.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+/// Blank cards shown until the first list arrives.
+priv fn draw_desktops_waiting(mut v: ui.View<Msg>, across: u64, card: f32) needs { Theme } {
+    if across == 1 {
+        let shot = std.num.min(card * 0.39, 210.0)
+        for i in 0..4u64 {
+            v.col_at("waiting", i, ui.Box { w: .Fixed(card) }) { mut v =>
+                v.row("row", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 17.0 } }) { mut v =>
+                    v.rect("shot", ui.Box { w: .Fixed(shot), h: .Fixed(shot * 9.0 / 16.0), style: v.style(ui.Style { bg: ink(CARD), radius: 6.0 }) })
+                    v.col("bars", ui.Box { gap: 8.0 }) { mut v => grey_bar(mut v, "name", 108.0, 12.0, 6.0); grey_bar(mut v, "about", 65.0, 12.0, 6.0) }
+                }
+                rule(mut v, "line")
+            }
+        }
+        return
+    }
+    for line in 0..4 / across {
+        v.row_at("waiting", line, ui.Box { gap: 20.0 }) { mut v =>
+            for i in 0..across {
+                v.col_ix(i, ui.Box { w: .Fixed(card), gap: 12.0 }) { mut v =>
+                    v.rect("shot", ui.Box { w: .Fixed(card), h: .Fixed(card * 9.0 / 16.0), style: v.style(ui.Style { bg: ink(CARD), radius: 10.0 }) })
+                    v.col("bars", ui.Box { gap: 8.0 }) { mut v => grey_bar(mut v, "name", 108.0, 12.0, 6.0); grey_bar(mut v, "about", 65.0, 12.0, 6.0) }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_desktops(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let width = std.num.min(v.width() - side_width(s, v.width()) - 65.0, 820.0)
+    let across: u64 = if width < 620.0 { 1 } else { 2 }
+    let card = if across == 1 { width } else { (width - 20.0) / 2.0 }
+    page_in(s, mut v, "Desktops", 884.0, { mut v => if s.desks_on == .Some(true) { draw_new(s, mut v) } }) { mut v =>
+        v.col("grid", ui.Box { gap: if across == 1 { 0.0 } else { 24.0 }, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            draw_machines(s, mut v, width)
+            if s.me.role != "owner" { return }
+            let up = s.linked && s.me.connected
+            if !up || s.desks_on != .Some(true) {
+                if up && s.desks_on is .None && !s.modules_failed { return }
+                v.col("off", ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 20.0) }) { mut v =>
+                    words_in(mut v, "why", if !up { "Not connected to Nako." } else if s.modules_failed { "Modules are unavailable." } else { "Hosted desktops aren’t enabled." }, 13.0, SANS, MUTED)
+                    pill_button(mut v, "manage", "Manage modules", false, true, .Tab("modules"))
+                }
+                return
+            }
+            let wrong = if s.desks.failed.len() > 0 { s.desks.failed } else { s.desks.error }
+            if wrong.len() > 0 {
+                v.row("error", ui.Box { align: .Center }) { mut v =>
+                    line_in(mut v, "text", wrong, 11.0, SANS, DANGER)
+                    icon_button(s, mut v, "dismiss", "close", "Dismiss", .DismissDesks)
+                }
+            }
+            let .Some(rows) = s.desks.rows else {
+                if wrong.len() == 0 { draw_desktops_waiting(mut v, across, card) }
+                return
+            }
+            if rows.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(0.0, 16.0) }) { mut v => words_in(mut v, "text", "No desktops yet.", 13.0, SANS, MUTED) } }
+            let at: u64 = 0
+            while at < rows.len() {
+                let end = std.num.min(at + across, rows.len())
+                v.row_at("line", at, ui.Box { gap: 20.0 }) { mut v => for i in at..end { if across == 1 { draw_desktop_row(s, mut v, rows[i], card) } else { draw_desktop(s, mut v, rows[i], card) } } }
+                at = end
+            }
+        }
+    }
+}
+
+pub fn load_modules(mut s: State) { if s.me.role == "owner" { s.tab_asks.push(.Read { part: "modules", path: "/api/modules" }) } }
+
+pub fn note_modules(mut s: State, modules: Vec<ModuleInfo>) {
+    s.modules_failed = false
+    s.desks_on = .Some(modules.any({ m => m.name == "desktops" && m.enabled }))
+}
+
+/// The chat or page whose desktops should be loaded now, or empty for none.
+pub fn desks_wanted(s: State) -> str {
+    if s.desks_on != .Some(true) { return "" }
+    if s.tab == "desktops" { return "*" }
+    if s.tab.len() == 0 && s.page.session.len() > 0 && s.page.session == s.open { s.open.clone() } else { "" }
+}
+
+/// How long the loaded list stays good. `.None` means until something changes.
+priv fn desks_fresh_ns(s: State) -> Option<u64> {
+    let second: u64 = 1_000_000_000
+    if s.viewer is .Some(_) { return .None }
+    if s.desks.of == "*" { return .Some(5 * second) }
+    if s.desks.error.len() > 0 { return .Some(15 * second) }
+    let shown = !s.live.small && live_desk(s) is .Some(_)
+    if shown && s.page.running { return .Some(second / 2) }
+    if shown || s.page.running { return .Some(2 * second) }
+    let any = s.desks.rows is .Some(rows) && rows.len() > 0
+    if any { .Some(5 * second) } else { .None }
+}
+
+/// Asks for the desktops of what's on show when they're due.
+pub fn poll_desks(mut s: State) needs { std.sys.Clock } {
+    let of = desks_wanted(s)
+    if of != s.desks.of {
+        s.live = LivePicture {}
+        for d in s.desks.rows ?? [] { if s.shots.remove(d.name) is .Some(p) { s.dropped.push(p.id) } }
+        s.desks = Desks { of: of.clone(), busy: s.desks.busy.clone() }
+    }
+    if of.len() == 0 || !s.linked || s.desks.loading || s.desks.busy.len() > 0 { return }
+    let now = std.sys.Clock.now()
+    if s.desks.loaded_at > 0 {
+        let .Some(fresh) = desks_fresh_ns(s) else { return }
+        if now - s.desks.loaded_at < fresh { return }
+    }
+    s.desks.loading = true
+    s.desks.loaded_at = now
+    // Before the first answer nobody knows whether there is a picture to show.
+    let preview = !s.live.small && (s.desks.rows is .None || live_desk(s) is .Some(_) || s.desks.active.len() == 0)
+    s.desk_asks.push(.Load { of, preview })
+}
+
+pub fn valid_desktop_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 31 || name.byte(0) == '-' { return false }
+    for i in 0..name.len() { let c = name.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    true
+}
+
+pub fn act_desktop(mut s: State, move name: str, move verb: str) {
+    if s.desks.busy.contains(name) { return }
+    s.desks.busy.push(name.clone())
+    s.desks.failed = ""
+    s.desk_asks.push(.Do { name, verb })
+}

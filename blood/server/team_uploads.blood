@@ -1,0 +1,149 @@
+/// Files a teammate sends in a team workspace chat. They stay in the chat's own folder, and the model is told `/inputs/` paths, never real ones.
+namespace nako_server
+
+priv const MAX_TEAM_FILES: u64 = 10
+priv const MAX_TEAM_BYTES: u64 = 26_214_400
+priv const MAX_PHOTO_PIXELS: u64 = 24_000_000
+priv const MAX_PHOTO_SIDE: u32 = 1800
+
+/// What was saved with one message. `inputs` holds the files that aren't pictures, as they go to the owner with a request for help.
+priv struct SavedUploads { body: str = "", images: Option<str> = .None, inputs: Option<str> = .None, dirs: Vec<str> = [], count: u64 = 0, bytes: u64 = 0 }
+
+priv fn bad_uploads() -> Refused { refuse("Couldn't attach these files. Check the file types and sizes.") }
+
+/// `count` and `bytes` are what this turn already took.
+priv fn check_uploads(files: Vec<Upload>, count: u64, bytes: u64) -> u64 fails { Refused } {
+    let total = bytes
+    for f in files {
+        if f.data.len() == 0 || nako_agent.text.is_blank(f.filename) { fail bad_uploads() }
+        total += f.data.len()
+    }
+    if count + files.len() > MAX_TEAM_FILES || total > MAX_TEAM_BYTES { fail bad_uploads() }
+    total
+}
+
+/// How a photo must be turned to stand upright, from 1 to 8 as in its EXIF tag.
+pub fn photo_turn(b: [u8]) -> u64 {
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xff && b[at + 1] != 0xda {
+        let size = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        let end = at + 2 + size
+        if size < 2 || end > b.len() { return 1 }
+        if b[at + 1] == 0xe1 && size >= 16 && b[at + 4] == 'E' && b[at + 5] == 'x' && b[at + 6] == 'i' && b[at + 7] == 'f' { return exif_turn(b[at + 10..end]) }
+        at = end
+    }
+    1
+}
+
+priv fn two_bytes(t: [u8], i: u64, big: bool) -> u64 { if big { t[i].to_u64() * 256 + t[i + 1].to_u64() } else { t[i + 1].to_u64() * 256 + t[i].to_u64() } }
+
+priv fn exif_turn(t: [u8]) -> u64 {
+    let big = t[0] == 'M'
+    let dir = if big { two_bytes(t, 4, big) * 65_536 + two_bytes(t, 6, big) } else { two_bytes(t, 6, big) * 65_536 + two_bytes(t, 4, big) }
+    if dir + 2 > t.len() { return 1 }
+    for i in 0..two_bytes(t, dir, big) {
+        let e = dir + 2 + i * 12
+        if e + 12 > t.len() { return 1 }
+        if two_bytes(t, e, big) == 0x112 { let v = two_bytes(t, e + 8, big); return if v >= 1 && v <= 8 { v } else { 1 } }
+    }
+    1
+}
+
+/// The picture stood upright.
+pub fn turn_photo(art: image.Image, how: u64) -> image.Image {
+    if how == 1 { return art.clone() }
+    let w = art.w.to_u64()
+    let h = art.h.to_u64()
+    let (nw, nh) = if how >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.with_capacity(art.pixels.len())
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match how {
+                2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x),
+                6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), _ => (w - 1 - y, x),
+            }
+            let from = (sy * w + sx) * 4
+            for i in 0..4 { out.push(art.pixels[from + i]) }
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: out }
+}
+
+/// The picture as the model gets it, in base64. "" for a file that isn't one.
+priv fn team_photo(f: Upload) -> str fails { Refused } {
+    if nako_agent.tools.sniff_image(f.data) == "" {
+        // The name decides, not the type the sender claims.
+        if looks_like_image(Upload { content_type: "", ..f.clone() }) { fail bad_uploads() }
+        return ""
+    }
+    let art = image.decode(f.data, image.Caps { max_pixels: MAX_PHOTO_PIXELS }) ?? fail bad_uploads()
+    let (w, h) = fit_inside(art.w, art.h, MAX_PHOTO_SIDE)
+    if w != art.w || h != art.h { art = image.resize(art, w, h) ?? fail bad_uploads() }
+    art = turn_photo(art, if f.data[0] == 0xff { photo_turn(f.data) } else { 1 })
+    let text = std.enc.base64_str(image.jpeg_encode_420(art, 85) ?? fail bad_uploads(), .Standard)
+    if text.len() > nako_agent.tools.MAX_IMAGE_BASE64 { fail bad_uploads() }
+    text
+}
+
+/// Checks the files and makes their pictures, before any chat is opened or changed. One already prepared is left as it is.
+pub fn prepare_uploads(files: Vec<Upload>) -> Vec<Upload> fails { Refused } {
+    let _ = check_uploads(files, 0, 0)?
+    let out: Vec<Upload> = []
+    for f in files { out.push(if f.photo is .Some(_) { f.clone() } else { Upload { photo: .Some(team_photo(f)?), ..f.clone() } }) }
+    out
+}
+
+/// A name that is safe in a path and in the message.
+pub fn upload_name(given: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(nako_agent.text.trim(given)) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == ' ' || b == '-' { out = "$out${std.text.from_utf8_lossy([b])}" }
+        else if b < 0x80 || b >= 0xc0 { out = if b >= 0xf0 { "${out}__" } else { "${out}_" } }
+    }
+    if out.starts_with(".") || out.starts_with("-") { out = "_${out[1..]}" }
+    nako_agent.text.trim_end(nako_agent.text.head(out, 120)).clone()
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? } }
+
+priv fn drop_uploads(s: SavedUploads) needs { std.sys.Fs } { for d in s.dirs { let _ = (try std.sys.Fs.remove_tree(d)).ok() } }
+
+/// Saves prepared files beside the chat's earlier ones. Nothing stays when one can't be saved.
+priv fn save_uploads(home: str, row: nako_agent.db.Session, text: str, files: Vec<Upload>, count: u64, bytes: u64) -> SavedUploads needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let out = SavedUploads { body: text.clone(), count: count + files.len(), bytes: check_uploads(files, count, bytes)? }
+    let key: Vec<str> = [row.account_id.clone(), row.chat_id.clone() ?? ""]
+    let root = "$home/team-uploads/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(key))))}"
+    let lines: Vec<str> = if text == "" { [] } else { [text.clone()] }
+    let images: Vec<std.json.Value> = []
+    let inputs: Vec<std.json.Value> = []
+    try {
+        for f in files {
+            let photo = f.photo.clone() ?? fail bad_uploads()
+            let name = upload_name(f.filename)
+            let id = nako_gateway.new_uuid()?
+            make_dir("$home/team-uploads")?
+            make_dir(root)?
+            std.sys.Fs.create_dir_mode("$root/$id", 0o700)?
+            out.dirs.push("$root/$id")
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/$id/$name"), .CreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, f.data)?
+            lines.push("[uploaded: /inputs/$id/$name]")
+            let o = std.json.object()
+            if photo == "" {
+                o.push("name", nako_agent.tools.text(name))
+                o.push("data", nako_agent.tools.text(std.enc.base64_str(f.data, .Standard)))
+                inputs.push(o.finish())
+            } else {
+                o.push("type", nako_agent.tools.text("image"))
+                o.push("mimeType", nako_agent.tools.text("image/jpeg"))
+                o.push("base64", nako_agent.tools.text(photo))
+                images.push(o.finish())
+            }
+        }
+    } catch { _ => { drop_uploads(out); fail bad_uploads() } }
+    out.body = std.text.join(lines, "\n")
+    if images.len() > 0 || text.contains("[Image attached at:") { out.images = .Some(nako_gateway.json_list(images).encode()) }
+    if inputs.len() > 0 { out.inputs = .Some(nako_gateway.json_list(inputs).encode()) }
+    out
+}

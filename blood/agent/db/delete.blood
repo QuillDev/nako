@@ -1,0 +1,106 @@
+/// Permanently deletes a chat, all of its threads and everything saved for them.
+namespace nako_agent.db
+
+pub struct DeletedChat {
+    pub ids: Vec<str>,
+    /// Attachments no message names anymore. The caller removes them.
+    pub files: Vec<str>,
+}
+
+/// Settings saved per thread as `<key>:<session id>`.
+priv const THREAD_KEYS: [str; 12] = [
+    "session_effort", "session_speed", "session_preset", "handoff_from", "context_measured", "resume_turn", "task_origin",
+    "portal:work-scope", "team-drive-reference", "member_personal_chat", "migrate:messages", "never_started",
+]
+
+/// The kv key of something saved for a pair, as the TypeScript writes it.
+pub fn pair_key(name: str, first: str, second: str) -> str {
+    let pair: Vec<str> = [first.clone(), second.clone()]
+    "$name:${std.json.encode(pair)}"
+}
+
+/// `<8 hex digits>-`, the random start of every attachment's name.
+priv fn has_upload_prefix(name: str) -> bool {
+    if name.len() < 9 || name.byte(8) != '-' { return false }
+    for i in 0..8 { let c = name.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// The paths a message attached from `dir`.
+priv fn attached_paths(content: str, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in ["[Image attached at: ", "[attached: "] {
+        let from: u64 = 0
+        while (try content.find_from(tag, from)).ok() is .Some(at) {
+            from = at + tag.len()
+            let end = std.text.skip_bytes(content, from, { c => c != ']' && c != '\n' })
+            if end == content.len() || content.byte(end) != ']' { continue }
+            let path = content[from..end].clone()
+            if !path.starts_with("$dir/") { continue }
+            let name = path[dir.len() + 1..].clone()
+            if !name.contains("/") && has_upload_prefix(name) { out.push(path.clone()) }
+        }
+    }
+    out
+}
+
+priv fn attachments_in(ids: Vec<str>, dir: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<str> = []
+    for part in in_parts(ids) {
+        for content in sql.column<str>(sql"SELECT content FROM messages WHERE session_id IN ${sql.list(part)} AND role = 'user' AND content LIKE '%attached%'")? {
+            found.append_move(attached_paths(content, dir))
+        }
+    }
+    unique(found)
+}
+
+/// Whether any message still names an attachment.
+priv fn names_file(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    // The random prefix is its own search token, so this needn't scan every message.
+    let token = "\"${name[..8]}\""
+    let like = "%${name[..9]}%"
+    sql"SELECT id FROM messages WHERE id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $token) AND content LIKE $like LIMIT 1".scalar_opt<i64>()?.is_some()
+}
+
+pub fn delete_chat(session: Session, root_home: str) -> DeletedChat needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { delete_threads(session, root_home)? }
+    }?
+}
+
+priv fn delete_threads(session: Session, root_home: str) -> DeletedChat needs { sql.Db } fails { sql.Error } {
+    let account = session.account_id.clone()
+    let chat = session.chat_id.clone() ?? ""
+    let ids = threads_of_chat(session)?
+    let dir = "$root_home/attachments"
+    let attached = attachments_in(ids, dir)?
+    let keys: Vec<str> = []
+    for id in ids {
+        for key in THREAD_KEYS { keys.push("$key:$id") }
+        for key in ["member_model", "nako_prompt"] { keys.push(pair_key(key, account, id)) }
+        for key in ["claude_cache", "claude_account", "codex_account"] { keys.push(pair_key(key, root_home, id)) }
+    }
+    let refs = ids.clone()
+    if chat != "" {
+        for key in ["yolo:${session.source}:$account:$chat", "worker-origin:$chat", "portal:google-history:$account:$chat"] { keys.push(key.clone()) }
+        refs.push(chat.clone())
+    }
+    for part in in_parts(keys) { let _ = sql"DELETE FROM kv WHERE key IN ${sql.list(part)}".exec()? }
+    for part in in_parts(refs) {
+        let these = sql.list(part)
+        let _ = sql"DELETE FROM chat_group_members WHERE chat IN $these".exec()?
+        let _ = sql"DELETE FROM chat_thread_meta WHERE chat IN $these".exec()?
+        let _ = sql"DELETE FROM session_prs WHERE session IN $these".exec()?
+        let _ = sql"UPDATE chat_groups SET lead_session = NULL WHERE lead_session IN $these".exec()?
+        let _ = sql"DELETE FROM turn_traces WHERE session_id IN $these".exec()?
+        let _ = sql"DELETE FROM owner_requests WHERE session_id IN $these".exec()?
+        let _ = sql"DELETE FROM reply_messages WHERE session_id IN $these".exec()?
+        let _ = sql"DELETE FROM reply_votes WHERE session_id IN $these OR (platform = 'portal' AND channel IN $these)".exec()?
+        // These log GitHub and Drive activity, so only the link to the chat goes.
+        let _ = sql"UPDATE platform_events SET session_id = NULL WHERE session_id IN $these".exec()?
+        let _ = sql"DELETE FROM sessions WHERE id IN $these".exec()?
+    }
+    let files: Vec<str> = []
+    for path in attached { if !names_file(path[dir.len() + 1..])? { files.push(path.clone()) } }
+    DeletedChat { ids, files: move files }
+}

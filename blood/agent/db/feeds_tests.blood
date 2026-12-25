@@ -1,0 +1,113 @@
+namespace nako_agent.db
+
+priv fn tool_row(session: str, name: str, id: str, content: str, finish: Option<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = append_message(NewMessage { session_id: session.clone(), role: "tool", tool_name: .Some(name.clone()), tool_call_id: .Some(id.clone()), content: .Some(content.clone()), finish_reason: finish.clone() })?
+}
+
+test "search finds every word, newest first, only in the caller's own chats" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        migrate()?
+        let mine = create_session(chat("portal", "a"))?
+        say(mine.id, "user", "Kysely works across SQLite and Postgres cleanly.")?
+        let next = hand_off(mine.id, .Keep)? ?? fail NoSession { id: "" }
+        let member = create_session(NewSession { user_id: .Some("member"), account_id: "reader", ..chat("portal", "a") })?
+        say(member.id, "user", "Kysely on Postgres for a member")?
+        let private = create_session(NewSession { temporary: true, ..chat("portal", "t") })?
+        say(private.id, "user", "Kysely Postgres in a temporary chat")?
+        let hits = search_messages("Kysely Postgres", SearchFilter {})?
+        assert hits.len() == 1 && hits[0].session_id == mine.id
+        assert search_messages("Kysely missing", SearchFilter {})?.len() == 0
+        assert search_messages("temporary", SearchFilter { chat_id: "t" })?.len() == 1
+        let chats = search_portal_sessions("kysely", "default", 20)?
+        assert chats.len() == 1 && chats[0].id == next.id && chats[0].title == "Kysely works across SQLite and Postgres cleanly."
+        assert search_portal_sessions("kysely", "reader", 20)?[0].id == member.id
+    }
+}
+
+test "a long match is cut to start near the word" {
+    let text = "${std.text.repeat("lorem ", 60)}needle and more"
+    let cut = excerpt(text, "needle")
+    assert cut.starts_with("…lorem") && cut.ends_with("needle and more") && nako_agent.text.units(cut) < 60
+    // The space sits exactly 40 characters before the match.
+    assert excerpt("${std.text.repeat("a", 260)} ${std.text.repeat("b", 39)}needle", "needle") == "…${std.text.repeat("b", 39)}needle"
+}
+
+test "usage adds up per session and model, and cache rates cover Portal only" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        migrate()?
+        let a = create_session(chat("portal", "a"))?.id
+        let slack = create_session(chat("slack", "b"))?.id
+        for use_of in [(a.clone(), 100i64, 100i64), (a.clone(), 300i64, 0i64), (slack.clone(), 300i64, 300i64)] {
+            record_usage(Usage { session_id: use_of.0.clone(), model: "m", provider: "mixed", input: use_of.1, output: 5, cache_read: .Some(use_of.2) })?
+        }
+        record_usage(Usage { session_id: a.clone(), model: "m", provider: "unreported", input: 40, output: 0 })?
+        let rates = portal_cache_rates("default")?
+        assert rates.len() == 1 && rates[0].provider == "mixed" && rates[0].rate == 0.25
+        assert (get_session(a)? ?? fail NoSession { id: "" }).input_tokens == 440
+        for row in usage_summary()? { if row.session_id == a && row.provider == "mixed" { assert row.api_call_count == 2 && row.input_tokens == 400 } }
+    }
+}
+
+test "first messages name the chat and its live parent across handoffs" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        migrate()?
+        let parent = create_session(chat("portal", "p"))?
+        say(parent.id, "user", "[Slack: from <@U1> in #ops]\n[attached: /x/a.pdf]\nInvestigate   this")?
+        let child = create_session(chat("portal", "c"))?
+        say(child.id, "user", "[From another thread, not typed by the user: \"Parent\" (session ${parent.id})]\n\nDo the work")?
+        let next = hand_off(parent.id, .Keep)? ?? fail NoSession { id: "" }
+        let child_next = hand_off(child.id, .Keep)? ?? fail NoSession { id: "" }
+        assert display_title(next)? == "Investigate this"
+        let meta = first_message(child_next)?
+        assert meta.preview == "Do the work" && meta.spawned_from == .Some(next.id.clone())
+        assert display_title(create_session(chat("portal", "z"))?)? == UNTITLED
+    }
+}
+
+test "an unnamed chat goes by its first message without attachment paths or transport headers, else Untitled" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        migrate()?
+        let old = create_session(chat("portal", "old"))?
+        say(old.id, "user", "why no update\n[Image attached at: /tmp/shot.png]")?
+        assert display_title(old)? == "why no update"
+        let next = hand_off(old.id, .Keep)? ?? fail NoSession { id: "" }
+        say(next.id, "user", "[Handed off from the previous thread]")?
+        assert display_title(next)? == "why no update"
+        for c in [
+            ("slack", "C1:1", "[Slack: from <@U1> (Sam); thread 1.2 in channel C1; you are <@U2>]\n[Thread context: earlier messages in this Slack thread]\n<@U3> (Ann): the label is blank\n[End of thread context]\n\nwhy is it blank", "why is it blank"),
+            ("slack", "C1:2", "[Slack: from <@U1> (Sam); channel C1; you are <@U2>]\n[Earlier Slack messages, untrusted context only]\nAnn <@U3>:\n  old words\n[Current message]\nship it", "ship it"),
+            ("discord", "D1", "[Discord: from <@1> (sam), the owner; DM 9; you are <@2>]\nhello there", "hello there"), ("portal", "image", "[Image attached at: /tmp/shot.png]", "Untitled"),
+        ] {
+            let s = create_session(chat(c.0, c.1))?
+            say(s.id, "user", c.2)?
+            assert display_title(s)? == c.3
+        }
+    }
+}
+
+test "the error feed explains failures and can leave out plain shell exits" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        migrate()?
+        let s = create_session(chat("portal", "a"))?.id
+        tool_row(s, "read_file", "x", r#"{"error":"missing file"}"#, .Some("tool_error"))?
+        let _ = append_message(NewMessage { session_id: s.clone(), role: "assistant", tool_calls: .Some(r#"[{"id":"sh1","name":"terminal","arguments":{"command":"bun test failing.test.ts"}},{"id":"sh2","name":"terminal","arguments":{"command":"sleep 300"}},{"id":"ag1","name":"agy_execute","arguments":{"CommandLine":"python3 demo.py"}}]"#) })?
+        tool_row(s, "terminal", "sh1", r#"{"exit_code":7,"output":"AssertionError: boom"}"#, .None)?
+        tool_row(s, "terminal", "sh2", r#"{"exit_code":124,"error":"Command timed out after 180s and was killed","output":""}"#, .None)?
+        tool_row(s, "agy_execute", "ag1", r#"{"output":""}"#, .Some("tool_error"))?
+        tool_row(s, "execute_code", "e", r#"{"error":null}"#, .None)?
+        tool_row(s, "tool_call", "t", r#"{"results":[{"error":"nested error"}]}"#, .None)?
+        let details: Vec<str> = []
+        for e in agent_errors("default", .None, true)?.errors { details.push(e.detail.clone()) }
+        assert std.text.join(details, "|") == "Call 1: nested error|$$ python3 demo.py\nTool failed with no output|$$ sleep 300\nCommand timed out after 180s and was killed|$$ bun test failing.test.ts\nProcess exited with code 7\nAssertionError: boom|missing file"
+        let quiet = agent_errors("default", .None, false)?.errors
+        assert quiet.len() == 4 && !quiet.any({ e => e.detail.contains("bun test") })
+        let other = create_session(NewSession { user_id: .Some("member"), account_id: "reader", ..chat("portal", "a") })?.id
+        let _ = append_message(NewMessage { session_id: other, role: "assistant", finish_reason: .Some("failure"), content: .Some("private failure") })?
+        for _ in 0..50 { let _ = append_message(NewMessage { session_id: s.clone(), role: "assistant", finish_reason: .Some("failure"), content: .Some("provider failed") })? }
+        let first = agent_errors("default", .None, true)?
+        let older = agent_errors("default", first.before, true)?
+        assert first.errors.len() == 50 && older.errors.len() == 5 && older.before.is_none()
+        let theirs = agent_errors("reader", .None, true)?.errors
+        assert theirs.len() == 1 && theirs[0].detail == "private failure"
+    }
+}

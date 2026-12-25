@@ -1,0 +1,15 @@
+Package {
+    name: "nako_gateway"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "nako_agent", source: .Path { path: "../agent" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "nako_sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "nako_tls", source: .Path { path: "../tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    // Only to open databases with nako_sqlite. No C symbols of its own.
+    ffi: Ffi {}
+}

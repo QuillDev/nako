@@ -1,0 +1,280 @@
+/// `http.Tls` over the system OpenSSL. It checks the certificate and the host name, and nothing here can turn that off.
+/// Revocation is not checked.
+namespace nako_tls
+
+/// The library itself. Safe to share between threads: a session is only used by one caller at a time.
+pub shareable extern service C {
+    priv fn open(fd: i32, host: [u8], test_ca: [u8]) -> i64 = "nako_tls_open";
+    priv fn handshake(h: u64, wait_ms: i64) -> i32 = "nako_tls_handshake";
+    priv fn read(h: u64, mut into: [u8], wait_ms: i64) -> i64 = "nako_tls_read";
+    priv fn write(h: u64, data: [u8], wait_ms: i64) -> i64 = "nako_tls_write";
+    priv fn signed(data: [u8], key: [u8], sig: [u8], whole: [u8], note: [u8]) -> i32 = "nako_tls_signed";
+    priv fn rsa_sign(der: [u8], data: [u8], mut sig: [u8]) -> i64 = "nako_tls_rsa_sign";
+    priv fn free(h: u64, polite: i32) -> i32 = "nako_tls_free";
+}
+
+priv const TIMED_OUT: i64 = -1
+priv const SLICE_MS: u64 = 50
+priv const DEFAULT_HANDSHAKE_MS: u64 = 15_000
+priv const MAX_READ: u64 = 65_536
+
+@derive(Copy)
+priv enum Phase { Handshaking, Open, Failed }
+
+/// `h` is zero once the slot is free. `busy` while a caller is using it.
+priv struct Slot { gen: u32, h: u64, busy: bool = false, name: str, phase: Phase, deadline: u64 }
+pub struct Table { cap: http.TlsMintCap, slots: Vec<Slot> }
+
+priv fn refuse(url: str, kind: http.TlsErrorKind, detail: str) -> http.ClientError {
+    http.ClientError.Request { method: http.Method.Get, url: url.clone(), kind: http.RequestError.Tls { kind, detail: detail.clone() } }
+}
+
+priv fn cancelled(url: str) -> http.ClientError {
+    http.ClientError.Request { method: http.Method.Get, url: url.clone(), kind: http.RequestError.Cancelled }
+}
+
+priv fn why(code: i64, url: str) -> http.ClientError {
+    if code == -7 { return refuse(url, .UnknownCa, "this machine has no list of trusted certificate authorities (install ca-certificates)") }
+    if code == -8 { return refuse(url, .Handshake, "TLS could not start") }
+    if code == -9 { return refuse(url, .UnknownCa, "the test authority could not be read") }
+    if code == -3 { return refuse(url, .UnknownCa, "the certificate is not from a trusted authority") }
+    if code == -4 { return refuse(url, .HostnameMismatch, "the certificate is for another host") }
+    if code == -5 { return refuse(url, .Expired, "the certificate has expired or is not valid yet") }
+    if code == -6 { return refuse(url, .BadCert, "the certificate was rejected") }
+    refuse(url, if url.len() > 0 { .Handshake } else { .Closed }, "the TLS connection failed")
+}
+
+/// How long the next try may wait. Waits are short so a cancelled task stops.
+priv fn next_wait(until: Option<u64>) -> i64 needs { std.sys.Clock } fails { http.ClientError } {
+    if std.tasks.scope_cancelled() { fail cancelled("") }
+    let .Some(at) = until else { return SLICE_MS.to_i64() }
+    let now = std.sys.Clock.now()
+    if at > now { std.num.min((at - now + 999_999) / 1_000_000, SLICE_MS).to_i64() } else { 0 }
+}
+
+priv fn is_over(until: Option<u64>) -> bool needs { std.sys.Clock } { until is .Some(at) && std.sys.Clock.now() >= at }
+
+priv fn until_of(timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    if timeout_ns is .Some(ns) { .Some(std.u64.saturating_add(std.sys.Clock.now(), ns)) } else { .None }
+}
+
+priv struct Found { ix: u64, h: u64, phase: Phase, name: str, deadline: u64 }
+
+/// `test_ca` is a file with one more authority to trust, for tests. It only counts when the peer is on this machine.
+pub layer OpenSsl(test_ca: str): http.Tls needs { C, std.sys.Net, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<Table>> = std.sync.Shared.new_mutex<Table>(new_table())
+    defer shut_down(store)
+
+    fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        let s = start(store, fd, config, test_ca)?
+        let done = try finish(store, s, .None)
+        match move done {
+            .Ok(.Some(alpn)) => http.TlsOpened { stream: s, alpn },
+            .Ok(.None) => { abandon(store, move s, false); fail refuse(config.server_name, .Handshake, "the TLS handshake timed out") },
+            .Err(e) => { abandon(store, move s, false); fail e.clone() },
+        }
+    }
+
+    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } { start(store, fd, config, test_ca)? }
+
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } { finish(store, s, timeout_ns)? }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let f = claim(store, s)?
+        let got = try read_some(f, max_bytes, until_of(timeout_ns))
+        release(store, f, if got is .Err(e) && !is_cancel(e) { .Failed } else { f.phase })
+        match move got { .Ok(x) => x, .Err(e) => fail e.clone() }
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let f = claim(store, s)?
+        let got = try write_some(f, data, until_of(timeout_ns))
+        release(store, f, if got is .Err(e) && !is_cancel(e) { .Failed } else { f.phase })
+        match move got { .Ok(x) => x, .Err(e) => fail e.clone() }
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        http.TlsPeerInfo { server_name: peek(store, s)?, alpn: .Http11 }
+    }
+
+    fn close(move s: http.TlsStream) {
+        if abandon(store, move s, true) is .Some(fd) { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+    }
+}
+
+/// The same over sessions the caller keeps, so a connection can outlive the `provide` it was opened in.
+pub layer OpenSsl.Over(store: std.sync.Shared<std.sync.Mutex<Table>>, test_ca: str): http.Tls needs { C, std.sys.Net, std.sys.Clock } {
+    fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        let s = start(store, fd, config, test_ca)?
+        let done = try finish(store, s, .None)
+        match move done {
+            .Ok(.Some(alpn)) => http.TlsOpened { stream: s, alpn },
+            .Ok(.None) => { abandon(store, move s, false); fail refuse(config.server_name, .Handshake, "the TLS handshake timed out") },
+            .Err(e) => { abandon(store, move s, false); fail e.clone() },
+        }
+    }
+
+    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } { start(store, fd, config, test_ca)? }
+
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } { finish(store, s, timeout_ns)? }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let f = claim(store, s)?
+        let got = try read_some(f, max_bytes, until_of(timeout_ns))
+        release(store, f, if got is .Err(e) && !is_cancel(e) { .Failed } else { f.phase })
+        match move got { .Ok(x) => x, .Err(e) => fail e.clone() }
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let f = claim(store, s)?
+        let got = try write_some(f, data, until_of(timeout_ns))
+        release(store, f, if got is .Err(e) && !is_cancel(e) { .Failed } else { f.phase })
+        match move got { .Ok(x) => x, .Err(e) => fail e.clone() }
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        http.TlsPeerInfo { server_name: peek(store, s)?, alpn: .Http11 }
+    }
+
+    fn close(move s: http.TlsStream) {
+        if abandon(store, move s, true) is .Some(fd) { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+    }
+}
+
+priv fn start(store: std.sync.Shared<std.sync.Mutex<Table>>, fd: u64, config: http.TlsConnectConfig, test_ca: str) -> http.TlsStream
+    needs { C, std.sys.Net, std.sys.Clock } fails { http.ClientError }
+{
+    if fd > std.i32.MAX.to_u64() { fail refuse(config.server_name, .Handshake, "bad socket") }
+    let sock = std.os.from_raw(fd.to_i32())
+    let calm = (try std.sys.Net.set_nonblocking(sock, true)).ok() is .Some(_)
+    let raw = std.os.into_raw(move sock)
+    let got: i64 = if calm { C.open(raw, std.bytes.of_str(config.server_name), std.bytes.of_str(test_ca)) } else { -8 }
+    if got <= 0 { fail why(got, config.server_name) }
+    let h = got.to_u64()
+    let ms = if config.timeout_ms > 0 { config.timeout_ms } else { DEFAULT_HANDSHAKE_MS }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000))
+    let name = config.server_name.clone()
+    let (cap, slot, gen) = store.with_mutex { mut t =>
+        let at = t.slots.len()
+        for i in 0..t.slots.len() { if t.slots[i].h == 0 { at = i; break } }
+        let gen: u32 = if at < t.slots.len() { t.slots[at].gen + 1 } else { 1 }
+        let made = Slot { gen, h, name: name.clone(), phase: .Handshaking, deadline }
+        if at < t.slots.len() { t.slots[at] = move made } else { t.slots.push(move made) }
+        (t.cap, at.to_u32(), gen)
+    }
+    http.TlsStream.mint(cap, slot, gen)
+}
+
+priv fn foreign() -> http.ClientError { refuse("", .Protocol, "this TLS stream belongs to another provider") }
+priv fn gone() -> http.ClientError { refuse("", .Closed, "this TLS stream is closed") }
+
+/// Takes the session for one call. Two callers at once is a mistake, and OpenSSL can't take it.
+priv fn claim(store: std.sync.Shared<std.sync.Mutex<Table>>, s: http.TlsStream) -> Found fails { http.ClientError } {
+    let cap = store.with_mutex { mut t => t.cap }
+    let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else { fail foreign() }
+    let ix = slot.to_u64()
+    let found: Option<Found> = store.with_mutex { mut t =>
+        if ix < t.slots.len() && t.slots[ix].gen == gen && t.slots[ix].h != 0 && !t.slots[ix].busy {
+            t.slots[ix].busy = true
+            Option<Found>.Some(Found { ix, h: t.slots[ix].h, phase: t.slots[ix].phase, name: t.slots[ix].name.clone(), deadline: t.slots[ix].deadline })
+        } else { Option<Found>.None }
+    }
+    let .Some(f) = move found else { fail gone() }
+    f
+}
+
+priv fn release(store: std.sync.Shared<std.sync.Mutex<Table>>, f: Found, phase: Phase) {
+    let ix = f.ix
+    store.with_mutex { mut t => t.slots[ix].busy = false; t.slots[ix].phase = phase }
+}
+
+priv fn peek(store: std.sync.Shared<std.sync.Mutex<Table>>, s: http.TlsStream) -> str fails { http.ClientError } {
+    let f = claim(store, s)?
+    release(store, f, f.phase)
+    must_be_open(f)?
+    f.name.clone()
+}
+
+priv fn must_be_open(f: Found) fails { http.ClientError } {
+    match f.phase {
+        .Open => (),
+        .Handshaking => fail refuse("", .Protocol, "the TLS handshake has not finished"),
+        .Failed => fail gone(),
+    }
+}
+
+/// A cancelled call leaves the session as it was.
+priv fn is_cancel(e: http.ClientError) -> bool { e is .Request { kind: .Cancelled, .. } }
+
+priv fn read_some(f: Found, max_bytes: u64, until: Option<u64>) -> Option<Vec<u8>> needs { C, std.sys.Clock } fails { http.ClientError } {
+    must_be_open(f)?
+    if max_bytes == 0 { return .Some([]) }
+    let buf: Vec<u8> = Vec.filled(std.num.min(max_bytes, MAX_READ), 0)
+    let n = TIMED_OUT
+    while n == TIMED_OUT {
+        n = C.read(f.h, mut buf, next_wait(until)?)
+        if n == TIMED_OUT && is_over(until) { return .None }
+    }
+    if n < 0 { fail why(n, "") }
+    buf.truncate(n.to_u64())
+    .Some(buf)
+}
+
+priv fn write_some(f: Found, data: [u8], until: Option<u64>) -> Option<u64> needs { C, std.sys.Clock } fails { http.ClientError } {
+    must_be_open(f)?
+    if data.len() == 0 { return .Some(0) }
+    let n = TIMED_OUT
+    while n == TIMED_OUT {
+        n = C.write(f.h, data, next_wait(until)?)
+        if n == TIMED_OUT && is_over(until) { return .None }
+    }
+    if n < 0 { fail why(n, "") }
+    .Some(n.to_u64())
+}
+
+priv fn finish(store: std.sync.Shared<std.sync.Mutex<Table>>, s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn>
+    needs { C, std.sys.Clock } fails { http.ClientError }
+{
+    let f = claim(store, s)?
+    let got = try shake(f, until_of(timeout_ns))
+    release(store, f, match got { .Ok(.Some(_)) => .Open, .Ok(.None) => f.phase, .Err(e) => if is_cancel(e) { f.phase } else { .Failed } })
+    match move got { .Ok(x) => x, .Err(e) => fail e.clone() }
+}
+
+priv fn shake(f: Found, asked: Option<u64>) -> Option<http.TlsAlpn> needs { C, std.sys.Clock } fails { http.ClientError } {
+    if f.phase is .Open { return .Some(.Http11) }
+    if f.phase is .Failed { fail gone() }
+    let until = if asked is .Some(at) { std.num.min(at, f.deadline) } else { f.deadline }
+    let code = TIMED_OUT
+    while code == TIMED_OUT {
+        code = C.handshake(f.h, next_wait(.Some(until))?).to_i64()
+        if code != TIMED_OUT || !is_over(.Some(until)) { continue }
+        if std.sys.Clock.now() < f.deadline { return .None }
+        fail refuse(f.name, .Handshake, "the TLS handshake timed out")
+    }
+    if code != 1 { fail why(code, f.name) }
+    .Some(.Http11)
+}
+
+/// Frees the session and gives back its socket, still open. The handle is consumed, so nobody else is using it.
+priv fn abandon(store: std.sync.Shared<std.sync.Mutex<Table>>, move s: http.TlsStream, polite: bool) -> Option<i32> needs { C } {
+    let cap = store.with_mutex { mut t => t.cap }
+    let .Some((slot, gen)) = http.TlsStream.unpack(cap, move s) else { return .None }
+    let ix = slot.to_u64()
+    let h: u64 = store.with_mutex { mut t =>
+        if ix < t.slots.len() && t.slots[ix].gen == gen { std.mem.replace(mut t.slots[ix].h, 0) } else { 0 }
+    }
+    if h == 0 { .None } else { .Some(C.free(h, if polite { 1 } else { 0 })) }
+}
+
+pub fn new_table() -> Table { Table { cap: http.TlsIssuer.next(), slots: [] } }
+
+/// Closes whatever is still open when the provider goes away.
+priv fn shut_down(store: std.sync.Shared<std.sync.Mutex<Table>>) needs { C, std.sys.Net } {
+    let left: Vec<u64> = store.with_mutex { mut t =>
+        let out: Vec<u64> = []
+        for i in 0..t.slots.len() { let h = std.mem.replace(mut t.slots[i].h, 0); if h != 0 { out.push(h) } }
+        out
+    }
+    for h in left { std.sys.Net.close(std.os.from_raw(C.free(h, 1))) ?? () }
+}

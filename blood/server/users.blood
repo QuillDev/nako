@@ -1,0 +1,192 @@
+/// Members' accounts: inviting them, their role, their linked chat contacts and ending their access. Portal's own
+/// database holds the account, and the shared one holds the role that every member request is checked against.
+namespace nako_server
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ContactRef { platform: str, user_id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct InviteUser { name: str, role: str, account_id: Option<str>, connection: Option<ContactRef> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct LinkCodeEntry { code: str }
+
+@derive(std.Json)
+priv struct InviteLink { url: str }
+
+@derive(std.Json)
+priv struct ChangeRole { role: str }
+
+@derive(std.Json)
+priv struct PortalUser { account_id: str, name: str, role: str, status: str, @std.Json(omit_empty: true) invite_connection: Option<nako_gateway.ChatUser> }
+
+@derive(std.Json)
+priv struct PortalUsers { users: Vec<PortalUser>, connections: Vec<nako_gateway.Connection>, contacts: Vec<nako_gateway.Contact> }
+
+@derive(std.Json)
+priv struct MyLinks { connections: Vec<nako_gateway.Connection> }
+
+@derive(std.Json)
+priv struct PromptProfile { @std.Json(omit_empty: true) platform: Option<str>, permissions: str, individual: bool, @std.Json(omit_empty: true) context: Option<str> }
+
+@derive(std.Json)
+priv struct UserPrompt { profiles: Vec<PromptProfile>, @std.Json(omit_empty: true) instructions: Option<str> }
+
+priv const WRONG: str = "Invalid request body"
+
+priv fn need_role(role: str) fails { Refused } { if role != "admin" && role != "user" { fail refuse(WRONG) } }
+
+priv fn need_contact(c: ContactRef) -> nako_gateway.ChatUser fails { Refused } {
+    if (c.platform != "slack" && c.platform != "discord") || c.user_id == "" { fail refuse(WRONG) }
+    nako_gateway.ChatUser { platform: c.platform.clone(), user_id: c.user_id.clone() }
+}
+
+/// Saved link state that can't be trusted. Nothing is changed, and the reply says no more than that.
+priv fn bad_links() -> Refused { Refused { status: 500, message: "The saved chat links couldn't be read" } }
+
+/// The contact an open invite will link.
+pub fn invited_contact(account: str) -> Option<nako_gateway.ChatUser> needs { PortalStore } fails { sql.Error } {
+    let raw = PortalStore.meta("invite-connection:$account")? ?? return .None
+    (try std.json.decode<nako_gateway.ChatUser>(raw)).ok()
+}
+
+/// The order localeCompare gives people's names: accents and case only decide between names that otherwise match.
+priv fn compare_people(a: str, b: str) -> Ordering {
+    match compare_labels(a, b) {
+        .Equal => match std.text.cmp(std.text.lower(a), std.text.lower(b)) { .Equal => std.text.cmp(b, a), order => order },
+        order => order,
+    }
+}
+
+priv fn user_directory() -> PortalUsers needs { sql.Db, PortalStore } fails { sql.Error, Refused } {
+    let owner = std.json.decode<str>(PortalStore.meta("name")? ?? "\"\"") ?? ""
+    let users: Vec<PortalUser> = [PortalUser { account_id: "default", name: owner, role: "owner", status: "active", invite_connection: .None }]
+    let invited: Vec<nako_gateway.ChatUser> = []
+    for m in PortalStore.members()? {
+        let contact: Option<nako_gateway.ChatUser> = if m.status == "invited" { invited_contact(m.account_id)? } else { .None }
+        if contact is .Some(who) { invited.push(who.clone()) }
+        users.push(PortalUser { account_id: m.account_id.clone(), name: m.name.clone(), role: m.role.clone(), status: m.status.clone(), invite_connection: contact })
+    }
+    let (connections, known) = try { (nako_gateway.connections(.None)?, nako_gateway.unlinked_contacts()?) } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }
+    let contacts: Vec<nako_gateway.Contact> = []
+    for c in known { if !invited.any({ i => i.platform == c.platform && i.user_id == c.user_id }) { contacts.push(c.clone()) } }
+    contacts.sort_by { a, b => match compare_people(a.name, b.name) { .Equal => compare_people(a.user_id, b.user_id), order => order } }
+    PortalUsers { users, connections, contacts }
+}
+
+priv fn invite_user(req: http.Request, site: Site) -> http.Response needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let body = read_body<InviteUser>(req, WRONG)?
+    refuse_null(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(WRONG), ["account_id", "connection"], WRONG)?
+    need_role(body.role)?
+    if body.name == "" || body.account_id == .Some("") { fail refuse(WRONG) }
+    let connection: Option<str> = .None
+    if body.connection is .Some(given) {
+        let who = need_contact(given)?
+        if body.account_id.is_some() || !user_directory()?.contacts.any({ c => c.platform == who.platform && c.user_id == who.user_id }) { fail refuse("Choose an unlinked contact") }
+        connection = .Some(std.json.encode(who))
+    }
+    let token = random_token(32)?
+    let id = body.account_id.clone() ?? new_uuid()?
+    let invite = NewInvite { account: id.clone(), name: body.name.clone(), role: body.role.clone(), again: body.account_id.is_some(), link: nako_gateway.sha256_hex(token), connection }
+    let label = match PortalStore.invite(invite, nako_agent.db.now())? {
+        .Made { label } => label.clone(),
+        .Refused { why } => fail refuse(why),
+    }
+    nako_agent.db.set_kv("portal:name:$id", label)?
+    nako_agent.db.set_kv("portal:role:$id", body.role)?
+    json_reply(InviteLink { url: "${site.web_origin()}/#setup=$token" })
+}
+
+/// What a member's turns are told about them, for Portal and for each linked contact.
+priv fn user_prompt(account: str) -> http.Response needs { sql.Db, PortalStore } fails { sql.Error, Refused } {
+    if !PortalStore.members()?.any({ m => m.account_id == account && m.status == "active" }) { fail Refused { status: 404, message: "" } }
+    let (config, links) = try { (nako_gateway.get_config()?, nako_gateway.connections(.Some(account.clone()))?) } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }
+    let profiles: Vec<PromptProfile> = []
+    if nako_gateway.person_profile(config, "portal", account) is .Some(p) { profiles.push(PromptProfile { platform: .None, permissions: nako_gateway.join_filled([p.permissions.clone(), p.extras.clone() ?? ""], "\n\n"), individual: (p.individual ?? false) || p.extras is .Some(_), context: p.context.clone() }) }
+    for l in links {
+        if nako_gateway.person_profile(config, l.platform, l.user_id) is .Some(p) {
+            profiles.push(PromptProfile { platform: .Some(l.platform.clone()), permissions: nako_gateway.join_filled([p.permissions.clone(), p.extras.clone() ?? ""], "\n\n"), individual: (p.individual ?? false) || p.extras is .Some(_), context: p.context.clone() })
+        }
+    }
+    json_reply(UserPrompt { profiles, instructions: nako_gateway.json_text(config.slack(), "profile_instructions") })
+}
+
+/// Changes one member's links. Their account must be active and agree with the role in the shared database.
+priv fn edit_links(account: str, change: nako_gateway.LinkChange) -> http.Response needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let role = nako_agent.db.get_kv("portal:role:$account")? ?? ""
+    if !PortalStore.members()?.any({ m => m.account_id == account && m.status == "active" && m.role == role }) { fail Refused { status: 403, message: "Active member required" } }
+    let done = try { nako_gateway.change_links(change)? } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }
+    if done is .None { fail refuse("Could not update connection") }
+    ok_reply()
+}
+
+/// Where a member's own provider sign-ins are kept. A new generation always means a new, empty folder.
+priv fn member_home(home: str, account: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let generation = nako_agent.db.get_kv("portal:credential-generation:$account")? ?? "initial"
+    if generation != "initial" && !nako_gateway.is_uuid_v4(generation) { fail Refused { status: 500, message: "This account's saved sign-ins couldn't be found" } }
+    "$home/member-providers/${nako_gateway.sha256_hex(account)}/$generation"
+}
+
+priv fn revoke_user(account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+{
+    if !PortalStore.members()?.any({ m => m.account_id == account }) { fail Refused { status: 404, message: "" } }
+    // A revoked account can be invited again, so its access to chats goes first.
+    nako_agent.db.set_kv("portal:role:$account", "revoked")?
+    // A new invite brings back ordinary chats, never private Google ones or old sign-ins.
+    let _ = sql"UPDATE sessions SET hidden = 1 WHERE account_id = $account AND source = 'portal' AND (chat_id LIKE 'google-private-%' OR EXISTS (SELECT 1 FROM kv WHERE key = 'portal:google-history:' || sessions.account_id || ':' || sessions.chat_id))".exec()?
+    let old = member_home(site.home, account)?
+    nako_agent.db.set_kv("portal:credential-generation:$account", new_uuid()?)?
+    let _ = try { nako_gateway.change_links(.Clear { account: account.clone() })? } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }
+    for p in PortalStore.passkeys(account)? { realm.with_mutex { mut r => close_credential(mut r, p.id) } }
+    PortalStore.revoke(account)?
+    if std.sys.Fs.exists(old) ?? true {
+        if (try std.sys.Fs.remove_tree(old)) is .Err(_) {
+            std.sys.Stdio.eprintln("portal: a revoked account's saved sign-ins couldn't be removed")
+            fail Refused { status: 500, message: "Access ended, but this account's saved sign-ins couldn't be removed" }
+        }
+    }
+    ok_reply()
+}
+
+pub fn answer_users(route: Route, req: http.Request, by: Account, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+{
+    match route {
+        .Users => return json_reply(user_directory()?),
+        .InviteUser => return invite_user(req, site)?,
+        .MyConnections => {
+            let owner = by.role == "owner"
+            let all = try { nako_gateway.connections(if owner { .None } else { .Some(by.account_id.clone()) })? } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }
+            return json_reply(MyLinks { connections: [l.clone() for l in all if owner || l.platform == "slack"] })
+        }
+        .ClaimConnection => {
+            // A parse error could quote the code, so every bad body gets the same answer.
+            let code = (std.json.decode_bytes<LinkCodeEntry>(req.body_bytes()) ?? fail refuse(WRONG)).code
+            if code == "" { fail refuse(WRONG) }
+            return edit_links(by.account_id, .Claim { account: by.account_id.clone(), code, platform: .Some("slack") })?
+        }
+        .DisconnectMe => return edit_links(by.account_id, .Unlink { account: by.account_id.clone(), who: need_contact(read_body<ContactRef>(req, WRONG)?)? })?,
+        _ => {}
+    }
+    let account = path_param(req)
+    match route {
+        .UserPrompt => user_prompt(account)?,
+        .RevokeUser => revoke_user(account, realm, site)?,
+        .ConnectUser => edit_links(account, .Assign { account: account.clone(), who: need_contact(read_body<ContactRef>(req, WRONG)?)? })?,
+        .DisconnectUser => edit_links(account, .Unlink { account: account.clone(), who: need_contact(read_body<ContactRef>(req, WRONG)?)? })?,
+        .ChangeRole => {
+            let role = read_body<ChangeRole>(req, WRONG)?.role
+            need_role(role)?
+            if !PortalStore.set_role(account, role)? { fail Refused { status: 404, message: "" } }
+            nako_agent.db.set_kv("portal:role:$account", role)?
+            // Open windows keep the access they were opened with, so they have to sign in to the new role.
+            for p in PortalStore.passkeys(account)? { realm.with_mutex { mut r => close_credential(mut r, p.id) } }
+            ok_reply()
+        }
+        _ => fail Refused { status: 404, message: "" },
+    }
+}

@@ -1,0 +1,157 @@
+/// What a Portal member's own turn may use. Their account and durable member marker decide, never message text.
+namespace nako_gateway
+
+/// `Teammate.scope` for a member's private Portal chat.
+priv const MEMBER_SCOPE: str = "member"
+
+/// A member outside the team workspace gets only the tools their plan names.
+pub fn is_guest_plan(p: TurnPlan) -> bool { match p.who { .Team { who } => who.scope == MEMBER_SCOPE && !who.team_workspace, _ => false } }
+
+/// A chat a member writes in as usual, private Google chats included. Private desktops have rules of their own.
+priv fn is_plain_chat(chat: str) -> bool { chat != "" && chat != "inbox" && !["machine-", "skydive-"].any({ start => chat.starts_with(start) }) }
+
+priv fn check_member_row(s: nako_agent.db.Session, requester: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let gone = Refused { why: "Member chat unavailable" }
+    if s.source != "portal" || (s.user_id ?? "") != "member" || requester != "member" || !(is_plain_chat(s.chat_id ?? "") || is_machine_chat(s.chat_id ?? "")) { fail gone }
+    if !text_matches("[A-Za-z0-9_-]+", s.account_id) || !is_member(s.account_id)? { fail gone }
+}
+
+priv fn scope_key(session: str) -> str { "portal:work-scope:$session" }
+
+/// Who the member is now. Fails when their work scope isn't the one this chat was written under.
+priv fn portal_member(c: Config, s: nako_agent.db.Session, requester: str) -> Teammate needs { sql.Db } fails { sql.Error, Refused } {
+    check_member_row(s, requester)?
+    let accounts = work_accounts(s.account_id)?
+    let team = portal_team_workspace(c, s.account_id)
+    if nako_agent.db.get_kv(scope_key(s.id))? != portal_scope(c, s.account_id, team, accounts) { fail Refused { why: "Profile changed. Send a new message." } }
+    let profile = person_profile(c, "portal", s.account_id)
+    if profile is .Some(_) && !team { fail Refused { why: "Coworker access disabled" } }
+    Teammate { scope: MEMBER_SCOPE.clone(), account_id: .Some(s.account_id.clone()), accounts: .Some(accounts), draft_only: false, team_workspace: team, profile }
+}
+
+/// The first message under a new work scope starts over: what was said before is never sent to the model again.
+priv fn adopt_work_scope(c: Config, ask: TurnAsk) needs { sql.Db } fails { sql.Error, Refused } {
+    let s = ask.session.clone()
+    check_member_row(s, ask.requester)?
+    let scope = portal_scope(c, s.account_id, portal_team_workspace(c, s.account_id), work_accounts(s.account_id)?)
+    if nako_agent.db.get_kv(scope_key(s.id))? == scope { return }
+    if ask.row <= 0 { fail Refused { why: "Profile changed. Send a new message." } }
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let _ = sql"UPDATE messages SET active = 0 WHERE session_id = ${s.id} AND active = 1 AND id < ${ask.row}".exec()?
+        nako_agent.db.delete_kv("team-drive-reference:${s.id}")?
+        nako_agent.db.delete_kv(nako_agent.db.pair_key("nako_prompt", s.account_id, s.id))?
+        match scope { .Some(now) => nako_agent.db.set_kv(scope_key(s.id), now)?, .None => nako_agent.db.delete_kv(scope_key(s.id))? }
+    } }?
+}
+
+/// Whether the member's next message belongs in a new thread.
+pub fn scope_changed(s: nako_agent.db.Session) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    check_member_row(s, s.user_id ?? "")?
+    if s.message_count == 0 || is_machine_chat(s.chat_id ?? "") { return false }
+    let c = get_config()?
+    nako_agent.db.get_kv(scope_key(s.id))? != portal_scope(c, s.account_id, portal_team_workspace(c, s.account_id), work_accounts(s.account_id)?)
+}
+
+/// Fails unless this is a member's ordinary chat and `requester` is that member.
+pub fn check_member_sender(s: nako_agent.db.Session, requester: str) needs { sql.Db } fails { sql.Error, Refused } { check_member_row(s, requester)? }
+
+/// Moves a member's chat to a new thread when their work scope changed, before their next message is saved. None when it stays.
+pub fn move_member_chat(s: nako_agent.db.Session) -> Option<nako_agent.db.Session> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    if !scope_changed(s)? { return .None }
+    let c = get_config()?
+    let scope = portal_scope(c, s.account_id, portal_team_workspace(c, s.account_id), work_accounts(s.account_id)?)
+    try { nako_agent.db.hand_off(s.id, .Set { scope })? } catch {
+        nako_agent.db.NoSession { .. } | std.os.Errno { .. } => fail Refused { why: "Chat unavailable" },
+        err => fail err,
+    }
+}
+
+/// A team workspace turn: the shared tools without the ones only the owner may use, under the team's rules and the member's own permissions.
+priv fn workspace_plan(c: Config, home: str, ask: TurnAsk, who: Teammate, a: WorkAccounts) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let p = who.profile.clone() ?? fail Refused { why: "Workspace unavailable" }
+    let user = ask.session.account_id.clone()
+    let google = google_account(home, who.account_id, a)?
+    let adds: Vec<str> = ["request_owner_approval", "prepare_owner_help", "request_owner_help"]
+    if own_login(a.erp) && erp_on(c.root) { for tool in nako_agent.tools.ERP_TOOLS { adds.push("${erp_prefix(c)}$tool") } }
+    let context = join_filled([
+        person_head(c, user, false), identity_line(c, p, "portal", user, "", false),
+        permission_lines(c, p, user),
+        context_line(c, p),
+        untrusted_line(c, "person.follow_request"), own_words(c, a, google), service_words(c, a, google), upload_note(c, home, ask.session),
+    ], "\n\n")
+    TurnPlan {
+        owner: false, adds, disabled: COWORKER_DISABLED.split(" "), replaced: replaced_sources(c, a), accounts: a.clone(),
+        account_id: who.account_id.clone(), actor: "portal:$user", preset: .Some(team_preset(c, "portal") ?? fail Refused { why: "Select a shared workspace model" }),
+        instructions: workspace_instructions(home, c)?,
+        layers: [nako_agent.turn.ContextLayer { key: "place", text: hide_secrets(home, shared_notes(platform_notes(c, "portal")))? }, nako_agent.turn.ContextLayer { key: "person:$user", text: hide_secrets(home, context)? }], ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
+    }
+}
+
+/// The team's exact preset, for a workspace turn.
+pub fn workspace_model(reach: nako_agent.model.Reach, p: TurnPlan) -> nako_agent.model.TurnModel needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    team_model(get_config()?, reach, "portal", p.preset, false)?
+}
+
+/// The system prompt of a turn that isn't the owner's.
+pub fn workspace_system(home: str, row: nako_agent.db.Session, p: TurnPlan) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error, Refused } { plan_system(get_config()?, home, row, p)?.text }
+
+/// Whether this member may still use the shared tools, asked before each one that acts through the gateway.
+pub fn member_may_call(s: nako_agent.db.Session) -> bool needs { sql.Db } {
+    if s.ended_at is .Some(_) || is_machine_chat(s.chat_id ?? "") { return false }
+    // A private worker has no access of its own.
+    try { portal_member(get_config()?, asking_chat(s)?, "member")?.team_workspace } catch { _ => false }
+}
+
+priv fn member_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let a = who.accounts.clone() ?? WorkAccounts.none()
+    if is_machine_chat(ask.session.chat_id ?? "") { return machine_plan(c, home, ask, who, a)? }
+    if ask.row <= 0 && !ask.continues { fail Refused { why: "Missing verified message" } }
+    // Only the shared tools can leave a command running.
+    if ask.continues && !who.team_workspace { fail Refused { why: "Chat unavailable" } }
+    if who.team_workspace { return workspace_plan(c, home, ask, who, a)? }
+    let actor = "portal:${ask.session.account_id}"
+    let services = service_words(c, a, google_account(home, who.account_id, a)?)
+    TurnPlan {
+        owner: false, adds: ["request_owner_approval"], disabled: [], replaced: [], accounts: a, account_id: who.account_id.clone(), actor: actor.clone(), preset: .None,
+        instructions: join_filled([c.prompt("team.portal_member"), services, c.prompt("team.guest_limits", [("actor", actor.clone())])], "\n"),
+        layers: [], ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
+    }
+}
+
+/// The owner's models that may answer a member without a provider: never a subscription or a program that can act on this machine.
+pub fn member_shared_routes(reach: nako_agent.model.Reach) -> Vec<nako_agent.model.Route> needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    if reach.fixed is .Some(only) { return [only.clone()] }
+    let routes = try { nako_agent.model.default_routes(reach, get_config()?.root, false)? } catch { nako_agent.vault.BadToken { why } => fail Refused { why }, err => fail err }
+    routes.retain { r => r.problem == "" && !["openai-codex", "claude-subscription", "antigravity"].any({ own => own == r.provider }) }
+    routes
+}
+
+/// Who asked and where, for a request from a member's Portal chat. None when any of it disagrees.
+priv fn member_snapshot(s: nako_agent.db.Session, actor: str, row: i64, proposal: Option<str>) -> Option<Snapshot> needs { sql.Db } fails { sql.Error, Refused } {
+    let chat: str = (s.chat_id ?? "").clone()
+    if actor != "portal:${s.account_id}" || s.account_id == "default" || (s.user_id ?? "") != "member" || !is_plain_chat(chat) || chat.starts_with("legacy-inbox-") { return .None }
+    if s.hidden != 0 || (s.ended_at is .Some(_) && (s.end_reason ?? "") != "handoff") { return .None }
+    let last = sql"SELECT id FROM messages WHERE session_id = ${s.id} AND id <= $row AND tool_calls IS NULL AND (display_kind IS NULL OR display_kind IN ('', 'steer')) AND (finish_reason IS NULL OR finish_reason NOT IN ('error', 'failure', 'tool_calls')) AND role = 'user' AND sender_type = 'user' AND sender_id = 'member' ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
+    if last != Option<i64>.Some(row) { return .None }
+    let said = spoken_body("portal", sql"SELECT coalesce(content, '') FROM messages WHERE id = $row".scalar_opt<str>()? ?? "")
+    let name = one_line(nako_agent.db.get_kv("portal:name:${s.account_id}")? ?? "")
+    let names: Vec<str> = ["source", "chat", "user", "account", "generation", "message", "external", "thread"]
+    let values: Vec<std.json.Value> = [json_str("portal"), json_str(chat), json_str("member"), json_str(s.account_id), json_opt(nako_agent.db.get_kv("portal:credential-generation:${s.account_id}")?), std.json.Value.from_i64(row), .Null, .Null]
+    let google = nako_agent.db.get_kv("portal:google-history:${s.account_id}:$chat")? is .Some(_)
+    if google || portal_team_workspace(get_config()?, s.account_id) { names.push("currentOnly"); values.push(.Bool { value: true }) }
+    names.push("profile"); values.push(json_opt(nako_agent.db.get_kv(scope_key(s.id))?))
+    let ask: str = match proposal { .Some(words) => words.clone(), .None => if said.len() > 0 { said } else { "See the original conversation for this request." } }
+    .Some(Snapshot { origin: json_object(names, values), requester: if name == "" { "Portal member" } else { name }, place: "Portal", ask })
+}
+
+/// The tools a plan's sender gets from the gateway.
+pub fn plan_tools(p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec> { own_specs(p) }
+
+/// Whether a command this member's turn left running may go on. A handoff ends the chat it started in, but not the access.
+pub fn member_still_works(p: TurnPlan) -> bool needs { sql.Db } {
+    let account = p.ask.session.account_id.clone()
+    try {
+        let c = get_config()?
+        is_member(account)? && portal_team_workspace(c, account) && work_settings(c) == p.settings && work_accounts(account)?.scope() == p.accounts.scope()
+    } catch { _ => false }
+}

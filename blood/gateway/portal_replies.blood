@@ -1,0 +1,93 @@
+/// Writes replies for returned findings in members' Portal chats. The database thread claims and saves; a worker calls the model.
+namespace nako_gateway
+
+pub struct ReplyWritten { pub draft: ReplyDraft, pub text: Option<str> }
+
+/// A worker asking whether it may still call the model.
+pub linear struct ReplyCheck { draft: ReplyDraft, back: std.sync.Sink<bool> }
+
+/// `writing` holds the sessions whose reply is being written. A new message there must wait.
+pub struct PortalReplies { pub writing: Set<str> = Set.new(), pub due: bool = true, checked: u64 = 0, held: bool = false }
+
+/// How soon to look again when another server was working in a member's chat.
+priv const HELD_AGAIN: u64 = 2_000_000_000
+
+priv fn drop_check(move c: ReplyCheck) {
+    let ReplyCheck { draft: _, back } = move c
+    std.sync.Sink.release(move back)
+}
+
+/// Closes the question channel. A worker still waiting is refused.
+pub fn close_checks(move checks: std.sync.Channel<ReplyCheck>) { checks.close_drain({ move c => drop_check(move c) }) }
+
+priv fn may_write(checks: std.sync.Channel<ReplyCheck>, d: ReplyDraft) -> bool {
+    let back: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move back)
+    match move checks.send(ReplyCheck { draft: d.clone(), back: back.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_check(move item),
+        .Err(.Closed { item }) => drop_check(move item),
+    }
+    (try back.recv()).ok() ?? false
+}
+
+/// Writes replies until the channel closes.
+pub fn work_replies(work: std.sync.Channel<ReplyWork>, checks: std.sync.Channel<ReplyCheck>, done: std.sync.Channel<ReplyWritten>) needs { ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    while (try work.recv()).ok() is .Some(w) {
+        let text = write_reply(w, PORTAL_REPLIES, REPLY_TIME, { => may_write(checks, w.draft) })
+        let _ = done.send(ReplyWritten { draft: w.draft.clone(), text })
+    }
+}
+
+/// Does all the ready work for Portal replies on the database thread. Never blocks. `busy` names the sessions with a running turn.
+pub fn pump_replies(mut s: PortalReplies, reach: nako_agent.model.Reach, busy: Vec<str>, work: std.sync.Channel<ReplyWork>, checks: std.sync.Channel<ReplyCheck>, done: std.sync.Channel<ReplyWritten>)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error }
+{
+    while true {
+        match move checks.try_recv() {
+            .Ok(c) => {
+                let ReplyCheck { draft, back } = move c
+                let _ = back.send(reply_current(draft, .None) ?? false)
+                std.sync.Sink.release(move back)
+            }
+            .Err(_) => break,
+        }
+    }
+    while done.try_recv() is .Ok(w) {
+        let _ = s.writing.remove(w.draft.session)
+        s.due = true
+        let _ = finish_reply(reach.home, w.draft, w.text, .None)?
+    }
+    let now = std.sys.Clock.now()
+    if s.held && now >= s.checked + HELD_AGAIN { s.due = true }
+    if !s.due && now < s.checked + 60_000_000_000 { return }
+    s.due = false
+    s.checked = now
+    s.held = false
+    settle_requests()?
+    for job in due_replies("portal", .None)? {
+        let row = request_row(job.id)? ?? continue
+        let live = request_destination(row.session_id, job.origin)? ?? continue
+        if busy.contains(live.id) || s.writing.contains(live.id) { continue }
+        if nako_agent.db.is_claimed(live)? { s.held = true; continue }
+        if start_reply(reach, job.id, .None)? is .Some(w) {
+            s.writing.insert(live.id.clone())
+            let _ = work.send(w.clone())
+        }
+    }
+    let held = busy.clone()
+    for id in s.writing.items_view() { held.push(id.clone()) }
+    let _ = due_requests("portal", .None, held)?
+    if !s.held { s.held = results_wait()? }
+}
+
+/// Whether a finished result is waiting for another server to leave the chat.
+priv fn results_wait() -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for found in sql"SELECT id FROM owner_requests WHERE delivery = 'result' AND decision = 'accept' AND response IS NOT NULL".query_as<RequestId>()? {
+        let row = request_row(found.id)? ?? continue
+        let o = read_request_origin(row.origin) ?? continue
+        if o.source != "portal" { continue }
+        if request_destination(row.session_id, o)? is .Some(live) && nako_agent.db.is_claimed(live)? { return true }
+    }
+    false
+}

@@ -1,0 +1,420 @@
+/// Reads Drive comments and sends the owner's asks to a chat. Ported from drive_comments/watch.ts and poll.ts.
+/// Only a comment by the connected Google account can start a turn. Anyone else's becomes a link, without a word of what they wrote.
+/// Nothing here writes to Drive: Nako answers with her own tools.
+namespace nako_server
+
+priv const SECOND: u64 = 1_000_000_000
+
+@derive(std.Eq)
+priv struct CommentSettings { name: str, topic: str, changes_url: str, seconds: u64 }
+
+/// A comment or reply that may be an ask. `before` is the thread up to it.
+priv struct DriveCandidate { comment: std.json.Value, item: std.json.Value, text: str, before: str, addressed: bool }
+
+priv fn desk_ask(ask: DriveAsk) -> DriveAnswer needs { DriveDesk } fails { GoogleFault } { try { DriveDesk.ask(ask)? } catch { Refused { message, .. } => fail GoogleFault { why: message } } }
+
+/// Whether the connected Google account wrote it.
+priv fn is_mine(item: std.json.Value) -> bool { nako_gateway.json_flag(nako_gateway.json_get(item, "author"), "me") }
+
+/// The words of a comment that is still there, or "".
+priv fn comment_text(item: std.json.Value) -> str { if nako_gateway.json_flag(item, "deleted") { "" } else { nako_gateway.json_text(item, "content") ?? "" } }
+
+/// Whether it is one of Nako's own replies, which share the owner's account.
+priv fn is_signed(item: std.json.Value, name: str) -> bool {
+    if !is_mine(item) || nako_gateway.json_flag(item, "deleted") { return false }
+    let text = std.text.lower(nako_agent.text.trim(comment_text(item)))
+    if text.starts_with("reopening, see above") { return true }
+    for prefix in ["${std.text.lower(name)} here", "nako here"] {
+        if text.starts_with(prefix) && nako_gateway.text_matches(r"(?:|[\s:,.!\x{2013}\x{2014}-][\s\S]*)", text[prefix.len()..]) { return true }
+    }
+    false
+}
+
+priv fn is_since(file: CommentFile, item: std.json.Value) -> bool {
+    let made = (try std.time.parse_rfc3339(nako_gateway.json_text(item, "createdTime") ?? "")).ok() ?? return false
+    (made.ns / 1_000_000).to_f64() / 1000.0 >= file.added_at
+}
+
+priv fn thread_items(comment: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [comment.clone()]
+    out.append_move(json_items(nako_gateway.json_get(comment, "replies")))
+    out
+}
+
+/// New comments in order. A later reply by Nako doesn't turn what came before it into a follow-up.
+priv fn collect_comments(comments: Vec<std.json.Value>, seen: Vec<str>, file: CommentFile, name: str, email: str) -> Vec<DriveCandidate> {
+    let out: Vec<DriveCandidate> = []
+    for c in comments {
+        let thread = ""
+        let joined = false
+        let first = true
+        for item in thread_items(c) {
+            let closed = first && nako_gateway.json_flag(c, "resolved")
+            first = false
+            let text = comment_text(item)
+            if text == "" { continue }
+            let before = thread.clone()
+            if is_mine(item) { thread.push("Connected account: $text\n") }
+            if is_signed(item, name) { joined = true; continue }
+            if closed || seen.contains(nako_gateway.json_text(item, "id") ?? "") || !is_since(file, item) { continue }
+            let addressed = joined || nako_gateway.says_name(text, [name.clone()]) || (email != "" && std.text.lower(text).contains(email))
+            if addressed || file.home != "" { out.push(DriveCandidate { comment: c.clone(), item: item.clone(), text, before, addressed }) }
+        }
+    }
+    out
+}
+
+priv fn item_id(v: std.json.Value) -> str { nako_gateway.json_text(v, "id") ?? "" }
+
+priv fn earlier_lines(c: DriveCandidate, name: str) -> Vec<str> {
+    let id = item_id(c.item)
+    let out: Vec<str> = []
+    if id == item_id(c.comment) { return out }
+    let past: Vec<std.json.Value> = []
+    for r in json_items(nako_gateway.json_get(c.comment, "replies")) { if item_id(r) == id { break }; if comment_text(r) != "" { past.push(r.clone()) } }
+    let shown: Vec<std.json.Value> = [c.comment.clone()]
+    for i in 0..past.len() { if i + 3 >= past.len() { shown.push(past[i].clone()) } }
+    for m in shown {
+        let text = comment_text(m)
+        if text == "" { continue }
+        out.push(if !is_mine(m) { "Other participant (see Drive)" } else { "${if is_signed(m, name) { name.clone() } else { "Requester" }}: ${js_text(text).encode()}" })
+    }
+    out
+}
+
+/// What the chat is told to do. Only the owner's own words are in it.
+priv fn drive_brief(config: std.json.Value, file: CommentFile, asks: Vec<DriveCandidate>, name: str, email: str) -> str {
+    let parts: Vec<str> = []
+    for a in asks {
+        let author = nako_gateway.json_text(nako_gateway.json_get(a.item, "author"), "displayName") ?? ""
+        if author == "" { author = "Connected Google account" }
+        let made = nako_gateway.replace_matches((nako_gateway.json_text(a.item, "createdTime") ?? "").replace("T", " "), r":[0-9][0-9](?:\.[0-9]+)?Z\z", regex.PcreOptions {}, { _ => " UTC" })
+        let lines: Vec<str> = ["$author${if email == "" { "" } else { " ($email)" }} ${if item_id(a.item) == item_id(a.comment) { "commented" } else { "replied" }} on Drive${if made == "" { "" } else { ", $made" }}", "Request: ${a.text}"]
+        let earlier = earlier_lines(a, name)
+        if earlier.len() > 0 { lines.push("Earlier in this thread:\n${std.text.join(earlier, "\n")}") }
+        lines.push("View comment: ${comment_url(file, item_id(a.comment))}")
+        parts.push(std.text.join(lines, "\n"))
+    }
+    parts.push(nako_agent.prompts.prompt(config, "drive.brief", [("name", name.clone())]))
+    std.text.join(parts, "\n\n")
+}
+
+priv fn batch_key(file: CommentFile, items: Vec<DriveCandidate>) -> str {
+    let ids: Vec<str> = [file.id.clone()]
+    for c in items { ids.push(item_id(c.item)) }
+    nako_gateway.sha256_hex(std.text.join(ids, "\n"))
+}
+
+/// One line per verdict in `logs/comment-watch.log`.
+priv fn log_verdict(home: str, file: CommentFile, c: DriveCandidate, verdict: Option<nako_gateway.SlackVerdict>, respond: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let line: Vec<(str, std.json.Value)> = [
+        ("at", js_text(nako_gateway.iso_time(work_now()).replace("+00:00", "Z"))), ("file", js_text(file.name)), ("comment", js_text(item_id(c.comment))), ("item", js_text(item_id(c.item))),
+        ("text", js_text(nako_agent.text.head(c.text, 300))), ("verdict", js_text(if respond { "RESPOND" } else { "SKIP" })),
+    ]
+    if verdict is .Some(v) { line.push(("why", js_text(v.reason))) }
+    try {
+        std.sys.Fs.make_dir_all("$home/logs")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/logs/comment-watch.log"), .Append, 0o644)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${js_object(line).encode()}\n")?
+    } catch { _ => std.sys.Stdio.eprintln("comment watch: couldn't write the judge log") }
+}
+
+/// Only one task may work on `key` at a time. Two would send the same thing twice.
+priv fn claim_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str) -> bool {
+    realm.with_mutex { mut r => if r.watch.held.contains(key) { false } else { r.watch.held.push(key.clone()); true } }
+}
+
+priv fn free_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str) { realm.with_mutex { mut r => r.watch.held.retain { k => k != key } } }
+
+/// Reads one file's comments and passes on what is new.
+priv fn check_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, file: CommentFile, name: str)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let key = "file:${file.id}"
+    while !claim_drive(realm, key) {
+        if is_closing(realm) { fail GoogleFault { why: "Nako is stopping" } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    defer free_drive(realm, key)
+    for id in read_comments(site, file, name)? { deliver_drive(realm, door, id)? }
+}
+
+/// Answers the messages to deliver. By then the comments are saved as handled.
+priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let .Ids { ids: seen } = desk_ask(.Seen { file: file.id.clone() })? else { return [] }
+    let since = if file.home == "" { nako_gateway.iso_time((file.added_at * 1000.0).to_i64()).replace("+00:00", "Z") } else { "" }
+    let comments = list_comments(file.id, since)?
+    if comments.len() == 0 { return [] }
+    let _ = desk_ask(.Replies { file: file.clone(), name: name.clone(), comments: comments.clone() })?
+    let items = collect_comments(comments, seen, file, name, "")
+    let email = ""
+    if file.home != "" && items.len() > 0 {
+        email = std.text.lower(account_email()?)
+        items = collect_comments(comments, seen, file, name, email)
+    }
+    if items.len() == 0 { return [] }
+    let asks: Vec<DriveCandidate> = []
+    let notices: Vec<DriveCandidate> = []
+    let kept: Vec<KeptComment> = []
+    let model: Option<nako_agent.model.TurnModel> = .None
+    let config = std.json.Value.Null
+    if items.any({ c => c.addressed }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
+    for c in items {
+        let outcome = "ignored"
+        let reason: Option<str> = .None
+        if c.addressed {
+            let verdict: Option<nako_gateway.SlackVerdict> = .None
+            if model is .Some(m) {
+                let said = nako_gateway.judge_comment(m, file.home, nako_agent.prompts.prompt(config, "drive.judge", [("name", name.clone())]), nako_agent.prompts.prompt(config, "drive.judge_input", [("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())]), HELPERS_OVER)
+                verdict = said.0.clone()
+                if file.home != "" && said.1.len() > 0 { let _ = desk_ask(.Used { session: file.home.clone(), used: said.1.clone() })? }
+            }
+            // A verdict cut off by the server stopping isn't one.
+            if nako_agent.tools.ToolState.stopped(HELPERS_OVER) { fail GoogleFault { why: "Nako is stopping" } }
+            // Without a verdict the owner's ask still goes through.
+            let respond = match verdict { .Some(v) => v.respond, .None => true }
+            log_verdict(site.home, file, c, verdict, respond)
+            if verdict is .Some(v) { reason = .Some(v.reason.clone()) }
+            outcome = if !respond { "judge skip" } else if is_mine(c.item) { "turn" } else { "notify" }
+            if outcome == "turn" { asks.push(c.clone()) }
+            if outcome == "notify" { notices.push(c.clone()) }
+        }
+        let author = nako_gateway.json_text(nako_gateway.json_get(c.item, "author"), "displayName") ?? (if is_mine(c.item) { "You" } else { "Someone" })
+        kept.push(KeptComment { id: item_id(c.item), thread: item_id(c.comment), text: c.text.clone(), author, addressed: c.addressed, outcome, reason })
+    }
+    let messages: Vec<DriveMessage> = []
+    if asks.len() > 0 {
+        if email == "" { email = account_email() ?? "" }
+        messages.push(DriveMessage { key: batch_key(file, asks), text: drive_brief(config, file, asks, name, email), notice: false })
+    }
+    if notices.len() > 0 {
+        let lines = ["External Drive request (not run). Review: ${comment_url(file, item_id(n.comment))}" for n in notices]
+        messages.push(DriveMessage { key: batch_key(file, notices), text: std.text.join(lines, "\n"), notice: true })
+    }
+    let .Ids { ids } = desk_ask(.Keep { file: file.clone(), items: kept, messages })? else { return [] }
+    ids
+}
+
+/// Hands one queued message to its chat, as the owner's own message. A failure leaves it queued for the next try.
+priv fn deliver_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, door: nako_gateway.PortalDoor, id: str)
+    needs { DriveDesk, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { GoogleFault }
+{
+    let key = "send:$id"
+    if !claim_drive(realm, key) { return }
+    defer free_drive(realm, key)
+    let .Turn { session, text } = desk_ask(.Send { id: id.clone() })? else { return }
+    let why = ""
+    try { let _ = nako_gateway.call_portal(door, "/sessions/${url_part(session)}/messages", .Some(js_object([("text", js_text(text))])))? } catch { nako_gateway.Refused { why: said } => why = said }
+    let _ = desk_ask(.Sent { id: id.clone(), why })?
+}
+
+priv fn deliver_waiting(realm: std.sync.Shared<std.sync.Mutex<Realm>>, door: nako_gateway.PortalDoor)
+    needs { DriveDesk, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { GoogleFault }
+{
+    if desk_ask(.Waiting)? is .Ids { ids } { for id in ids { if is_closing(realm) { return }; deliver_drive(realm, door, id)? } }
+}
+
+priv fn now_checked(files: Vec<str>, error: Option<str>) needs { DriveDesk } fails { GoogleFault } { let _ = desk_ask(.Checked { files: files.clone(), error: match error { .Some(e) => .Some(nako_agent.text.head(e, 500)), .None => .None } })? }
+
+/// Checks a file with a chosen chat, and notes how it went for the list in Settings.
+priv fn check_watched(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, file: CommentFile, name: str) -> Option<GoogleFault>
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    try { check_comments(realm, site, door, file, name)? } catch {
+        GoogleFault { status, why, body } => {
+            std.sys.Stdio.eprintln("comment watch: ${file.name} failed: $why")
+            now_checked([file.id.clone()], .Some(why.clone()))?
+            return .Some(GoogleFault { status, why, body })
+        }
+    }
+    now_checked([file.id.clone()], .None)?
+    .None
+}
+
+/// Checks a file Drive reported, unless it is a folder or in the trash.
+priv fn check_reported(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, meta: std.json.Value, since: f64, name: str)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let id = item_id(meta)
+    let mime = nako_gateway.json_text(meta, "mimeType") ?? ""
+    if id == "" || nako_gateway.json_flag(meta, "trashed") || mime == FOLDER_MIME { return }
+    check_comments(realm, site, door, CommentFile { id: id.clone(), name: nako_gateway.json_text(meta, "name") ?? id, mime, home: "", added_at: since / 1000.0 }, name)?
+}
+
+priv fn watched_since() -> (Vec<CommentFile>, f64) needs { DriveDesk } fails { GoogleFault } {
+    let .Files { files, since } = desk_ask(.Files)? else { fail GoogleFault { why: "The list of watched files can't be read" } }
+    (files, since ?? fail GoogleFault { why: "Drive comment listener hasn't started" })
+}
+
+/// Checks the one file an event named. A file this account can't open any more is no failure.
+priv fn check_named(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, id: str, name: str)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let (files, since) = watched_since()?
+    if files.find({ f => f.id == id }) is .Some(file) {
+        if check_watched(realm, site, door, file, name)? is .Some(f) && !is_gone(f) { fail f.clone() }
+        return
+    }
+    try { check_reported(realm, site, door, file_meta("", id)?, since, name)? } catch { GoogleFault { status, why, body } => { let f = GoogleFault { status, why, body }; if !is_gone(f) { fail f } } }
+}
+
+/// One feed of changes. Its place is saved only once every file on a page was checked, so none is missed. `seed` only saves where to start.
+priv fn poll_feed(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, drive: str, seed: bool, user_only: bool, name: str, mut listener: DriveListener)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let key = "changes:$drive"
+    let token = kept_text(key)?
+    if token == "" {
+        token = start_token("", drive)?
+        keep_value(key, .Some(js_text(token)))?
+    }
+    if seed { return }
+    let (files, since) = watched_since()?
+    while !is_closing(realm) {
+        let page = list_changes("", token, drive)?
+        let failed: Option<GoogleFault> = .None
+        for change in json_items(nako_gateway.json_get(page, "changes")) {
+            let meta = nako_gateway.json_get(change, "file")
+            let gone = nako_gateway.json_flag(change, "removed")
+            if drive == "" { listener.heard(change, std.sys.Clock.now()) }
+            if gone || !meta.is_object() { continue }
+            try {
+                // The poll itself checks files with a chosen chat. A wake-up doesn't.
+                if files.find({ f => f.id == item_id(meta) }) is .Some(file) { if user_only && !nako_gateway.json_flag(meta, "trashed") { check_comments(realm, site, door, file, name)? } } else { check_reported(realm, site, door, meta, since, name)? }
+            } catch { GoogleFault { status, why, body } => { let f = GoogleFault { status, why, body }; if !is_gone(f) { failed = .Some(f) } } }
+        }
+        if failed is .Some(f) { fail f.clone() }
+        let more = nako_gateway.json_text(page, "nextPageToken") ?? ""
+        let next = if more != "" { more.clone() } else { nako_gateway.json_text(page, "newStartPageToken") ?? "" }
+        if next != "" { keep_value(key, .Some(js_text(next)))? }
+        if more == "" { return }
+        token = more
+    }
+}
+
+/// Changes missed by the account's own feed can appear only in a shared drive's.
+priv fn poll_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, seed: bool, user_only: bool, name: str, mut listener: DriveListener)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    if user_only { return poll_feed(realm, site, door, "", seed, true, name, mut listener)? }
+    let last: Option<GoogleFault> = .None
+    let first = try poll_feed(realm, site, door, "", seed, false, name, mut listener)
+    if first is .Err(f) { last = .Some(f.clone()) }
+    for id in shared_drives()? {
+        let one = try poll_feed(realm, site, door, id, seed, false, name, mut listener)
+        if one is .Err(f) { last = .Some(f.clone()) }
+    }
+    if last is .Some(f) { fail f.clone() }
+}
+
+/// The backup check: every file with a chosen chat, then whatever changed anywhere in Drive.
+priv fn check_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, user_only: bool, name: str, mut listener: DriveListener)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let (files, _) = watched_since()?
+    let problem = try { if GoogleWeb.is_signed_in()? { "" } else { "No Google sign-in for Drive" } } catch { Refused { message, .. } => message }
+    if problem != "" { return now_checked([f.id.clone() for f in files], .Some(problem))? }
+    if !user_only { for f in files { if is_closing(realm) { return }; let _ = check_watched(realm, site, door, f, name)? } }
+    poll_drive(realm, site, door, false, user_only, name, mut listener)?
+}
+
+/// None while the module is off or its settings don't work.
+priv fn comment_settings(site: Site) -> Option<CommentSettings> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let config = module_config(site, CHANNEL) ?? return .None
+    let one = listed_modules(site.home).find({ l => l.spec.name == CHANNEL }) ?? return .None
+    if settings_problem(one, config, [], site.home).is_some() { return .None }
+    let s = read_settings(one.spec, nako_gateway.json_get(saved_module(config, CHANNEL), "settings")) ?? return .None
+    .Some(CommentSettings {
+        name: nako_gateway.json_text(s, "agent_name") ?? "nako", topic: nako_gateway.json_text(s, "events_topic") ?? "", changes_url: nako_gateway.json_text(s, "changes_url") ?? "",
+        seconds: std.num.max((nako_gateway.json_get(s, "interval_seconds").as_f64() ?? 120.0).to_u64(), 30),
+    })
+}
+
+priv fn say_drive<T>(what: str, result: Result<T, GoogleFault>) needs { std.sys.Stdio } { if result is .Err(f) { std.sys.Stdio.eprintln("comment watch: $what failed: ${f.why}") } }
+
+/// Where the channel is between passes. Times are the monotonic clock's. `began` once `wanted` was started.
+pub struct CommentRun {
+    wanted: Option<CommentSettings> = .None, began: bool = false, listener: DriveListener = DriveListener {}, look: u64 = 0, flush: u64 = 0, poll: u64 = 0, renew: u64 = 0,
+    running: bool = false, hearing: bool = false,
+}
+
+priv fn CommentRun.is_due(c: CommentRun, now: u64, woken: bool) -> bool {
+    let s = c.wanted ?? return false
+    if !c.began { return now >= c.poll }
+    woken || now >= c.flush || now >= c.poll || (s.changes_url != "" && now >= c.renew) || (s.topic != "" && now >= c.listener.writes_after && (c.listener.requested || now >= c.listener.looked_at))
+}
+
+/// Whether to start a pass, and whether to start listening for events. A thread was taken for each.
+/// The channel never keeps one for itself: without a free thread it waits for the next look.
+pub fn plan_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> (bool, bool) needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    if !site.background { return (false, false) }
+    let now = std.sys.Clock.now()
+    if realm.with_mutex({ mut r => now >= r.watch.run.look }) {
+        let wanted = comment_settings(site)
+        realm.with_mutex { mut r =>
+            r.watch.run.look = now + 5 * SECOND
+            if wanted != r.watch.run.wanted {
+                r.watch.live = .None
+                r.watch.opening = .None
+                r.watch.woken = false
+                r.watch.run.wanted = wanted.clone()
+                r.watch.run.began = false
+                r.watch.run.poll = 0
+            }
+        }
+    }
+    let (pass, hear) = realm.with_mutex { mut r =>
+        let hears = match r.watch.live { .Some(s) => s.topic != "", .None => false }
+        (!r.watch.run.running && r.watch.run.is_due(now, r.watch.woken), hears && !r.watch.run.hearing)
+    }
+    let passes = pass && nako_agent.tools.ToolState.take_thread()
+    let hears = hear && nako_agent.tools.ToolState.take_thread()
+    realm.with_mutex { mut r => if passes { r.watch.run.running = true }; if hears { r.watch.run.hearing = true } }
+    (passes, hears)
+}
+
+/// Whether neither runs, so their tasks can be joined without a wait.
+pub fn comments_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => !r.watch.run.running && !r.watch.run.hearing } }
+
+/// Does what is due, on the thread `plan_comments` took.
+pub fn run_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor)
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    let c: CommentRun = realm.with_mutex { mut r => r.watch.run.clone() }
+    if c.wanted is .Some(s) { provide { GoogleWeb.Https(site), DriveDesk.Remote(realm), nako_gateway.ReplyModel.Live } { pass_comments(realm, site, door, s, mut c) } }
+    realm.with_mutex { mut r =>
+        // Settings changed meanwhile start over.
+        if r.watch.run.wanted == c.wanted { r.watch.run = CommentRun { look: r.watch.run.look, hearing: r.watch.run.hearing, ..c.clone() } }
+        r.watch.run.running = false
+    }
+    nako_agent.tools.ToolState.give_thread()
+}
+
+priv fn pass_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, s: CommentSettings, mut c: CommentRun)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let now = std.sys.Clock.now()
+    if !c.began {
+        c.poll = now + 5 * SECOND
+        if (try desk_ask(.Begin { name: s.name.clone() })).is_err() { return }
+        c.listener = DriveListener { on: s.topic != "" }
+        realm.with_mutex { mut r => if r.watch.run.wanted == Option<CommentSettings>.Some(s.clone()) { r.watch.live = .Some(s.clone()) } }
+        say_drive("resuming deliveries", try desk_ask(.Resume))
+        if (try GoogleWeb.is_signed_in()).ok() ?? false { say_drive("starting change feeds", try poll_drive(realm, site, door, true, false, s.name, mut c.listener)) }
+        c.began = true
+        c.flush = 0
+        c.renew = 0
+        c.poll = std.sys.Clock.now() + s.seconds * SECOND
+    }
+    if now >= c.flush { c.flush = now + 60 * SECOND; say_drive("delivering", try deliver_waiting(realm, door)) }
+    if s.changes_url != "" && now >= c.renew {
+        say_drive("registering changes", try renew_channel(realm, s.changes_url, c.renew == 0))
+        c.renew = now + 60 * SECOND
+    }
+    if realm.with_mutex({ mut r => std.mem.replace(mut r.watch.woken, false) }) { say_drive("reading changes", try check_drive(realm, site, door, true, s.name, mut c.listener)) }
+    if now >= c.poll { say_drive("checking", try check_drive(realm, site, door, false, s.name, mut c.listener)); c.poll = std.sys.Clock.now() + s.seconds * SECOND }
+    if s.topic != "" { say_drive("subscription sync", try sync_listener(s.topic, mut c.listener)) }
+}

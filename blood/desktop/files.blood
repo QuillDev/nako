@@ -1,0 +1,227 @@
+/// Files in chats: fetching pictures, saving downloads and picking what to attach. Runs off the UI thread.
+namespace nako_desktop
+
+pub struct FileRef { pub session: str, pub path: str, pub row: Option<i64> }
+
+pub enum FileAsk {
+    Show { file: FileRef },
+    Save { file: FileRef },
+    /// Fetches a picture at its own size, for the viewer.
+    Full { file: FileRef },
+    /// Draws the page at `at` of a PDF, for the viewer.
+    Paper { file: FileRef, at: u64 },
+    /// Reads a text file or table for the preview. Without a session, `path` is on this computer.
+    Open { file: FileRef, sheet: u64 },
+    Pick,
+    /// Picks a provider's icon.
+    PickIcon { turn: u64 },
+    /// Reads a file about to be sent, for its tile.
+    Peek { path: str },
+    /// Attaches the files or picture on the clipboard. `text` is typed instead when there are none.
+    Paste { text: str },
+}
+
+/// How many loudness levels the server sends for a sound.
+pub const WAVE_N: u64 = 256
+
+/// Decoded pixels on their way to the window.
+pub struct Pixels { pub path: str, pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+
+/// Pictures larger than this on a side are shrunk before upload.
+pub const MAX_SIDE: u32 = 1600
+/// The largest the window can hold.
+priv const MOST_SIDE: u32 = 8192
+priv const MAX_FILE: u64 = 134_217_728
+priv const TEXT_ENDS: [str; 24] = [
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".log", ".xml", ".sql", ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".sh", ".css", ".ini", ".env"
+]
+/// Text files larger than this show their name only.
+priv const MAX_SNIPPED: u64 = 1_048_576
+
+pub fn file_name(path: str) -> str {
+    let at = path.rfind("/") ?? 0
+    let name = if at == 0 && !path.starts_with("/") { path.clone() } else { cut(path, at + 1, path.len()) }
+    // Uploads are saved as "1a2b3c4d-name".
+    if path.contains("/attachments/") && name.len() > 9 && name.byte(8) == '-' { return cut(name, 9, name.len()) }
+    name
+}
+
+pub fn is_picture(path: str) -> bool {
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".PNG", ".JPG", ".JPEG"] { if path.ends_with(end) { return true } }
+    false
+}
+
+/// Whether a name ends with one of `ends`, in any case.
+priv fn has_end(path: str, ends: Vec<str>) -> bool { let name = lower(path); ends.any({ e => name.ends_with(e) }) }
+pub fn is_video(path: str) -> bool { has_end(path, [".mp4", ".mov"]) }
+pub fn is_pdf(path: str) -> bool { has_end(path, [".pdf"]) }
+pub fn is_audio(path: str) -> bool { has_end(path, [".mp3", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".flac", ".aif", ".aiff"]) }
+/// Files this window can't show but a browser can.
+pub fn is_for_browser(path: str) -> bool { has_end(path, [".html", ".htm", ".avi", ".mkv", ".webm", ".3gp"]) }
+
+pub fn is_text_file(path: str) -> bool {
+    let name = lower(path)
+    for end in TEXT_ENDS { if name.ends_with(end) { return true } }
+    false
+}
+
+/// Files the preview dialog can show.
+pub fn is_readable(path: str) -> bool { is_text_file(path) || has_end(path, [".xlsx"]) }
+
+pub fn file_url(file: FileRef, download: bool) -> str {
+    let out = "/api/file?session=${segment(file.session)}&path=${segment(file.path)}"
+    if file.row is .Some(row) { out.push("&row=$row") }
+    if download { out.push("&download=1") }
+    out
+}
+
+priv fn decode(path: str, bytes: Vec<u8>, side: u32 = MAX_SIDE) -> Option<Pixels> {
+    if path.ends_with(".svg") {
+        let .Some(art) = (try svg.render(bytes, 0, 0)).ok() else { return .None }
+        return .Some(Pixels { path: path.clone(), w: art.width.to_u32(), h: art.height.to_u32(), rgba: art.pixels.clone() })
+    }
+    let .Some(full) = (try image.decode(bytes, image.Caps {})).ok() else { return .None }
+    let most = std.num.max(full.w, full.h)
+    if most <= side { return .Some(Pixels { path: path.clone(), w: full.w, h: full.h, rgba: full.pixels.clone() }) }
+    let w = std.num.max((full.w.to_u64() * side.to_u64() / most.to_u64()).to_u32(), 1)
+    let h = std.num.max((full.h.to_u64() * side.to_u64() / most.to_u64()).to_u32(), 1)
+    let .Some(small) = (try image.resize(full, w, h)).ok() else { return .None }
+    .Some(Pixels { path: path.clone(), w, h, rgba: small.pixels.clone() })
+}
+
+/// The start of a text file, for its tile.
+priv fn snippet_of(path: str) -> str needs { Place } { if Place.read(path, MAX_SNIPPED) is .Some(bytes) { start_of(path, bytes.view_of()) } else { "" } }
+
+priv fn start_of(path: str, bytes: [u8]) -> str {
+    let all = std.text.from_utf8_lossy(bytes)
+    let start = cut(all, 0, all.floor_char_boundary(std.num.min(all.len(), 2048)))
+    let lines = [line.clone() for line in start.split("\n")]
+    std.text.join([lines[i].trim_end().replace("\t", if lower(path).ends_with(".tsv") { "\t" } else { "    " }) for i in 0..std.num.min(lines.len(), 14)], "\n")
+}
+
+/// The files on this machine that a `text/uri-list` names.
+pub fn listed_files(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in list.split("\n") {
+        let uri = line.trim()
+        let low = lower(uri)
+        let from: u64 = if low.starts_with("file:///") { 7 } else if low.starts_with("file://localhost/") { 16 } else { continue }
+        let path = decoded(cut(uri, from, uri.len()))
+        if !path.contains("\0") { out.push(path) }
+    }
+    out
+}
+
+/// A file to preview, from its chat or from this computer.
+priv fn whole_file(server: Server, file: FileRef) -> Option<Vec<u8>> needs { Place, Wire, std.sys.Clock } {
+    if file.session.len() == 0 { return Place.read(file.path, MAX_PREVIEWED) }
+    (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
+}
+
+pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<FileAsk>, news: std.sync.Channel<News>)
+    needs { Place, Wire, std.sys.Clock }
+{
+    while (try asks.recv()).ok() is .Some(ask) {
+        let server = server_on(line)
+        match ask {
+            .Show { file } => {
+                let media = is_video(file.path) || is_audio(file.path)
+                let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}${if media { "&thumbnail=1" } else { "" }}").with_max_response_bytes(MAX_FILE))).ok()
+                if is_audio(file.path) {
+                    tell(line, server, news, News.Wave { path: file.path.clone(), levels: if got is .Some(bytes) && bytes.len() == WAVE_N { bytes.clone() } else { [] } })
+                    continue
+                }
+                if is_pdf(file.path) {
+                    let art: Option<Pixels> = if got is .Some(bytes) { cover_of(file.path, bytes) } else { .None }
+                    tell(line, server, news, News.Picture { path: file.path.clone(), art })
+                    continue
+                }
+                if !is_picture(file.path) && !media {
+                    if got is .Some(bytes) { tell(line, server, news, News.Peeked { path: file.path.clone(), text: if is_text_file(file.path) { start_of(file.path, bytes.view_of()) } else { rows_of(bytes) } }) }
+                    continue
+                }
+                let art: Option<Pixels> = if got is .Some(bytes) { decode(file.path, bytes) } else { .None }
+                tell(line, server, news, News.Picture { path: file.path.clone(), art })
+            },
+            .Full { file } => if (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_FILE))).ok() is .Some(bytes) {
+                if decode(file.path, bytes, MOST_SIDE) is .Some(art) { tell(line, server, news, News.Full { path: file.path.clone(), art: art.clone() }) }
+            },
+            .Paper { file, at } => { let got = whole_file(server, file); tell(line, server, news, paper_news(file.path, got, at)) },
+            .Open { file, sheet } => {
+                let got = whole_file(server, file)
+                let page: Option<PreviewPage> = if got is .Some(bytes) { preview_of(file.path, bytes, sheet) } else { .None }
+                tell(line, server, news, News.Previewed { path: file.path.clone(), sheet, page })
+            },
+            .Save { file } => {
+                let item = try {
+                    let bytes = call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, true)}").with_max_response_bytes(MAX_FILE))?
+                    if Place.save(file_name(file.path), bytes) is .Some(path) { News.Saved { path } } else { News.Failed { error: "Couldn't save ${file_name(file.path)}" } }
+                } catch {
+                    Refused { message } => News.Failed { error: message },
+                }
+                tell(line, server, news, move item)
+            },
+            .Peek { path } => {
+                if is_picture(path) {
+                    let got = Place.read(path, MAX_FILE)
+                    let art: Option<Pixels> = if got is .Some(bytes) { decode(path, bytes.view_of().to_vec()) } else { .None }
+                    tell(line, server, news, News.Picture { path: path.clone(), art })
+                } else if is_pdf(path) {
+                    let got = Place.read(path, MAX_PREVIEWED)
+                    if got is .Some(bytes) && cover_of(path, bytes) is .Some(art) { tell(line, server, news, News.Picture { path: path.clone(), art: .Some(art.clone()) }) }
+                } else if is_text_file(path) { tell(line, server, news, News.Peeked { path: path.clone(), text: snippet_of(path) }) }
+            },
+            .Paste { text } => {
+                let files: Vec<str> = Place.pasted()
+                tell(line, server, news, News.Pasted { files, text: text.clone() })
+            },
+            .PickIcon { turn } => {
+                let picked = Place.pick(.Picture)
+                let .Some(paths) = picked else { tell(line, server, news, News.Provider(.IconRead { turn, icon: "", error: "Could not open the file picker." })); continue }
+                if paths.len() > 0 {
+                    let bytes = Place.read(paths[0], MAX_FILE)
+                    tell(line, server, news, icon_news(turn, if bytes is .Some(b) { .Some(b.view_of().to_vec()) } else { .None }))
+                }
+            },
+            .Pick => {
+                let picked = Place.pick(.Files)
+                tell(line, server, news, if picked is .Some(paths) { News.Picked { paths: paths.clone() } } else { News.NoPicker })
+            },
+        }
+    }
+}
+
+/// Whether files let go at `x` and `y` would be attached. A reply to a request takes them on its box only.
+priv fn takes_drop(s: State, x: f32, y: f32) -> bool {
+    if s.screen != .Main || updating(s) || !(s.modal is .None) || s.viewer is .Some(_) || !can_attach(s) { return false }
+    if s.tab == "requests" {
+        let r = s.reply_at
+        return s.replying.len() > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    }
+    s.tab.len() == 0 && x >= side_width(s, s.window_w)
+}
+
+/// Follows files dragged from another app, and attaches the ones let go. Returns whether to draw again.
+pub fn follow_drag(mut s: State, drag: ui.FileDrag, dropped: Option<str>) -> bool {
+    let was = s.dropping
+    s.dropping = drag.over && s.tab.len() == 0 && takes_drop(s, drag.x, drag.y)
+    let .Some(list) = dropped else { return s.dropping != was }
+    if takes_drop(s, drag.x, drag.y) { attach(mut s, listed_files(list)) }
+    true
+}
+
+/// Covers the chat while files are over it.
+pub fn draw_drop(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !s.dropping { return }
+    let left = side_width(s, v.width())
+    v.row("drop", ui.Box { h: .Fill, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        // The window blends in linear light. These look like 0.86 does in the Rust app.
+        let cover: f32 = if Theme.light() { 0.73 } else { 0.975 }
+        v.col("cover", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.with_alpha(shade(BG), cover)), pad: ui.Insets.all(16.0) }) }) { mut v =>
+            v.col("frame", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 14.0, border_w: 1.5, border: tint(PRIMARY, 0.6) }) }) { mut v =>
+                icon_in(s, mut v, "icon", "paperclip_pink", 24.0, 1.0)
+                words_in(mut v, "text", "Drop files to attach", 14.0, SANS_MEDIUM, TEXT)
+            }
+        }
+    }
+}

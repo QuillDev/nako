@@ -1,0 +1,78 @@
+/// Runs one turn with the Blood loop and four workers, printing what turn.ts prints.
+namespace nako_compare
+
+fn maybe(v: Option<str>) -> std.json.Value { match v { .Some(x) => t(x), .None => .Null } }
+fn row_of(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new()
+    for i in items { b.push(i.clone()) }
+    .List { items: move b }
+}
+
+fn run_turn(url: str, home: str, cwd: str, stop_ms: u64, move_to: str, via: str, chat_file: str)
+    needs { nako_tls.C, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    fails { sql.Error, std.sys.IoError, std.os.Errno, nako_agent.db.NoSession }
+{
+    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.new(64)
+    defer std.sync.Channel.release(move jobs)
+    let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move news)
+    let s = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal" })?.id
+    let chat = if chat_file == "" { std.json.Value.Null } else { std.json.Value.parse(std.sys.Fs.read_text(chat_file) ?? "") ?? std.json.Value.Null }
+    let saved = chat.get("rows") ?? std.json.Value.Null
+    for i in 0..saved.len() {
+        let r = saved.at(i) ?? std.json.Value.Null
+        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage {
+            session_id: s.clone(), role: nako_agent.tools.arg_text(r, "role"), content: .Some(nako_agent.tools.arg_text(r, "content")), display_kind: nako_agent.tools.arg_opt(r, "kind"),
+            sender: .Some(nako_agent.db.Sender { kind: nako_agent.tools.arg_text(r, "type"), id: nako_agent.tools.arg_opt(r, "id") }),
+        })?
+    }
+    if chat.is_null() { let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: s.clone(), role: "user", content: .Some("go") })? }
+    let routes: Vec<nako_agent.model.Route> = []
+    for p in via.split(",") { routes.push(nako_agent.model.Route { provider: p.clone(), model: "fake", wire: .Chat, base_url: "$url/$p", key: "k" }) }
+    let handoff: Option<nako_agent.turn.HandoffOptions> = if move_to == "" { .None } else {
+        .Some(nako_agent.turn.HandoffOptions { now: if move_to == "on" { .None } else { .Some("asked") }, upgrade: move_to == "upgrade" })
+    }
+    let turn = nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions { session: s.clone(), key: "turn", routes, system: "sys", tools: nako_agent.tools.request_specs(false), root_home: home.clone(), cwd: cwd.clone(), handoff })
+    if !chat.is_null() {
+        let layers = chat.get("layers") ?? std.json.Value.Null
+        for i in 0..layers.len() { let l = layers.at(i) ?? std.json.Value.Null; turn.options.layers.push(nako_agent.turn.ContextLayer { key: nako_agent.tools.arg_text(l, "key"), text: nako_agent.tools.arg_text(l, "text") }) }
+        turn.options.prompts = nako_agent.prompts.own_prompts(chat)
+        turn.options.coworker = nako_agent.tools.arg_bool(chat, "coworker")
+        turn.options.shared = .Some(nako_agent.turn.SharedChat { owner: nako_agent.tools.arg_text(chat, "owner") })
+        turn.options.compaction = nako_agent.turn.CompactionOptions { context_window: .Some(nako_agent.tools.arg_int(chat, "window")) }
+    }
+    let started = std.sys.Clock.now()
+    let took: u64 = 0
+    let result: Option<nako_agent.turn.TurnResult> = .None
+    scope {
+        let w1 = fork { nako_agent.turn.work(jobs, news) }
+        let w2 = fork { nako_agent.turn.work(jobs, news) }
+        let w3 = fork { nako_agent.turn.work(jobs, news) }
+        let w4 = fork { nako_agent.turn.work(jobs, news) }
+        defer { w1.join_ok(); w2.join_ok(); w3.join_ok(); w4.join_ok() }
+        defer jobs.close()
+        turn.start()?
+        while !turn.is_over() {
+            for job in turn.take_jobs() { let _ = jobs.send(job.clone()) }
+            while news.try_recv() is .Ok(item) { turn.hear(item)? }
+            if stop_ms > 0 && std.sys.Clock.now() - started > stop_ms * 1_000_000 { turn.stop()? }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        took = (std.sys.Clock.now() - started) / 1_000_000
+    }
+    for note in turn.take_notices() { if note is .Finished { result: r } { result = .Some(r.clone()) } }
+    let r = result ?? return
+    let rows: Vec<std.json.Value> = []
+    for m in nako_agent.db.get_messages(s, false)? {
+        let calls: std.json.Value = match m.tool_calls { .Some(raw) => std.json.Value.parse(raw) ?? std.json.Value.Null, .None => .Null }
+        rows.push(row_of([t(m.role), maybe(m.content), maybe(m.tool_call_id), maybe(m.tool_name), maybe(m.finish_reason), calls, n(.Some(m.active))]))
+    }
+    let moved: std.json.Value = match r.handoff {
+        .Some(h) => { let open: Vec<std.json.Value> = []; for p in h.pending { open.push(t(p.text)) }; row_of([t(h.note), row_of(open)]) }
+        .None => .Null,
+    }
+    let usage = [row_of([t(u.provider), t(u.model), n(.Some(u.api_call_count)), n(.Some(u.input_tokens)), n(.Some(u.output_tokens))]) for u in nako_agent.db.usage_summary()?]
+    let errors = [row_of([t(e.kind), maybe(e.tool), t(e.detail)]) for e in nako_agent.db.agent_errors("default", .None, true)?.errors]
+    let count = match nako_agent.db.get_session(s)? { .Some(saved) => saved.message_count, .None => -1 }
+    line([row_of([t(r.status), t(r.text), n(.Some(r.rounds.to_i64())), n(.Some(r.used.input)), n(.Some(r.used.output)), t(r.provider), t(r.error), moved]), row_of(rows), n(.Some(took.to_i64())), row_of(usage), row_of(errors), n(.Some(count))])?
+}

@@ -1,0 +1,194 @@
+/// The Blood side of cases.ts, answers.ts, context.ts, cron.ts, cron_tool.ts, discord_policy.ts, discord_route.ts, message_log.ts, policy.ts, reply.ts, request_tools.ts, slack_route.ts and slack_text.ts, whose headers have the commands that run both.
+namespace nako_compare_access
+
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { nako_gateway.json_get(v, key) }
+priv fn text(v: std.json.Value, key: str) -> Option<str> { nako_gateway.json_text(v, key) }
+priv fn need(v: std.json.Value, key: str) -> str { text(v, key) ?? "" }
+
+priv fn show_audience(a: nako_gateway.Audience) -> str {
+    match a {
+        .Nobody => "\"nobody\"",
+        .Owner => "\"owner\"",
+        .Team { who } => {
+            let services: std.json.Value = .Null
+            if who.accounts is .Some(s) { services = nako_gateway.json_list([nako_gateway.json_opt(s.github), nako_gateway.json_opt(s.erp), nako_gateway.json_opt(s.google)]) }
+            let profile: std.json.Value = .Null
+            if who.profile is .Some(p) { profile = p.json.clone() }
+            nako_gateway.json_list([nako_gateway.json_str(who.scope), nako_gateway.json_opt(who.account_id), move services, .Bool { value: who.draft_only }, .Bool { value: who.team_workspace }, move profile]).encode()
+        }
+    }
+}
+
+priv fn case_event(v: std.json.Value) -> Option<nako_gateway.ChatEvent> {
+    if !v.is_object() { return .None }
+    let w = get(v, "workspace")
+    let d = get(v, "draft")
+    let workspace: Option<nako_gateway.EventWorkspace> = .None
+    if w.is_object() { workspace = .Some(nako_gateway.EventWorkspace { channel: text(w, "channel") ?? "", user: text(w, "user") ?? "", linked_turn: text(w, "linked") }) }
+    let draft: Option<nako_gateway.EventDraft> = .None
+    if d.is_object() { draft = .Some(nako_gateway.EventDraft { channel: text(d, "channel") ?? "", target: text(d, "target") ?? "" }) }
+    .Some(nako_gateway.ChatEvent { team: text(v, "team") ?? "", internal: nako_gateway.json_flag(v, "internal"), workspace, draft })
+}
+
+/// The reasons both sides word the same. Anything else only counts as refused.
+priv fn reason(why: str) -> str {
+    let shared: [str; 7] = ["Not an owner account", "Unknown thread", "Not an owner thread", "Not an owner chat", "Unverified thread origin", "Unverified requester", "Member chat unavailable"]
+    for s in shared { if s == why { return why.clone() } }
+    "refused"
+}
+
+priv fn origin(purpose: nako_gateway.Purpose) -> str needs { sql.Db } fails { sql.Error } {
+    try { nako_gateway.assert_trusted_origin("s0", purpose)?; "trusted" } catch { nako_gateway.Refused { why } => reason(why), e => fail e }
+}
+
+priv fn record() -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        match nako_gateway.read_task_origin("s0")? {
+            .Some(o) => nako_gateway.json_list([nako_gateway.json_str(o.reply_to), nako_gateway.json_opt(o.rules)]).encode(),
+            .None => "null",
+        }
+    } catch { nako_gateway.Refused { why } => reason(why), e => fail e }
+}
+
+priv fn reply(c: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
+    let from = get(c, "sender")
+    let sender: Option<nako_agent.db.Sender> = .None
+    if from.is_object() { sender = .Some(nako_agent.db.Sender { kind: need(from, "type"), id: text(from, "id") }) }
+    try {
+        let .Some(row) = nako_agent.db.get_session("s0")? else { return "no session" }
+        if nako_gateway.private_slack_reply(row, text(c, "requester"), sender)? { "true" } else { "false" }
+    } catch { nako_gateway.Refused { why } => reason(why), e => fail e }
+}
+
+priv fn member(c: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        if nako_gateway.member_chat(need(c, "account"), need(c, "source"), text(c, "user"), text(c, "chat"))? { "true" } else { "false" }
+    } catch { nako_gateway.Refused { why } => reason(why), e => fail e }
+}
+
+priv fn load(c: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM messages".exec()?
+    let _ = sql"DELETE FROM sessions".exec()?
+    let _ = sql"DELETE FROM kv".exec()?
+    let kv = get(c, "kv")
+    for i in 0..kv.len() { if kv.at_view(i) is .Some(r) { nako_agent.db.set_kv(need(r, "key"), need(r, "value"))? } }
+    let sessions = get(c, "sessions")
+    for i in 0..sessions.len() {
+        let .Some(s) = sessions.at_view(i) else { continue }
+        let _ = sql"INSERT INTO sessions(id, source, user_id, chat_id, chat_type, parent_session_id, started_at, ended_at, hidden, temporary, account_id) VALUES(${need(s, "id")}, ${need(s, "source")}, ${text(s, "user_id")}, ${text(s, "chat_id")}, ${text(s, "chat_type")}, ${text(s, "parent_session_id")}, 1, ${get(s, "ended_at").as_f64()}, ${get(s, "hidden").as_i64() ?? 0}, ${get(s, "temporary").as_i64() ?? 0}, ${need(s, "account_id")})".exec()?
+    }
+    let messages = get(c, "messages")
+    for i in 0..messages.len() {
+        let .Some(m) = messages.at_view(i) else { continue }
+        let _ = sql"INSERT INTO messages(session_id, role, content, sender_type, sender_id, timestamp) VALUES(${need(m, "session_id")}, ${need(m, "role")}, ${text(m, "content")}, ${text(m, "sender_type")}, ${text(m, "sender_id")}, 1)".exec()?
+    }
+}
+
+priv fn audience(c: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        show_audience(nako_gateway.audience(nako_gateway.get_config()?, need(c, "source"), text(c, "chat"), text(c, "type"), text(c, "sender"), case_event(get(c, "event")))?)
+    } catch { nako_gateway.Refused { .. } => "\"refused\"", e => fail e }
+}
+
+priv fn member_scope() -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        nako_gateway.json_opt(nako_gateway.portal_scope(nako_gateway.get_config()?, "ann", true, nako_gateway.work_accounts("ann")?)).encode()
+    } catch { nako_gateway.Refused { .. } => "\"refused\"", e => fail e }
+}
+
+priv fn cron(c: std.json.Value) -> Vec<str> needs { std.sys.Fs } fails { nako_gateway.Refused } {
+    let zone = nako_gateway.load_zone(need(c, "zone"))?
+    let at = get(c, "at").as_i64() ?? 0
+    try {
+        let e = nako_gateway.parse_cron(need(c, "expr"))?
+        let hit = if nako_gateway.cron_matches(e, at, zone) { "true" } else { "false" }
+        [hit, try { "${nako_gateway.next_cron_time(e, at, zone)?}" } catch { nako_gateway.Refused { .. } => "refused" }]
+    } catch { nako_gateway.Refused { .. } => ["refused", "refused"] }
+}
+
+priv fn slack_text(c: std.json.Value) -> Vec<str> fails { nako_gateway.Refused } {
+    let names: Map<str, str> = Map.new()
+    names.insert("UALPHA123", "Robin Lee")
+    names.insert("UBETA4567", "zoë")
+    let source = need(c, "text")
+    let posts: Vec<std.json.Value> = []
+    for p in nako_gateway.slack_posts(nako_gateway.slack_mentions(source, names)) {
+        posts.push(nako_gateway.json_list([nako_gateway.json_str(p.text), nako_gateway.json_list(p.blocks)]))
+    }
+    [nako_gateway.json_list(posts).encode(), if nako_gateway.says_name(source, nako_gateway.string_list(get(c, "names"))?) { "true" } else { "false" }]
+}
+
+priv fn discord_seen(v: std.json.Value) -> Option<nako_gateway.DiscordSeen> {
+    if !v.is_object() { return .None }
+    .Some(nako_gateway.DiscordSeen { id: need(v, "id"), bot: need(v, "bot"), guild: text(v, "workspace"), text: need(v, "text") })
+}
+
+/// Sorted, because only the set of replaced logins matters.
+priv fn policy(c: std.json.Value) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let sessions = get(c, "sessions")
+    let first: std.json.Value = match sessions.at_view(0) { .Some(s) => s.to_owned(), .None => .Null }
+    try {
+        let session = nako_agent.db.get_session(need(first, "id"))? ?? return "no session"
+        let ask = nako_gateway.TurnAsk { session, requester: need(c, "requester"), text: "hi", row: get(c, "row").as_i64() ?? 0, event: case_event(get(c, "event")), discord: discord_seen(get(c, "seen")) }
+        let p = nako_gateway.turn_plan(need(c, "home"), nako_gateway.work_settings(nako_gateway.read_config(need(c, "initial"))?), ask)?
+        let sources = p.replaced.clone()
+        sources.sort()
+        nako_gateway.json_list([
+            .Bool { value: p.owner }, nako_gateway.json_strings(p.adds), nako_gateway.json_strings(p.disabled), nako_gateway.json_strings(sources),
+            nako_gateway.json_opt(p.preset), nako_gateway.json_str(p.instructions), nako_gateway.json_list([nako_gateway.json_strings([l.key.clone(), l.text.clone()]) for l in p.layers if nako_agent.text.trim(l.text) != ""]),
+        ]).encode()
+    } catch { nako_gateway.Refused { .. } => "\"refused\"", e => fail e }
+}
+
+/// The part of `a` around the first place it differs from `b`.
+priv fn around(a: str, b: str) -> str {
+    let at: u64 = 0
+    while at < a.len() && at < b.len() && a.byte(at) == b.byte(at) { at += 1 }
+    let from = a.floor_char_boundary(if at > 80 { at - 80 } else { 0 })
+    a[from..a.floor_char_boundary(std.num.min<u64>(at + 200, a.len()))].clone()
+}
+
+priv fn replay(path: str) -> u8 needs { sql.Db, nako_sqlite.C, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState }
+    fails { sql.Error, std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno, nako_agent.db.UnknownMember, nako_gateway.Refused, regex.Refused }
+{
+    nako_agent.db.migrate()?
+    let cases: u64 = 0
+    let differ: u64 = 0
+    for line in std.sys.Fs.read_text(path)?.split("\n") {
+        let c = std.json.Value.parse(line)?
+        let kind = need(c, "kind")
+        load(if kind == "answer" || kind == "reply" || kind == "request_tools" { nako_gateway.json_without(c, ["sessions", "messages"]) } else { c.clone() })?
+        let got: Vec<str> = match kind {
+            "audience" => [audience(c)?, member_scope()?],
+            "origin" => [origin(.Work)?, origin(.ReviewNotice)?, record()?, reply(c)?],
+            "policy" => [policy(c)?],
+            "slack_route" => slack_route(c)?,
+            "discord_route" => discord_route(c)?,
+            "answer" => answers(c)?,
+            "reply" => [returned_reply(c)?],
+            "request_tools" => request_tools(c)?,
+            "message_log" => [message_log(c)?],
+            "context" => [context(c)],
+            "cron" => cron(c)?,
+            "cron_tool" => cron_tool(c)?,
+            "slack_text" => slack_text(c)?,
+            _ => [member(c)?],
+        }
+        let want: Vec<str> = if kind == "audience" { [need(c, "want"), get(c, "scope").encode()] } else { nako_gateway.string_list(get(c, "want"))? }
+        if got != want {
+            differ += 1
+            if differ <= 5 { std.sys.Stdio.eprintln("case $cases ($kind)\n  blood ${around(std.json.encode(got), std.json.encode(want))}\n  ts    ${around(std.json.encode(want), std.json.encode(got))}") }
+        }
+        cases += 1
+    }
+    std.sys.Stdio.eprintln("$cases cases, $differ differ")
+    if differ > 0 || cases == 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), nako_agent.tools.ToolState.Memory(["TZ=UTC"]) } { replay(std.os.args()[0])? }
+        } catch { _ => { std.sys.Stdio.eprintln("compare failed"); 2 } }
+    }
+}

@@ -1,0 +1,28 @@
+/// The conversation shown around a logged message.
+namespace nako_server
+
+priv fn texts_around(message: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    match log_context("slack", "C1", message, "around")? { .Some(page) => [r.text.clone() for r in page.rows], .None => [] }
+}
+
+test "a Slack thread's replies stay out of its channel, even between two channel messages" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        let said: Vec<(f64, str, Option<str>, str)> = [(1.0, "1.0", .None, "first"), (2.0, "1.5", .Some("1.0"), "in the thread"), (3.0, "3.0", .None, "second")]
+        for m in said {
+            let _ = sql"INSERT INTO platform_events(at, profile, platform, kind, channel, message_id, thread_id, user_id, text) VALUES(${m.0}, 'default', 'slack', 'message', 'C1', ${m.1}, ${m.2}, 'USAM', ${m.3})".exec()?
+        }
+        assert texts_around("1.0")? == ["first", "second"]
+        assert texts_around("1.5")? == ["first", "in the thread"]
+    }
+}
+
+test "Portal messages are listed by when they were said, not by when they were saved" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        let s = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("c") })?
+        let _ = sql"INSERT INTO messages(session_id, role, content, timestamp) VALUES(${s.id}, 'user', 'newest', 3), (${s.id}, 'user', 'oldest', 1), (${s.id}, 'assistant', 'middle', 2), (${s.id}, 'tool', 'a tool result', 4)".exec()?
+        let rows = portal_rows(LogFilter { platforms: [], channel: "", users: [], kind: "", text: "", to_nako: false, before: 9.0 })?
+        assert [r.content.clone() ?? "" for r in rows] == ["newest", "middle", "oldest"]
+    }
+}

@@ -1,0 +1,124 @@
+/// "please" or "try again" in a draft channel. It is matched to what was really said and posted there, never to quoted Slack history.
+namespace nako_gateway
+
+priv const RETRY: str = r"\A(?:please|(?:(?:can|could|would) you )?(?:please )?(?:retry|try again|get on it)(?:,? please)?)[.!?]*\z"
+priv const UNVERIFIED: str = "i couldn’t verify the earlier exchange. what would you like me to do?"
+priv const DRAFT_QUESTION: str = "Can I prepare a draft PR for this change and share the link in this Slack thread?"
+
+/// `Say` answers without a model. `Help` is the exchange to send the owner, and `Retry` the earlier answers for the author.
+priv enum DraftNext { Go, Say { text: str }, Help { context: str }, Retry { past: std.json.Value } }
+
+@derive(sql.Row)
+priv struct RepliedRow { message_id: Option<str>, target_id: Option<str>, raw: Option<str> }
+
+@derive(sql.Row)
+priv struct HeardRow { id: i64, message_id: Option<str>, kind: str, text: Option<str>, user_id: Option<str>, thread_id: Option<str>, at: f64 }
+
+priv struct Exchange { human: str, reply: str, attempted: bool, tagged: bool }
+
+priv struct Deliveries { replies: Vec<RepliedRow>, turns: Vec<str>, latest: Map<str, HeardRow> }
+
+priv fn asks(text: str) -> bool { text.ends_with("?") || text.ends_with("？") }
+
+priv fn deliveries(session: str, user: str, channel: str, thread: str, ts: str) -> Option<Deliveries> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since = now_seconds() - 3600.0
+    let base = sql"profile = 'default' AND platform = 'slack' AND channel = $channel AND backfilled = 0"
+    let replies = sql"SELECT message_id, target_id, raw FROM platform_events WHERE $base AND at > $since AND kind = 'decision' AND detail = 'replied' AND session_id = $session AND thread_id = $thread ORDER BY id DESC LIMIT 6".query_as<RepliedRow>()?
+    if replies.len() == 0 { return .None }
+    let most = replies.len().to_i64() + 1
+    let turns: Vec<str> = []
+    for r in sql"SELECT id, message_id, kind, text, user_id, thread_id, at FROM platform_events WHERE $base AND at > $since AND kind = 'message' AND user_id = $user AND (thread_id = $thread OR message_id = $thread) ORDER BY id DESC LIMIT $most".query_as<HeardRow>()? { turns.push((r.message_id ?? "").clone()) }
+    let ids: Vec<str> = [ts.clone()]
+    for r in replies { for id in [r.message_id.clone(), r.target_id.clone()] { if id is .Some(one) && one != "" { ids.push(one.clone()) } } }
+    let latest: Map<str, HeardRow> = Map.new()
+    for r in sql"SELECT id, message_id, kind, text, user_id, thread_id, at FROM platform_events WHERE $base AND message_id IN ${sql.list(ids)} AND kind IN ('message', 'sent', 'edited', 'deleted') ORDER BY id".query_as<HeardRow>()? { latest.insert((r.message_id ?? "").clone(), r.clone()) }
+    .Some(Deliveries { replies, turns, latest })
+}
+
+/// Whether the tool ran in this exchange without a proposal. None when it was stamped for another target. Old rows have no stamp, so a saved tool result has to prove it.
+priv fn attempted(session: str, target: str, raw: Option<str>, from: f64, to: f64) -> Option<bool> needs { sql.Db } fails { sql.Error } {
+    let stamp = raw ?? return .Some(sql"SELECT id FROM messages WHERE session_id = $session AND active = 1 AND role = 'tool' AND tool_name = $DRAFT_TOOL AND timestamp >= $from AND timestamp <= $to LIMIT 1".scalar_opt<i64>()? is .Some(_))
+    if stamp == draft_stamp(target, true) { .Some(true) } else if stamp == draft_stamp(target, false) { .Some(false) } else { .None }
+}
+
+priv fn exchange(log: Deliveries, i: u64, session: str, user: str, bot: str, thread: str, target: str, before_id: str) -> Option<Exchange> needs { sql.Db } fails { sql.Error } {
+    let row = log.replies[i].clone()
+    let human = log.latest.lookup(row.target_id ?? "") ?? return .None
+    let reply = log.latest.lookup(row.message_id ?? "") ?? return .None
+    let next = log.latest.lookup(before_id) ?? return .None
+    let asked = human.text ?? ""
+    let said = reply.text ?? ""
+    if human.kind != "message" || reply.kind != "sent" || next.kind != "message" || asked == "" || said == "" { return .None }
+    if human.user_id != .Some(user.clone()) || i + 1 >= log.turns.len() || log.turns[i + 1] != (human.message_id ?? "") || reply.user_id != .Some(bot.clone()) || reply.thread_id != .Some(thread.clone()) { return .None }
+    if !(human.id < reply.id && reply.id < next.id && ts_value(human.message_id ?? "") < ts_value(before_id)) { return .None }
+    let tried = attempted(session, target, row.raw, human.at, reply.at)? ?? return .None
+    let tag = "<@$bot>"
+    .Some(Exchange { human: nako_agent.text.trim(asked.replace(tag, "")), reply: nako_agent.text.trim(said), attempted: tried, tagged: asked.contains(tag) })
+}
+
+/// The exchanges that led here, oldest first, back to the tagged request that began them.
+priv fn exchanges(log: Deliveries, session: str, user: str, bot: str, thread: str, target: str, ts: str) -> Vec<Exchange> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Exchange> = []
+    let next = ts.clone()
+    for i in 0..log.replies.len() {
+        let one = exchange(log, i, session, user, bot, thread, target, next)? ?? break
+        if i > 0 && !(one.attempted && asks(one.reply) && !says(OWNER_OFFER, one.reply)) { break }
+        out.push(one.clone())
+        if one.attempted && one.tagged { break }
+        next = (log.replies[i].target_id ?? "").clone()
+    }
+    [out[out.len() - 1 - i].clone() for i in 0..out.len()]
+}
+
+/// Whether a line must not be passed on: private markers, link codes, secrets, or simply too much.
+priv fn is_unsafe(home: str, lines: Vec<str>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let whole = std.text.join(lines, "")
+    if nako_agent.text.units(whole) > 20_000 { return true }
+    for line in lines { if is_private_content(line) || says(r"!link(?![A-Za-z0-9_])", line) || hide_secrets(home, line)? != line { return true } }
+    contains_link_code(json_strings(lines))?
+}
+
+/// What a short follow-up means here. `Go` leaves it to the model.
+priv fn draft_next(home: str, p: TurnPlan, sent: SentMessage) -> DraftNext needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let d = (p.ask.event ?? return .Go).draft ?? return .Go
+    let current = sent.text.clone()
+    let thread = sent.thread ?? return .Go
+    if !says(ACCEPTS_OFFER, current) && !says(RETRY, current) { return .Go }
+    let session = p.ask.session.id.clone()
+    let user = p.ask.requester.clone()
+    let unsure = DraftNext.Say { text: UNVERIFIED.clone() }
+    let pending = match d.clarification { .Some(v) => last_question(v), .None => "" }
+    let log = deliveries(session, user, d.channel, thread, sent.id)? ?? return if says(OWNER_OFFER, pending) { unsure } else { DraftNext.Go }
+    if log.turns.len() == 0 || log.turns[0] != sent.id || log.replies[0].target_id == .Some(sent.id.clone()) { return unsure }
+    let pairs = exchanges(log, session, user, sent.bot ?? "", thread, d.target, sent.id)?
+    if pairs.len() == 0 { return unsure }
+    let first = pairs[0].clone()
+    let last = pairs[pairs.len() - 1].clone()
+    let escalate = says(ACCEPTS_OFFER, current) && says(OWNER_OFFER, last.reply)
+    if !first.attempted || !first.tagged || !asks(first.reply) { return if escalate { unsure } else { DraftNext.Go } }
+    let root = d.root ?? ""
+    let lines: Vec<str> = [root.clone()]
+    for x in pairs { lines.push(x.human.clone()); lines.push(x.reply.clone()) }
+    lines.push(current.clone())
+    if is_unsafe(home, lines)? { return unsure }
+    if escalate {
+        let told: Vec<str> = if root != "" { ["Feedback: $root"] } else { [] }
+        for x in pairs { told.push("Requester: ${x.human}"); told.push("Assistant: ${x.reply}") }
+        return .Help { context: std.text.join(told, "\n\n") }
+    }
+    let offered = says(r"(?<![A-Za-z0-9_])(?:retry|try again)\?\z", last.reply) && says(ACCEPTS_OFFER, current)
+    if d.clarification is .None && pairs.len() > 1 && (offered || says(RETRY, current)) {
+        return .Retry { past: json_list([json_object(["human", "question", "answer"], [json_str(pairs[i].human), json_str(pairs[i].reply), json_str(pairs[i + 1].human)]) for i in 0..pairs.len() - 1]) }
+    }
+    .Go
+}
+
+/// Puts the exchange in the owner's inbox. `confirmed` means Slack was asked about the sender just now.
+priv fn draft_help(t: HelpTurn, context: str, confirmed: bool) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    if t.plan.isolated || t.plan.owner { return "i can’t send an owner request here." }
+    if !confirmed { return "i couldn’t verify the request." }
+    let ask = t.plan.ask.clone()
+    let action = json_object(["kind", "session", "message"], [json_str("review_slack_request"), json_str(ask.session.id), std.json.Value.from_i64(ask.row)])
+    let said = try { send_request(t, action, false, DRAFT_QUESTION, .None, context)? } catch { _ => unconfirmed() }
+    if json_has(said, "status") { "sent the request to the owner’s inbox with a link to this thread." } else { "i couldn’t confirm the owner got the request." }
+}

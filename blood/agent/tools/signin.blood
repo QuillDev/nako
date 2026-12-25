@@ -1,0 +1,46 @@
+/// The `mcp_signin` tool: signs in to a connected server from chat.
+namespace nako_agent.tools
+
+/// A pasted link finishes the sign-in, so a loopback address works for any server.
+priv const PASTE_BACK: str = "http://127.0.0.1:8765/mcp/oauth/callback"
+
+/// The first value of `key` in a query, or "".
+priv fn query_text(query: str, key: str) -> str {
+    let at: u64 = 0
+    while (try std.url.next_param(query, mut at)).ok() is .Some(p) { if p.key == key { return p.value.clone() } }
+    ""
+}
+
+/// The query of a whole address, or "" when it isn't one.
+priv fn query_of(address: str) -> str {
+    let url = nako_agent.text.trim(address)
+    if (try std.url.parse(url)).is_err() { return "" }
+    let end = (try url.find("#")).ok() ?? url.len()
+    let from = (try url[..end].find("?")).ok() ?? return ""
+    url[from + 1..end].clone()
+}
+
+priv fn mcp_signin(args: std.json.Value) -> std.json.Value needs { Servers } {
+    let server = arg_text(args, "server")
+    let o = std.json.object()
+    if arg_text(args, "action") == "start" {
+        let started = Servers.sign_in(server, PASTE_BACK)
+        let page = arg_text(started, "authorization_url")
+        if page == "" { let why = arg_text(started, "error"); return error(if why == "" { "The server didn't give a sign-in page" } else { why }) }
+        o.push("sign_in_url", text(page))
+        return o.finish()
+    }
+    let query = query_of(arg_text(args, "url"))
+    let code = query_text(query, "code")
+    let refused = query_text(query, "error")
+    if code == "" && refused == "" { return error("Pass the whole address the sign-in page ended on") }
+    let outcome = Servers.finish(server, code, query_text(query, "state"), refused, query_text(query, "iss"))
+    o.push("signed_in", yes_no(outcome == "ok"))
+    o.push(if outcome == "ok" { "message" } else { "error" }, text(match outcome {
+        "ok" => "Signed in. The server's tools are back.",
+        "failed" => "The server turned the sign-in down. Start it again.",
+        "rejected" => "That link was already used. Start the sign-in again.",
+        _ => "No open sign-in matches that link (it expired or came from an older start). Start it again.",
+    }))
+    o.finish()
+}

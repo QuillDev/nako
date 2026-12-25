@@ -1,0 +1,78 @@
+namespace nako_gateway
+
+/// Answers every call the same way, and counts them. The first `limited` calls are rate limited.
+priv struct NameRoom { asked: Vec<str> = [], limited: u64 = 0 }
+
+priv layer DiscordWeb.Names(room: std.sync.Shared<std.sync.Mutex<NameRoom>>, status: u16, raw: str): DiscordWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn send_files(_path: str, _body: str, _files: Vec<ChatFile>) -> DiscordReply fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn send(method: str, path: str, _body: str) -> DiscordReply fails { Refused } {
+        let limited = room.with_mutex { mut r =>
+            r.asked.push("$method $path")
+            let hit = r.limited > 0
+            if hit { r.limited -= 1 }
+            hit
+        }
+        if limited { return DiscordReply { status: 429, retry_after: 1, body: .Null } }
+        DiscordReply { status, retry_after: 0, body: parse_json(raw)? }
+    }
+}
+
+priv layer SlackWeb.Names(room: std.sync.Shared<std.sync.Mutex<NameRoom>>, channel: str, user: str): SlackWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn send(method: str, _body: std.json.Value, _as_app: bool) -> SlackReply fails { Refused } {
+        room.with_mutex { mut r => r.asked.push(method.clone()) }
+        let raw = if method == "users.info" { user.clone() } else { channel.clone() }
+        if raw == "limit" { return SlackReply { status: 429, retry_after: 1, body: .Null } }
+        SlackReply { status: 200, retry_after: 0, body: parse_json(raw)? }
+    }
+}
+
+/// The name found, "none" or "failed", then how many calls it took.
+priv fn slack_named(channel: str, user: str, met: str) -> (str, u64) {
+    let room = std.sync.Shared.new_mutex(NameRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    let people: Map<str, str> = Map.new()
+    if met != "" { people.insert("UMATE", met.clone()) }
+    let said: str = provide { SlackWeb.Names(room, channel, user) } {
+        try { match slack_channel_name("C1", people)? { .Some(n) => n.name.clone(), .None => "none" } } catch { Refused { .. } => "failed" }
+    }
+    (said, room.with_mutex({ mut r => r.asked.len() }))
+}
+
+test "a Slack channel goes by its name and a DM by the person, and a failed lookup gives none" {
+    let dm = r#"{"ok":true,"channel":{"id":"D1","is_im":true,"user":"UMATE"}}"#
+    let mate = r#"{"ok":true,"user":{"id":"UMATE","name":"mira","real_name":"Mira Lee","is_bot":false,"deleted":false,"profile":{"display_name":"Mira"}}}"#
+    assert slack_named(r#"{"ok":true,"channel":{"id":"C1","name":"deploys","is_im":false}}"#, "", "") == ("#deploys", 1u64)
+    assert slack_named(dm, mate, "") == ("Mira", 2u64)
+    // Someone already met isn't looked up again.
+    assert slack_named(dm, mate, "Mira L") == ("Mira L", 1u64)
+    // Slack isn't asked again for a person it can't describe now.
+    assert slack_named(dm, "limit", "") == ("none", 2u64)
+    assert slack_named(r#"{"ok":false,"error":"channel_not_found"}"#, "", "") == ("none", 1u64)
+    assert slack_named("limit", "", "") == ("failed", 1u64)
+}
+
+priv fn discord_named(status: u16, raw: str, limited: u64, over: bool) -> (str, u64) needs { std.sys.Clock } {
+    let room = std.sync.Shared.new_mutex(NameRoom { limited })
+    defer std.sync.Shared.release_mutex(move room)
+    let said: str = provide { DiscordWeb.Names(room, status, raw) } {
+        try { match discord_channel_name("101", { => over })? { .Some(n) => n.name.clone(), .None => "none" } } catch { Refused { .. } => "failed" }
+    }
+    (said, room.with_mutex({ mut r => r.asked.len() }))
+}
+
+test "a Discord name waits out a rate limit up to five tries, and stops when Nako does" {
+    provide { std.sys.Clock.Live } {
+        let channel = r#"{"id":"101","type":0,"name":"lunch"}"#
+        assert discord_named(200, channel, 0, false) == ("#lunch", 1u64)
+        assert discord_named(200, r#"{"id":"101","type":1,"name":null,"recipients":[{"id":"202","username":"sky"}]}"#, 0, false) == ("sky", 1u64)
+        assert discord_named(200, channel, 4, false) == ("#lunch", 5u64)
+        assert discord_named(200, channel, 5, false) == ("failed", 5u64)
+        assert discord_named(200, channel, 5, true) == ("failed", 1u64)
+        assert discord_named(404, r#"{"message":"Unknown Channel"}"#, 0, false) == ("failed", 1u64)
+    }
+}

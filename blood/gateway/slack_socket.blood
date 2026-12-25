@@ -1,0 +1,153 @@
+/// Slack's Socket Mode connection. It runs in its own task and hands events to the database thread.
+namespace nako_gateway
+
+pub enum SlackNews {
+    /// Slack accepted the connection.
+    Ready,
+    /// One event. `team` is the workspace the app is installed in, as Slack reports it.
+    Event { team: str, event: std.json.Value },
+    Down { why: str },
+    /// Slack refused the app's token. It is still tried again, in case the app is put back.
+    Refused { why: str },
+    /// Nothing more comes. Always the last one.
+    Ended,
+}
+
+/// What to do with one frame from Slack.
+pub enum SlackFrame {
+    Hello,
+    Goodbye,
+    Event { id: str, team: str, event: std.json.Value },
+    Command { id: str, team: str, channel: str, user: str, text: str },
+    /// Acknowledged and dropped.
+    Other { id: str },
+    Bad,
+}
+
+pub fn read_slack_frame(raw: str) -> SlackFrame {
+    let v = std.json.Value.parse(raw) ?? return .Bad
+    let id = json_text(v, "envelope_id") ?? ""
+    let payload = json_get(v, "payload")
+    let kind = json_text(v, "type") ?? return .Bad
+    match kind {
+        "hello" => .Hello,
+        "disconnect" => .Goodbye,
+        "events_api" => {
+            let event = json_get(payload, "event")
+            if !event.is_object() || !text_or_missing(payload, "team_id") { return .Other { id } }
+            .Event { id, team: json_text(payload, "team_id") ?? "", event }
+        }
+        "slash_commands" => {
+            let team = json_text(payload, "team_id") ?? return .Other { id }
+            let channel = json_text(payload, "channel_id") ?? return .Other { id }
+            let user = json_text(payload, "user_id") ?? return .Other { id }
+            if (json_text(payload, "command") ?? "") != "/model" || !text_or_missing(payload, "text") { return .Other { id } }
+            .Command { id, team, channel, user, text: nako_agent.text.trim("/model ${json_text(payload, "text") ?? ""}") }
+        }
+        _ => .Other { id },
+    }
+}
+
+priv fn ack_frame(id: str, text: str) -> str {
+    if text.len() == 0 { return json_object(["envelope_id"], [json_str(id)]).encode() }
+    json_object(["envelope_id", "payload"], [json_str(id), json_object(["text"], [json_str(text)])]).encode()
+}
+
+/// A plain socket carries every message in clear text, so it may only go through a proxy on this machine.
+pub fn is_local_socket(url: str) -> bool { text_matches("ws://(?:127\\.0\\.0\\.1|localhost):[0-9]{1,5}(?:/[^\\s#]*)?", url) }
+
+/// Whether a socket may be opened: through a proxy on this machine, or with https on at a host of the platform's own `domain`.
+pub fn may_open_socket(secure: nako_agent.model.Secure, url: str, domain: str) -> bool {
+    if is_local_socket(url) { return true }
+    if !secure.on || !url.starts_with("wss://") { return false }
+    let at = std.url.parse("https${url["wss".len()..]}") ?? return false
+    at.host.ends_with(".$domain") && at.userinfo == "" && (at.port ?? 443) == 443 && nako_agent.model.may_dial(secure, at.href())
+}
+
+/// Six decimals, like Slack's own message ids.
+priv fn slack_ts_now() -> str needs { std.sys.Clock } {
+    let us = std.sys.Clock.wall().ns / 1000
+    let part = "${us % 1_000_000}"
+    "${us / 1_000_000}.${"0".repeat(6 - part.len())}$part"
+}
+
+/// Slack doesn't say which thread a slash command came from, so it only runs in the sender's own DM with the bot.
+priv fn own_dm(user: str, channel: str) -> bool needs { SlackWeb } {
+    if !channel.starts_with("D") { return false }
+    let dm = slack_dm(user) ?? return false
+    dm == channel
+}
+
+/// How long to wait for news before looking at `stop` again.
+priv const LISTEN_NS: u64 = 500_000_000
+
+/// Reads one connection until it ends. Returns whether Slack had accepted it.
+priv fn read_socket(url: str, news: std.sync.Channel<SlackNews>, stop: std.tasks.CancelToken) -> bool
+    needs { SlackWeb, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } fails { nako_tls.Refused }
+{
+    let ready = false
+    let conn = nako_tls.Link.open(url)?
+    defer nako_tls.Link.leave(move conn, http.WsClose.normal())
+    while !stop.is_cancelled() {
+        let raw: str = ""
+        match conn.hear(LISTEN_NS)? {
+            .Quiet | .Other => continue,
+            .Over { .. } => break,
+            .Text { text } => raw = text.clone(),
+        }
+        let id: str = ""
+        let note: str = ""
+        match read_slack_frame(raw) {
+            .Bad => continue,
+            .Goodbye => break,
+            .Hello => { ready = true; let _ = news.send(SlackNews.Ready) }
+            .Other { id: other } => id = other.clone(),
+            .Event { id: own, team, event: body } => {
+                id = own.clone()
+                // Queued before the ack: Slack sends again anything it doesn't hear back about.
+                if news.send(SlackNews.Event { team: team.clone(), event: body.clone() }) is .Err(_) { break }
+            }
+            .Command { id: own, team, channel, user, text } => {
+                id = own.clone()
+                if own_dm(user, channel) {
+                    let said = json_object(["type", "channel", "channel_type", "user", "ts", "text"],
+                        [json_str("message"), json_str(channel), json_str("im"), json_str(user), json_str(slack_ts_now()), json_str(text)])
+                    if news.send(SlackNews.Event { team: team.clone(), event: said }) is .Err(_) { break }
+                } else { note = "`/model` only works in a DM with me. In a thread, send `!model` instead." }
+            }
+        }
+        if id.len() > 0 { conn.say(ack_frame(id, note), 5000)? }
+    }
+    ready
+}
+
+/// Slack's words for a token or app it no longer accepts.
+priv fn is_slack_refusal(error: str) -> bool {
+    ["invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired", "not_allowed_token_type", "missing_scope", "no_permission", "access_denied"].any({ e => e == error })
+}
+
+/// Keeps a connection open until `stop`, waiting longer after each failure, up to a minute.
+pub fn run_slack_socket(secure: nako_agent.model.Secure, news: std.sync.Channel<SlackNews>, stop: std.tasks.CancelToken)
+    needs { SlackWeb, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    let wait: u64 = 1
+    while !stop.is_cancelled() {
+        let why: str = "Slack closed the connection"
+        let refused = false
+        try {
+            let r = SlackWeb.send("apps.connections.open", json_object([], []), true)?
+            refused = is_slack_refusal(json_text(r.body, "error") ?? "")
+            let url = json_text(checked_reply("apps.connections.open", r)?, "url") ?? ""
+            if !may_open_socket(secure, url, "slack.com") { fail Refused { why: "Slack's socket must go over https or through a proxy on this machine" } }
+            if read_socket(url, news, stop)? { wait = 1 }
+        } catch {
+            Refused { why: reason } => why = reason.clone(),
+            // The error can hold the socket's address, which is a credential.
+            _ => why = "The Slack connection failed",
+        }
+        if stop.is_cancelled() { break }
+        let _ = news.send(if refused { SlackNews.Refused { why } } else { SlackNews.Down { why } })
+        if stop.wait_timeout(wait * 1_000_000_000) { break }
+        wait = std.num.min<u64>(wait * 2, 60)
+    }
+}

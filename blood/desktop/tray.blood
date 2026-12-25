@@ -1,0 +1,38 @@
+/// The icon in the system tray, with a menu.
+namespace nako_desktop
+
+priv const ICON_SIDE: u64 = 64
+
+/// Nako's picture as the tray wants it: ARGB, `ICON_SIDE` pixels a side.
+priv fn tray_icon(folder: str) -> Vec<u8> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(std.path.join(folder, "nako.png"))).ok() else { return [] }
+    let .Some(full) = (try image.decode(bytes, image.Caps {})).ok() else { return [] }
+    let .Some(art) = (try image.resize(full, ICON_SIDE.to_u32(), ICON_SIDE.to_u32())).ok() else { return [] }
+    let out: Vec<u8> = []
+    for i in 0..ICON_SIDE * ICON_SIDE { for c in [3u64, 0, 1, 2] { out.push(art.pixels[i * 4 + c]) } }
+    out
+}
+
+/// Keeps the icon up and passes on what is pressed. Without a session bus or a tray there is no icon, and nothing else changes.
+pub fn answer_tray(folder: str, news: std.sync.Channel<News>, stop: std.tasks.CancelToken) needs { nako_tray.C, std.sys.Fs, std.tasks.Tasks } {
+    let art = tray_icon(folder)
+    if art.len() == 0 || nako_tray.C.open(art, ICON_SIDE.to_i32()) == 0 { return }
+    while !stop.is_cancelled() {
+        let said: [u8; 512] = [0; 512]
+        let got = nako_tray.C.wait(200, mut said)
+        if got < 0 { break }
+        if got == 0 { continue }
+        let end: u64 = 0
+        while end < 512 && said[end] != 0 { end += 1 }
+        let _ = news.send(News.TrayPressed { what: got.to_u64(), token: std.text.from_utf8_lossy(said[0..end]) })
+    }
+    let _ = nako_tray.C.close()
+}
+
+pub fn tray_pressed(mut s: State, what: u64, move token: str) -> Vec<Ask> needs { std.sys.Clock } {
+    if what == 5 { s.closing = true; return [] }
+    s.raise = .Some(token)
+    if what == 3 && s.screen == .Main { return act(mut s, .NewChat) }
+    if what == 4 && s.screen == .Main { return act(mut s, .SignOut) }
+    []
+}

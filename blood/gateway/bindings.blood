@@ -1,0 +1,148 @@
+/// Links between chat identities and Portal accounts, and the connected services that follow them.
+namespace nako_gateway
+
+pub struct Link { pub platform: str, pub user_id: str, pub account_id: str, pub token: str }
+
+pub struct WorkIdentity { pub account_id: Option<str>, pub token: Option<str>, pub accounts: WorkAccounts }
+
+priv const LINKS_KEY: str = "portal:chat-bindings"
+
+pub fn valid_chat_user(platform: str, user: str) -> bool {
+    match platform {
+        "slack" => is_slack_user(user) && user != "USLACKBOT",
+        "discord" => is_digits(user, 1, 20),
+        _ => false,
+    }
+}
+
+pub fn is_uuid_v4(s: str) -> bool {
+    text_matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}", s)
+}
+
+priv fn need_text(v: std.json.Value, key: str) -> str fails { Refused } {
+    match json_text(v, key) { .Some(s) => s, .None => fail Refused { why: "Invalid chat binding state" } }
+}
+
+priv fn read_links(state: std.json.Value, key: str, tokens: bool) -> Vec<Link> fails { Refused } {
+    let rows = json_get(state, key)
+    let out: Vec<Link> = []
+    if !tokens && !json_has(state, key) { return out }
+    if !rows.is_array() { fail Refused { why: "Invalid chat binding state" } }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let platform = need_text(row, "platform")?
+        if platform != "slack" && platform != "discord" { fail Refused { why: "Invalid chat binding state" } }
+        let token: str = if tokens { need_text(row, "token")? } else { "" }
+        if tokens && !is_hex(token, 32) { fail Refused { why: "Invalid chat binding state" } }
+        out.push(Link { platform, user_id: need_text(row, "user_id")?, account_id: need_text(row, "account_id")?, token })
+    }
+    out
+}
+
+priv fn link_state() -> std.json.Value needs { sql.Db } fails { sql.Error, Refused } {
+    let .Some(raw) = nako_agent.db.get_kv(LINKS_KEY)? else { return parse_json("{\"links\":[],\"former\":[]}")? }
+    let state = parse_json(raw)?
+    // Every part of the stored state must be well formed before any of it is trusted.
+    if json_get(state, "revision").as_i64() is .None { fail Refused { why: "Invalid chat binding state" } }
+    let codes = json_get(state, "codes")
+    let failures = json_get(state, "failures")
+    if !codes.is_array() || !failures.is_array() { fail Refused { why: "Invalid chat binding state" } }
+    for i in 0..codes.len() {
+        let .Some(code) = codes.at_view(i) else { continue }
+        let platform = need_text(code, "platform")?
+        let _ = need_text(code, "user_id")?
+        let _ = need_text(code, "hash")?
+        if (platform != "slack" && platform != "discord") || !json_get(code, "issued").is_number() { fail Refused { why: "Invalid chat binding state" } }
+    }
+    for i in 0..failures.len() {
+        let .Some(row) = failures.at_view(i) else { continue }
+        let _ = need_text(row, "account_id")?
+        if !json_get(row, "at").is_number() { fail Refused { why: "Invalid chat binding state" } }
+    }
+    if json_has(state, "redacted") { let _ = string_list(json_get(state, "redacted"))? }
+    state
+}
+
+pub fn is_member(account: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if account.len() == 0 || account == "default" { return false }
+    let role = nako_agent.db.get_kv("portal:role:$account")? ?? ""
+    role == "user" || role == "admin"
+}
+
+pub fn work_revision(account: str, service: str) -> Option<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let .Some(value) = nako_agent.db.get_kv("portal:work:$account:$service")? else { return .None }
+    if !is_uuid_v4(value) { fail Refused { why: "Invalid connected account" } }
+    .Some(value)
+}
+
+pub fn work_accounts(account: str) -> WorkAccounts needs { sql.Db } fails { sql.Error, Refused } {
+    WorkAccounts { github: work_revision(account, "github")?, erp: work_revision(account, "erp")?, google: work_revision(account, "google")? }
+}
+
+/// Self-service links must agree with the owner's own assignments in both directions.
+priv fn consistent(c: Config, account: str, platform: str, user: str) -> bool {
+    let key = "${platform}_id"
+    let people = json_get(c.slack(), "people")
+    let by_user = false
+    let by_account = false
+    for i in 0..people.len() {
+        let .Some(person) = people.at_view(i) else { continue }
+        let id = json_text(person, key)
+        let owner = json_text(person, "portal_account")
+        if !by_user && id == Option<str>.Some(user.clone()) {
+            by_user = true
+            if owner is .Some(assigned) && assigned != account { return false }
+        }
+        if !by_account && owner == Option<str>.Some(account.clone()) {
+            by_account = true
+            if id is .Some(linked) && linked != user { return false }
+        }
+    }
+    true
+}
+
+priv fn resolve_link(c: Config, links: Vec<Link>, platform: str, user: str) -> Option<Link> needs { sql.Db } fails { sql.Error, Refused } {
+    let at = links.find_index({ l => l.platform == platform && l.user_id == user })
+    let .Some(i) = at else { return .None }
+    let link = links[i].clone()
+    let eligible = valid_chat_user(platform, user) && c.module_enabled(platform) && c.my_account(platform) != Option<str>.Some(user.clone())
+    if !eligible || !is_member(link.account_id)? { return .None }
+    if !consistent(c, link.account_id, platform, user) { fail Refused { why: "Conflicting chat identity" } }
+    .Some(link)
+}
+
+pub fn work_identity(c: Config, platform: str, user: str) -> WorkIdentity needs { sql.Db } fails { sql.Error, Refused } {
+    let state = link_state()?
+    let links = read_links(state, "links", true)?
+    let former = read_links(state, "former", false)?
+    let link = resolve_link(c, links, platform, user)?
+    let account: Option<str> = .None
+    let token: Option<str> = .None
+    if link is .Some(l) { account = .Some(l.account_id.clone()); token = .Some(l.token.clone()) }
+    let accounts = WorkAccounts.none()
+    if platform == "slack" && account is .Some(id) { accounts = work_accounts(id)? }
+    // A previous link, an owner assignment or Discord can block the shared login, never grant access.
+    let previous: Vec<str> = []
+    let people = json_get(c.slack(), "people")
+    for i in 0..people.len() {
+        let .Some(person) = people.at_view(i) else { continue }
+        if json_text(person, if platform == "slack" { "slack_id" } else { "discord_id" }) == Option<str>.Some(user.clone()) {
+            if json_text(person, "portal_account") is .Some(id) { previous.push(id.clone()) }
+            break
+        }
+    }
+    for l in links { if l.platform == platform && l.user_id == user { previous.push(l.account_id.clone()) } }
+    for l in former { if l.platform == platform && l.user_id == user { previous.push(l.account_id.clone()) } }
+    for id in previous {
+        if id.len() == 0 || (platform == "slack" && account == Option<str>.Some(id.clone())) { continue }
+        let prior = work_accounts(id)?
+        if prior.github is .Some(_) && accounts.github is .None { accounts.github = .Some("blocked") }
+        if prior.erp is .Some(_) && accounts.erp is .None { accounts.erp = .Some("blocked") }
+    }
+    let scope = accounts.scope()
+    if scope.len() > 0 {
+        let hash = sha256_hex("${token ?? "guest"}:$scope")
+        token = .Some(hash[0..32].clone())
+    }
+    WorkIdentity { account_id: account, token, accounts }
+}

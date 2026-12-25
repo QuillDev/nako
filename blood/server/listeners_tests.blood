@@ -1,0 +1,8 @@
+namespace nako_server
+
+test "only the process systemd started takes its sockets" {
+    assert passed_sockets("41", "2", 41) == 2
+    assert passed_sockets("41", "2", 42) == 0
+    assert passed_sockets("", "", 42) == 0
+    assert passed_sockets("41", "two", 41) == 0
+}

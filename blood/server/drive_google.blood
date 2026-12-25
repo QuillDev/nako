@@ -1,0 +1,213 @@
+/// What the Drive comment channel asks of Google. Ported from docs/google.ts.
+namespace nako_server
+
+priv const DRIVE_API: str = "https://www.googleapis.com/drive/v3/"
+priv const COMMENT_FIELDS: str = "id,author(displayName,me),content,createdTime,modifiedTime,deleted"
+priv const FOLDER_MIME: str = "application/vnd.google-apps.folder"
+/// The login that reads the event queue. "" is the one that reads Drive.
+priv const EVENTS_LOGIN: str = "drive-events"
+priv const GOOGLE_MS: u64 = 60_000
+priv const GOOGLE_BYTES: u64 = 33_554_432
+/// A downloaded file is held in memory whole. The TypeScript has no limit.
+priv const FILE_BYTES: u64 = 268_435_456
+priv const FILE_MS: u64 = 300_000
+
+/// `text` is Google's own answer, and `why` says what went wrong when it is a refusal.
+priv struct GoogleSaid { status: i64, text: str, why: str = "", retry_after: str = "" }
+
+/// The same with the answer's bytes as they came. `moved` is where a redirect points.
+priv struct GoogleFile { status: i64, body: Vec<u8>, why: str = "", retry_after: str = "", moved: str = "" }
+
+/// `status` is 0 when Google wasn't reached or its answer made no sense.
+priv struct GoogleFault { status: i64 = 0, why: str, body: str = "" }
+
+/// One signed request. Tests answer it themselves.
+pub shareable service GoogleWeb {
+    fn is_signed_in() -> bool fails { Refused };
+    fn call(login: str, method: http.Method, url: str, body: str, ms: u64) -> GoogleSaid fails { Refused };
+    /// A file's bytes.
+    fn fetch(login: str, url: str) -> GoogleFile fails { Refused };
+}
+
+pub layer GoogleWeb.Https(site: Site): GoogleWeb
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    fn is_signed_in() -> bool fails { Refused } { is_there(drive_login(site)?.0) }
+    fn call(login: str, method: http.Method, url: str, body: str, ms: u64) -> GoogleSaid fails { Refused } {
+        let got = ask_google(site, login, method, url, body, ms, GOOGLE_BYTES)?
+        GoogleSaid { status: got.status, text: std.text.from_utf8_lossy(got.body), why: got.why.clone(), retry_after: got.retry_after.clone() }
+    }
+    fn fetch(login: str, url: str) -> GoogleFile fails { Refused } { ask_google(site, login, .Get, url, "", FILE_MS, FILE_BYTES)? }
+}
+
+/// One try. An access token Google refuses is renewed once.
+priv fn ask_google(site: Site, login: str, method: http.Method, url: str, body: str, ms: u64, most: u64) -> GoogleFile
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+{
+    let files = if login == "" { drive_login(site)? } else { login_files(site, login)? }
+    if !is_there(files.0) { fail refuse("Google OAuth token file not found at ${files.0}") }
+    try { signed_google(files, method, url, body, ms, most, site)? } catch {
+        Refused { status, message } => fail Refused { status, message },
+        ServiceDown {} => fail refuse("Google couldn't be reached"),
+    }
+}
+
+priv fn signed_google(files: (str, str), method: http.Method, url: str, body: str, ms: u64, most: u64, site: Site) -> GoogleFile
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused, ServiceDown }
+{
+    let access = drive_token(files.0)
+    for renewed in [access == "", true] {
+        if renewed {
+            let fresh = renew_drive(files.0, files.1, site)?
+            if fresh.status < 200 || fresh.status > 299 { return GoogleFile { status: fresh.status, body: std.bytes.of_str(fresh.text), why: fresh.text.clone(), retry_after: fresh.retry_after.clone() } }
+            access = fresh.text.clone()
+        }
+        let said = follow_google(site.reach, method, url, access, body, ms, most)?
+        if said.status == 401 && !renewed { continue }
+        if said.status < 200 || said.status > 299 { said.why = "Google API error ${said.status} for ${path_of(url)}: ${nako_agent.text.head(std.text.from_utf8_lossy(said.body), 300)}" }
+        return said
+    }
+    fail ServiceDown {}
+}
+
+priv fn path_of(url: str) -> str {
+    let at = url.find("://") ?? return url.clone()
+    let from = std.text.skip_bytes(url, at + 3, { c => c != '/' })
+    url[from..std.text.skip_bytes(url, from, { c => c != '?' })].clone()
+}
+
+/// Google hands some exports out at another address of its own. The login only goes to the first one.
+priv fn follow_google(reach: nako_agent.model.Reach, method: http.Method, url: str, access: str, body: str, ms: u64, most: u64) -> GoogleFile
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ServiceDown }
+{
+    let said = send_google(reach, method, url, access, body, ms, most)?
+    for _ in 0..5 {
+        if said.moved == "" || method != .Get { return said }
+        let to = std.url.parse(said.moved) ?? fail ServiceDown {}
+        if to.scheme != "https" || !(to.host.ends_with(".google.com") || to.host.ends_with(".googleusercontent.com")) { fail ServiceDown {} }
+        said = send_google(reach, method, to.href(), "", "", ms, most)?
+    }
+    if said.moved != "" { fail ServiceDown {} }
+    said
+}
+
+/// Ends early when the server stops.
+priv fn send_google(reach: nako_agent.model.Reach, method: http.Method, url: str, access: str, body: str, ms: u64, most: u64) -> GoogleFile
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ServiceDown }
+{
+    let at = work_address(reach, url)?
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(HELPERS_OVER, call, std.sys.Clock.now() + ms * 1_000_000)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
+        try {
+            let q = http.ClientRequest.new(method, at)
+            if body != "" { q = q.with_text_body(body).with_header("content-type", "application/json")? }
+            q = q.with_header("accept", "application/json")?.with_header("user-agent", "Nako")?
+            if access != "" { q = q.with_header("authorization", "Bearer $access")? }
+            q = q.with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: ms, total_ms: ms, idle_ms: ms })
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) }, call.token())?
+            defer http.HttpStream.close(move s)
+            let got = s.read_all_bytes_with_cancel(call.token())?
+            GoogleFile { status: s.status().to_i64(), body: got, retry_after: s.header("retry-after") ?? "", moved: if s.is_redirect() { s.header("location") ?? "" } else { "" } }
+        } catch { _ => fail ServiceDown {} }
+    }
+}
+
+priv fn is_gone(f: GoogleFault) -> bool { f.status == 404 || (f.status == 403 && !is_passing(f.status, f.body)) }
+
+/// `retry` tries a passing refusal again for a while. Event calls leave that to their next pass.
+priv fn google_json(login: str, method: http.Method, url: str, body: Option<std.json.Value>, ms: u64, retry: bool) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let sent = match body { .Some(b) => b.encode(), .None => "" }
+    let wait: u64 = 1
+    for go in 0..7 {
+        let said = try { GoogleWeb.call(login, method, url, sent, ms)? } catch { Refused { message, .. } => fail GoogleFault { why: message } }
+        if said.status >= 200 && said.status <= 299 { return std.json.Value.parse(said.text) ?? fail GoogleFault { why: "Google's answer couldn't be read" } }
+        if !retry || go == 6 || !is_passing(said.status, said.text) { fail GoogleFault { status: said.status, why: said.why.clone(), body: said.text.clone() } }
+        let until = std.sys.Clock.now() + std.num.min<u64>(std.num.parse_u64(said.retry_after) ?? wait, 180) * 1_000_000_000
+        while std.sys.Clock.now() < until {
+            if nako_agent.tools.ToolState.stopped(HELPERS_OVER) { fail GoogleFault { why: "Nako is stopping" } }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        wait = std.num.min<u64>(wait * 2, 60)
+    }
+    fail GoogleFault { why: "Google couldn't be reached" }
+}
+
+priv fn url_part(raw: str) -> str { let out = ""; std.url.encode_component(mut out, raw); out }
+
+/// `login` is "" for the account Drive comments use, "default" for the shared one, or an account's name.
+priv fn read_drive(login: str, path: str, pairs: Vec<(str, str)>) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    google_json(login, .Get, "$DRIVE_API$path?${work_form(pairs).1}", .None, GOOGLE_MS, true)?
+}
+
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> { let out: Vec<std.json.Value> = []; if v.is_array() { for i in 0..v.len() { out.push(v.at(i) ?? std.json.Value.Null) } }; out }
+
+/// Every item under `key`, over all pages.
+priv fn read_pages(login: str, path: str, pairs: Vec<(str, str)>, key: str) -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let out: Vec<std.json.Value> = []
+    let token = ""
+    loop {
+        let asked = pairs.clone()
+        if token != "" { asked.push(("pageToken", token.clone())) }
+        let page = read_drive(login, path, asked)?
+        out.append_move(json_items(nako_gateway.json_get(page, key)))
+        token = nako_gateway.json_text(page, "nextPageToken") ?? ""
+        if token == "" { return out }
+    }
+}
+
+priv fn file_meta(login: str, id: str) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } { read_drive(login, "files/${url_part(id)}", [("fields", DRIVE_FIELDS.clone()), ("supportsAllDrives", "true")])? }
+
+priv fn drive_root() -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    read_pages("", "files", [("q", "'root' in parents and trashed = false"), ("fields", "nextPageToken,files($DRIVE_FIELDS)"), ("pageSize", "100"), ("supportsAllDrives", "true"), ("includeItemsFromAllDrives", "true")], "files")?
+}
+
+priv fn shared_with_me() -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    read_pages("", "files", [("q", "sharedWithMe and trashed = false"), ("fields", "nextPageToken,files(id,mimeType,driveId)"), ("pageSize", "1000"), ("supportsAllDrives", "true"), ("includeItemsFromAllDrives", "true")], "files")?
+}
+
+priv fn shared_drives() -> Vec<str> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    [nako_gateway.json_text(d, "id") ?? "" for d in read_pages("", "drives", [("fields", "nextPageToken,drives(id)"), ("pageSize", "100")], "drives")?]
+}
+
+priv fn start_token(login: str, drive: str) -> str needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let pairs: Vec<(str, str)> = [("supportsAllDrives", "true")]
+    if drive != "" { pairs.push(("driveId", drive.clone())) }
+    nako_gateway.json_text(read_drive(login, "changes/startPageToken", pairs)?, "startPageToken") ?? fail GoogleFault { why: "Google gave no place to start from" }
+}
+
+priv fn list_changes(login: str, token: str, drive: str) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let pairs: Vec<(str, str)> = [
+        ("pageToken", token.clone()), ("spaces", "drive"), ("includeItemsFromAllDrives", "true"), ("supportsAllDrives", "true"), ("includeRemoved", "true"), ("pageSize", "200"),
+        ("fields", "nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(sharedWithMeTime,driveId,$DRIVE_FIELDS))"),
+    ]
+    if drive != "" { pairs.push(("driveId", drive.clone())) }
+    read_drive(login, "changes", pairs)?
+}
+
+/// `since` is a time as Google writes it, or "" for every comment.
+priv fn list_comments(file: str, since: str) -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let pairs: Vec<(str, str)> = [("pageSize", "100"), ("fields", "nextPageToken,comments($COMMENT_FIELDS,quotedFileContent(value),resolved,replies($COMMENT_FIELDS,action))")]
+    if since != "" { pairs.push(("startModifiedTime", since.clone())) }
+    read_pages("", "files/${url_part(file)}/comments", pairs, "comments")?
+}
+
+/// The signed-in account's email, which a comment @-mention carries as "+email".
+priv fn account_email() -> str needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    nako_gateway.json_text(nako_gateway.json_get(read_drive("", "about", [("fields", "user(emailAddress)")])?, "user"), "emailAddress") ?? ""
+}
+
+/// Asks Google to call `channel.address` when something changes.
+priv fn watch_changes(token: str, channel: std.json.Value) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    google_json("", .Post, "${DRIVE_API}changes/watch?${work_form([("pageToken", token.clone()), ("spaces", "drive"), ("supportsAllDrives", "true"), ("includeItemsFromAllDrives", "true")]).1}", .Some(channel.clone()), 30_000, false)?
+}
+
+priv fn events_call(method: http.Method, path: str, body: Option<std.json.Value>) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    google_json("", method, "https://workspaceevents.googleapis.com/v1/$path", body, GOOGLE_MS, false)?
+}
+
+priv fn queue_call(path: str, body: std.json.Value) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    google_json(EVENTS_LOGIN, .Post, "https://pubsub.googleapis.com/v1/$path", .Some(body.clone()), 120_000, false)?
+}

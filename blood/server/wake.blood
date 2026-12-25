@@ -1,0 +1,179 @@
+/// Alarms that ring the owner's phone, and the stream phones hold open to hear them. Ported from portal/server/wake.ts and alerts.ts.
+/// The last alarm is in the Portal's database. Phones and recent chat alerts live in memory.
+namespace nako_server
+
+/// A phone that connects later than this doesn't ring for an old alarm or hear old alerts.
+priv const PENDING_SECONDS: f64 = 1800.0
+priv const BEAT_NS: u64 = 45_000_000_000
+priv const RING_WAIT_NS: u64 = 10_000_000_000
+
+@derive(std.Json)
+priv struct Wake { id: str, title: str, body: str, state: str, sent_at: i64 }
+
+@derive(std.Json)
+priv struct WakeStatus { wake: Option<Wake>, phones_connected: u64 }
+
+/// `id` is a time, so a phone can say which alert it got last.
+@derive(std.Json)
+priv struct PhoneAlert { kind: str, id: i64, session: str, title: str, body: str }
+
+/// `left` is what the phone still has to be sent.
+priv struct WakePhone { request: u64, proof: Proof, alerts: bool, left: str, beat: u64 }
+
+/// What a worker asks the database thread: ring, or give up on an alarm nobody answered.
+priv enum WakeStep { Ring { title: str, body: str }, GiveUp { id: str }, Status }
+
+priv enum WakeTold { Rang { id: str }, Status { status: WakeStatus, gave_up: bool }, Failed }
+
+pub struct WakeDesk { priv phones: Vec<WakePhone> = [], priv recent: Vec<PhoneAlert> = [], priv last_alert: i64 = 0, priv now: Option<Wake> = .None, priv steps: Vec<(u64, WakeStep)> = [], priv told: Map<u64, WakeTold> = Map.new(), priv web: WebPushes = WebPushes {} }
+
+pub fn WakeDesk.forget(mut d: WakeDesk, request: u64) {
+    d.phones.retain { p => p.request != request }
+    d.steps.retain { s => s.0 != request }
+    let _ = d.told.remove(request)
+}
+
+priv fn stream_line<T: std.Json>(value: T) -> str { "data: ${std.json.encode(value)}\n\n" }
+
+priv fn last_wake() -> Option<Wake> needs { PortalStore } fails { sql.Error } { std.json.decode<Option<Wake>>(PortalStore.meta("wake")? ?? "null") ?? Option<Wake>.None }
+
+priv fn save_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, wake: Wake) needs { PortalStore } fails { sql.Error } {
+    PortalStore.set_meta("wake", std.json.encode(wake))?
+    let line = stream_line(wake)
+    realm.with_mutex { mut r => r.alarm.now = .Some(wake.clone()); for p in mut r.alarm.phones { p.left.push(line) } }
+}
+
+/// A report about an alarm that was replaced or already ended changes nothing.
+priv fn report_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, state: str) needs { PortalStore } fails { sql.Error } {
+    let wake = last_wake()? ?? return
+    if wake.id != id || wake.state == state || wake.state == "stopped" || wake.state == "missed" { return }
+    save_wake(realm, Wake { state: state.clone(), ..wake })?
+}
+
+priv fn wake_status(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> WakeStatus needs { PortalStore } fails { sql.Error } {
+    WakeStatus { wake: last_wake()?, phones_connected: realm.with_mutex { mut r => r.alarm.phones.len() } }
+}
+
+/// `/api/wake/stream` and a phone's report. Owner only.
+pub fn answer_wake(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
+    needs { PortalStore, std.sys.Clock } fails { sql.Error, Refused }
+{
+    if route is .ReportWake {
+        let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+        let state = nako_gateway.json_text(body, "state") ?? ""
+        if state != "ringing" && state != "missed" && state != "stopped" { fail refuse("Unknown alarm state") }
+        report_wake(realm, path_param(req), state)?
+        return .Reply(ok_reply())
+    }
+    if req.method() is .Head { return .Reply(http.Response.empty(200).with_content_type("text/event-stream")) }
+    let head = http.ResponseHead.new(200)
+    head.headers.set("Content-Type", "text/event-stream") ?? fail Refused { status: 500, message: "" }
+    let now = nako_agent.db.now()
+    // The first bytes send the headers, so the phone knows it's connected.
+    let left = ":\n\n"
+    if last_wake()? is .Some(w) && (w.state == "sent" || w.state == "ringing") && now - w.sent_at.to_f64() < PENDING_SECONDS { left.push(stream_line(w)) }
+    let after = query_value(req, "alerts")
+    let since = std.num.parse_f64(nako_agent.text.trim(after ?? "")) ?? 0.0
+    let phone = WakePhone { request, proof: Proof.of(req, site), alerts: after.is_some(), left, beat: std.sys.Clock.now() + BEAT_NS }
+    realm.with_mutex { mut r =>
+        if since > 0.0 { for a in r.alarm.recent { if a.id.to_f64() > since && a.id.to_f64() > (now - PENDING_SECONDS) * 1000.0 { phone.left.push(stream_line(a)) } } }
+        r.alarm.phones.push(phone.clone())
+    }
+    .Pull { head }
+}
+
+/// What a phone is owed now, or none when this request isn't one. A phone that was signed out hears nothing more.
+pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { PortalStore, sql.Db, std.sys.Clock } {
+    let found: Option<WakePhone> = realm.with_mutex { mut r => match r.alarm.phones.find({ p => p.request == request }) { .Some(p) => .Some(p.clone()), .None => .None } }
+    let phone = found ?? return .None
+    if is_closing(realm) { return .Some(.Done) }
+    let now = std.sys.Clock.now()
+    let beat = now >= phone.beat
+    if phone.left == "" && !beat { return .Some(.Wait) }
+    let allowed = try { if caller_by(phone.proof, token)? is .Some(by) { check_member(.WakeStream, by)?; true } else { false } } catch { _ => false }
+    if !allowed { return .Some(.Done) }
+    let text = realm.with_mutex { mut r =>
+        let owed = ""
+        for p in mut r.alarm.phones { if p.request == request { owed = std.mem.take(mut p.left); if beat { p.beat = now + BEAT_NS } } }
+        owed
+    }
+    if beat { text.push(":\n\n") }
+    out.push_bytes(std.bytes.of_str(text))
+    .Some(.More)
+}
+
+/// Passes on what the hub told people about the owner's own chats, and answers waiting workers. Runs on the database thread.
+pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for (session, title, body) in realm.with_mutex({ mut r => std.mem.replace(mut r.hub.phone_alerts, []) }) {
+        let mine = try { match owner_session(session)? { .Some(row) => row.source == "portal", .None => false } } catch { _ => false }
+        if !mine { continue }
+        queue_push(realm, site, session, title, body)
+        let now = nearest(nako_agent.db.now() * 1000.0).to_i64()
+        realm.with_mutex { mut r =>
+            // Later alerts keep later IDs even if the clock moves back.
+            r.alarm.last_alert = std.num.max<i64>(now, r.alarm.last_alert + 1)
+            let alert = PhoneAlert { kind: "alert", id: r.alarm.last_alert, session: session.clone(), title: title.clone(), body: body.clone() }
+            r.alarm.recent.retain { a => a.id.to_f64() > now.to_f64() - PENDING_SECONDS * 1000.0 }
+            r.alarm.recent.push(alert.clone())
+            for p in mut r.alarm.phones { if p.alerts { p.left.push(stream_line(alert)) } }
+        }
+    }
+    drop_gone_pushes(realm)
+    for (request, step) in realm.with_mutex({ mut r => std.mem.replace(mut r.alarm.steps, []) }) {
+        let told = try { take_wake_step(realm, step)? } catch { _ => { std.sys.Stdio.eprintln("portal: an alarm couldn't be saved"); WakeTold.Failed } }
+        realm.with_mutex { mut r => r.alarm.told.insert(request, told.clone()) }
+    }
+}
+
+priv fn take_wake_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: WakeStep) -> WakeTold needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    match step {
+        .Ring { title, body } => {
+            let id = new_uuid()?
+            save_wake(realm, Wake { id: id.clone(), title: title.clone(), body: body.clone(), state: "sent", sent_at: nearest(nako_agent.db.now()).to_i64() })?
+            .Rang { id }
+        }
+        .GiveUp { id } => {
+            // Marked missed, so a phone that connects later doesn't ring for an old test.
+            let unanswered = match last_wake()? { .Some(w) => w.id == id && w.state == "sent", .None => false }
+            if unanswered { report_wake(realm, id, "missed")? }
+            .Status { status: wake_status(realm)?, gave_up: unanswered }
+        }
+        .Status => .Status { status: wake_status(realm)?, gave_up: false },
+    }
+}
+
+priv fn ask_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, step: WakeStep) -> WakeTold needs { std.sys.Clock } fails { Refused } {
+    realm.with_mutex { mut r => r.alarm.steps.push((request, step.clone())) }
+    while !is_closing(realm) {
+        if realm.with_mutex({ mut r => r.alarm.told.remove(request) }) is .Some(told) {
+            if told is .Failed { fail Refused { status: 500, message: "The alarm couldn't be saved" } }
+            return told
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail offline()
+}
+
+/// Rings, and waits up to ten seconds for a phone to answer. On a worker. `/api/wake/test` rings a test, and `/wake` what an agent wrote.
+pub fn ring_wake(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock } fails { Refused } {
+    let trial = route is .WakeTest
+    let title = "Test alarm"
+    let body = "This is how Nako wakes you up."
+    if !trial {
+        let raw = read_object(req)?
+        title = nako_agent.text.head(nako_agent.text.trim(nako_gateway.json_text(raw, "title") ?? ""), 120)
+        body = nako_agent.text.head(nako_agent.text.trim(nako_gateway.json_text(raw, "body") ?? ""), 1000)
+        if title == "" { fail refuse("Say what the alarm is for") }
+        // Beside another Nako, phones usually wait there, and an alarm nobody hears must not look sent.
+        if !site.background && realm.with_mutex({ mut r => r.alarm.phones.len() }) == 0 { fail Refused { status: 503, message: "The main Nako rings alarms. Ask it instead" } }
+    }
+    let .Rang { id } = ask_wake(realm, request, .Ring { title, body })? else { fail Refused { status: 500, message: "" } }
+    let late = std.sys.Clock.now() + RING_WAIT_NS
+    while std.sys.Clock.now() < late && !is_closing(realm) {
+        if !realm.with_mutex({ mut r => match r.alarm.now { .Some(w) => w.id == id && w.state == "sent", .None => false } }) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let .Status { status, gave_up } = ask_wake(realm, request, if trial { .GiveUp { id } } else { .Status })? else { fail Refused { status: 500, message: "" } }
+    if gave_up { fail Refused { status: 503, message: "No phone answered the test alarm" } }
+    if trial { ok_reply() } else { json_reply(status) }
+}

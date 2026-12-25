@@ -1,0 +1,214 @@
+/// image_generate: one picture from the owner's ChatGPT or Antigravity subscription, saved as a file. Paid keys are never used.
+namespace nako_agent.model
+
+pub const IMAGE_ABOUT: str = r#"Generate an image from a prompt (optionally editing/using reference images) and save it in the images/ directory. Runs on the owner's subscriptions: ChatGPT (openai-codex) or Antigravity (antigravity), which is Nano Banana. Set provider only when one is asked for by name, like "use Nano Banana"; otherwise the owner's order decides. Leave model out unless asked for one. Returns the file path."#
+pub const IMAGE_SCHEMA: str = r#"{"type":"object","properties":{"prompt":{"type":"string","minLength":1},"provider":{"type":"string","enum":["openai-codex","antigravity"]},"model":{"type":"string"},"size":{"default":"1024x1024","type":"string","pattern":"^\\d+x\\d+$|^auto$"},"reference_images":{"default":[],"maxItems":8,"type":"array","items":{"type":"string"}},"output_path":{"type":"string"}},"required":["prompt"]}"#
+priv const IMAGE_NS: u64 = 300_000_000_000
+priv const MOST_IMAGE: u64 = 268_435_456
+
+priv struct NoImage { why: str }
+
+priv struct ImageAsk { model: str, prompt: str, size: str, refs: Vec<FittedRef> }
+
+priv struct FittedRef { mime: str, bytes: Vec<u8> }
+
+/// The subscription asked for when it is set up here, else the first in the owner's order that is.
+priv fn pick_image_provider(home: str, config: std.json.Value, order: Vec<str>, wanted: str) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let all: Vec<str> = [wanted.clone()]
+    all.append_cloned(order)
+    for id in ["openai-codex", "antigravity"] { all.push(id.clone()) }
+    for id in all { if (id == "openai-codex" || id == "antigravity") && login_identity(home, config, id) != "" { return id.clone() } }
+    ""
+}
+
+/// `order` is the image module's setting.
+pub fn image_generate(reach: Reach, config: std.json.Value, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    try { make_image(reach, config, order, args, ctx)? } catch {
+        NoImage { why } => nako_agent.tools.error(why),
+        std.sys.IoError { kind, path } => nako_agent.tools.error("$kind: $path"),
+    }
+}
+
+priv fn make_image(reach: Reach, config: std.json.Value, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoImage, std.sys.IoError }
+{
+    let wanted = text_at(args, "provider")
+    let provider = pick_image_provider(reach.home, config, order, wanted)
+    if provider == "" { fail NoImage { why: "No image provider is set up: sign in to ChatGPT or Antigravity" } }
+    let stood_in = wanted != "" && provider != wanted
+    let usual = if provider == "antigravity" { "gemini-4-neon-high" } else { "gpt-6.3-astra" }
+    // A model named for the provider that was asked for means nothing to another one.
+    let ask = ImageAsk { model: if stood_in { usual } else { nako_agent.tools.arg_opt(args, "model") ?? usual }, prompt: text_at(args, "prompt"), size: text_at(args, "size"), refs: [] }
+    let given = at(args, "reference_images")
+    for i in 0..given.len() {
+        let path = nako_agent.tools.expand_path((given.at(i) ?? std.json.Value.Null).as_str() ?? "", ctx.cwd)
+        if !std.sys.Fs.exists(path)? { fail NoImage { why: "Reference image not found: $path" } }
+        let bytes = std.sys.Fs.read(path)?
+        let mime = nako_agent.tools.sniff_image(bytes)
+        ask.refs.push(FittedRef { mime: if mime == "" { "image/png" } else { mime }, bytes })
+    }
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(ctx.turn, call, std.num.min(ctx.until, std.sys.Clock.now() + IMAGE_NS))
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    let image = if provider == "antigravity" { agy_image(config, ask, call.token())? } else { codex_image(reach, ask, call.token())? }
+    let mime = nako_agent.tools.sniff_image(image)
+    let out = text_at(args, "output_path")
+    out = if out != "" { nako_agent.tools.expand_path(out, ctx.cwd) } else {
+        let stamp = (iso_moment(now_ms().to_f64()) ?? "").replace(":", "-").replace(".", "-")
+        "${reach.home}/images/$stamp-${image_slug(ask.prompt)}.${if mime == "image/jpeg" { "jpg" } else { "png" }}"
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(out) ?? "/")?
+    nako_agent.tools.save_bytes(out, image)?
+    let said: Vec<(str, std.json.Value)> = [("path", t(out)), ("provider", t(provider)), ("model", t(ask.model)), ("bytes", std.json.Value.from_i64(image.len().to_i64())), ("mime_type", t(if mime == "" { "application/octet-stream" } else { mime }))]
+    if stood_in { said.push(("note", t("$wanted isn't set up here, so $provider made this image"))) }
+    obj(said)
+}
+
+pub fn image_slug(prompt: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(std.text.lower(prompt)) {
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push_byte(b) } else if !out.ends_with("-") { out.push("-") }
+    }
+    if out.starts_with("-") { out = out[1..].clone() }
+    if out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.len() > 40 { out = out[..40].clone() }
+    if out == "" { "image" } else { out }
+}
+
+/// The login was refused, so it may be renewed and tried once more.
+priv struct LoginRefused { why: str }
+
+priv fn codex_image(reach: Reach, ask: ImageAsk, cancel: std.tasks.CancelToken) -> Vec<u8>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { NoImage }
+{
+    try {
+        let login = ready_codex(reach, reach.home)?
+        try { return codex_picture(reach, login, ask, cancel)? } catch {
+            LoginRefused { why } => if !can_renew(reach, login) { fail NoImage { why } },
+            NoImage { why } => fail NoImage { why },
+        }
+        codex_picture(reach, renew_codex(reach, login)?, ask, cancel)?
+    } catch { ModelError { message: why, .. } => fail NoImage { why }, LoginRefused { why } => fail NoImage { why }, NoImage { why } => fail NoImage { why } }
+}
+
+priv fn codex_picture(reach: Reach, login: Login, ask: ImageAsk, cancel: std.tasks.CancelToken) -> Vec<u8>
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { NoImage, LoginRefused }
+{
+    let base = if reach.proxy != "" { "${reach.proxy}/openai-codex" } else { provider_home("openai-codex") }
+    if (reach.proxy != "" && !is_local_proxy(reach.proxy)) || !may_dial(reach.secure, base) { fail NoImage { why: "This server needs the provider proxy to reach ChatGPT" } }
+    let parts: Vec<std.json.Value> = [obj([("type", t("input_text")), ("text", t(ask.prompt))])]
+    for r in ask.refs { parts.push(obj([("type", t("input_image")), ("image_url", t(data_url(r.mime, std.enc.base64_str(r.bytes, .Standard))))])) }
+    let body = obj([
+        ("model", t(ask.model)), ("stream", .Bool { value: true }), ("store", .Bool { value: false }), ("instructions", t("")), ("input", list([obj([("role", t("user")), ("content", list(parts))])])),
+        ("tools", list([obj([("type", t("image_generation")), ("size", t(ask.size)), ("output_format", t("png"))])])), ("tool_choice", obj([("type", t("image_generation"))])),
+    ])
+    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
+        try {
+            let q = http.ClientRequest.post("$base/responses").with_json_body(body.encode()).with_header("authorization", "Bearer ${login.key}")?.with_header("originator", "nako-agent")?.with_header("user-agent", "nako-bun")?.with_header("accept", "text/event-stream")?
+            if login.account != "" { q = q.with_header("ChatGPT-Account-ID", login.account)? }
+            let s = http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, total_ms: 0, idle_ms: 300_000 }), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
+            defer http.HttpStream.close(move s)
+            if !s.is_ok() {
+                let why = http_error("ChatGPT image generation", s.status().to_i64(), std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel) ?? []), .None).message
+                if s.status() == 401 { fail LoginRefused { why } }
+                fail NoImage { why }
+            }
+            // The picture is one line of several megabytes.
+            let raw = std.bytes.Bytes.new()
+            let looked: u64 = 0
+            while s.next_chunk_with_cancel(cancel)? is .Some(piece) {
+                raw.push_bytes(piece)
+                if raw.len() > MOST_IMAGE { fail NoImage { why: "ChatGPT's answer is too large" } }
+                while true {
+                    let size = raw.len()
+                    let end = std.bytes.find_byte(raw.view_of(), looked, size, '\n')
+                    if end == size { looked = size; break }
+                    let found = image_event(std.text.from_utf8_lossy(raw.view_of()[..end]))?
+                    raw.consume(end + 1)
+                    looked = 0
+                    if found.len() > 0 { return found }
+                }
+            }
+            let last = image_event(std.text.from_utf8_lossy(raw.view_of()))?
+            if last.len() > 0 { return last }
+        } catch {
+            NoImage { why } => fail NoImage { why },
+            LoginRefused { why } => fail LoginRefused { why },
+            http.ClientError.Request { kind, .. } => fail NoImage { why: if kind is .Cancelled { "Interrupted, or it took longer than 5 minutes" } else { "Couldn't reach ChatGPT: ${std.text.show(kind)}" } },
+            _ => fail NoImage { why: "The connection to ChatGPT was lost" },
+        }
+    }
+    fail NoImage { why: "ChatGPT returned no image" }
+}
+
+/// The picture in one line of the reply, or nothing.
+priv fn image_event(line: str) -> Vec<u8> fails { NoImage } {
+    if !line.starts_with("data:") { return [] }
+    let event = std.json.Value.parse(line[5..]) ?? return []
+    let kind = text_at(event, "type")
+    if kind == "response.failed" || kind == "error" {
+        let why = nako_agent.tools.arg_opt(at(at(event, "response"), "error"), "message") ?? nako_agent.tools.arg_opt(event, "message") ?? "unknown error"
+        fail NoImage { why: "ChatGPT image generation failed: $why" }
+    }
+    let item = at(event, "item")
+    if text_at(item, "type") != "image_generation_call" { return [] }
+    std.enc.base64_decode_vec_with(std.bytes.of_str(text_at(item, "result")), .Standard, .Lenient) ?? []
+}
+
+/// Antigravity's own image tool, run by an agent that has no other tool. It saves into the conversation's folder.
+priv fn agy_image(config: std.json.Value, ask: ImageAsk, cancel: std.tasks.CancelToken) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoImage, std.sys.IoError }
+{
+    let command = nako_agent.tools.which("agy")
+    let temp = setting("", ["TMPDIR"])
+    let cwd = "${if temp == "" { "/tmp" } else { temp }}/nako-agy-image-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(cwd, 0o700)?
+    defer { let _ = (try std.sys.Fs.remove_tree(cwd)).ok() }
+    std.sys.Fs.make_dir_all("$cwd/.agents/agents")?
+    std.sys.write_text("$cwd/.agents/agents/nako-image.md", nako_agent.prompts.prompt(config, "image.agent", [("name", "nako-image")]))?
+    let request: Vec<str> = [ask.prompt.clone()]
+    if ask.size != "auto" { request.push("Size: ${ask.size}") }
+    let paths: Vec<str> = []
+    for i in 0..ask.refs.len() {
+        let path = "$cwd/reference-${i + 1}.${ask.refs[i].mime.split("/")[1]}"
+        nako_agent.tools.save_bytes(path, ask.refs[i].bytes)?
+        paths.push(path)
+    }
+    if paths.len() > 0 { request.push("Reference images:\n${std.text.join(paths, "\n")}") }
+    let cmd = std.sys.command(command)
+    for a in ["--no-server", "--disable-slash-commands", "--agent", "nako-image", "--model", ask.model.clone(), "--output-format", "stream-json", "-p", std.text.join(request, "\n\n")] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(nako_agent.tools.ToolState.env())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    let raw = std.bytes.Bytes.new()
+    let open = true
+    while open && !cancel.is_cancelled() && raw.len() < MOST_IMAGE {
+        open = try { child.read_stdout_within(mut raw, 100_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+    }
+    if open { std.sys.IoChild.abort(move child); fail NoImage { why: "Interrupted, or it took longer than 5 minutes" } }
+    let _ = (try std.sys.IoChild.wait(move child)).ok()
+    let chat = ""
+    let answer = "no answer"
+    for line in std.text.from_utf8_lossy(raw.view_of()).split("\n") {
+        if !line.starts_with("{") { continue }
+        let event = std.json.Value.parse(line) ?? continue
+        if text_at(event, "event") == "init" { chat = text_at(event, "conversation_id") }
+        if text_at(event, "event") == "result" {
+            let result = at(event, "result")
+            for said in [nako_agent.text.trim(text_at(result, "response")), text_at(result, "error")] { if said != "" { answer = said.clone() } }
+        }
+    }
+    let folder = "${setting("", ["HOME"])}/.gemini/antigravity-cli/brain/$chat"
+    if chat != "" && !chat.contains("/") && chat != ".." {
+        for e in std.sys.Fs.list(folder) ?? [] { if [".png", ".jpg", ".jpeg", ".webp"].any({ end => e.name.ends_with(end) }) { return std.sys.Fs.read("$folder/${e.name}")? } }
+    }
+    fail NoImage { why: "Antigravity returned no image: ${nako_agent.text.head(answer, 500)}" }
+}

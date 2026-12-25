@@ -1,0 +1,145 @@
+/// Settings > Providers > Add a custom provider. A worker asks the address for its models, and the database thread saves.
+namespace nako_server
+
+/// Read before the request leaves the database thread. `rows` are the providers saved then.
+priv struct CustomTicket { account: str, home: str, rows: std.json.Value, revision: str, proof: Proof }
+
+priv struct CustomSave { id: u64, ticket: CustomTicket, old: Option<nako_agent.model.CustomProvider>, next: nako_agent.model.CustomProvider, api_key: Option<str>, catalog: str, models: Vec<nako_agent.model.CatalogModel> }
+
+/// `answers` hold why a save failed, or "".
+pub struct CustomDesk { priv tickets: Map<u64, CustomTicket>, priv saves: Vec<CustomSave>, priv answers: Map<u64, str> }
+
+pub fn CustomDesk.new() -> CustomDesk { CustomDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
+
+pub fn CustomDesk.forget(mut d: CustomDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+
+@derive(std.Json)
+priv struct SavedCatalog { models: Vec<nako_agent.model.CatalogModel>, expires: i64 }
+
+priv const BAD_CUSTOM: str = "Check the provider name, HTTP(S) base URL, API key, model IDs and PNG icon."
+priv const CHANGED_CUSTOM: str = "Provider changed. Reload and try again."
+priv const CATALOG_MS: i64 = 21_600_000
+
+pub fn admit_custom(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, proof: Proof, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let ticket = if account == "default" {
+        CustomTicket { account: account.clone(), home: site.home.clone(), rows: nako_gateway.json_get(model_config()?, "custom_providers"), revision: "", proof: proof.clone() }
+    } else {
+        let home = member_home(site.home, account)?
+        CustomTicket { account: account.clone(), rows: nako_agent.model.member_custom_rows(home) ?? fail refuse(NOT_CHANGED), revision: nako_agent.model.member_revision(home) ?? fail refuse(NOT_CHANGED), home, proof: proof.clone() }
+    }
+    realm.with_mutex { mut r => r.custom.tickets.insert(request, ticket.clone()) }
+}
+
+priv fn saved_custom(rows: std.json.Value, slug: str) -> Option<nako_agent.model.CustomProvider> {
+    let o = std.json.object()
+    o.push("custom_providers", rows.clone())
+    match nako_agent.model.custom_providers(o.finish()).find({ p => p.slug == slug }) { .Some(p) => .Some(p.clone()), .None => .None }
+}
+
+/// Runs on a worker, since the address may take eight seconds to answer.
+pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+{
+    let t = realm.with_mutex({ mut r => r.custom.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let owner = t.account == "default"
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(if owner { "Invalid JSON" } else { "Invalid provider details" })
+    if !nako_agent.model.is_custom_shape(raw) { fail refuse(if owner { BAD_CUSTOM.clone() } else { "Invalid provider details" }) }
+    let draft = nako_agent.model.read_custom(raw) ?? fail refuse(BAD_CUSTOM)
+    let old = if draft.slug == "" { Option<nako_agent.model.CustomProvider>.None } else { saved_custom(t.rows, draft.slug) }
+    if draft.slug != "" && old.is_none() { fail refuse("Provider not found") }
+    let had_key = match old { .Some(o) => o.key_id.clone(), .None => "" }
+    let same_place = match old { .Some(o) => o.base_url == draft.base_url, .None => false }
+    if had_key != "" && !same_place && draft.api_key.is_none() { fail refuse("Re-enter or clear the API key when changing the base URL.") }
+    let no_luck = Refused { status: 500, message: "The provider couldn't be saved" }
+    let next = nako_agent.model.CustomProvider {
+        slug: if draft.slug == "" { "custom-${nako_gateway.random_hex(10) ?? fail no_luck}" } else { draft.slug.clone() }, label: draft.label.clone(), icon: draft.icon.clone(), base_url: draft.base_url.clone(), models: draft.models.clone(),
+        key_id: match draft.api_key { .None => had_key, .Some(k) => if k == "" { "" } else { new_uuid() ?? fail Refused { status: 500, message: "The provider couldn't be saved" } } },
+    }
+    if !owner && !nako_agent.model.is_member_address(next.base_url) { fail refuse("Use a public HTTPS URL for a custom provider.") }
+    let key = draft.api_key ?? nako_agent.model.custom_key(t.home, next) ?? fail refuse(NOT_CHANGED)
+    // The proxy knows a provider by its name, so it may only be asked while the name still means this address.
+    let address = if next.base_url.starts_with("http://") { next.base_url.clone() } else if owner && same_place && site.reach.proxy != "" { "${site.reach.proxy}/${next.slug}" } else if (!owner || site.reach.proxy == "") && site.reach.secure.on { next.base_url.clone() } else { "" }
+    let models = if address == "" { [] } else { ask_custom(next.slug, address, key, site.reach.secure, !owner) }
+    let catalog = nako_agent.model.custom_catalog_key(next, if owner { "default" } else { t.home.clone() }, key)
+    realm.with_mutex { mut r => r.custom.saves.push(CustomSave { id: request, ticket: t.clone(), old: old.clone(), next: next.clone(), api_key: draft.api_key.clone(), catalog: catalog.clone(), models: models.clone() }) }
+    while !is_closing(realm) {
+        if realm.with_mutex({ mut r => r.custom.answers.remove(request) }) is .Some(why) { if why != "" { fail refuse(why) }; return ok_reply() }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail offline()
+}
+
+priv fn ask_custom(slug: str, address: str, key: str, secure: nako_agent.model.Secure, guarded: bool) -> Vec<nako_agent.model.CatalogModel> needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch(HELPERS_OVER, call)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    if guarded { nako_agent.model.ask_member_models(slug, address, key, secure, call.token()) } else { nako_agent.model.ask_models(slug, address, key, secure, call.token()) }
+}
+
+/// Saves what workers checked, on the database thread.
+pub fn save_customs(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.custom.saves, []) }) {
+        let why: str = try { save_custom(one, site, token)?; "" } catch {
+            Refused { message, .. } => message.clone(),
+            _ => { std.sys.Stdio.eprintln("portal: saving a custom provider failed"); NOT_CHANGED.clone() }
+        }
+        realm.with_mutex { mut r =>
+            r.custom.answers.insert(one.id, why.clone())
+            // Other windows aren't told about a member's providers.
+            if why == "" && one.ticket.account == "default" { r.hub.broadcast(Frame.ProvidersChanged) }
+        }
+    }
+}
+
+priv fn save_custom(one: CustomSave, site: Site, token: str) needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, nako_agent.model.BadSignIns, nako_agent.vault.BadToken, std.sys.IoError } {
+    let t = one.ticket
+    // Access may have ended while the worker asked.
+    let by = caller_by(t.proof, token)? ?? fail refuse("sign in")
+    check_member(.SaveCustom, by)?
+    if by.account.account_id != t.account { fail refuse(NOT_CHANGED) }
+    let owner = t.account == "default"
+    if one.models.len() == 0 && one.next.models.len() == 0 && (nako_agent.db.get_kv(one.catalog)? ?? "") == "" {
+        fail refuse(if one.next.base_url.starts_with("http://") || ((!owner || site.reach.proxy == "") && site.reach.secure.on) { "No chat models found. Check the base URL and API key or add a model ID manually." } else { "This server can't ask an https:// address for its models yet. Add a model ID manually." })
+    }
+    if !owner && (member_home(site.home, t.account)? != t.home || nako_agent.model.member_revision(t.home)? != t.revision) { fail refuse("Providers changed. Try again.") }
+    if !owner && nako_agent.model.rows_with(t.rows, one.next).len() > 32 { fail refuse("Remove a custom provider before adding another") }
+    let secret = nako_agent.model.custom_secret(one.next)
+    let fresh = match one.api_key { .Some(k) => k != "", .None => false }
+    if fresh {
+        if !owner { make_private_dirs(t.home)? }
+        change_key(t.home, secret, one.api_key, if owner { .Some("API key for ${one.next.label}") } else { .None })?
+    }
+    let done = try { store_custom(one)?; "" } catch { Refused { message, .. } => message.clone(), _ => NOT_CHANGED.clone() }
+    if done != "" {
+        if fresh { let _ = (try change_key(t.home, secret, .None, .None)).ok() }
+        fail refuse(done)
+    }
+    if one.old is .Some(was) && was.key_id != "" && was.key_id != one.next.key_id { change_key(t.home, nako_agent.model.custom_secret(was), .None, .None)? }
+    if one.models.len() > 0 { save_catalog(one.catalog, one.models)? }
+}
+
+/// Keeps a provider's models for six hours.
+priv fn save_catalog(key: str, models: Vec<nako_agent.model.CatalogModel>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    nako_agent.db.set_kv(key, std.json.encode(SavedCatalog { models: models.clone(), expires: std.sys.Clock.wall().ns / 1_000_000 + CATALOG_MS }))?
+}
+
+priv fn store_custom(one: CustomSave) needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, Refused, std.sys.IoError } {
+    let t = one.ticket
+    if t.account != "default" {
+        make_private_dirs(t.home)?
+        return nako_agent.model.save_member_custom(t.home, t.rows, one.next)?
+    }
+    // The write lock is taken before the settings are read, so another server's edit isn't lost.
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let config = model_config()?
+            let rows = nako_gateway.json_get(config, "custom_providers")
+            if custom_text(saved_custom(rows, one.next.slug)) != custom_text(one.old) { fail refuse(CHANGED_CUSTOM) }
+            let next = nako_agent.mcp.put(config, "custom_providers", .Some(nako_agent.model.rows_with(rows, one.next)))
+            try { nako_gateway.put_config(next)? } catch { nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"), err => fail err }
+        }
+    }?
+}
+
+priv fn custom_text(p: Option<nako_agent.model.CustomProvider>) -> str { match p { .Some(one) => nako_agent.model.custom_row(one).encode(), .None => "" } }

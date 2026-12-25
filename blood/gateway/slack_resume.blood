@@ -1,0 +1,157 @@
+/// Goes on with Slack and Discord turns that a restart cut off. The person is checked again first, and the turn runs under what they may do now.
+namespace nako_gateway
+
+pub const RESUME: str = "resume_turn:"
+priv const RESTARTED: str = "[Nako restarted while you were replying. Continue where you left off.]"
+
+/// Saves who a stopped turn was for, in the TypeScript's shape. In a shared thread that is whoever spoke last, never an earlier
+/// speaker with more access. A command isn't run again.
+priv fn keep_for_restart(l: SlackLive) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    if l.turn.options.command is .Some(_) { return }
+    let row = nako_agent.db.get_session(l.session)? ?? return
+    let user = l.plan.ask.requester.clone()
+    let sent = l.sent.clone()
+    let route: str = if l.plan.owner { "" } else if l.route.len() > 0 { l.route.clone() } else { worker_route(l.plan, l.sent) }
+    for task in l.waiting {
+        let saved = save_incoming(l.home, row.id, task.text, task.files, task.owner, !task.owner)?
+        drop_uploads(saved.dirs)
+        let said = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(saved.text.clone()), prompt_images: saved.images.clone(), display_kind: .Some("steer"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some(task.user.clone()) }) })?.id
+        user = task.user.clone()
+        sent = task.sent.clone()
+        route = if task.owner { "" } else { message_route(for_person(row, user), said, .Some(task.event.clone()), sent) }
+    }
+    nako_agent.db.set_kv("$RESUME${row.id}", restart_record(row, user, sent.thread, sent.channel_type, route))?
+}
+
+priv fn restart_record(row: nako_agent.db.Session, user: str, thread: Option<str>, channel_type: Option<str>, route: str) -> str {
+    let names: Vec<str> = ["accountId", "platform", "chatId", "userId", "replyThread"]
+    let values: Vec<std.json.Value> = [json_str(row.account_id), json_str(row.source), json_opt(row.chat_id), json_str(user), json_opt(thread)]
+    if channel_type is .Some(kind) { names.push("channelType"); values.push(json_str(kind)) }
+    if route.len() > 0 { names.push("continuation"); values.push(json_str(route)) }
+    json_object(names, values).encode()
+}
+
+/// Whether waiting work's record takes the place of the one its chat already has. A chat has one record, and the turn it starts reads
+/// everything saved there. The owner's never replaces a teammate's, or that teammate's work would go on as the owner.
+priv fn takes_record(held: Option<str>, user: str, route: str) -> bool {
+    let raw = held ?? return true
+    if route.len() == 0 { return false }
+    let from = json_text(parse_json(raw) ?? return true, "continuation") ?? return true
+    (read_request_origin(from) ?? return true).user != user
+}
+
+/// Saves waiting work as a message in its chat, and with it the record that starts one turn there. Both or neither are saved.
+pub fn save_waiting(row: nako_agent.db.Session, message: Option<nako_agent.db.NewMessage>, user: str, thread: Option<str>, channel_type: Option<str>, route: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = "$RESUME${row.id}"
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        if message is .Some(m) { let _ = nako_agent.db.append_message(m)? }
+        if takes_record(nako_agent.db.get_kv(key)?, user, route) { nako_agent.db.set_kv(key, restart_record(row, user, thread, channel_type, route))? }
+    } }?
+}
+
+/// Keeps a brief, findings, an ended command or a teammate's own message that still waited for its chat.
+priv fn keep_waiting(home: str, n: SlackNext) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let gone = Refused { why: "Chat unavailable" }
+    if n.task is .Some(task) {
+        let row = nako_agent.db.live_session(n.session)? ?? fail gone
+        if row.ended_at is .Some(_) { fail gone }
+        let saved = save_incoming(home, row.id, task.text, task.files, task.owner, !task.owner && task.discord is .None)?
+        drop_uploads(saved.dirs)
+        sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+            let said = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(saved.text.clone()), prompt_images: saved.images.clone(), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some(task.user.clone()) }) })?.id
+            let route: str = if task.owner { "" } else { message_route(for_person(row, task.user), said, n.event, task.sent) }
+            save_waiting(row, .None, task.user, task.sent.thread, task.sent.channel_type, route)?
+        } }?
+        return
+    }
+    if n.route.len() == 0 {
+        let row = nako_agent.db.live_session(n.session)? ?? fail gone
+        return save_waiting(row, .None, n.user, n.thread, .None, "")?
+    }
+    let row = work_place(n.route, if n.worker { n.session.clone() } else { "" }, n.job)?.row.clone()
+    if n.resumed && live_id(n.session) != row.id { fail gone }
+    let o = read_request_origin(n.route)?
+    let sender = nako_agent.db.Sender { kind: if n.job.len() > 0 { "process" } else { "thread" }, id: .Some(n.from.clone()) }
+    let message = nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(n.text.clone()), display_kind: .Some(nako_agent.turn.HANDOFF_HIDDEN), sender: .Some(sender) }
+    save_waiting(row, if n.resumed { .None } else { .Some(message) }, n.user, o.thread, o.channel_type, n.route)?
+}
+
+/// Saves everything that waited in Slack or Discord, after the running turns. Nothing here is posted.
+priv fn keep_queue(mut all: SlackTurns, home: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for note in std.mem.take(mut all.ended) {
+        let kept = try {
+            if all.places.lookup(note.turn) is .Some(at) && at.route.len() > 0 { queue_job_end(mut all, note, at)? }
+            else if owner_place(all, note)? is .Some(at) {
+                let told = nako_agent.db.NewMessage { session_id: at.row.id.clone(), role: "user", content: .Some(note.text.clone()), sender: .Some(nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) }) }
+                save_waiting(at.row, .Some(told), at.row.user_id.clone() ?? "", at.thread, .None, "")?
+            }
+            true
+        } catch { _ => false }
+        if !kept { std.sys.Stdio.eprintln("${note.platform}: the news that ${note.job} ended couldn't be saved for after the restart") }
+    }
+    for n in std.mem.take(mut all.queue) {
+        try { keep_waiting(home, n)? } catch {
+            Refused { why } => std.sys.Stdio.eprintln("workers: waiting work was dropped: $why")
+            _ => std.sys.Stdio.eprintln("workers: waiting work was dropped because the database failed")
+        }
+    }
+}
+
+/// The work a saved record stands for, or none when it no longer fits its chat. `team` and `bot` are who this server is there.
+priv fn read_saved(all: SlackTurns, session: str, saved: std.json.Value, team: str, bot: str) -> Option<SlackNext> needs { sql.Db } fails { sql.Error, Refused } {
+    let row = nako_agent.db.get_session(session)? ?? return .None
+    let user = json_text(saved, "userId") ?? return .None
+    if row.ended_at is .Some(_) || row.source != (json_text(saved, "platform") ?? "") || Option<str>.Some(row.account_id.clone()) != json_text(saved, "accountId") { return .None }
+    if row.chat_id is .None || row.chat_id != json_text(saved, "chatId") || for_person(row, user).user_id != Option<str>.Some(user.clone()) { return .None }
+    let next = SlackNext { id: "work-${all.count}", session: row.id.clone(), user: user.clone(), chat: row.chat_id.clone() ?? "", thread: json_text(saved, "replyThread"), resumed: true }
+    // Without a route it can only be the owner's. That is checked when it starts.
+    let route = json_text(saved, "continuation") ?? return .Some(next)
+    let o = read_request_origin(route)?
+    let from = o.external.clone() ?? return .None
+    if o.user != user || o.source != row.source || from.bot != Option<str>.Some(bot.clone()) || (row.source == "slack" && from.workspace != Option<str>.Some(team.clone())) { return .None }
+    next.route = route
+    next.worker = row.hidden != 0
+    next.chat = o.chat.clone()
+    // Only used once Slack has confirmed this person and channel again.
+    if row.source == "slack" { next.event = .Some(ChatEvent { team: team.clone(), internal: true, draft: .None, workspace: .Some(EventWorkspace { channel: chat_channel(o.chat).clone(), user, linked_turn: from.linked_turn.clone() }) }) }
+    .Some(next)
+}
+
+/// Queues what the last run left, once per run and only after the platform accepted this bot. Each record is removed before its turn
+/// starts, so a turn that crashes Nako isn't resumed at every start.
+pub fn resume_saved(mut all: SlackTurns, platform: str, team: str, bot: str) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if all.resumed { return }
+    all.resumed = true
+    for kept in nako_agent.db.kv_with_prefix(RESUME)? {
+        let saved = parse_json(kept.value) ?? continue
+        if json_text(saved, "platform") != Option<str>.Some(platform.clone()) { continue }
+        nako_agent.db.delete_kv(kept.key)?
+        all.count += 1
+        let next: Option<SlackNext> = try { read_saved(all, kept.key[RESUME.len()..kept.key.len()].clone(), saved, team, bot)? } catch { Refused { .. } => .None, e => fail e }
+        if next is .Some(n) { all.queue.push(n.clone()) } else { std.sys.Stdio.eprintln("$platform: a turn from before the restart couldn't go on") }
+    }
+}
+
+/// Says so in the chat's history when the restart cut a reply short, since there is no new message to answer.
+pub fn note_restart(session: str, hidden: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rows = nako_agent.db.get_messages(session, true)?
+    if rows.len() == 0 || rows[rows.len() - 1].role != "assistant" { return }
+    let kind: Option<str> = if hidden { .Some(nako_agent.turn.HANDOFF_HIDDEN) } else { .None }
+    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(RESTARTED.clone()), display_kind: kind, sender: .Some(nako_agent.db.Sender { kind: "agent", id: .None }) })?
+}
+
+/// Goes on with the owner's own turn, while the chat and the person are still the owner's.
+priv fn resume_owner(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, n: SlackNext)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
+{
+    let gone = Refused { why: "Chat unavailable" }
+    let found = nako_agent.db.live_session(n.session)? ?? fail gone
+    let row = for_person(found, n.user)
+    if row.hidden != 0 || row.user_id != Option<str>.Some(n.user.clone()) || !is_owner_chat(row)? { fail gone }
+    let c = get_config()?
+    let plan = chat_plan(setup.reach.home, work_settings(c), TurnAsk { session: row.clone(), requester: n.user.clone(), text: "", row: 0, event: .None })?
+    if !plan.owner { fail gone }
+    note_restart(row.id, false)?
+    let sent = SentMessage { id: "", workspace: .None, bot: .None, thread: n.thread.clone(), channel_type: .None, text: "" }
+    launch(mut all, jobs, setup, c, Launch { task: n.id.clone(), row, plan, sent, offer: .None, route: "", worker: false, started_by: "resume", back: .Some(SlackBack { chat: n.chat.clone(), thread: n.thread.clone() }) })?
+}

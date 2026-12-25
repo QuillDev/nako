@@ -1,0 +1,7 @@
+namespace nako_server
+
+test "a command line splits like a shell's, without running anything" {
+    assert split_command("~/bin/list  --all 'two words' \"a \\\"b\\\" \\c\" d\\ e ''")? == ["~/bin/list", "--all", "two words", "a \"b\" \\c", "d e", ""]
+    assert (try split_command("list 'open")).ok() is .None
+    assert (try split_command("list \\")).ok() is .None
+}

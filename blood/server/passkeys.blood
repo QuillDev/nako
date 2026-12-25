@@ -1,0 +1,349 @@
+/// Passkeys Nako signs in with. Each is a secret named PASSKEY_..., in the format the browser tools read.
+namespace nako_server
+
+@derive(std.Json)
+priv struct SavedPasskey {
+    v: i64, kind: str, @std.Json(rename: "rpId") rp_id: str, origin: str, account: Option<str>, label: str,
+    @std.Json(rename: "credentialId") credential_id: str, @std.Json(rename: "privateKey") private_key: str, @std.Json(rename: "userHandle") user_handle: Option<str>,
+    @std.Json(rename: "isResidentCredential") resident: bool, @std.Json(rename: "signCount") sign_count: i64,
+    @std.Json(rename: "backupEligibility", omit_empty: true) backup_eligibility: Option<bool>,
+    @std.Json(rename: "backupState", omit_empty: true) backup_state: Option<bool>,
+    @std.Json(rename: "userName", omit_empty: true) user_name: Option<str>,
+    @std.Json(rename: "userDisplayName", omit_empty: true) display_name: Option<str>,
+    @std.Json(rename: "createdAt") created_at: f64,
+    @std.Json(rename: "lastUsedAt", omit_empty: true) last_used_at: Option<f64>,
+    @std.Json(rename: "verifiedAt", omit_empty: true) verified_at: Option<std.json.Value>,
+}
+
+priv struct PasskeyEntry { name: str, note: str, key: SavedPasskey }
+
+@derive(std.Json)
+priv struct PasskeyInfo {
+    name: str, rp_id: str, origin: str, account: Option<str>, label: str, sign_count: i64, is_resident: bool, credential_digest: str,
+    created_at: f64, last_used_at: Option<f64>, note: str,
+}
+
+@derive(std.Json)
+priv struct PasskeyWrite {
+    name: Option<str>, rp_id: str, origin: str, account: Option<str>, label: Option<str>, credential_id: str, private_key: str, user_handle: Option<str>,
+    is_resident_credential: Option<bool>, sign_count: Option<i64>, backup_eligibility: Option<bool>, backup_state: Option<bool>,
+    user_name: Option<str>, user_display_name: Option<str>,
+}
+
+@derive(std.Json)
+priv struct PasskeyAsk {
+    name: str, origin: str, rp_id: Option<str>, challenge: str, cross_origin: Option<bool>, allow_credentials: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct SignedAssertion {
+    passkey: PasskeyInfo, credential_id: str, client_data_json: str, authenticator_data: str, signature: str, user_handle: Option<str>, authenticator_attachment: str,
+}
+
+@derive(std.Json)
+priv struct AssertionClient { r#type: str, challenge: str, origin: str, @std.Json(rename: "crossOrigin") cross_origin: bool }
+
+priv const PASSKEY_PREFIX: str = "PASSKEY_"
+
+priv fn decode_std(raw: str) -> Vec<u8> { std.enc.base64_decode_vec_with(std.bytes.of_str(raw), .Standard, .Lenient) ?? [] }
+
+// Sites
+
+priv fn is_domain(raw: str) -> bool {
+    let name = std.text.ascii_lower_str(nako_agent.text.trim(raw))
+    if name == "" || name.len() > 255 { return false }
+    let labels = name.split(".")
+    for l in labels {
+        if l == "" || l.starts_with("-") || l.ends_with("-") { return false }
+        for i in 0..l.len() { if !std.text.is_ascii_alnum(l.byte(i)) && l.byte(i) != '-' { return false } }
+    }
+    // An IPv4 address isn't a domain.
+    !(labels.len() == 4 && labels.all({ l => l.len() <= 3 && whole(l).is_some() }))
+}
+
+/// The host itself or a subdomain of `rp`. localhost has no subdomains.
+priv fn rp_matches(rp: str, raw_host: str) -> bool {
+    let site = std.text.ascii_lower_str(nako_agent.text.trim(rp))
+    if site.ends_with(".") { site = site[..site.len() - 1].clone() }
+    let host = std.text.ascii_lower_str(raw_host)
+    if host.ends_with(".") { host = host[..host.len() - 1].clone() }
+    if !is_domain(site) || host == "" { return false }
+    if site == "localhost" { return host == "localhost" }
+    host == site || host.ends_with(".$site")
+}
+
+priv fn passkey_page(raw: str) -> std.url.Url fails { Refused } {
+    let url = std.url.parse(raw) ?? fail refuse("Invalid page URL")
+    if url.scheme != "https" && !(url.scheme == "http" && url.host == "localhost") {
+        fail refuse("Passkeys require an HTTPS page (or http://localhost for local testing)")
+    }
+    url
+}
+
+// The vault
+
+priv fn passkey_info(e: PasskeyEntry) -> PasskeyInfo {
+    let k = e.key.clone()
+    PasskeyInfo {
+        name: e.name.clone(), rp_id: k.rp_id, origin: k.origin, account: if k.account.is_some() { k.account } else { k.user_name }, label: k.label, sign_count: k.sign_count,
+        is_resident: k.resident, credential_digest: b64url(std.crypto.sha256(decode_std(k.credential_id))), created_at: k.created_at, last_used_at: k.last_used_at, note: e.note.clone(),
+    }
+}
+
+/// Every passkey, or the one named. A secret that isn't a passkey is left out.
+priv fn read_passkeys(home: str, name: str) -> Vec<PasskeyEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_there(vault_path(home)) { return [] }
+    let key = std.sys.Fs.read_text("$home/agent-secrets/vault.key") ?? ""
+    let db = bsqlite.Database.open(vault_path(home))?
+    defer bsqlite.Database.close(move db)
+    let rows = if name == "" { db.query("SELECT name, note, value FROM secrets ORDER BY name COLLATE NOCASE")? } else { db.query_params("SELECT name, note, value FROM secrets WHERE name = ?", [bsqlite.OwnedVal.text(name)])? }
+    let out: Vec<PasskeyEntry> = []
+    for i in 0..rows.len() {
+        let found = doc_text(rows, i, 0)
+        if !found.starts_with(PASSKEY_PREFIX) { continue }
+        let raw = nako_agent.vault.open_token(key, blob_text(rows, i, 2)) ?? continue
+        let saved = std.json.decode<SavedPasskey>(raw) ?? continue
+        if saved.v == 1 && saved.kind == "nako_passkey" { out.push(PasskeyEntry { name: found, note: doc_text(rows, i, 1), key: saved }) }
+    }
+    out
+}
+
+priv fn passkey_name(raw: str) -> str fails { Refused } {
+    let name = secret_name(raw)?
+    if !name.starts_with(PASSKEY_PREFIX) || name.len() == PASSKEY_PREFIX.len() { fail refuse("Passkey secret names must start with $PASSKEY_PREFIX") }
+    name
+}
+
+priv fn find_passkey(home: str, raw_name: str) -> Option<PasskeyEntry> needs { std.sys.Fs } fails { bsqlite.Error, Refused } {
+    let found = read_passkeys(home, passkey_name(raw_name)?)?
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+priv fn write_passkey(home: str, e: PasskeyEntry) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken } {
+    let _ = save_secret(home, e.name, SecretWrite { value: std.json.encode(e.key), note: .Some(e.note.clone()) }, "agent", false)?
+    touch_vault(home)?
+}
+
+/// Letters and digits in capitals, with one _ for whatever is between them.
+priv fn slug(raw: str) -> str {
+    let out = ""
+    let gap = false
+    for c: u32 in raw.chars() {
+        let up: u32 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        if (up >= 'A' && up <= 'Z') || (up >= '0' && up <= '9') {
+            if gap && out != "" { out.push("_") }
+            gap = false
+            out.push_scalar(up)
+        } else { gap = true }
+    }
+    out
+}
+
+/// The name asked for, or a free one made from the site and account.
+priv fn choose_name(home: str, rp: str, account: Option<str>, credential: str, asked: Option<str>) -> str needs { std.sys.Fs } fails { bsqlite.Error, Refused } {
+    if asked is .Some(raw) {
+        let name = passkey_name(raw)?
+        if sealed_secret(home, name)?.is_some() {
+            let old = find_passkey(home, name)? ?? fail refuse("Secret $name already exists and is not a Nako passkey")
+            if old.key.credential_id != credential { fail refuse("Passkey $name already exists for another credential; omit name or pick a new one") }
+        }
+        return name
+    }
+    let site = nako_agent.text.head(slug(rp), 32)
+    let who = nako_agent.text.head(slug(account ?? ""), 20)
+    let base = nako_agent.text.head("$PASSKEY_PREFIX${if site == "" { "SITE" } else { site }}${if who == "" { "" } else { "_$who" }}", 60)
+    for i in 1..100 {
+        let name = if i == 1 { base.clone() } else { "${nako_agent.text.head(base, 63 - "$i".len())}_$i" }
+        if sealed_secret(home, name)?.is_none() { return name }
+        if find_passkey(home, name)? is .Some(old) { if old.key.credential_id == credential { return name } }
+    }
+    fail refuse("Could not allocate a unique passkey secret name")
+}
+
+priv fn need_base64(raw: str, field: str) -> str fails { Refused } {
+    let clean = nako_agent.text.trim(raw)
+    let digits = clean.len()
+    while digits > 0 && clean.len() - digits < 2 && clean.byte(digits - 1) == '=' { digits -= 1 }
+    let ok = digits > 0 && clean.len() % 4 == 0
+    for i in 0..digits { let b = clean.byte(i); if !std.text.is_ascii_alnum(b) && b != '+' && b != '/' { ok = false } }
+    if !ok { fail refuse("Invalid base64 $field") }
+    clean
+}
+
+priv fn save_passkey(home: str, w: PasskeyWrite) -> PasskeyInfo
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+{
+    if longer(w.name, 64) || longer(.Some(w.rp_id.clone()), 255) || longer(.Some(w.origin.clone()), 512) || longer(w.account, 200) || longer(w.label, 100)
+        || longer(.Some(w.credential_id.clone()), 2048) || longer(.Some(w.private_key.clone()), 16_384) || longer(w.user_handle, 2048) || (w.sign_count ?? 0) < 0
+        || longer(w.user_name, 200) || longer(w.user_display_name, 200) { fail refuse("Invalid passkey payload") }
+    if !is_domain(w.rp_id) { fail refuse("Invalid WebAuthn RP ID: ${w.rp_id}") }
+    let page = passkey_page(w.origin)?
+    let rp = std.text.ascii_lower_str(nako_agent.text.trim(w.rp_id))
+    if !rp_matches(rp, page.host) { fail refuse("RP ID \"$rp\" does not match origin host \"${page.host}\"") }
+    let credential_id = need_base64(w.credential_id, "credentialId")?
+    let private_key = need_base64(w.private_key, "privateKey")?
+    let user_handle: Option<str> = match some_text(w.user_handle) { .Some(raw) => .Some(need_base64(raw, "userHandle")?), .None => .None }
+    let account = trimmed(w.account) ?? trimmed(w.user_name) ?? ""
+    let who: Option<str> = some_text(.Some(account.clone()))
+    let label = trimmed(w.label) ?? "nako agent"
+    let key = SavedPasskey {
+        v: 1, kind: "nako_passkey", rp_id: rp.clone(), origin: page.origin(), account: who.clone(), label: label.clone(), credential_id: credential_id.clone(), private_key, user_handle,
+        resident: w.is_resident_credential ?? true, sign_count: w.sign_count ?? 0, backup_eligibility: w.backup_eligibility, backup_state: w.backup_state,
+        user_name: some_text(w.user_name), display_name: some_text(w.user_display_name), created_at: now_ms(), last_used_at: .None, verified_at: .None,
+    }
+    let name = choose_name(home, rp, who, credential_id, w.name)?
+    let note = nako_agent.text.head("Passkey for $rp${if account == "" { "" } else { " ($account)" }} - $label", 500)
+    let entry = PasskeyEntry { name, note, key }
+    write_passkey(home, entry)?
+    passkey_info(entry)
+}
+
+priv fn remove_passkey_secret(home: str, raw_name: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError, Refused } {
+    let entry = find_passkey(home, raw_name)? ?? return false
+    let removed = remove_secret(home, entry.name)?
+    if removed { touch_vault(home)? }
+    removed
+}
+
+/// Saves how often a passkey was used. The count never goes down.
+priv fn count_passkey_use(home: str, name: str, count: i64, backed_up: Option<bool>) -> Option<PasskeyInfo>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+{
+    let e = find_passkey(home, name)? ?? return .None
+    e.key.sign_count = std.num.max(e.key.sign_count, count)
+    if backed_up.is_some() { e.key.backup_state = backed_up }
+    e.key.last_used_at = .Some(now_ms())
+    write_passkey(home, e)?
+    .Some(passkey_info(e))
+}
+
+priv fn verified_on(k: SavedPasskey, site: str) -> f64 { match k.verified_at { .Some(all) => nako_gateway.json_get(all, site).as_f64() ?? 0.0, .None => 0.0 } }
+
+/// Remembers that this passkey really signed in on `site`, unless it was replaced meanwhile.
+priv fn mark_passkey(home: str, used: PasskeyEntry, site: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused } {
+    let e = find_passkey(home, used.name)? ?? return
+    if e.key.credential_id != used.key.credential_id || e.key.rp_id != used.key.rp_id || e.key.account != used.key.account || e.key.user_name != used.key.user_name { return }
+    let marks: Vec<(str, std.json.Value)> = []
+    if (e.key.verified_at.clone() ?? std.json.Value.Null) is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != site { marks.push((keys[i].clone(), values[i].clone())) } } }
+    marks.push((site.clone(), std.json.Value.from_i64(now_ms().to_i64())))
+    e.key.verified_at = .Some(js_object(marks))
+    write_passkey(home, e)?
+}
+
+/// Every passkey, the one that last worked on `site` first, then the newest.
+priv fn passkeys_for(home: str, site: str) -> Vec<PasskeyEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all = read_passkeys(home, "")?
+    all.sort_by { a, b =>
+        let (x, y) = (verified_on(a.key, site), verified_on(b.key, site))
+        if x > y { .Less } else if x < y { .Greater } else if a.key.created_at > b.key.created_at { .Less } else if a.key.created_at < b.key.created_at { .Greater } else { .Equal }
+    }
+    all
+}
+
+// Signing
+
+@derive(Copy)
+priv enum SigningSecret { P256([u8; 32]), P384([u8; 48]), Ed25519([u8; 32]) }
+
+priv fn span_of(der: [u8], s: std.bytes.Span) -> Vec<u8> { der[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec() }
+
+/// The private number inside a PKCS#8 key that `tls` can sign with. RSA keys have none, and `nako_tls` signs with those.
+priv fn signing_secret(der: [u8]) -> Option<SigningSecret> {
+    let ec = false
+    let size: u64 = 32
+    let raw: Vec<u8> = try {
+        let top = tls.DerReader.new(der)
+        let fields = top.enter(top.expect(der, 0x30)?)?
+        let _ = fields.expect(der, 0x02)?
+        let kind = fields.enter(fields.expect(der, 0x30)?)?
+        let algorithm = span_of(der, tls.der_oid(der, kind.expect(der, 0x06)?)?)
+        if algorithm == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01] {
+            let curve = span_of(der, tls.der_oid(der, kind.expect(der, 0x06)?)?)
+            if curve == [0x2b, 0x81, 0x04, 0x00, 0x22] { size = 48 } else if curve != [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] { return .None }
+            ec = true
+        } else if algorithm != [0x2b, 0x65, 0x70] { return .None }
+        let inner = fields.over(fields.expect(der, 0x04)?.body)?
+        if ec {
+            inner = inner.enter(inner.expect(der, 0x30)?)?
+            let _ = inner.expect(der, 0x02)?
+        }
+        span_of(der, inner.expect(der, 0x04)?.body)
+    } catch { _ => return .None }
+    if raw.len() != size { return .None }
+    if size == 48 {
+        let secret: [u8; 48] = [0; 48]
+        for i in 0..48 { secret[i] = raw[i] }
+        return if tls.p384_scalar_valid(secret) { .Some(SigningSecret.P384(secret)) } else { .None }
+    }
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..32 { secret[i] = raw[i] }
+    if !ec { return .Some(SigningSecret.Ed25519(secret)) }
+    // Signing with a number off the curve would stop the server.
+    if tls.p256_scalar_valid(secret) { .Some(SigningSecret.P256(secret)) } else { .None }
+}
+
+/// Whether this is a complete private key that no part of contradicts.
+priv fn is_private_key(der: [u8]) -> bool {
+    try {
+        let key = tls.ServerKey.from_pem(std.bytes.of_str(pem_of(der)))?
+        key.wipe()
+        true
+    } catch { _ => false }
+}
+
+priv fn sign_bytes(private_key: str, message: [u8]) -> Vec<u8> needs { nako_tls.C } fails { Refused } {
+    let der = decode_std(private_key)
+    let .Some(secret) = signing_secret(der) else { return nako_tls.rsa_sha256_sign(der, message) ?? fail refuse("Could not sign passkey assertion") }
+    match secret {
+        .P256(d) => tls.ecdsa_p256_sign(d, std.crypto.sha256(message)),
+        .P384(d) => tls.ecdsa_p384_sign(d, std.crypto.sha256(message)),
+        .Ed25519(seed) => std.crypto.ed25519_sign_bytes(seed, message).to_vec(),
+    }
+}
+
+/// Answers a site's sign-in challenge. `verified` says the owner was checked just now.
+priv fn sign_challenge(home: str, ask: PasskeyAsk, verified: bool) -> SignedAssertion
+    needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+{
+    let allowed = ask.allow_credentials ?? []
+    if nako_agent.text.units(ask.name) > 64 || nako_agent.text.units(ask.origin) > 512 || longer(ask.rp_id, 255) || nako_agent.text.units(ask.challenge) > 65_536
+        || allowed.len() > 64 || allowed.any({ c => c == "" || nako_agent.text.units(c) > 2048 }) { fail refuse("Invalid passkey assertion request") }
+    let page = passkey_page(ask.origin)?
+    let entry = find_passkey(home, ask.name)? ?? fail refuse("No Nako passkey stored as ${ask.name}")
+    let rp = std.text.ascii_lower_str(nako_agent.text.trim(ask.rp_id ?? page.host))
+    if !rp_matches(rp, page.host) { fail refuse("RP ID \"$rp\" does not match page host \"${page.host}\"") }
+    if entry.key.rp_id != rp { fail refuse("Passkey RP ID \"${entry.key.rp_id}\" does not match \"$rp\"") }
+    let challenge = std.enc.base64_decode_vec_with(std.bytes.of_str(ask.challenge), .UrlNoPad, .Lenient) ?? []
+    if challenge.len() == 0 || b64url(challenge) != ask.challenge { fail refuse("Invalid WebAuthn challenge") }
+    let credential_id = b64url(decode_std(entry.key.credential_id))
+    if allowed.len() > 0 && !allowed.contains(credential_id) { fail refuse("This passkey does not match what the site requested") }
+    let client = std.bytes.of_str(std.json.encode(AssertionClient { r#type: "webauthn.get", challenge: ask.challenge.clone(), origin: page.origin(), cross_origin: ask.cross_origin ?? false }))
+    let next = entry.key.clone()
+    next.sign_count += 1
+    next.last_used_at = .Some(now_ms())
+    let eligible = next.backup_eligibility == .Some(true)
+    let auth: Vec<u8> = []
+    auth.push_bytes(std.crypto.sha256(std.bytes.of_str(rp)))
+    auth.push(PRESENT | (if verified { VERIFIED } else { 0 }) | (if eligible { 0x08 } else { 0 }) | (if eligible && next.backup_state == .Some(true) { 0x10 } else { 0 }))
+    auth.push_u32_be((next.sign_count & 0xffff_ffff).to_u32())
+    let message = auth.clone()
+    message.push_bytes(std.crypto.sha256(client))
+    let signature = sign_bytes(next.private_key, message)?
+    let used = PasskeyEntry { name: entry.name.clone(), note: entry.note.clone(), key: next }
+    write_passkey(home, used)?
+    let handle: Option<str> = match some_text(used.key.user_handle) { .Some(raw) => .Some(b64url(decode_std(raw))), .None => .None }
+    SignedAssertion {
+        passkey: passkey_info(used), credential_id, client_data_json: b64url(client), authenticator_data: b64url(auth), signature: b64url(signature), user_handle: handle,
+        authenticator_attachment: "platform",
+    }
+}
+
+priv fn check_passkey_write(raw: std.json.Value, w: PasskeyWrite) fails { Refused } {
+    refuse_null(raw, ["name", "label", "is_resident_credential", "sign_count", "backup_eligibility", "backup_state", "user_name", "user_display_name"], BAD_BODY)?
+    if w.name == .Some("") || w.rp_id == "" || w.origin == "" || w.credential_id == "" || w.private_key == "" { fail refuse(BAD_BODY) }
+}
+
+priv fn check_passkey_ask(raw: std.json.Value, a: PasskeyAsk) fails { Refused } {
+    refuse_null(raw, ["rp_id", "cross_origin", "allow_credentials"], BAD_BODY)?
+    if a.name == "" || a.origin == "" || a.challenge == "" || a.rp_id == .Some("") { fail refuse(BAD_BODY) }
+}

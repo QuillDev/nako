@@ -1,0 +1,6 @@
+namespace nako_server
+
+test "only plain names inside the app's folder are its files, and the API keeps its paths" {
+    assert web_file("/") == .Some("index.html") && web_file("/nako.wasm") == .Some("nako.wasm") && web_file("/fonts/Inter-Regular.ttf") == .Some("fonts/Inter-Regular.ttf")
+    for path in ["/api/nothing", "/api/x.js", "/ws", "/../portal.db", "/fonts/../../x.db", "/%2e%2e/x.db", "/.env", "/a//b.js", "/a/b/c.js", "/app.js\n", "/nothing"] { assert web_file(path) is .None }
+}

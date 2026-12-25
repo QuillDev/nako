@@ -1,0 +1,194 @@
+/// An MCP server run by a command. One task owns the process; tool calls reach it over a channel.
+namespace nako_agent.mcp
+
+/// What a request came to. `error` is empty when it worked.
+pub struct Answer { pub result: std.json.Value, pub error: str = "" }
+
+/// One request for the task that owns the server. `turn` names the turn that may stop it.
+pub linear struct Ask { method: str, params: std.json.Value, turn: str, timeout_ms: u64, back: std.sync.Sink<Answer> }
+
+priv linear struct Waiting { id: i64, turn: str, timeout_ms: u64, until: u64, back: std.sync.Sink<Answer> }
+
+priv const PROTOCOL: str = "2025-11-25"
+priv const PROTOCOLS: [str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+priv const INHERITED: [str; 6] = ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
+/// The server was gone before the request reached it, so asking again is safe.
+priv const NOT_SENT: str = "MCP server is gone"
+priv const CLOSED: str = "MCP error -32000: Connection closed"
+priv const MS: u64 = 1_000_000
+
+priv fn message(id: Option<i64>, method: str, params: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("method", nako_agent.tools.text(method))
+    if !params.is_null() { o.push("params", params) }
+    o.push("jsonrpc", nako_agent.tools.text("2.0"))
+    if id is .Some(n) { o.push("id", nako_agent.tools.int(n)) }
+    "${o.finish().encode()}\n"
+}
+
+pub fn hello() -> std.json.Value {
+    let who = std.json.object()
+    who.push("name", nako_agent.tools.text("nako-bun"))
+    who.push("version", nako_agent.tools.text("0.1.0"))
+    let o = std.json.object()
+    o.push("protocolVersion", nako_agent.tools.text(PROTOCOL))
+    o.push("capabilities", std.json.object().finish())
+    o.push("clientInfo", who.finish())
+    o.finish()
+}
+
+/// Why the server's greeting can't be used, or "".
+pub fn greeting_problem(result: std.json.Value) -> str {
+    let version = nako_agent.tools.arg_text(result, "protocolVersion")
+    if PROTOCOLS.any({ p => p == version }) { "" } else { "Server's protocol version is not supported: $version" }
+}
+
+priv fn read_answer(m: std.json.Value) -> Answer {
+    let e = part(m, "error")
+    if e.is_object() { return Answer { result: .Null, error: "MCP error ${nako_agent.tools.arg_int(e, "code")}: ${nako_agent.tools.arg_text(e, "message")}" } }
+    Answer { result: part(m, "result") }
+}
+
+priv fn answer_one(move w: Waiting, a: Answer) {
+    let Waiting { id: _, turn: _, timeout_ms: _, until: _, back } = move w
+    let _ = back.send(a.clone())
+    std.sync.Sink.release(move back)
+}
+
+priv fn refuse_ask(move a: Ask, why: str) {
+    let Ask { method: _, params: _, turn: _, timeout_ms: _, back } = move a
+    let _ = back.send(Answer { result: .Null, error: why.clone() })
+    std.sync.Sink.release(move back)
+}
+
+/// Sends one request and waits for its answer. The task that owns the server times it.
+pub fn request(asks: std.sync.Channel<Ask>, method: str, params: std.json.Value, turn: str, timeout_ms: u64) -> Answer {
+    // Sent on the channel itself: releasing its only sink would close it.
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move back)
+    match move asks.send(Ask { method: method.clone(), params: params.clone(), turn: turn.clone(), timeout_ms, back: back.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => refuse_ask(move item, NOT_SENT),
+        .Err(.Closed { item }) => refuse_ask(move item, NOT_SENT),
+    }
+    (try back.recv()).ok() ?? Answer { result: .Null, error: CLOSED }
+}
+
+priv fn request_on(line: std.sync.Sink<Ask>, method: str, params: std.json.Value, turn: str, timeout_ms: u64) -> Answer {
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move back)
+    match move line.send(Ask { method: method.clone(), params: params.clone(), turn: turn.clone(), timeout_ms, back: back.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => refuse_ask(move item, NOT_SENT),
+        .Err(.Closed { item }) => refuse_ask(move item, NOT_SENT),
+    }
+    (try back.recv()).ok() ?? Answer { result: .Null, error: CLOSED }
+}
+
+/// Closes a server's channel. Callers still waiting are told.
+pub fn close_asks(move asks: std.sync.Channel<Ask>) { asks.close_drain({ move a => refuse_ask(move a, CLOSED) }) }
+
+/// The reply to a question from the server, so it never hangs on one. None for notifications and answers.
+priv fn reply_to(m: std.json.Value) -> Option<str> {
+    let method = nako_agent.tools.arg_opt(m, "method") ?? return .None
+    let id = m.get("id") ?? return .None
+    let o = std.json.object()
+    o.push("jsonrpc", nako_agent.tools.text("2.0"))
+    o.push("id", id)
+    if method == "ping" { o.push("result", std.json.object().finish()) } else {
+        let e = std.json.object()
+        e.push("code", nako_agent.tools.int(-32601))
+        e.push("message", nako_agent.tools.text("Method not found"))
+        o.push("error", e.finish())
+    }
+    .Some("${o.finish().encode()}\n")
+}
+
+/// Answers whoever waits for this message.
+priv fn hear_line(mut p: nako_agent.tools.Pipe, mut waiting: Vec<Waiting>, line: str) {
+    let m = std.json.Value.parse(line) ?? return
+    if reply_to(m) is .Some(reply) { p.queue(reply); return }
+    if nako_agent.tools.arg_opt(m, "method").is_some() { return }
+    let id = m.get("id") ?? return
+    let n = id.as_i64() ?? return
+    for i in 0..waiting.len() {
+        if waiting[i].id == n {
+            if (try waiting.swap_remove(i)) is .Ok(w) { answer_one(move w, read_answer(m)) }
+            return
+        }
+    }
+}
+
+/// Lets go of calls that took too long or whose turn was stopped, and tells the server.
+priv fn drop_late(mut p: nako_agent.tools.Pipe, mut waiting: Vec<Waiting>) needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < waiting.len() {
+        let late = waiting[i].until <= now
+        let stopped = waiting[i].turn != "" && nako_agent.tools.ToolState.stopped(waiting[i].turn)
+        if !late && !stopped { i += 1; continue }
+        let why = if stopped { "Interrupted" } else { "MCP error -32001: Request timed out" }
+        let o = std.json.object()
+        o.push("requestId", nako_agent.tools.int(waiting[i].id))
+        o.push("reason", nako_agent.tools.text(why))
+        p.queue(message(.None, "notifications/cancelled", o.finish()))
+        if (try waiting.swap_remove(i)) is .Ok(w) { answer_one(move w, Answer { result: .Null, error: why }) }
+    }
+}
+
+/// Runs the server until its channel closes or it leaves. Answers what it last wrote to its error output.
+pub fn run_stdio(c: ServerConfig, env: Vec<(str, str)>, asks: std.sync.Channel<Ask>) -> str
+    needs { std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(fill_in(c.command, env))
+    for a in c.args { std.sys.arg(mut cmd, fill_in(a, env)) }
+    let vars: Vec<str> = []
+    for entry in nako_agent.tools.ToolState.env() { if INHERITED.any({ n => entry.starts_with("$n=") }) && !c.env.any({ e => entry.starts_with("${e.0}=") }) { vars.push(entry.clone()) } }
+    for e in c.env { vars.push("${e.0}=${fill_in(e.1, env)}") }
+    cmd.env = .Some(vars)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Capture
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    let p = nako_agent.tools.Pipe.new()
+    let waiting: Vec<Waiting> = Vec.new_linear()
+    let next: i64 = 0
+    let open = true
+    while open && !p.ended {
+        while true {
+            match move asks.try_recv() {
+                .Ok(a) => {
+                    let Ask { method, params, turn, timeout_ms, back } = move a
+                    if method.starts_with("notifications/") {
+                        p.queue(message(.None, method, params))
+                        let _ = back.send(Answer { result: .Null })
+                        std.sync.Sink.release(move back)
+                        continue
+                    }
+                    p.queue(message(.Some(next), method, params))
+                    waiting.push_linear(Waiting { id: next, turn, timeout_ms, until: std.sys.Clock.now() + timeout_ms * MS, back: move back })
+                    next += 1
+                }
+                .Err(.Empty) => break,
+                .Err(.Closed) => { open = false; break }
+            }
+        }
+        p.move_bytes(mut child, 10 * MS)
+        // Only the end is ever shown.
+        if p.errors.len() > 20_000 { let tail = nako_agent.text.tail(std.text.from_utf8_lossy(p.errors.view_of()), 10_000); p.errors = std.bytes.Bytes.new(); p.errors.push_str(tail) }
+        while p.take_line() is .Some(line) { hear_line(mut p, mut waiting, line) }
+        drop_late(mut p, mut waiting)
+    }
+    Vec.drain_with(move waiting, { move w => answer_one(move w, Answer { result: .Null, error: CLOSED }) })
+    let _ = (try child.read_stderr_within(mut p.errors, 50 * MS)).ok()
+    // A server gets two seconds to leave by itself, then two more once asked.
+    child.close_stdin()
+    let gone: Option<std.sys.Exit> = child.wait_within(2_000 * MS) ?? .None
+    if gone.is_none() {
+        let _ = (try std.sys.Process.kill(child.pid().to_u64(), 15)).ok()
+        let _ = (try child.wait_within(2_000 * MS)).ok()
+    }
+    std.sys.IoChild.abort(move child)
+    nako_agent.text.tail(nako_agent.text.trim(std.text.from_utf8_lossy(p.errors.view_of())), 500)
+}

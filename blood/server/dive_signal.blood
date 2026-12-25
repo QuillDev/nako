@@ -1,0 +1,67 @@
+/// Finds Dive's helper programs, and trades a call's offer for an answer through the one that may use the Codex login.
+namespace nako_server
+
+pub struct DiveTrouble { pub why: str }
+
+priv const SIGNAL_NS: u64 = 15_000_000_000
+priv const MAX_ANSWER: u64 = 262_144
+
+/// A program in Nako's own Dive folder, or else on PATH.
+pub fn dive_program(name: str, user_home: str, env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let own = "$user_home/.local/share/nako/skydive/$name"
+    let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(own))).ok()
+    if st is .Some(f) && f.kind is .File && (f.mode & 0o111) != 0 { return .Some(own) }
+    let found = (try program_path(name, env)).ok() ?? return .None
+    // The helpers start in another folder, where a relative path would mean something else.
+    if found.starts_with("/") { .Some(found) } else { .None }
+}
+
+pub fn has_dive_programs(user_home: str, env: Vec<str>) -> bool needs { std.sys.Fs } { dive_program("freefall-rtc", user_home, env).is_some() && dive_program("freefall-signal", user_home, env).is_some() }
+
+/// All the signaling helper is given, and the program that drives a hosted desktop: a private home that links codex and node, and where the Codex login is.
+/// Never give this to the program that carries the video.
+pub fn dive_login_env(folder: str, user_home: str, env: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["codex", "node"] {
+        if dive_program(name, user_home, env) is .Some(path) { std.sys.Fs.symlink(path, "$folder/$name")? }
+    }
+    let login = "$user_home/.codex"
+    for e in env { if e.starts_with("CODEX_HOME=") && e.len() > 11 { login = e[11..].clone() } }
+    ["HOME=$folder", "PATH=$folder", "CODEX_HOME=$login"]
+}
+
+/// Sends the offer and answers with what the helper printed. The helper and its folder are gone afterwards.
+pub fn signal_dive(offer: str, user_home: str, env: Vec<str>, cancel: std.tasks.CancelToken) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { DiveTrouble, std.sys.IoError }
+{
+    let program = dive_program("freefall-signal", user_home, env) ?? fail DiveTrouble { why: "Install Freefall signaling first" }
+    let base = "/tmp"
+    for e in env { if e.starts_with("TMPDIR=") && e.len() > 7 { base = e[7..].clone() } }
+    let folder = "$base/nako-dive-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+    let cmd = std.sys.command(program)
+    cmd.cwd = folder.clone()
+    cmd.env = .Some(dive_login_env(folder, user_home, env)?)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let deadline = std.sys.Clock.now() + SIGNAL_NS
+    let unsent = std.bytes.Bytes.new()
+    unsent.push_str(offer)
+    let sent: u64 = 0
+    let answer = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        if cancel.is_cancelled() || std.sys.Clock.now() >= deadline || answer.len() > MAX_ANSWER { fail DiveTrouble { why: "Dive unavailable" } }
+        if sent < unsent.len() {
+            sent += try { child.write_some(unsent.view_of()[sent..])? } catch { std.sys.IoError { kind, path } => { if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }; 0 } }
+            if sent == unsent.len() { child.close_stdin() }
+        }
+        open = try { child.read_stdout_within(mut answer, if sent < unsent.len() { 2_000_000 } else { 50_000_000 })? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+    }
+    let exit = child.wait_within(1_000_000_000)?
+    if !(exit is .Some(.Code { code: 0 })) || answer.len() == 0 || answer.len() > MAX_ANSWER { fail DiveTrouble { why: "Dive unavailable" } }
+    std.text.from_utf8_lossy(answer.view_of())
+}

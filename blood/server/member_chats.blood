@@ -1,0 +1,211 @@
+/// A member's own Portal chats. Every read and edit starts from `member_chat`, never from the owner's lookups.
+namespace nako_server
+
+/// A chat this member has in the Portal. The account and the member marker must both match, so the owner's chats and
+/// other members' chats read as missing.
+pub fn member_chat(id: str, account: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = nako_agent.db.get_session(id)? else { return .None }
+    if is_member_chat(row, account) { .Some(row) } else { .None }
+}
+
+priv fn is_member_chat(row: nako_agent.db.Session, account: str) -> bool {
+    let chat = row.chat_id ?? ""
+    account != "" && account != "default" && row.account_id == account && row.source == "portal" && (row.user_id ?? "") == "member"
+        && chat != "" && chat != INBOX && row.hidden == 0
+}
+
+/// Whether a window opened by `by` may hear about a chat. A member's role is read again each time, so a change made by
+/// another server counts at once.
+pub fn may_see(by: SocketLogin, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if by.role == "owner" { return match owner_session(id)? { .Some(row) => row.source == "portal", .None => false } }
+    if nako_agent.db.get_kv("portal:role:${by.account}")? != .Some(by.role.clone()) { return false }
+    member_chat(id, by.account)?.is_some()
+}
+
+/// The open thread an edit applies to.
+priv fn live_member(row: nako_agent.db.Session, account: str) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, Refused } {
+    let live = nako_agent.db.live_session(row.id)? ?? fail refuse("No such chat")
+    if live.ended_at.is_some() || !is_member_chat(live, account) { fail refuse("No such chat") }
+    live
+}
+
+priv fn member_rows(account: str, archived: bool) -> Vec<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<nako_agent.db.Session> = []
+    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", account_id: account.clone(), archived, limit: 300 })? {
+        if is_member_chat(row, account) { out.push(row.clone()) }
+    }
+    out
+}
+
+priv fn list_member_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, account: str) -> Vec<SessionRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<SessionRow> = []
+    for row in member_rows(account, false)? {
+        let first = nako_agent.db.first_message(row)?
+        let title = listed(row, first.preview)
+        let (status, finished) = realm.with_mutex { mut r =>
+            r.hub.titles.insert(row.id.clone(), title.clone())
+            (r.hub.status.lookup(row.id), r.hub.unread.contains(row.id))
+        }
+        out.push(SessionRow {
+            id: row.id.clone(), title, started_at: listed_start(row), preview: first.preview.clone(), message_count: row.message_count,
+            source: "portal", notifications: false, pinned: row.pinned != 0, unread: false, status, finished,
+            group: .None, group_status: .None, temporary: if row.temporary != 0 { .Some(true) } else { .None }, spawned_from: first.spawned_from.clone(),
+        })
+    }
+    out
+}
+
+priv const GOOGLE_READ_ONLY: str = "This private Google chat is read-only. Start a new one from Connected accounts."
+
+priv fn open_member_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.db.Session, bounds: PageBounds, home: str) -> OpenSession needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let live = nako_agent.db.live_session(row.id)? ?? row.clone()
+    let page = nako_agent.transcript.read_page(live, bounds.before, bounds.since)?
+    let messages: Vec<HistoryMessage> = []
+    for entry in page.messages { messages.push(HistoryMessage.of(entry)) }
+    let online = Gateway.online()
+    // It can only be read once its Google login is gone or replaced.
+    let source = if !nako_gateway.is_google_chat(row.chat_id ?? "") { page.source.clone() } else if nako_gateway.google_chat_active(home, row) ?? false { "google-private-active" } else { "google-private" }
+    realm.with_mutex { mut r =>
+        OpenSession {
+            session: live.id.clone(), source: source.clone(), title: page.title.clone(), messages: messages.clone(),
+            running: r.hub.running.contains(live.id), status: r.hub.status.lookup(live.id), start: 0, cursor: page.cursor, next: page.next,
+            refresh_from: page.refresh_from, moved_to: if live.id != row.id { .Some(live.id.clone()) } else { .None },
+            requests: [], live: r.hub.live_turn(live.id), queued: r.hub.queued.lookup(live.id) ?? [], gateway: online,
+            last_active: page.last_active, prs: .None, chat_titles: .None,
+        }
+    }
+}
+
+/// A member's message, checked against what they may send. `chat` is "" for a new one.
+pub fn member_form(req: http.Request, account: str, chat: str) -> MessageForm needs { sql.Db } fails { sql.Error, Refused } {
+    let google = false
+    if chat != "" {
+        let row = member_chat(chat, account)? ?? fail Refused { status: 404, message: "" }
+        google = nako_gateway.is_google_chat(row.chat_id ?? "")
+    }
+    let kind = req.header("Content-Type") ?? ""
+    // Members' clients only send forms.
+    let form = if std.text.ascii_lower_str(nako_agent.text.trim(kind)).starts_with("application/json") { MessageForm {} } else { read_form(kind, req.body_bytes())? }
+    form.text = nako_agent.text.trim(form.text)
+    if form.text == "" && form.files.len() == 0 { fail refuse("Write something first") }
+    let text_only = Refused { status: 403, message: "Send text only" }
+    let skill = is_team_skill(form.text)
+    if (google && (skill || form.files.len() > 0)) || (chat != "" && form.model.is_some()) { fail text_only }
+    if is_member_command(form.text) && !skill { fail text_only }
+    try {
+        if (skill || form.files.len() > 0) && !nako_gateway.portal_team_workspace(nako_gateway.get_config()?, account) { fail text_only }
+    } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }
+    let bytes: u64 = 0
+    for f in form.files { bytes += f.data.len() }
+    if form.files.len() > MAX_TEAM_FILES || bytes > MAX_TEAM_BYTES { fail refuse("Send up to 10 files totaling 25 MiB") }
+    form
+}
+
+/// Checks a teammate's message on the main thread. True when a worker must see it first, for its files or a Google login that may need renewing.
+/// Then it is kept.
+pub fn keep_member_form(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+    if account == "default" { return false }
+    let chat = if route is .Send { path_param(req) } else { "" }
+    let form = member_form(req, account, chat)?
+    let google = chat != "" && (match member_chat(chat, account)? { .Some(row) => nako_gateway.is_google_chat(row.chat_id ?? ""), .None => false })
+    if form.files.len() == 0 && !google { return false }
+    realm.with_mutex { mut r => r.forms.insert(request, form.clone()) }
+    true
+}
+
+/// Sends a member's message to the thread that continues their chat, and tells their windows.
+pub fn send_member(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.db.Session, text: str, files: Vec<Upload>, id: Option<str>) -> Delivery needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
+    if nako_gateway.is_google_chat(row.chat_id ?? "") && text != "/stop" && !(nako_gateway.google_chat_open(row) ?? false) { fail refuse(GOOGLE_READ_ONLY) }
+    let desktop = desktop_seat(realm, row.id, row.chat_id ?? "", text, files.len() > 0, true)?
+    let ack = Gateway.inbound(Inbound { session: row.id.clone(), chat: row.chat_id.clone() ?? "", text: text.clone(), files: files.clone(), id: id.clone(), sender: nako_agent.db.Sender { kind: "user", id: .Some("member") }, desktop })?
+    // Their work scope may have moved the chat to a new thread.
+    let at: str = match nako_agent.db.live_session(row.id)? { .Some(live) => live.id.clone(), .None => row.id.clone() }
+    if at != row.id { realm.with_mutex { mut r => r.hub.move_viewers(row.id, at) } }
+    match ack {
+        .Started { id: message, row_id, timestamp } => {
+            realm.with_mutex { mut r => r.hub.accepted(at) }
+            Delivery.Started { id: message.clone(), row_id: .Some(row_id), timestamp: .Some(timestamp) }
+        }
+        .Queued { id: message, text: held, timestamp } => {
+            realm.with_mutex { mut r => r.hub.queue(at, QueuedMessage { id: message.clone(), text: held.clone(), timestamp }) }
+            Delivery.Queued { id: message.clone(), timestamp }
+        }
+        .Stopped => Delivery.Stopped,
+    }
+}
+
+pub fn create_member_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, form: MessageForm, account: str, site: Site) -> (str, Delivery)
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let model = initial_model(form.model)?
+    if !Gateway.online() { fail offline() }
+    let files = prepare_uploads(form.files)?
+    let chat = std.text.to_hex(std.sys.Random.bytes(16)?)
+    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat), user_id: .Some("member"), account_id: account.clone() })?
+    if model.is_some() {
+        try { let _ = own_model(site, account, .Some(row.id.clone()), model)? } catch { Refused { status, message } => { nako_agent.db.set_archived(row.id, true)?; fail Refused { status, message } } }
+    }
+    let sent = send_member(realm, row, form.text, files, form.id)?
+    changed(realm)
+    (row.id.clone(), sent)
+}
+
+pub fn answer_member(route: Route, req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    if route is .Create {
+        let (session, sent) = create_member_chat(realm, member_form(req, account, "")?, account, site)?
+        return json_reply(CreatedDelivery { session, sent: delivery_fields(sent) })
+    }
+    if route is .Send {
+        let id = path_param(req)
+        let form = member_form(req, account, id)?
+        if !Gateway.online() { fail offline() }
+        return json_reply(send_member(realm, live_member(member_chat(id, account)? ?? fail Refused { status: 404, message: "" }, account)?, form.text, form.files, form.id)?)
+    }
+    if route is .Sessions {
+        if query_value(req, "snoozed") == .Some("only") && query_value(req, "archived") != .Some("only") { return json_reply<Vec<SnoozedSession>>([]) }
+        if !Gateway.online() { fail offline() }
+        if query_value(req, "archived") != .Some("only") { return json_reply(list_member_chats(realm, account)?) }
+        let archived: Vec<ArchivedSession> = []
+        for row in member_rows(account, true)? { archived.push(ArchivedSession { id: row.id.clone(), title: listed(row, nako_agent.db.first_message(row)?.preview), started_at: listed_start(row) }) }
+        return json_reply(archived)
+    }
+    let row = member_chat(path_param(req), account)? ?? fail Refused { status: 404, message: "" }
+    match route {
+        .Open => return json_reply(open_member_chat(realm, row, page_bounds(req)?, site.home)?),
+        .Stop => {
+            if !Gateway.online() { fail offline() }
+            let _ = send_member(realm, live_member(row, account)?, "/stop", [], .None)?
+        }
+        .Archive => {
+            let archived = read_body<ArchiveSession>(req, "Invalid request body")?.archived
+            if !Gateway.online() { fail offline() }
+            let id = live_member(row, account)?.id
+            nako_agent.db.set_archived(id, archived)?
+            if archived { realm.with_mutex { mut r => r.hub.clear_unread(id) } }
+            changed(realm)
+        }
+        .Pin => {
+            let pinned = read_body<PinSession>(req, "Invalid request body")?.pinned
+            if !Gateway.online() { fail offline() }
+            nako_agent.db.set_pinned(live_member(row, account)?.id, pinned)?
+            changed(realm)
+        }
+        .Title => {
+            let title = chat_title(read_body<RenameSession>(req, "Invalid session update")?.title)?
+            if !Gateway.online() { fail offline() }
+            let id = live_member(row, account)?.id
+            nako_agent.db.set_title(id, title)?
+            realm.with_mutex { mut r => r.hub.titles.insert(id.clone(), title.clone()) }
+            changed(realm)
+        }
+        .Delete => {
+            if !Gateway.online() { fail offline() }
+            delete_live(realm, live_member(row, account)?, site.home)?
+        }
+        _ => fail Refused { status: 403, message: "Owner access required" },
+    }
+    ok_reply()
+}

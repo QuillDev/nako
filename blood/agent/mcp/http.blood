@@ -1,0 +1,158 @@
+/// An MCP server reached over HTTP. Every request is its own POST, answered as JSON or as a stream.
+namespace nako_agent.mcp
+
+pub struct Remote {
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    /// The signed-in access token. The owner's own headers win over it.
+    pub token: str = "",
+    pub session: str = "",
+    pub protocol: str = "",
+    /// Follows no redirect at all.
+    pub stays: bool = false,
+}
+
+/// `status` is the refusal's HTTP status, or 0. `challenge` is what a refusal says about signing in.
+pub struct Reply { pub answer: Answer, pub status: u16 = 0, pub challenge: str = "", pub session: str = "" }
+
+priv const TIMED_OUT: str = "MCP error -32001: Request timed out"
+
+priv fn failed(why: str) -> Reply { Reply { answer: Answer { result: .Null, error: why.clone() } } }
+
+priv fn send_error(e: http.ClientError) -> str {
+    match e {
+        .Request { kind: .Timeout { .. }, .. } => TIMED_OUT.clone(),
+        .Request { kind: .Cancelled, .. } => "Interrupted",
+        _ => std.text.show(e),
+    }
+}
+
+priv fn build_request(r: Remote, url: str, body: str, resume: str, left_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let q = if resume == "" { http.ClientRequest.post(url).with_json_body(body).with_header("accept", "application/json, text/event-stream")? }
+        else { http.ClientRequest.get(url).with_header("accept", "text/event-stream")?.with_header("last-event-id", resume)? }
+    let own = r.headers.clone()
+    if r.token != "" && !own.any({ h => std.text.lower(h.0) == "authorization" }) { q = q.with_header("authorization", "Bearer ${r.token}")? }
+    if r.session != "" { q = q.with_header("mcp-session-id", r.session)? }
+    if r.protocol != "" { q = q.with_header("mcp-protocol-version", r.protocol)? }
+    for h in own { q = q.with_header(h.0, h.1)? }
+    q.with_timeout(http.ClientTimeout { connect_ms: std.num.min(left_ms, 10_000), headers_ms: left_ms, total_ms: left_ms, idle_ms: left_ms })
+}
+
+priv fn origin_of(url: str) -> str {
+    let at = (try url.find("://")).ok() ?? return ""
+    url[..std.text.skip_bytes(url, at + 3, { c => c != '/' && c != '?' && c != '#' })].clone()
+}
+
+/// Where a redirect leads, when it stays on the same server. Anything else could carry the login elsewhere.
+priv fn same_server(url: str, target: str) -> Option<str> {
+    let origin = origin_of(url)
+    if target.starts_with("/") && !target.starts_with("//") { return .Some("$origin$target") }
+    if origin != "" && origin_of(target) == origin { return .Some(target.clone()) }
+    .None
+}
+
+priv struct Heard { answer: Option<Answer>, replies: Vec<str>, last_id: str }
+
+priv fn take_message(mut h: Heard, raw: str, id: Option<i64>) {
+    let all = std.json.Value.parse(raw) ?? return
+    let count = if all.is_array() { all.len() } else { 1 }
+    for i in 0..count {
+        let m = if all.is_array() { all.at(i) ?? std.json.Value.Null } else { all.clone() }
+        if reply_to(m) is .Some(reply) { h.replies.push(reply.clone()); continue }
+        if nako_agent.tools.arg_opt(m, "method").is_none() && id.is_some() && part(m, "id").as_i64() == id { h.answer = .Some(read_answer(m)) }
+    }
+}
+
+/// One exchange. `resume` picks a broken stream up again after that event.
+priv fn exchange(r: Remote, body: str, id: Option<i64>, resume: str, left_ms: u64, cancel: std.tasks.CancelToken, mut heard: Heard) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, http.Tls }
+{
+    let url = r.url.clone()
+    for _ in 0..6 {
+        let request = build_request(r, url, body, resume, left_ms) ?? return failed("A header for this MCP server can't be sent")
+        try {
+            let s = http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
+            defer http.HttpStream.close(move s)
+            let status = s.status()
+            let session = s.header("mcp-session-id") ?? ""
+            if status == 307 || status == 308 {
+                if !r.stays && same_server(url, s.header("location") ?? "") is .Some(next) { url = next.clone(); continue }
+                return failed("Streamable HTTP error: Error POSTing to endpoint: Redirect not followed")
+            }
+            if !s.is_ok() {
+                let said = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel) ?? [])
+                return Reply { answer: Answer { result: .Null, error: "Streamable HTTP error: Error POSTing to endpoint: $said" }, status, challenge: s.header("www-authenticate") ?? "", session }
+            }
+            if id.is_none() { return Reply { answer: Answer { result: .Null }, session } }
+            let kind = std.text.lower(s.header("content-type") ?? "")
+            if kind.starts_with("application/json") {
+                take_message(mut heard, std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?), id)
+            } else if kind.starts_with("text/event-stream") {
+                let parser = http.SseParser.new()
+                while heard.answer.is_none() {
+                    let .Some(event) = s.next_sse_with_cancel(mut parser, cancel)? else { break }
+                    if event.id != "" { heard.last_id = event.id.clone() }
+                    if event.data != "" && event.event == "message" { take_message(mut heard, event.data, id) }
+                }
+            } else { return failed("Streamable HTTP error: Unexpected content type: $kind") }
+            return Reply { answer: heard.answer.clone() ?? Answer { result: .Null, error: CLOSED }, session }
+        } catch { e => return failed(send_error(e)) }
+    }
+    failed("Streamable HTTP error: Error POSTing to endpoint: Too many redirects")
+}
+
+/// Sends the request, and picks a stream that broke off before the answer up again, twice at most.
+priv fn exchange_all(r: Remote, body: str, id: Option<i64>, timeout_ms: u64, cancel: std.tasks.CancelToken) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, http.Tls }
+{
+    let until = std.sys.Clock.now() + timeout_ms * MS
+    let heard = Heard { answer: .None, replies: [], last_id: "" }
+    let got = exchange(r, body, id, "", timeout_ms, cancel, mut heard)
+    let session = got.session.clone()
+    let waits: [u64; 2] = [1_000, 1_500]
+    for wait in waits {
+        for reply in std.mem.take(mut heard.replies) { let side = Heard { answer: .None, replies: [], last_id: "" }; let _ = exchange(r, reply, .None, "", 10_000, cancel, mut side) }
+        // Without an event id the server can't resume, and asking again could run the tool twice.
+        if got.answer.error == "" || got.status != 0 || heard.last_id == "" || got.answer.error == TIMED_OUT || cancel.is_cancelled() { break }
+        if std.sys.Clock.now() + wait * MS >= until || cancel.wait_timeout(wait * MS) { break }
+        got = exchange(r, body, id, heard.last_id.clone(), (until - std.sys.Clock.now()) / MS + 1, cancel, mut heard)
+    }
+    if got.session == "" { got.session = session }
+    got
+}
+
+/// Why this address can't be asked, or "".
+priv fn dial_refusal(secure: nako_agent.model.Secure, url: str, what: str) -> str {
+    if nako_agent.model.may_dial(secure, url) { return "" }
+    if url.starts_with("https://") && !secure.on { return "$what can't be reached over https while it is turned off on this server" }
+    "This address for $what can't be used"
+}
+
+/// One request to the server, or a notification when there is no `id`. Stopping `turn` ends it.
+pub fn send_remote(secure: nako_agent.model.Secure, r: Remote, id: Option<i64>, method: str, params: std.json.Value, turn: str, timeout_ms: u64) -> Reply
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let refused = dial_refusal(secure, r.url, "MCP servers")
+    if refused != "" { return failed(refused) }
+    provide { nako_tls.OpenSsl(secure.test_ca) } { send_over(r, id, method, params, turn, timeout_ms) }
+}
+
+/// The same over whatever TLS the caller gives. The caller has checked the address.
+pub fn send_over(r: Remote, id: Option<i64>, method: str, params: std.json.Value, turn: str, timeout_ms: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, http.Tls }
+{
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = if turn == "" { 0 } else { nako_agent.tools.ToolState.watch(turn, call) }
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    let got = exchange_all(r, message(id, method, params), id, timeout_ms, call.token())
+    if id is .Some(n) && (got.answer.error == TIMED_OUT || got.answer.error == "Interrupted") {
+        let o = std.json.object()
+        o.push("requestId", nako_agent.tools.int(n))
+        o.push("reason", nako_agent.tools.text(got.answer.error))
+        let late = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move late)
+        let _ = exchange_all(r, message(.None, "notifications/cancelled", o.finish()), .None, 2_000, late.token())
+    }
+    got
+}

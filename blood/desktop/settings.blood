@@ -1,0 +1,597 @@
+/// What the settings pages load and change. Requests run on their own task, so a slow page can't hold up a chat.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct Passkey { pub id: str, pub label: str, pub current: bool }
+
+@derive(std.Json)
+pub struct ModelPick { pub provider: str = "", pub model: str = "", pub effort: str = "", pub speed: str = "" }
+
+@derive(std.Json)
+pub struct ModelPreset { pub id: str = "", pub name: str = "", pub icon: str = "", @std.Json(omit_empty: true) pub instructions: Option<str> = .None, pub pick: ModelPick = ModelPick {} }
+
+@derive(std.Json)
+pub struct ModelPicks { pub presets: Vec<ModelPreset> = [], pub favorites: Vec<ModelRoute> = [] }
+
+@derive(std.Json)
+pub struct ModelRoute { pub provider: str, pub model: str, @std.Json(omit_empty: true) pub effort: Option<str> = .None, @std.Json(omit_empty: true) pub speed: Option<str> = .None }
+
+/// The default chat model, and the Slack judge, which has the same fields.
+@derive(std.Json)
+pub struct ModelChoice {
+    pub provider: str,
+    pub model: str,
+    @std.Json(rename: "presetId") pub preset: str = "",
+    pub effort: Option<str>,
+    pub speed: Option<str>,
+    pub overridden: bool = false,
+    pub providers: Option<Vec<ProviderModels>>,
+}
+
+/// How hard and how fast a model can be asked to work.
+@derive(std.Json)
+pub struct CatalogModel { pub id: str, pub efforts: Vec<str> = [], pub speeds: Vec<str> = [] }
+
+@derive(std.Json)
+pub struct ProviderModels { pub provider: str, pub label: str = "", pub models: Vec<str>, pub catalog: Vec<CatalogModel> = [] }
+
+@derive(std.Json)
+pub struct VoiceProvider { pub id: str, pub kind: str, pub voice: str, pub voice_name: str }
+
+@derive(std.Json)
+pub struct Voice { pub active: Option<str>, pub providers: Vec<VoiceProvider>, pub speed: f64 }
+
+@derive(std.Json)
+pub struct SpeechModel { pub id: str, pub name: str, pub installed: bool, @std.Json(rename: "downloadBytes") pub bytes: i64 = 0 }
+
+@derive(std.Json)
+pub struct Dictation {
+    pub enabled: bool, pub available: bool, pub status: str = "", pub model: str = "", pub progress: Option<f64>, pub error: Option<str>
+    pub models: Option<Vec<SpeechModel>>
+}
+
+@derive(std.Json)
+pub struct AgentError {
+    pub id: i64, pub session: str, pub title: Option<str>, pub source: str, pub at: f64, pub tool: Option<str>, pub kind: str, pub detail: str
+    pub when: str = ""
+}
+
+@derive(std.Json)
+pub struct ErrorPage { pub errors: Vec<AgentError>, pub before: Option<i64> }
+
+@derive(std.Json)
+pub struct Turn { pub id: i64, pub session: str, pub title: Option<str>, pub ms: f64, pub model: Option<str>, pub rounds: i64 }
+
+@derive(std.Json)
+pub struct TurnPage { pub turns: Vec<Turn>, pub before: Option<f64> }
+
+@derive(std.Json)
+pub struct TurnStep { pub round: i64, pub phase: str, pub ms: f64, pub tool: str = "" }
+
+@derive(std.Json)
+pub struct Timeline { pub id: i64, pub ms: f64, pub model: Option<str>, pub steps: Vec<TurnStep> }
+
+/// `reset` and `pace` are worked out here from `resets_at`; `pace` is how far through its window the limit is, or below zero.
+@derive(std.Json)
+pub struct UsageWindow { pub label: str, pub used_percent: f64, pub resets_at: Option<str>, pub scope: str = "", pub reset: str = "", pub pace: f64 = -1.0 }
+
+@derive(std.Json, Copy)
+pub struct UsageCredits { pub balance: f64, pub in_use: bool }
+
+@derive(std.Json)
+pub struct UsageOption { pub id: str, pub label: str, pub usable: bool }
+
+@derive(std.Json)
+pub struct UsageResets { pub account: str, pub available: i64, pub usable: bool, pub options: Vec<UsageOption> = [] }
+
+@derive(std.Json)
+pub struct UsageAccount { pub label: str, pub windows: Vec<UsageWindow>, pub note: Option<str>, pub credits: Option<UsageCredits>, pub resets: Option<UsageResets> }
+
+@derive(std.Json)
+pub struct UsageProvider { pub provider: str, pub label: str, pub accounts: Vec<UsageAccount> }
+
+@derive(std.Json)
+pub struct Usage { pub providers: Vec<UsageProvider> }
+
+@derive(std.Json)
+pub struct ProviderAccount { pub id: str, pub label: str, pub email: str, pub plan: str, pub signed_in: bool, pub removable: bool = true }
+
+@derive(std.Json)
+pub struct Provider {
+    pub slug: str, pub label: str, pub kind: str, pub connected: bool
+    pub description: str = "", pub command: str = "", pub env_var: str = "", pub signup_url: str = "", pub login: str = ""
+    /// Missing for a provider that doesn't sign in to accounts.
+    pub accounts: Option<Vec<ProviderAccount>> = .None
+    /// What was typed in for a custom provider. `icon` is a PNG in base64.
+    pub base_url: str = "", pub models: Vec<str> = [], pub icon: str = "", pub has_key: bool = false
+}
+
+@derive(std.Json)
+pub struct SecretInfo { pub name: str, pub note: str, pub updated_at: f64, pub when: str = "" }
+
+@derive(std.Json)
+pub struct SecretValue { pub name: str, pub value: str }
+
+@derive(std.Json)
+pub struct McpServer { pub name: str, pub url: str, pub command: str, pub enabled: bool, pub status: str, pub error: str }
+
+@derive(std.Json)
+pub struct McpList { pub servers: Vec<McpServer> }
+
+@derive(std.Json)
+pub struct McpEntry { pub name: str, pub description: str, pub installed: bool }
+
+@derive(std.Json)
+pub struct McpTool { pub name: str, pub on: bool }
+
+@derive(std.Json)
+pub struct McpTest { pub ok: bool, pub error: str, pub tools: Vec<McpTool> }
+
+@derive(std.Json)
+pub struct EnvLink { pub label: str, pub url: str }
+
+@derive(std.Json)
+pub struct Environment { pub name: str, pub status: str, pub links: Vec<EnvLink>, pub memory: f64 = 0.0, pub detail: str = "", pub session: str = "" }
+
+@derive(std.Json)
+pub struct Environments { pub title: str = "", pub environments: Vec<Environment>, pub can_stop: bool }
+
+/// One answer from the server for a settings page.
+pub enum TabPart {
+    Passkeys(Vec<Passkey>),
+    Master(MasterStatus),
+    Model(ModelChoice),
+    Commands(Vec<Command>),
+    Judge(ModelChoice),
+    Picks(ModelPicks),
+    Voice(Voice),
+    Dictation(Dictation),
+    Errors(ErrorPage),
+    Turns(TurnPage),
+    Timeline(Timeline),
+    Usage(Usage),
+    Providers(Vec<Provider>),
+    Secrets(Vec<SecretInfo>),
+    Mcp(McpList),
+    Catalog(Vec<McpEntry>),
+    Modules(Vec<ModuleInfo>),
+    Environments(Environments),
+    Inbox(RequestInbox),
+    Docs(DocList),
+    DocHits(DocHits),
+    Doc(DocContent),
+    Pending(RequestCount),
+    Thread(RequestThread),
+    Users(PortalUsers),
+    Connections(ChatConnections),
+    Prompt(UserPrompt),
+}
+
+/// Where the Nakopass master password is read and changed.
+pub const MASTER: str = "/api/nakopass/password"
+
+pub enum TabAsk {
+    /// Reads one part. `path` ends with any query.
+    Read { part: str, path: str },
+    /// Posts a change, then loads the page again.
+    Post { tab: str, path: str, body: str },
+    Test { name: str },
+    /// Uses up a usage reset. `key` is its button.
+    Reset { key: str, body: str },
+    /// `more` adds to the rows already on show.
+    Log { turn: u64, path: str, more: bool },
+    LogFilters,
+    SetMaster { body: str },
+    /// The services a member can connect, and their linked chat accounts.
+    Services,
+    Links,
+    /// A change to a member's own accounts. `error` is what to say when it fails, or empty for the server's words.
+    Service { turn: u64, service: str, path: str, body: str, does: str, error: str },
+    /// `turn` is the dialog that saves, or zero for a switch in the list.
+    SetModule { turn: u64, name: str, turning_on: bool, body: str },
+    FindAccount { turn: u64, name: str, field: str, id: str },
+    /// With `fresh`, a name already in use is refused instead of replaced.
+    MakeSecret { turn: u64, field: str, name: str, body: str, fresh: bool },
+    /// Saves a preset, or deletes one when `turn` is zero.
+    ChangePresets { turn: u64, path: str, body: str },
+    /// Asks for a link that lets one person in.
+    Invite { body: str },
+    /// Answers a coworker request with private words to Nako.
+    Instruct { id: str, text: str, files: Vec<str>, model: Option<ModelSelection> },
+}
+
+/// Everything the settings pages show. A part that hasn't loaded is missing.
+pub struct Settings {
+    pub passkeys: Option<Vec<Passkey>> = .None,
+    pub model: Option<ModelChoice> = .None,
+    pub judge: Option<ModelChoice> = .None,
+    pub presets: Vec<ModelPreset> = [],
+    pub preset: PresetForm = PresetForm {},
+    pub voice: Option<Voice> = .None,
+    pub dictation: Option<Dictation> = .None,
+    pub errors: Option<ErrorPage> = .None,
+    pub shell: bool = false,
+    pub turns: Option<TurnPage> = .None,
+    pub all_turns: bool = false,
+    pub timeline: Option<Timeline> = .None,
+    pub usage: Option<Usage> = .None,
+    pub providers: Option<Vec<Provider>> = .None,
+    pub secrets: Option<Vec<SecretInfo>> = .None,
+    pub provider: ProviderForm = ProviderForm {},
+    /// Whether the open secret was just copied.
+    pub secret_copied: bool = false,
+    pub mcp: Option<McpList> = .None,
+    pub catalog: Vec<McpEntry> = [],
+    pub tests: Map<str, McpTest> = Map.new(),
+    pub testing: str = "",
+    pub modules: Option<Vec<ModuleInfo>> = .None,
+    /// The module whose settings are open.
+    pub module: ModuleForm = ModuleForm {},
+    pub context: ContextPage = ContextPage {},
+    pub master: MasterForm = MasterForm {},
+    /// A member's own connected accounts.
+    pub accounts: Connections = Connections {},
+    pub environments: Option<Environments> = .None,
+    pub inbox: Option<RequestInbox> = .None,
+    pub users: Option<PortalUsers> = .None,
+    /// The top right corner of the open menu in a Users dialog.
+    pub menu_x: f32 = 0.0,
+    pub menu_y: f32 = 0.0,
+    pub docs: Option<DocList> = .None,
+    pub doc_hits: Option<DocHits> = .None,
+    pub doc: OpenDoc = OpenDoc {},
+    /// The request whose thread is open, and its lines once they load.
+    pub thread_of: str = "",
+    pub thread: Option<Vec<str>> = .None,
+    /// Text typed into the page's inputs, by input.
+    pub typed: Map<str, str> = Map.new(),
+    /// The row whose choices or details are open.
+    pub unfolded: str = "",
+    /// Set while a change is on its way, so it can't be sent twice.
+    pub busy: bool = false,
+    pub error: str = "",
+    /// The button a change on its way came from, and the one `error` is about, which shows it beside itself.
+    pub doing: str = "",
+    pub wrong_at: str = "",
+    /// The button whose change just went through, and when.
+    pub done: str = "",
+    pub done_at: u64 = 0,
+    /// When the usage on show was asked for, so late answers for older ones are ignored.
+    pub usage_turn: u64 = 0,
+    /// Why a part of the Models page couldn't be read, by its path.
+    pub failed: Map<str, str> = Map.new(),
+}
+
+pub fn typed_in(s: State, key: str) -> str { s.set.typed.lookup(key) ?? "" }
+
+/// What a page reads when it opens: each part and its path.
+priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
+    match tab {
+        "account" => if s.me.role == "owner" { [.Read { part: "passkeys", path: "/api/passkeys" }, .Read { part: "master", path: MASTER }] } else { [.Read { part: "passkeys", path: "/api/passkeys" }] },
+        "models" => if s.me.role != "owner" { [.Read { part: "model", path: "/api/model" }, .Read { part: "picks", path: "/api/model-picks" }] } else { [
+            .Read { part: "model", path: "/api/model" }, .Read { part: "picks", path: "/api/model-picks" }, .Read { part: "judge", path: "/api/slack-judge" }
+            .Read { part: "voice", path: "/api/voice" }, .Read { part: "dictation", path: "/api/dictation" }
+        ] },
+        "errors" => [.Read { part: "errors", path: errors_path(s) }],
+        "performance" => [.Read { part: "turns", path: turns_path(s) }],
+        "connections" => [.Services, .Links],
+        "users" => [.Read { part: "users", path: "/api/users" }],
+        "usage" => [.Read { part: "usage", path: "/api/usage?provider=list" }],
+        "providers" => [.Read { part: "providers", path: "/api/providers" }],
+        "secrets" => [.Read { part: "secrets", path: "/api/secrets" }],
+        "mcp" => [.Read { part: "mcp", path: "/api/mcp" }, .Read { part: "catalog", path: "/api/mcp/catalog" }],
+        "modules" => [.Read { part: "modules", path: "/api/modules" }],
+        "requests" => [.Read { part: "inbox", path: "/api/owner-requests" }],
+        "environments" => [.Read { part: "environments", path: "/api/environments" }],
+        _ => [],
+    }
+}
+
+/// Servers list shell exits unless told not to.
+pub fn errors_path(s: State) -> str { if s.set.shell { "/api/errors" } else { "/api/errors?shell=0" } }
+
+pub fn turns_path(s: State) -> str {
+    if s.set.all_turns || s.open.len() == 0 { "/api/timings" } else { "/api/timings?session=${segment(s.open)}" }
+}
+
+/// Adds a page's `before` cursor to a path that may already have a query.
+pub fn older_path(path: str, before: str) -> str { "$path${if path.contains("?") { "&" } else { "?" }}before=$before" }
+
+pub fn load_tab(mut s: State) { s.tab_asks.append_move(parts_of(s, s.tab)) }
+
+pub fn open_tab(mut s: State, move tab: str) {
+    if is_provider_dialog(s.modal) { close_provider(mut s) }
+    if tab != "requests" { close_reply(mut s) }
+    let turns = s.set.all_turns
+    let shell = s.set.shell
+    // Refreshing the Context page runs the same search again.
+    let search = ContextPage { turn: s.set.context.turn }
+    if s.tab == "context" && tab == "context" { search.tags = s.set.context.tags.clone(); search.text = s.set.context.text.clone(); search.input = search.text.clone(); search.sources = s.set.context.sources.clone() }
+    s.tab = move tab
+    // Leaving a page drops what it showed, secrets included.
+    s.set = Settings { all_turns: turns, shell }
+    if s.tab == "general" { s.set.typed.insert("name", s.me.name.clone()) }
+    load_tab(mut s)
+    s.set.context = search
+    if s.tab == "context" { load_context(mut s) }
+}
+
+/// "Dec 23, 4:05 PM".
+pub fn date_time(at: f64) -> str needs { std.sys.Clock } {
+    let dt = local(at)
+    "${std.time.month_short(dt.date.month)} ${dt.date.day.to_u64()}, ${clock_time(at)}"
+}
+
+priv fn date_usage(mut w: UsageWindow) needs { std.sys.Clock } {
+    let .Some(raw) = w.resets_at else { return }
+    let .Some(at) = (try std.time.parse_rfc3339(raw)).ok() else { return }
+    let secs = at.ns.to_f64() / 1_000_000_000.0
+    w.reset = "${std.time.weekday_short(std.time.weekday(local(secs).date))}, ${date_time(secs)}"
+    let label = lower(w.label)
+    let period = if label.contains("week") || label.contains("7d") { 604800.0 } else if label.contains("session") || label.contains("5h") { 18000.0 } else { return }
+    let left = secs - now_secs()
+    if left > 0.0 && left <= period { w.pace = 1.0 - left / period }
+}
+
+priv fn show_usage(mut s: State, usage: Usage) needs { std.sys.Clock } {
+    let all = usage.clone()
+    for p in mut all.providers { for a in mut p.accounts { for w in mut a.windows { date_usage(mut w) } } }
+    s.set.usage = .Some(all)
+    s.set.usage_turn = std.sys.Clock.now()
+}
+
+/// The server first lists providers without their limits. Each is then read on its own, so a slow one holds up nothing.
+pub fn missing_usage(s: State) -> Vec<Ask> {
+    let .Some(usage) = s.set.usage else { return [] }
+    [Ask.Usage { turn: s.set.usage_turn, provider: p.provider.clone() } for p in usage.providers if p.accounts.len() == 0]
+}
+
+pub fn usage_read(mut s: State, turn: u64, provider: str, usage: Option<Usage>, error: str) needs { std.sys.Clock } {
+    if s.tab != "usage" || turn != s.set.usage_turn { return }
+    let .Some(had) = s.set.usage else { return }
+    let all = had.clone()
+    for p in mut all.providers {
+        if p.provider != provider { continue }
+        for x in (if usage is .Some(u) { u.providers.clone() } else { [] }) { if x.provider == provider { p = x.clone() } }
+        if p.accounts.len() == 0 { p.accounts = [UsageAccount { label: "", windows: [], note: .Some(if error.len() > 0 { error.clone() } else { "No usage limits reported." }), credits: .None, resets: .None }] }
+        for a in mut p.accounts { for w in mut a.windows { if w.reset.len() == 0 { date_usage(mut w) } } }
+    }
+    s.set.usage = .Some(all)
+}
+
+pub fn reset_done(mut s: State, key: str, usage: Option<Usage>, error: str) needs { std.sys.Clock } {
+    if s.tab != "usage" { return }
+    s.set.busy = false
+    if usage is .Some(x) { show_usage(mut s, x) }
+    settle(mut s, key, error)
+}
+
+/// Names one tool's switch, for `doing`, `done` and `wrong_at`.
+pub fn tool_key(server: str, tool: str) -> str { "tool $server\n$tool" }
+
+pub fn flip_tool(mut s: State, server: str, tool: str) {
+    if s.set.tests.lookup(server) is .Some(had) {
+        let result = had.clone()
+        for t in mut result.tools { if t.name == tool { t.on = !t.on } }
+        s.set.tests.insert(server.clone(), move result)
+    }
+}
+
+/// Puts a tool's switch back when the server refused the change.
+pub fn unflip_tool(mut s: State, key: str) {
+    if !key.starts_with("tool ") { return }
+    let at = key.find("\n") ?? return
+    flip_tool(mut s, key[5..at].clone(), key[at + 1..].clone())
+}
+
+/// Marks a button's change as done, or shows beside it why it failed.
+pub fn settle(mut s: State, key: str, error: str) needs { std.sys.Clock } {
+    s.set.doing = ""
+    s.set.error = error.clone()
+    if error.len() > 0 { s.set.wrong_at = key.clone(); return }
+    s.set.wrong_at = ""
+    s.set.done = key.clone()
+    s.set.done_at = std.sys.Clock.now()
+}
+
+/// Puts a button's own label back a second after its change went through. Returns whether it did.
+pub fn poll_done(mut s: State) -> bool needs { std.sys.Clock } {
+    if s.set.done.len() == 0 || std.sys.Clock.now() - s.set.done_at < 1_000_000_000 { return false }
+    s.set.done = ""
+    true
+}
+
+pub fn take_part(mut s: State, move part: TabPart, older: bool) needs { std.sys.Clock } {
+    s.set.busy = false
+    match move part {
+        .Passkeys(x) => s.set.passkeys = .Some(x),
+        .Master(x) => s.set.master.configured = .Some(x.configured),
+        .Model(x) => { s.default_model = .Some(x.clone()); s.set.model = .Some(x) },
+        .Commands(x) => s.commands = x.clone(),
+        .Judge(x) => s.set.judge = .Some(x),
+        .Picks(x) => { s.favorites = x.favorites.clone(); s.model_presets = x.presets.clone(); s.set.presets = x.presets.clone() },
+        .Voice(x) => s.set.voice = .Some(x),
+        .Dictation(x) => {
+            let now = x.clone()
+            // Only a read that asks for the models gets them.
+            if now.models is .None && s.dictation is .Some(had) { now.models = had.models.clone() }
+            s.dictation = .Some(now.clone())
+            s.set.dictation = .Some(now)
+        },
+        .Errors(x) => {
+            let all: Vec<AgentError> = if older && s.set.errors is .Some(had) { had.errors.clone() } else { [] }
+            for e in x.errors { let row = e.clone(); row.when = date_time(e.at); all.push(move row) }
+            s.set.errors = .Some(ErrorPage { errors: all, before: x.before })
+        },
+        .Turns(x) => {
+            let all: Vec<Turn> = if older && s.set.turns is .Some(had) { had.turns.clone() } else { [] }
+            all.append_cloned(x.turns)
+            s.set.turns = .Some(TurnPage { turns: all, before: x.before })
+        },
+        .Timeline(x) => s.set.timeline = .Some(x),
+        .Usage(x) => show_usage(mut s, x),
+        .Providers(x) => { note_provider_icons(mut s, x); s.set.providers = .Some(x) },
+        .Secrets(x) => {
+            let all = x.clone()
+            for row in mut all { row.when = date_time(row.updated_at) }
+            s.set.secrets = .Some(all)
+        },
+        .Mcp(x) => s.set.mcp = .Some(x),
+        .Catalog(x) => s.set.catalog = x.clone(),
+        .Modules(x) => { note_modules(mut s, x); s.set.modules = .Some(x) },
+        .Environments(x) => s.set.environments = .Some(x),
+        .Inbox(x) => take_inbox(mut s, x),
+        .Docs(x) => s.set.docs = .Some(by_folder(x)),
+        .DocHits(x) => s.set.doc_hits = .Some(x),
+        .Doc(x) => if x.doc.doc_id == s.set.doc.id { s.set.doc = OpenDoc { id: x.doc.doc_id.clone(), content: .Some(x) } },
+        .Pending(x) => s.pending = x.pending,
+        .Thread(x) => s.set.thread = .Some(x.lines.clone()),
+        .Users(x) => s.set.users = .Some(x),
+        .Connections(x) => if s.set.users is .Some(had) { s.set.users = .Some(PortalUsers { connections: .Some(x.connections.clone()), ..had.clone() }) },
+        // It belongs to the dialog that asked, which `take_prompt` checks.
+        .Prompt(_) => (),
+    }
+}
+
+priv fn read_part(server: Server, part: str, path: str) -> TabPart
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    match part {
+        "master" => .Master(read<MasterStatus>(server, path)?),
+        "passkeys" => .Passkeys(read<Vec<Passkey>>(server, path)?),
+        "model" => .Model(read<ModelChoice>(server, path)?),
+        "commands" => .Commands(read<Vec<Command>>(server, path)?),
+        "judge" => .Judge(read<ModelChoice>(server, path)?),
+        "picks" => .Picks(read<ModelPicks>(server, path)?),
+        "voice" => .Voice(read<Voice>(server, path)?),
+        "dictation" => .Dictation(read<Dictation>(server, path)?),
+        "errors" => .Errors(read<ErrorPage>(server, path)?),
+        "turns" => .Turns(read<TurnPage>(server, path)?),
+        "timeline" => .Timeline(read<Timeline>(server, path)?),
+        "usage" => .Usage(read<Usage>(server, path)?),
+        "providers" => .Providers(read<Vec<Provider>>(server, path)?),
+        "secrets" => .Secrets(read<Vec<SecretInfo>>(server, path)?),
+        "mcp" => .Mcp(read<McpList>(server, path)?),
+        "catalog" => .Catalog(read<Vec<McpEntry>>(server, path)?),
+        "modules" => .Modules(read<Vec<ModuleInfo>>(server, path)?),
+        "environments" => .Environments(read<Environments>(server, path)?),
+        "inbox" => .Inbox(read<RequestInbox>(server, path)?),
+        "docs" => .Docs(read<DocList>(server, path)?),
+        "doc-hits" => .DocHits(read<DocHits>(server, path)?),
+        "doc" => .Doc(read<DocContent>(server, path)?),
+        "pending" => .Pending(read<RequestCount>(server, path)?),
+        "thread" => .Thread(read<RequestThread>(server, path)?),
+        "users" => .Users(read<PortalUsers>(server, path)?),
+        "connections" => .Connections(read<ChatConnections>(server, path)?),
+        "prompt" => .Prompt(read<UserPrompt>(server, path)?),
+        _ => fail Refused { message: "No such page" },
+    }
+}
+
+pub fn answer_tabs(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<TabAsk>, news: std.sync.Channel<News>)
+    needs { Place, Wire, std.sys.Clock }
+{
+    while (try asks.recv()).ok() is .Some(ask) {
+        let server = server_on(line)
+        let item = try {
+            match ask {
+                .Read { part, path } => News.Part { part: read_part(server, part, path)?, path: path.clone() },
+                .Post { tab, path, body } => {
+                    let _ = call(server, http.ClientRequest.post("${server.url}$path").with_json_body(body))?
+                    News.Changed { tab: tab.clone() }
+                },
+                .Reset { key, body } => {
+                    let said = try call(server, http.ClientRequest.post("${server.url}/api/usage/reset").with_json_body(body))
+                    match move said {
+                        .Ok(text) => News.ResetDone { key: key.clone(), usage: .Some(std.json.decode<Usage>(text)?), error: "" },
+                        .Err(e) => News.ResetDone { key: key.clone(), usage: .None, error: e.message },
+                    }
+                },
+                .Invite { body } => {
+                    let said = call(server, http.ClientRequest.post("${server.url}/api/users/invite").with_json_body(body))?
+                    News.Invited { url: std.json.decode<InviteLink>(said)?.url.clone() }
+                },
+                .Test { name } => {
+                    let said = call(server, http.ClientRequest.post("${server.url}/api/mcp/servers/${segment(name)}/test").with_json_body("{}"))?
+                    News.Tested { name: name.clone(), result: std.json.decode<McpTest>(said)? }
+                },
+                .Log { turn, path, more } => {
+                    try { News.LogRead { turn, more, page: .Some(read<LogPage>(server, path)?), error: "" } } catch { Refused { message } => News.LogRead { turn, more, page: .None, error: message } }
+                },
+                .LogFilters => {
+                    try { News.FiltersRead { filters: .Some(read<LogFilters>(server, "/api/gateway/filters")?), error: "" } } catch { Refused { message } => News.FiltersRead { filters: .None, error: message } }
+                },
+                .SetMaster { body } => {
+                    try { let _ = call(server, http.ClientRequest.post("${server.url}$MASTER").with_json_body(body))?; News.MasterSaved { error: "" } } catch { Refused { message } => News.MasterSaved { error: message } }
+                },
+                .Services => {
+                    try { News.Services { services: read<WorkServices>(server, "/api/me/services")?.services.clone(), error: "" } } catch {
+                        // A server without them has no services to connect.
+                        Refused { message } => News.Services { services: [], error: if message == MISSING { "" } else { "Couldn’t load services. Refresh to try again." } },
+                    }
+                },
+                .Links => {
+                    try { News.MyLinks { links: .Some(read<ChatConnections>(server, "/api/me/connections")?.connections.clone()) } } catch { Refused { .. } => News.MyLinks { links: .None } }
+                },
+                .Service { turn, service, path, body, does, error } => {
+                    try {
+                        let said = call(server, http.ClientRequest.post("${server.url}$path").with_json_body(body))?
+                        let reply: str = if does == "open" { std.json.decode<ServiceLogin>(said)?.url.clone() } else if does == "chat" { std.json.decode<GoogleChat>(said)?.session.clone() } else { "" }
+                        News.ServiceAnswered { turn, service: service.clone(), does: does.clone(), reply, error: "" }
+                    } catch {
+                        Refused { message } => News.ServiceAnswered { turn, service: service.clone(), does: does.clone(), reply: "", error: if error.len() > 0 { error.clone() } else { message } },
+                        std.json.Bad { .. } => News.ServiceAnswered { turn, service: service.clone(), does: does.clone(), reply: "", error: if error.len() > 0 { error.clone() } else { "The server sent a bad reply" } },
+                    }
+                },
+                .SetModule { turn, name, turning_on, body } => {
+                    try {
+                        let said = call(server, http.ClientRequest.post("${server.url}/api/modules/${segment(name)}").with_json_body(body))?
+                        News.ModuleSaved { turn, modules: std.json.decode<Vec<ModuleInfo>>(said)? }
+                    } catch {
+                        Refused { message } => News.ModuleNotSaved { turn, name: name.clone(), turning_on, error: message },
+                        std.json.Bad { .. } => News.ModuleNotSaved { turn, name: name.clone(), turning_on: false, error: "The server sent a bad reply" },
+                    }
+                },
+                .FindAccount { turn, name, field, id } => {
+                    try {
+                        let said = call(server, http.ClientRequest.post("${server.url}/api/modules/${segment(name)}/account").with_json_body("{\"id\":${std.json.encode<str>(id)}}"))?
+                        News.AccountFound { turn, field: field.clone(), account: .Some(std.json.decode<ModuleAccount>(said)?), error: "" }
+                    } catch {
+                        Refused { message } => News.AccountFound { turn, field: field.clone(), account: .None, error: message },
+                        std.json.Bad { .. } => News.AccountFound { turn, field: field.clone(), account: .None, error: "The server sent a bad reply" },
+                    }
+                },
+                .ChangePresets { turn, path, body } => {
+                    try {
+                        let said = call(server, http.ClientRequest.post("${server.url}$path").with_json_body(body))?
+                        News.PresetsChanged { turn, picks: .Some(std.json.decode<ModelPicks>(said)?), error: "" }
+                    } catch {
+                        Refused { message } => News.PresetsChanged { turn, picks: .None, error: message },
+                        std.json.Bad { .. } => News.PresetsChanged { turn, picks: .None, error: "The server sent a bad reply" },
+                    }
+                },
+                .MakeSecret { turn, field, name, body, fresh } => {
+                    let _ = try { call(server, http.ClientRequest.post("${server.url}/api/secrets/${segment(name)}${if fresh { "/create" } else { "" }}").with_json_body(body))? } catch {
+                        Refused { message, status } => fail Refused { message: if fresh && status == 409 { "That name already exists. Use a different name." } else { message }, status },
+                    }
+                    News.SecretMade { turn, field: field.clone(), name: name.clone() }
+                },
+                .Instruct { id, text, files, model } => {
+                    let parts: Vec<(str, str)> = [("text", text.clone())]
+                    if model is .Some(m) { parts.push(("model", std.json.encode(m))) }
+                    try {
+                        let said = send_form(server, "/api/owner-requests/${segment(id)}/instruction", parts, files)?
+                        News.Instructed { inbox: .Some(std.json.decode<RequestInbox>(said)?), error: "" }
+                    } catch {
+                        Refused { message } => News.Instructed { inbox: .None, error: message },
+                        std.json.Bad { .. } => News.Instructed { inbox: .None, error: "The server sent a bad reply" },
+                    }
+                },
+            }
+        } catch {
+            Refused { message } => News.TabFailed { path: if ask is .Read { path, .. } { path.clone() } else { "" }, error: message },
+            std.json.Bad { .. } => News.TabFailed { path: "", error: "The server sent a bad reply" },
+        }
+        tell(line, server, news, move item)
+    }
+}

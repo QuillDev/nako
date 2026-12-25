@@ -1,0 +1,158 @@
+/// The JSON in portal/server/contracts that the window reads and writes.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct ChatGroup { pub id: str, pub name: str, pub color: str, pub goal: Option<str>, pub lead_session: Option<str> }
+
+@derive(std.Json)
+pub struct Chat {
+    pub source: str = "",
+    pub id: str,
+    pub title: str,
+    pub started_at: f64,
+    pub notifications: bool = false,
+    pub pinned: bool = false,
+    pub unread: bool = false,
+    pub status: Option<str>,
+    pub finished: bool = false,
+    pub group: Option<ChatGroup>,
+    pub group_status: Option<str>,
+    pub temporary: bool = false,
+    pub spawned_from: Option<str>,
+    pub snoozed_until: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct Sender { pub session: str, pub title: str }
+
+@derive(std.Json)
+pub struct Origin { pub r#type: str, pub id: Option<str> }
+
+/// Something said in Slack before Nako was asked.
+@derive(std.Json)
+pub struct EarlierMessage { pub name: str, pub text: str }
+
+/// One saved message. `role` decides which of the optional fields the server fills in.
+@derive(std.Json)
+pub struct Message {
+    pub role: str,
+    pub row_id: Option<i64>,
+    pub text: str = "",
+    pub timestamp: Option<f64>,
+    pub images: Vec<str> = [],
+    pub steered: bool = false,
+    pub sender: Option<Sender>,
+    pub origin: Option<Origin>,
+    pub speaker: str = "",
+    pub earlier: Vec<EarlierMessage> = [],
+    pub reasoning: str = "",
+    pub label: str = "",
+    pub name: str = "",
+    pub context: str = "",
+    pub tool_call_id: str = "",
+}
+
+@derive(std.Json)
+pub struct Question { pub qid: str, pub question: str, pub choices: Vec<str> = [] }
+
+/// What a request asks: approvals fill `description`, `command` and `choices`, secrets `name`, `note` and `replace`, questions `questions`.
+@derive(std.Json)
+pub struct RequestParams {
+    pub description: str = "",
+    pub command: str = "",
+    pub choices: Vec<str> = [],
+    pub name: str = "",
+    pub note: str = "",
+    pub replace: bool = false,
+    pub questions: Vec<Question> = [],
+}
+
+@derive(std.Json)
+pub struct Request { pub method: str, pub id: str, pub answerable: bool, pub params: RequestParams }
+
+@derive(std.Json)
+pub struct Queued { pub id: str, pub text: str, pub timestamp: f64, pub images: Vec<str> = [] }
+
+@derive(std.Json)
+pub struct LiveMessage { pub id: str, pub text: str, pub after: u32 = 0 }
+
+@derive(std.Json)
+pub struct LiveTool { pub id: str, pub name: str, pub context: str, pub state: str }
+
+@derive(std.Json)
+pub struct Live { pub messages: Vec<LiveMessage> = [], pub tools: Vec<LiveTool> = [] }
+
+@derive(std.Json)
+pub struct Page {
+    pub session: str,
+    pub source: str = "",
+    pub title: str,
+    pub messages: Vec<Message>,
+    pub running: bool,
+    pub start: i64,
+    pub cursor: Option<i64>,
+    @std.Json(rename: "refreshFrom") pub refresh_from: Option<i64>,
+    pub moved_to: str = "",
+    pub requests: Vec<Request>,
+    pub live: Option<Live>,
+    pub queued: Vec<Queued> = [],
+}
+
+@derive(std.Json)
+pub struct SearchHit { pub id: str, pub title: str, pub snippet: str, pub archived: bool, pub snoozed_until: Option<f64>, pub at: f64 }
+
+/// The parts of a socket frame's payload the window uses, across every event type.
+@derive(std.Json)
+pub struct Payload {
+    pub id: str = "",
+    pub text: str = "",
+    pub name: str = "",
+    pub context: str = "",
+    pub state: str = "",
+    pub title: str = "",
+    pub message: str = "",
+    pub timestamp: f64 = 0.0,
+    pub row_id: Option<i64>,
+    pub live: Option<Live>,
+    pub queued: Vec<Queued> = [],
+}
+
+/// One frame from /ws. `kind` names it, and `type` names the event when `kind` is "event".
+@derive(std.Json)
+pub struct Frame {
+    pub kind: str,
+    pub r#type: str = "",
+    pub session: str = "",
+    pub payload: Option<Payload>,
+    pub status: Option<str>,
+    pub unread: bool = false,
+    pub request: Option<Request>,
+    pub id: str = "",
+    pub from: str = "",
+    pub to: str = "",
+    pub title: str = "",
+    pub body: str = "",
+    pub hermes: Option<AgentBuild>,
+}
+
+@derive(std.Json)
+pub struct AgentBuild { pub version: str = "", pub build: str = "", pub queued: Option<str>, pub retiring: Option<Vec<Retiring>> }
+
+/// An older build still finishing its work.
+@derive(std.Json)
+pub struct Retiring { pub instance: str, pub version: str, pub threads: Vec<RetiringThread> }
+
+@derive(std.Json)
+pub struct RetiringThread { pub id: str, pub title: str, pub platform: str, pub tools: Vec<str> }
+
+@derive(std.Json)
+pub struct Me { pub signed_in: bool, pub connected: bool, pub environments: bool = false, pub machine_load: bool = false, pub name: str = "", pub role: str = "", pub account_id: str = "", pub attachments: Option<bool> = .None }
+
+@derive(std.Json)
+pub struct CommandResult { pub output: Option<str>, pub sent: bool }
+
+@derive(std.Json)
+pub struct ApiError { pub error: str }
+
+@derive(std.Json)
+pub struct Delivery { pub status: str, pub id: str = "", pub session: str = "", pub message: str = "", pub timestamp: f64 = 0.0, pub row_id: Option<i64> }

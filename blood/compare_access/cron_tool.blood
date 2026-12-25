@@ -1,0 +1,32 @@
+/// The Blood side of cron_tool.ts.
+namespace nako_compare_access
+
+/// New ids and the store's own clock differ on every run.
+priv fn steady_jobs(text: str) -> str {
+    let out = nako_gateway.replace_matches(text, "\"(id|created|removed)\":\"[0-9a-f]{12}\"", regex.PcreOptions {}, { g => "\"${g[1]}\":\"NEW\"" })
+    nako_gateway.replace_matches(out, "\"updated_at\":\"[^\"]*\"", regex.PcreOptions {}, { _ => "\"updated_at\":\"NOW\"" })
+}
+
+priv fn cron_tool(c: std.json.Value) -> Vec<str>
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, std.sys.IoError, std.Malformed, std.os.Errno, nako_gateway.Refused }
+{
+    let home = need(c, "home")
+    let path = std.path.join(home, "cron/jobs.json")
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    if text(c, "before") is .Some(before) { nako_gateway.write_private(path, before)? }
+    let from = get(c, "ctx")
+    let ctx = nako_agent.tools.ToolContext { session: need(from, "sessionId"), root_home: home.clone(), cwd: "/", platform: need(from, "platform"), chat_id: need(from, "chatId") }
+    let now = get(c, "now").as_i64() ?? 0
+    let steps = get(c, "steps")
+    let out: Vec<str> = []
+    for i in 0..steps.len() {
+        let .Some(args) = steps.at_view(i) else { continue }
+        let said = try { match nako_gateway.manage_cron(home, args.to_owned(), ctx, now, false)? { .Done { value } => value.clone(), .Run { .. } => std.json.Value.Null } } catch {
+            nako_gateway.Refused { why } => nako_gateway.json_object(["error"], [nako_gateway.json_str(why)])
+            e => fail e
+        }
+        out.push(steady_jobs(said.encode()))
+    }
+    out.push(if std.sys.Fs.exists(path)? { steady_jobs(nako_gateway.parse_json(std.sys.Fs.read_text(path)?)?.encode()) } else { "none" })
+    out
+}

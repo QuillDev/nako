@@ -1,0 +1,127 @@
+/// Gives one command the requester's own connected logins. Nothing here changes this machine's logins, a repository or the kept shell.
+namespace nako_agent.tools
+
+/// The connected accounts behind a turn. Each service holds the revision chosen when the turn began, "blocked", or "" for the shared login.
+pub struct WorkContext {
+    pub account: str,
+    /// Names the person and their logins together. Everything kept between commands is kept under it, so it must differ between people.
+    pub scope: str,
+    /// The logins alone, to notice when they change. Two people whose logins are blocked have the same.
+    pub revisions: str,
+    pub github: str = "", pub erp: str = "", pub google: str = "",
+    /// How the names of the person's own ERP tools start.
+    pub erp_prefix: str = "", pub erp_name: str = "",
+    /// Who asked, and the message behind the turn, or "". An ERP change is saved once for each message.
+    pub actor: str = "", pub event: str = "",
+}
+
+/// A login read for one use. `expires` is in milliseconds, and `scopes` are only Google's.
+pub struct HeldLogin { pub access: str, pub id: str, pub label: str, pub expires: Option<i64> = .None, pub scopes: Vec<str> = [] }
+
+/// `added` names the variables that must never reach the kept shell, and `mark` changes with the logins.
+priv struct WorkEnv { env: Vec<str>, added: Vec<str> = [], secrets: Vec<nako_agent.vault.Secret> = [], mark: str = "" }
+
+priv const GIT_HELPER: str = r#"!f() { if [ "$1" = get ]; then printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN"; fi; }; f"#
+priv const NO_GIT_HELPER: str = "!f() { echo quit=1; }; f"
+priv const GITHUB_REMOTES: [str; 8] = ["git@github.com:", "github.com:", "ssh://github.com/", "ssh://git@github.com/", "ssh://git@github.com:22/", "ssh://git@ssh.github.com:443/", "git://github.com/", "http://github.com/"]
+
+pub const ERP_TOOLS: [str; 11] = ["search_operations", "describe_operation", "read", "search_context", "read_context", "write", "context_history", "write_context", "edit_context", "share_context", "link_context"]
+
+/// Which ERP tool a name stands for in a chat with its own ERP login, or "".
+pub fn erp_tool(ctx: ToolContext, name: str) -> str {
+    let .Some(w) = ctx.work else { return "" }
+    if !is_own(w.erp) || w.erp_prefix == "" || !name.starts_with(w.erp_prefix) { return "" }
+    for t in ERP_TOOLS { if name[w.erp_prefix.len()..] == t { return t.clone() } }
+    ""
+}
+
+/// Starts the name of everything a chat with connected accounts keeps, or "".
+pub fn work_prefix(ctx: ToolContext) -> str { if ctx.work is .Some(w) { "${w.scope}." } else { "" } }
+
+/// "" for a turn on the shared logins. Shells, jobs and code are kept apart by it.
+pub fn work_scope(ctx: ToolContext) -> str { match ctx.work { .Some(w) => w.scope.clone(), .None => "" } }
+
+priv fn work_key(ctx: ToolContext) -> str { if ctx.work is .Some(w) { "${ctx.session}:${w.scope}" } else { ctx.session.clone() } }
+
+priv fn is_own(revision: str) -> bool { revision != "" && revision != "blocked" }
+
+priv fn env_name(entry: str) -> str { entry.split("=")[0].clone() }
+
+priv fn add_env(mut w: WorkEnv, name: str, value: str) {
+    w.env.retain { e => !e.starts_with("$name=") }
+    w.env.push("$name=$value")
+    w.added.push(name.clone())
+}
+
+priv fn add_git(mut w: WorkEnv, mut count: u64, key: str, value: str) {
+    add_env(mut w, "GIT_CONFIG_KEY_$count", key)
+    add_env(mut w, "GIT_CONFIG_VALUE_$count", value)
+    count += 1
+}
+
+/// Without a usable login GitHub gets a token that can't work, so nothing falls back to the shared one.
+priv fn add_github(mut w: WorkEnv, ctx: ToolContext, scope: str, own: bool) needs { std.sys.Fs, HostTools } fails { std.sys.IoError } {
+    let login = if own { HostTools.login("github", ctx) } else { Option<HeldLogin>.None }
+    if login is .Some(l) && (l.access == "" || !matches(r"^[0-9]+\z", l.id) || !matches(r"^@[a-zA-Z0-9_-]+\z", l.label)) { login = .None }
+    let token = "reconnect-GitHub"
+    let author = "disconnected"
+    let email = "disconnected@invalid"
+    if login is .Some(l) {
+        token = l.access.clone()
+        author = l.label[1..].clone()
+        email = "${l.id}+$author@users.noreply.github.com"
+        w.secrets.push(nako_agent.vault.Secret { name: "GITHUB_LOGIN", value: token.clone() })
+        w.secrets.push(nako_agent.vault.Secret { name: "GITHUB_LOGIN", value: std.enc.base64_str(std.bytes.of_str("x-access-token:$token"), .Standard) })
+    }
+    let count: u64 = 0
+    for e in w.env { if e.starts_with("GIT_CONFIG_COUNT=") { count = std.num.parse_u64(e["GIT_CONFIG_COUNT=".len()..]) ?? 0 } }
+    w.env.retain { e => !["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_APP_CLIENT_SECRET", "GIT_CONFIG_PARAMETERS"].any({ n => n == env_name(e) }) }
+    for (name, value) in [("GH_HOST", "github.com"), ("GH_CONFIG_DIR", "${scratch_dir(ctx.root_home)?}/gh/$scope"), ("GH_TOKEN", token.clone()), ("GITHUB_TOKEN", token.clone()),
+        ("GIT_AUTHOR_NAME", author.clone()), ("GIT_AUTHOR_EMAIL", email.clone()), ("GIT_COMMITTER_NAME", author.clone()), ("GIT_COMMITTER_EMAIL", email.clone())] { add_env(mut w, name, value) }
+    // Inherited helpers and headers are cleared before the one that only answers for GitHub and stores nothing.
+    add_git(mut w, mut count, "http.https://github.com/.extraHeader", "")
+    add_git(mut w, mut count, "credential.https://github.com.helper", "")
+    add_git(mut w, mut count, "credential.https://github.com.helper", if login is .Some(_) { GIT_HELPER } else { NO_GIT_HELPER })
+    add_git(mut w, mut count, "commit.gpgSign", "false")
+    for remote in GITHUB_REMOTES { add_git(mut w, mut count, "url.https://github.com/.insteadOf", remote) }
+    add_env(mut w, "GIT_CONFIG_COUNT", "$count")
+}
+
+/// Adds the person's Google account beside the shared ones, as a file only the Google tools read.
+priv fn add_google(mut w: WorkEnv, ctx: ToolContext, scope: str) needs { std.sys.Fs, HostTools } fails { std.sys.IoError } {
+    let dir = "${scratch_dir(ctx.root_home)?}/google-accounts/$scope"
+    let login = HostTools.login("google", ctx)
+    if login is .Some(l) && (l.access == "" || !matches(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}\z", l.label)) { login = .None }
+    let .Some(l) = login else { std.sys.Fs.remove_tree(dir)?; return }
+    w.secrets.push(nako_agent.vault.Secret { name: "GOOGLE_LOGIN", value: l.access.clone() })
+    for part in ["${scratch_dir(ctx.root_home)?}/google-accounts", dir.clone()] {
+        try { std.sys.Fs.create_dir_mode(part, 0o700)? } catch { std.sys.IoError { kind, path } => if !(std.sys.Fs.exists(part)?) { fail std.sys.IoError { kind, path } } }
+    }
+    let o = std.json.object()
+    o.push("type", text("authorized_user"))
+    o.push("account", text(l.label))
+    o.push("token", text(l.access))
+    if l.expires is .Some(ms) { o.push("expiry", text(std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }))) }
+    o.push("scopes", text_list(l.scopes))
+    // Replaced whole and never removed first, since another command of this person may be reading it.
+    std.sys.write_text("$dir/${l.label}.json", o.finish().encode())?
+    add_env(mut w, "NAKO_GOOGLE_EXTRA_ACCOUNTS_DIR", dir)
+    add_env(mut w, "NAKO_GOOGLE_USER_ACCOUNT", l.label)
+}
+
+/// The environment of one launch. None when the sender lost access while the logins were read.
+priv fn work_env(ctx: ToolContext, base: Vec<str>) -> Option<WorkEnv> needs { std.sys.Fs, HostTools } fails { std.sys.IoError } {
+    let w = WorkEnv { env: base.clone() }
+    let .Some(work) = ctx.work else { return .Some(w) }
+    // Also when no login could be read: a process started with the shared logins must never be handed on.
+    w.mark = work.scope.clone()
+    // The ERP's tools carry its login themselves. No command gets one.
+    if work.erp != "" { w.env.retain { e => !matches(r"^(NAKO_)?(ERP|FMS)_.*(TOKEN|SECRET|API_KEY)\z", env_name(e)) } }
+    if work.github != "" { add_github(mut w, ctx, work.scope, is_own(work.github))? }
+    if is_own(work.google) { add_google(mut w, ctx, work.scope)? }
+    if !HostTools.may_work(ctx) { return .None }
+    if w.secrets.len() > 0 {
+        for b in std.crypto.sha256(std.bytes.of_str(std.text.join([s.value.clone() for s in w.secrets], "\0"))) { std.text.push_hex_u64(mut w.mark, b.to_u64(), 2) }
+    }
+    .Some(w)
+}

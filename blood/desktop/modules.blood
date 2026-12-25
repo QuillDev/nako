@@ -1,0 +1,581 @@
+/// A module's settings: the dialog a row on the Modules page opens, its menus, setup help and new secrets.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct ModuleAccount { pub id: str, pub label: str }
+
+@derive(std.Json)
+pub struct ModuleDestination { pub target: str, pub label: str }
+
+@derive(std.Json)
+pub struct ModuleField {
+    pub key: str,
+    pub label: str,
+    /// "text", "longtext", "number", "switch", "list", "secret" or "preset".
+    pub kind: str,
+    pub setup_prompt: Option<str> = .None,
+    pub destinations: Option<Vec<ModuleDestination>> = .None,
+    pub accounts: Option<Vec<ModuleAccount>> = .None,
+    pub choices: Option<Vec<ModuleAccount>> = .None,
+}
+
+@derive(std.Json)
+pub struct ModuleInfo { pub name: str, pub title: str, pub custom: bool = false, pub enabled: bool, pub error: Option<str>, pub fields: Vec<ModuleField> = [], pub settings: Map<str, std.json.Value> = Map.new() }
+
+/// A multi-line box and what's typed in it.
+pub struct TextBox { pub text: str = "", pub edit: Editor = Editor {} }
+
+pub struct ModuleForm {
+    /// Counts dialogs, so an answer meant for an earlier one is ignored.
+    pub turn: u64 = 0,
+    pub name: str = "",
+    pub title: str = "",
+    pub fields: Vec<ModuleField> = [],
+    /// The saved values, with the switches, lists and picks changed since.
+    pub values: Map<str, std.json.Value> = Map.new(),
+    /// What's typed in each one-line box. For a list, the entry not added yet.
+    pub typed: Map<str, str> = Map.new(),
+    pub boxes: Map<str, TextBox> = Map.new(),
+    /// Set while an account is being looked up.
+    pub looking: bool = false,
+    /// Opened because the module can't be turned on yet, so saving turns it on too.
+    pub turn_on: bool = false,
+    pub saving: bool = false,
+    pub error: str = "",
+}
+
+pub enum ModuleOp {
+    Open(str),
+    Toggle { name: str, on: bool },
+    Flag { key: str, on: bool },
+    Order { key: str, items: Vec<str> },
+    Pick { key: str, id: str },
+    Clear(str),
+    Lookup { key: str, id: str },
+    Menu { key: str, x: f32, y: f32 },
+    CloseMenu,
+    Type { key: str, text: str },
+    Add(str),
+    Drop { key: str, item: str },
+    Edit { key: str, op: EditOp },
+    Save,
+    Setup { label: str, prompt: str },
+    Ask(str),
+    NewSecret(str),
+    SaveSecret(str),
+}
+
+priv const MODULE_W: f32 = 480.0
+/// The room for text between a multi-line box's edges.
+priv const BOX_ROOM: f32 = MODULE_W - 40.0 - 2.0 * EDIT_PAD
+
+priv fn text_value(value: str) -> std.json.Value { .Str { value: value.clone() } }
+priv fn list_value(items: Vec<str>) -> std.json.Value { std.json.decode<std.json.Value>(std.json.encode(items)) ?? .Null }
+
+priv fn saved_text(f: ModuleForm, key: str) -> str { if f.values.lookup(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn items_of(f: ModuleForm, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = f.values.lookup(key) else { return out }
+    if !v.is_array() { return out }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && x.as_str() is .Some(text) { out.push(text.clone()) } }
+    out
+}
+
+/// Adds what's typed in a list's box to the list.
+priv fn add_typed(mut f: ModuleForm, key: str) {
+    let raw = f.typed.lookup(key) ?? ""
+    if raw.len() == 0 { return }
+    let items = items_of(f, key)
+    for word in raw.replace(",", " ").replace("\t", " ").replace("\n", " ").split(" ") { if word.len() > 0 && !items.contains(word) { items.push(word.clone()) } }
+    f.typed.insert(key.clone(), "")
+    f.values.insert(key.clone(), list_value(items))
+}
+
+/// Every setting that has a value, as the server saves them.
+priv fn settings_of(mut f: ModuleForm) -> str {
+    for field in f.fields.clone() {
+        match field.kind {
+            "list" => add_typed(mut f, field.key),
+            "longtext" => if f.boxes.lookup(field.key) is .Some(b) { let text = b.text.clone(); f.values.insert(field.key.clone(), text_value(text)) },
+            "text" => if field.accounts is .None && field.destinations is .None && f.typed.lookup(field.key) is .Some(t) { let text = t.clone(); f.values.insert(field.key.clone(), text_value(text)) },
+            "number" => {
+                let typed = (f.typed.lookup(field.key) ?? "").trim()
+                let value: std.json.Value = std.json.decode<std.json.Value>(typed) ?? .Null
+                f.values.insert(field.key.clone(), if value.is_number() { value } else { .Null })
+            },
+            _ => (),
+        }
+    }
+    let out: Map<str, std.json.Value> = Map.new()
+    for field in f.fields { if f.values.lookup(field.key) is .Some(v) && !v.is_null() { out.insert(field.key.clone(), v.clone()) } }
+    // A saved value without a field is kept as it was.
+    for (key, v) in f.values.entries() { if !v.is_null() { out.insert(key.clone(), v.clone()) } }
+    std.json.encode(out)
+}
+
+pub fn open_module(mut s: State, name: str, turn_on: bool) {
+    let found: Option<ModuleInfo> = .None
+    for m in s.set.modules ?? [] { if m.name == name { found = .Some(m.clone()) } }
+    let .Some(m) = found else { return }
+    let f = ModuleForm { turn: s.set.module.turn + 1, name: m.name.clone(), title: m.title.clone(), fields: m.fields.clone(), values: m.settings.clone(), turn_on }
+    for field in m.fields {
+        if field.kind == "secret" { s.tab_asks.push(.Read { part: "secrets", path: "/api/secrets" }) }
+        if field.kind == "preset" { s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" }) }
+        let saved = saved_text(f, field.key)
+        if field.kind == "longtext" { let end = saved.len(); f.boxes.insert(field.key.clone(), TextBox { text: saved, edit: Editor { anchor: end, caret: end, plain: true, least: 3, most: 12 } }) } else if field.kind == "text" { f.typed.insert(field.key.clone(), saved) } else if field.kind == "number" {
+            let number: str = if m.settings.lookup(field.key) is .Some(v) && v.is_number() { std.json.encode(v) } else { "" }
+            f.typed.insert(field.key.clone(), if number.ends_with(".0") { cut(number, 0, number.len() - 2) } else { number })
+        }
+    }
+    s.set.module = move f
+    s.set.error = ""
+    s.set.unfolded = ""
+    s.modal = .Module
+}
+
+/// Setup help and a new secret go back to the settings they were opened from.
+pub fn close_module(mut s: State) {
+    s.set.unfolded = ""
+    let back = s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. }
+    if s.modal is .ModuleSecret { .. } {
+        if s.modal is .ModuleSecret { field } && field.len() == 0 { close_secret(mut s); return }
+        if s.set.busy { return }
+        clear_secret(mut s)
+        s.set.error = ""
+    }
+    s.modal = if back { .Module } else { .None }
+}
+
+priv fn clear_secret(mut s: State) {
+    std.text.zeroize(mut s.secret)
+    s.secret = ""
+    s.secret_shown = false
+    s.secret_dots = ui.TextField {}
+}
+
+pub fn act_module(mut s: State, move op: ModuleOp) -> Vec<Ask> needs { std.sys.Clock } {
+    if s.set.module.saving && s.modal is .Module { return [] }
+    match move op {
+        .Open(name) => open_module(mut s, name, false),
+        .Toggle { name, on } => {
+            if s.set.busy { return [] }
+            s.set.busy = true
+            s.set.error = ""
+            s.tab_asks.push(.SetModule { turn: 0, name, turning_on: on, body: "{\"enabled\":$on}" })
+        },
+        .Flag { key, on } => s.set.module.values.insert(key, .Bool { value: on }),
+        .Order { key, items } => s.set.module.values.insert(key, list_value(items)),
+        .Pick { key, id } => { s.set.unfolded = ""; s.set.module.values.insert(key, text_value(id)) },
+        .Clear(key) => { s.set.unfolded = ""; s.set.module.error = ""; s.set.module.values.insert(key, text_value("")) },
+        .Lookup { key, id } => {
+            let wanted = id.trim()
+            if wanted.len() == 0 || s.set.module.looking { return [] }
+            s.set.unfolded = ""
+            s.set.module.error = ""
+            s.set.module.looking = true
+            s.tab_asks.push(.FindAccount { turn: s.set.module.turn, name: s.set.module.name.clone(), field: key, id: wanted.clone() })
+        },
+        .Menu { key, x, y } => { s.set.typed.insert("menu-filter", ""); s.set.menu_x = x; s.set.menu_y = y; s.set.unfolded = key },
+        .CloseMenu => s.set.unfolded = "",
+        .Type { key, text } => {
+            let kind: str = ""
+            for field in s.set.module.fields { if field.key == key { kind = field.kind.clone() } }
+            if kind == "number" {
+                let digits = std.bytes.Bytes.new()
+                for i in 0..text.len() { let c = text.byte(i); if (c >= '0' && c <= '9') || c == '.' { digits.push_byte(c) } }
+                s.set.module.typed.insert(key, digits.to_str() ?? "")
+                return []
+            }
+            let ends = kind == "list" && (text.contains(",") || text.contains(" "))
+            s.set.module.typed.insert(key.clone(), text)
+            if ends { add_typed(mut s.set.module, key) }
+        },
+        .Add(key) => add_typed(mut s.set.module, key),
+        .Drop { key, item } => {
+            let items = items_of(s.set.module, key)
+            items.retain { x => x != item }
+            s.set.module.values.insert(key, list_value(items))
+        },
+        .Edit { key, op } => if s.set.module.boxes.remove(key) is .Some(b) { let now = b.clone(); now.edit.ops.push(op); s.set.module.boxes.insert(key, now) },
+        .Save => {
+            if s.set.module.looking { return [] }
+            s.set.module.error = ""
+            s.set.module.saving = true
+            let settings = settings_of(mut s.set.module)
+            let body = if s.set.module.turn_on { "{\"enabled\":true,\"settings\":$settings}" } else { "{\"settings\":$settings}" }
+            s.tab_asks.push(.SetModule { turn: s.set.module.turn, name: s.set.module.name.clone(), turning_on: s.set.module.turn_on, body })
+        },
+        .Setup { label, prompt } => { s.set.unfolded = ""; s.modal = .ModuleSetup { label, prompt } },
+        .Ask(prompt) => {
+            s.modal = .None
+            let asks = act(mut s, .NewChat)
+            s.loading = true
+            s.new_temporary = false
+            asks.push(Ask.Create { text: prompt, files: [], model: .None, temporary: false })
+            return asks
+        },
+        .NewSecret(field) => {
+            clear_secret(mut s)
+            s.set.unfolded = ""
+            s.set.error = ""
+            s.set.typed.insert("secret-name", "")
+            s.set.typed.insert("secret-note", "")
+            s.modal = .ModuleSecret { field }
+        },
+        .SaveSecret(field) => {
+            if s.set.busy { return [] }
+            let name = typed_in(s, "secret-name").trim().clone()
+            if name.len() == 0 || s.secret.len() == 0 { s.set.error = "Enter both a secret name and value."; return [] }
+            send_secret(mut s, field, name, typed_in(s, "secret-note").trim(), true)
+        },
+    }
+    []
+}
+
+pub fn module_saved(mut s: State, turn: u64, move modules: Vec<ModuleInfo>) {
+    if s.tab == "modules" { s.set.modules = .Some(modules) }
+    if turn == 0 { s.set.busy = false; return }
+    if turn != s.set.module.turn { return }
+    s.set.module.saving = false
+    if !(s.modal is .None) { s.set.unfolded = ""; s.modal = .None }
+}
+
+pub fn module_not_saved(mut s: State, turn: u64, name: str, turning_on: bool, error: str) {
+    if turn == 0 { s.set.busy = false } else if turn != s.set.module.turn { return }
+    if turn > 0 && !(s.modal is .None) { s.set.module.saving = false; s.set.module.error = error.clone(); return }
+    // A module that can't be turned on yet asks for what it's missing.
+    if turning_on && s.modal is .None && s.tab == "modules" { open_module(mut s, name, true) } else { s.set.error = error.clone() }
+}
+
+pub fn account_found(mut s: State, turn: u64, field: str, account: Option<ModuleAccount>, error: str) {
+    if turn != s.set.module.turn { return }
+    s.set.module.looking = false
+    let .Some(found) = account else { s.set.module.error = error.clone(); return }
+    s.set.module.values.insert(field.clone(), text_value(found.id))
+    for f in mut s.set.module.fields {
+        if f.key != field { continue }
+        let had = std.mem.replace(mut f.accounts, .None) ?? []
+        had.retain { a => a.id != found.id }
+        had.push(found.clone())
+        f.accounts = .Some(had)
+    }
+}
+
+pub fn secret_made(mut s: State, turn: u64, field: str, name: str) needs { std.sys.Clock } {
+    s.tab_asks.push(.Read { part: "secrets", path: "/api/secrets" })
+    if turn != s.set.module.turn || !(s.modal is .ModuleSecret { .. } || s.modal is .Secret { .. }) { return }
+    s.set.busy = false
+    if field.len() == 0 { secret_saved(mut s, name); return }
+    s.set.module.values.insert(field.clone(), text_value(name))
+    close_module(mut s)
+}
+
+/// Runs the inputs waiting in one box. The editor works on the message box, so lend it this box's text.
+priv fn run_box(mut s: State, mut w: Widths, mut sh: ui.Window, mut b: TextBox) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let draft = std.mem.replace(mut s.draft, b.text.clone())
+    let edit = std.mem.replace(mut s.edit, b.edit.clone())
+    let (changed, _) = run_editor(mut s, mut w, mut sh, BOX_ROOM)
+    b.text = std.mem.replace(mut s.draft, move draft)
+    b.edit = std.mem.replace(mut s.edit, move edit)
+    changed
+}
+
+/// Runs the inputs waiting in the dialog's multi-line boxes. Returns whether anything changed.
+pub fn run_boxes(mut s: State, mut w: Widths, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    if s.modal is .EditPreset {
+        let b = s.set.preset.note.clone()
+        let changed = run_box(mut s, mut w, mut sh, mut b)
+        s.set.preset.note = move b
+        return changed
+    }
+    if !(s.modal is .Module) { return false }
+    let any = false
+    for field in s.set.module.fields.clone() {
+        if field.kind != "longtext" { continue }
+        let .Some(b) = s.set.module.boxes.remove(field.key) else { continue }
+        let now = b.clone()
+        any = run_box(mut s, mut w, mut sh, mut now) || any
+        s.set.module.boxes.insert(field.key.clone(), now)
+    }
+    any
+}
+
+priv fn field_label(s: State, mut v: ui.View<Msg>, f: ModuleField) needs { Theme } {
+    v.row("label", ui.Box { h: .Fixed(20.0), gap: 4.0, align: .Center }) { mut v =>
+        words_in(mut v, "text", f.label, 13.0, SANS, TEXT)
+        if f.setup_prompt is .Some(prompt) {
+            v.row("help", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 10.0, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                v.on_click(.Module(.Setup { label: f.label.clone(), prompt: prompt.clone() }))
+                v.describe(0, "Setup help for ${f.label}")
+                icon_in(s, mut v, "icon", "circle_help", 16.0, 1.0)
+            }
+        }
+    }
+}
+
+/// A field's label with its control on the right.
+@inline
+priv fn control_row(s: State, mut v: ui.View<Msg>, f: ModuleField, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.row("control", ui.Box { min_h: 36.0, gap: 16.0, align: .Center }) { mut v => field_label(s, mut v, f); body(mut v) }
+}
+
+/// Every choice of a field's menu, by id.
+priv fn options_of(s: State, f: ModuleField) -> Vec<(str, str)> {
+    if f.destinations is .Some(all) {
+        let out: Vec<(str, str)> = [("portal:inbox", "Portal inbox")]
+        for d in all { out.push((d.target.clone(), d.label.clone())) }
+        for c in s.chats { if !c.notifications && c.source == "portal" { out.push(("portal:${c.id}", if c.title.len() > 0 { c.title.clone() } else { c.id.clone() })) } }
+        return out
+    }
+    if f.accounts is .Some(all) { return [(a.id.clone(), a.label.clone()) for a in all] }
+    if f.kind == "secret" { return [(x.name.clone(), x.name.clone()) for x in s.set.secrets ?? []] }
+    [(p.id.clone(), p.name.clone()) for p in s.model_presets]
+}
+
+priv fn picked_of(s: State, f: ModuleField) -> str {
+    let id = saved_text(s.set.module, f.key).trim().clone()
+    if id.len() == 0 && f.destinations is .Some(_) { "portal:inbox" } else { id }
+}
+
+/// A pick that's gone still shows what was saved.
+priv fn shown_of(s: State, f: ModuleField) -> str {
+    let id = picked_of(s, f)
+    for o in options_of(s, f) { if o.0 == id { return o.1.clone() } }
+    id
+}
+
+/// The pill that opens a menu in a dialog. The caller adds what pressing it does.
+pub fn menu_pill(s: State, mut v: ui.View<Msg>, label: str, target: str, text: str) needs { Theme } {
+    let st = v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, bg: ink(CARD), hover_bg: edge_on(CARD, 0.06), radius: 15.0, border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("pill", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.describe(0, label)
+        mark_of(s, mut v, target)
+        words_in(mut v, "text", text, 13.0, SANS, TEXT)
+        icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.6)
+    }
+}
+
+priv fn draw_picker_pill(s: State, mut v: ui.View<Msg>, f: ModuleField) needs { Theme } {
+    let shown = shown_of(s, f)
+    let looking = s.set.module.looking
+    let label: str = if f.accounts is .Some(_) { if looking { "Looking up…" } else if shown.len() > 0 { "Change" } else { "Choose" } } else if shown.len() > 0 { shown } else { "Choose" }
+    menu_pill(s, mut v, f.label, if f.destinations is .Some(_) { picked_of(s, f) } else { "" }, label)
+    let key = f.key.clone()
+    if !looking { v.on_input { move e => if presses(e) { .Send(.Module(.Menu { key: key.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } } }
+}
+
+priv fn mark_of(s: State, mut v: ui.View<Msg>, target: str) needs { Theme } {
+    if target.starts_with("slack:") { icon_in(s, mut v, "mark", "source_slack", 14.0, 0.6) } else if target.starts_with("discord:") { icon_in(s, mut v, "mark", "source_discord", 14.0, 0.6) } else if target.starts_with("portal:") {
+        v.stack("mark", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { radius: 3.5, clip_children: true }) }) { mut v => v.image("nako", ui.Size { w: 14.0, h: 14.0 }, s.icons.lookup("nako") ?? ui.ImageId.none()) }
+    }
+}
+
+/// A list's entries as chips inside its box, with the next one typed after them.
+priv fn draw_list_box(s: State, mut v: ui.View<Msg>, f: ModuleField) needs { Theme } {
+    let items = items_of(s.set.module, f.key)
+    let typed = s.set.module.typed.lookup(f.key) ?? ""
+    let room = MODULE_W - 50.0
+    // Which line each chip is on. The box to type in needs 96 points after the last one.
+    let lines: Vec<Vec<str>> = [[]]
+    let used: f32 = 0.0
+    for item in items {
+        let w = std.num.min(v.measure_text(item, ui.Font.sized(13.0, SANS)) + 34.0, room)
+        if used > 0.0 && used + w > room { lines.push([]); used = 0.0 }
+        let last = lines.len() - 1
+        lines[last].push(item.clone())
+        used += w + 4.0
+    }
+    if used + 96.0 > room { lines.push([]) }
+    let typing = v.scope_id().child("box").index(lines.len() - 1).child("typed")
+    v.col("box", ui.Box { min_h: 36.0, gap: 4.0, style: v.style(ui.Style { focus_look: .Fill, focus_for: typing, pressed_border: typing_edge(), bg: ink(BG), radius: 18.0, border_w: 1.0, border: field_edge(), pad: ui.Insets.all(6.0) }) }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
+                for item in lines[l] {
+                    v.row("chip-$item", ui.Box { w: .Hug, max_w: room, h: .Fixed(24.0), gap: 2.0, align: .Center, style: v.style(ui.Style { bg: ink(RAISED), radius: 12.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 } }) }) { mut v =>
+                        words_in(mut v, "text", item, 13.0, SANS, TEXT)
+                        v.row("remove", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 9.0, hover_bg: edge_on(RAISED, 0.06) }) }) { mut v =>
+                            v.on_click(.Module(.Drop { key: f.key.clone(), item: item.clone() }))
+                            v.describe(0, "Remove $item from ${f.label}")
+                            icon_in(s, mut v, "icon", "close", 11.0, 0.6)
+                        }
+                    }
+                }
+                if l + 1 == lines.len() {
+                    let key = f.key.clone()
+                    v.field("typed", if items.len() == 0 { "Add..." } else { "" }, typed, ui.FieldSpec { h: .Fixed(24.0), style: v.style(ui.Style { bg: ink(BG), color: ink(if typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS), pad: ui.Insets.xy(4.0, 0.0) }) }) { move text => Msg.Module(.Type { key: key.clone(), text }) }
+                    v.on_key(.Enter, ui.Mods {}, .Module(.Add(f.key.clone())))
+                    if typed.len() == 0 && items.len() > 0 { v.on_key(.Backspace, ui.Mods {}, .Module(.Drop { key: f.key.clone(), item: items[items.len() - 1].clone() })) }
+                }
+            }
+        }
+    }
+}
+
+/// The options available now, in the saved order, with arrows to move them.
+priv fn draw_order(s: State, mut v: ui.View<Msg>, f: ModuleField, choices: Vec<ModuleAccount>) needs { Theme } {
+    if choices.len() == 0 { words_in(mut v, "none", "None set up", 13.0, SANS, MUTED); return }
+    // Saved options that aren't available now keep their place in the list.
+    let order = items_of(s.set.module, f.key)
+    for c in choices { if !order.contains(c.id) { order.push(c.id.clone()) } }
+    let shown: Vec<(u64, str, str)> = []
+    for at in 0..order.len() { for c in choices { if c.id == order[at] { shown.push((at, c.id.clone(), c.label.clone())) } } }
+    v.col("order", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..shown.len() {
+            v.row("choice-${shown[i].1}", ui.Box { h: .Fixed(36.0), gap: 4.0, align: .Center }) { mut v =>
+                line_in(mut v, "text", "${i + 1}. ${shown[i].2}", 13.0, SANS, TEXT)
+                for up in [true, false] {
+                    let can = if up { i > 0 } else { i + 1 < shown.len() }
+                    v.row(if up { "up" } else { "down" }, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 10.0, hover_bg: if can { edge_on(CARD, 0.06) } else { .None } }) }) { mut v =>
+                        if can {
+                            let other = shown[if up { i - 1 } else { i + 1 }].0
+                            let moved = order.clone()
+                            moved[shown[i].0] = order[other].clone()
+                            moved[other] = order[shown[i].0].clone()
+                            v.on_click(.Module(.Order { key: f.key.clone(), items: moved }))
+                            v.describe(0, "Move ${shown[i].2} ${if up { "up" } else { "down" }}")
+                        }
+                        icon_in(s, mut v, "icon", if up { "chevron_up" } else { "chevron_down" }, 16.0, if can { 1.0 } else { 0.45 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_field(s: State, mut v: ui.View<Msg>, f: ModuleField) needs { Theme } {
+    let key = f.key.clone()
+    let typed = s.set.module.typed.lookup(f.key) ?? ""
+    match f.kind {
+        "switch" => {
+            let on = s.set.module.values.lookup(f.key) is .Some(x) && x.as_bool() == .Some(true)
+            control_row(s, mut v, f) { mut v => switch_in(mut v, "switch", f.label, on, .Module(.Flag { key: f.key.clone(), on: !on })) }
+        },
+        "number" => control_row(s, mut v, f) { mut v =>
+            v.row("place", ui.Box { w: .Fixed(96.0) }) { mut v => field_in(mut v, "typed", f.label, typed) { move text => Msg.Module(.Type { key: key.clone(), text }) } }
+        },
+        "secret" | "preset" => control_row(s, mut v, f) { mut v => draw_picker_pill(s, mut v, f) },
+        _ => {
+            if f.kind == "text" && (f.accounts is .Some(_) || f.destinations is .Some(_)) {
+                control_row(s, mut v, f) { mut v => draw_picker_pill(s, mut v, f) }
+                if f.accounts is .Some(_) { let shown = shown_of(s, f); if shown.len() > 0 { words_in(mut v, "shown", shown, 13.0, SANS, TEXT) } }
+                return
+            }
+            v.col("labeled", ui.Box { gap: 6.0 }) { mut v =>
+                field_label(s, mut v, f)
+                if f.kind == "list" { if f.choices is .Some(c) { draw_order(s, mut v, f, c) } else { draw_list_box(s, mut v, f) } } else if f.kind == "longtext" {
+                    if s.set.module.boxes.lookup(f.key) is .Some(b) {
+                        v.col("frame", ui.Box { style: v.style(ui.Style { bg: ink(BG), radius: 18.0, border_w: 1.0, border: if b.edit.focused { typing_edge() } else { field_edge() }, clip_children: true }) }) { mut v => draw_text_box(s, mut v, "area", f.key, b.text, b.edit, "", false) }
+                    }
+                } else { field_in(mut v, "typed", "", typed) { move text => Msg.Module(.Type { key: key.clone(), text }) } }
+            }
+        },
+    }
+}
+
+priv fn draw_module_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let open: Option<ModuleField> = .None
+    for f in s.set.module.fields { if f.key == s.set.unfolded { open = .Some(f.clone()) } }
+    let .Some(f) = open else { return }
+    let account = f.accounts is .Some(_)
+    let query = typed_in(s, "menu-filter").trim().clone()
+    let picked = picked_of(s, f)
+    let rows = [o.clone() for o in options_of(s, f) if lower(o.1).contains(lower(query)) || (account && o.0 == query)]
+    let tall = std.num.min(rows.len().to_f32() * 28.0 + 8.0, 260.0)
+    let foot = account || f.kind == "secret"
+    let width: f32 = if account { 320.0 } else { 260.0 }
+    let hint: str = if account { "Search accounts or paste an ID" } else if f.destinations is .Some(_) { "Search destinations" } else { "Search" }
+    pick_menu(s, mut v, hint, width, tall, if foot { 37.0 } else { 0.0 }, .Module(.CloseMenu), { mut v =>
+        for o in rows { pick_row(s, mut v, "row-${o.0}", if f.destinations is .Some(_) { o.0 } else { "" }, o.1, o.0 == picked, .Module(if account { .Lookup { key: f.key.clone(), id: o.0.clone() } } else { .Pick { key: f.key.clone(), id: o.0.clone() } })) }
+    }) { mut v =>
+        if picked.len() > 0 { plain_button(mut v, "clear", "Clear selection", true, .Module(.Clear(f.key.clone()))) }
+        if account { plain_button(mut v, "find", "Look up ID", query.len() > 0, .Module(.Lookup { key: f.key.clone(), id: query.clone() })) } else { plain_button(mut v, "create", "Create secret", true, .Module(.NewSecret(f.key.clone()))) }
+    }
+}
+
+/// A dialog's menu, with a search box over rows `tall` points high and a foot when it has a height.
+@inline
+pub fn pick_menu(s: State, mut v: ui.View<Msg>, hint: str, width: f32, tall: f32, foot_h: f32, move close: Msg, rows: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    let height = 36.0 + tall + foot_h
+    overlay(mut v, "pick-menu", FLOAT, 0.0, s.set.menu_x - width, std.num.max(std.num.min(s.set.menu_y, v.height() - height - 8.0), 8.0), width, move close) { mut v =>
+        v.row("filter-row", ui.Box { h: .Fixed(35.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            icon_in(s, mut v, "icon", "search", 16.0, 0.6)
+            let typed = typed_in(s, "menu-filter")
+            v.field("filter", hint, typed, ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if typed.trim().len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.TypeIn { key: "menu-filter", text } }
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
+        v.scroll("rows", ui.Box { h: .Fixed(tall), pad: ui.Insets.all(4.0) }) { mut v => rows(mut v) }
+        if foot_h > 0.0 {
+            v.rect("foot-line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
+            v.row("foot", ui.Box { h: .Fixed(36.0), gap: 4.0, align: .Center, justify: .End, pad: ui.Insets.all(4.0) }) { mut v => foot(mut v) }
+        }
+    }
+}
+
+pub fn pick_row(s: State, mut v: ui.View<Msg>, key: str, target: str, text: str, on: bool, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 14.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { edge_on(FLOAT, 0.06) } else { .None }, hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        mark_of(s, mut v, target)
+        line_in(mut v, "text", text, 13.0, SANS, TEXT)
+        if on { icon_in(s, mut v, "check", "check", 14.0, 1.0) }
+    }
+}
+
+/// A button with no fill until the pointer is on it.
+priv fn plain_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 0.0), hover_bg: if enabled { edge_on(FLOAT, 0.06) } else { .None }, opacity: if enabled { 1.0 } else { 0.5 } }) }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        words_in(mut v, "text", label, 13.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+/// The dialog's frame: a title, a body that scrolls when it doesn't fit, and a foot.
+@inline
+pub fn module_frame(s: State, mut v: ui.View<Msg>, title: str, note: str, w: f32, back: bool, footed: bool, body: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    // What the body leaves room for: 16 points above and below the panel, its head and its foot. The preview's foot holds small icons, the others full buttons.
+    let around: f32 = 32.0 + if note.len() > 0 { 66.0 } else { 54.0 } + if !footed { 0.0 } else if s.modal is .Preview { .. } { 58.0 } else { 68.0 }
+    v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .CloseModal)
+                v.row("head", ui.Box { gap: if back { 8.0 } else { 12.0 }, align: if note.len() > 0 { .Start } else { .Center }, pad: ui.Insets { left: if back { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 13.0 } }) { mut v =>
+                    if back { icon_button(s, mut v, "back", "arrow_left", "Back", .CloseModal) }
+                    v.col("words", ui.Box { gap: 3.5 }) { mut v =>
+                        line_in(mut v, "title", title, 13.0, SANS_MEDIUM, TEXT)
+                        if note.len() > 0 { line_in(mut v, "note", note, 13.0, SANS, MUTED) }
+                    }
+                    if !back { icon_button(s, mut v, "close", "close", "Close", .CloseModal, 1.0, false, .Last) }
+                }
+                v.scroll("body", ui.Box { h: .Hug, max_h: v.height() - around, gap: 14.0, pad: ui.Insets { left: 20.0, top: 2.0, right: 20.0, bottom: if footed { 6.0 } else { 20.0 } } }) { mut v => body(mut v) }
+                if footed { v.row("foot", ui.Box { gap: 8.0, align: .Center, justify: .End, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v => foot(mut v) } }
+            }
+        }
+    }
+}
+
+pub fn draw_module(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    match s.modal {
+        .ModuleSetup { label, prompt } => module_frame(s, mut v, label, "", 520.0, true, true, { mut v => words_in(mut v, "prompt", prompt, 13.0, SANS, TEXT) }) { mut v =>
+            let done = s.copied == prompt
+            v.row("copy", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, pad: ui.Insets.xy(16.0, 0.0), bg: ink(BUTTON), hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON), border_w: 1.0, border: edge_on(CARD, 0.02) }) }) { mut v =>
+                v.on_click(.Copy(prompt.clone()))
+                icon_in(s, mut v, "icon", if done { "check_green" } else { "copy" }, 13.0, 1.0)
+                words_in(mut v, "text", if done { "Copied" } else { "Copy" }, 13.0, SANS_MEDIUM, TEXT)
+            }
+            if s.me.connected { pink_with_icon(s, mut v, "ask", "message_square", "Ask", .Module(.Ask(prompt.clone()))) } else { big_button(mut v, "ask", "Ask", PRIMARY, false, .Module(.Ask(prompt.clone()))) }
+        },
+        .ModuleSecret { field } => draw_new_secret(s, mut v, field),
+        _ => {
+            let f = s.set.module.clone()
+            module_frame(s, mut v, f.title, "", MODULE_W, false, true, { mut v => for field in f.fields { v.col("field-${field.key}", ui.Box {}) { mut v => draw_field(s, mut v, field) } } }) { mut v =>
+                if f.error.len() > 0 { problem(s, mut v, f.error) }
+                big_button(mut v, "save", if f.turn_on { "Turn on" } else { "Save" }, PRIMARY, !f.saving && !f.looking, .Module(.Save))
+            }
+            draw_module_menu(s, mut v)
+        },
+    }
+}

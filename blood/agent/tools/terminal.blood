@@ -1,0 +1,404 @@
+/// terminal and process_manage. Each session keeps its folder and exported variables between commands.
+namespace nako_agent.tools
+
+priv const INLINE_LIMIT: u64 = 50_000
+/// The longest a foreground command, or one wait on a background one, may hold a turn.
+priv const FOREGROUND_LIMIT_S: i64 = 600
+priv const JOB_OUTPUT_LIMIT: u64 = 2_000_000
+priv const NOTICE_LIMIT: u64 = 4_000
+
+/// Records the folder and variables even when the command itself calls `exit`.
+/// `unset` drops a connected account's logins first, so they are never written down.
+priv fn keep_state(unset: str) -> str { "$KEEP_FOLDER$unset$KEEP_ENV" }
+priv const KEEP_FOLDER: str = r#"trap '__nako_s=$?; pwd -P > "$NAKO_TERM_STATE/cwd"; "#
+priv const KEEP_ENV: str = r#"env -0 > "$NAKO_TERM_STATE/env"; exit $__nako_s' EXIT"#
+
+/// Runs a job in its own session, detached from the launcher so nothing here has to reap it.
+/// The pipe is open before this returns, so input sent straight away is kept.
+/// $1 is the job's folder, $2 the command, $3 is "pty" for a terminal.
+priv const LAUNCH: str = r#"mkfifo -m 600 "$1/in" && exec 3<>"$1/in" || exit 1
+setsid bash -c '
+if [ "$3" = pty ]; then script -qfec "stty cols 120 rows 40; $2" /dev/null <&3 3>&- >"$1/out" 2>&1
+else bash -c "$2" <&3 3>&- >"$1/out" 2>&1; fi
+echo $? > "$1/exit.new"; mv "$1/exit.new" "$1/exit"' job "$1" "$2" "$3" </dev/null >/dev/null 2>&1 &
+echo $!"#
+
+/// A chat that can be told later that a job ended.
+priv fn can_resume(ctx: ToolContext) -> bool {
+    ctx.chat_id != "" && (ctx.platform == "portal" || ctx.platform == "slack" || ctx.platform == "discord")
+}
+
+priv fn is_noise(key: str) -> bool { key == "_" || key == "SHLVL" || key == "PWD" || key == "OLDPWD" || key == "NAKO_TERM_STATE" }
+
+priv fn shell_of(ctx: ToolContext) -> Shell needs { ToolState } {
+    if ToolState.shell(work_key(ctx)) is .Some(kept) { return kept.clone() }
+    Shell { cwd: ctx.cwd.clone(), env: ToolState.env() }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { stat_of(path) is .Some(st) && st.kind is .Dir }
+
+/// The connected logins a command had, then the vault's secrets.
+priv fn hidden(own: Vec<nako_agent.vault.Secret>, root_home: str) -> Vec<nako_agent.vault.Secret> needs { std.sys.Fs, std.sys.Clock } fails { nako_agent.vault.BadToken } {
+    let all = own.clone()
+    all.append_cloned(nako_agent.vault.read_secrets(root_home)?)
+    all
+}
+
+priv fn run_foreground(ctx: ToolContext, command: str, timeout_s: i64, workdir: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, ToolState, HostTools } fails { std.sys.IoError, nako_agent.vault.BadToken }
+{
+    let shell = shell_of(ctx)
+    // Read up front, so a vault that can't be opened stops the command instead of its output.
+    let _ = nako_agent.vault.read_secrets(ctx.root_home)?
+    let cwd = if workdir == "" { shell.cwd.clone() } else { expand_path(workdir, shell.cwd) }
+    if !is_dir(cwd) { return error("Working directory not found: $cwd") }
+    let work = work_env(ctx, shell.env)? ?? return error("Chat unavailable")
+    let state = "${scratch_dir(ctx.root_home)?}/term-${random_name()}"
+    std.sys.Fs.create_dir_mode(state, 0o700)?
+    defer { let _ = (try std.sys.Fs.remove_tree(state)).ok() }
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "${keep_state(if work.added.len() > 0 { "unset ${std.text.join(work.added, " ")}; " } else { "" })}\n$command")
+    cmd.cwd = cwd.clone()
+    let env = work.env.clone()
+    env.retain { entry => !entry.starts_with("NAKO_SESSION_ID=") && !entry.starts_with("NAKO_HOME=") }
+    for entry in ["NAKO_TERM_STATE=$state", "NAKO_SESSION_ID=${ctx.session}", "NAKO_HOME=${ctx.root_home}"] { env.push(entry.clone()) }
+    cmd.env = .Some(move env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Capture
+    options.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd, options)?
+    let deadline = std.sys.Clock.now() + timeout_s.to_u64() * 1_000_000_000
+    let output = std.bytes.Bytes.new()
+    let timed_out = false
+    let ended = false
+    while !ended {
+        if std.sys.Clock.now() >= deadline { timed_out = true; break }
+        if call_over(ctx) { break }
+        ended = try { child.read_stdout_within(mut output, 100_000_000)? == 0 } catch {
+            std.sys.IoError { kind, .. } => !(kind is .TimedOut)
+        }
+    }
+    // A command ended by a signal has no exit code.
+    let code: Option<i64> = .None
+    if ended {
+        code = match std.sys.IoChild.close_exit(move child)? { .Code { code } => .Some(code.to_i64()), _ => .None }
+    } else {
+        std.sys.IoChild.abort(move child)
+        if timed_out { code = .Some(124) }
+    }
+    // A command killed before its trap ran leaves nothing here, and the shell stays as it was.
+    if (try std.sys.Fs.read("$state/env")).ok() is .Some(raw) {
+        let kept: Vec<str> = []
+        for entry in std.text.from_utf8_lossy(raw).split("\0") {
+            let at = (try entry.find("=")).ok() ?? 0
+            if at > 0 && !is_noise(entry[..at]) && !work.added.contains(entry[..at]) { kept.push(entry.clone()) }
+        }
+        let place = std.sys.Fs.read_text("$state/cwd") ?? ""
+        if place.ends_with("\n") { place = place[..place.len() - 1].clone() }
+        // What the shell itself had under those names comes back.
+        for entry in shell.env { if work.added.contains(env_name(entry)) { kept.push(entry.clone()) } }
+        shell.env = move kept
+        if workdir == "" && place != "" { shell.cwd = place }
+        ToolState.set_shell(work_key(ctx), shell)
+    }
+    let shown = nako_agent.vault.redact(std.text.from_utf8_lossy(output), hidden(work.secrets, ctx.root_home)?)
+    let o = std.json.object()
+    o.push("exit_code", match code { .Some(n) => int(n), .None => .Null })
+    o.push("cwd", text(shell.cwd))
+    if shown.len() > INLINE_LIMIT && nako_agent.text.units(shown) > INLINE_LIMIT {
+        let path = spill(ctx.root_home, "terminal", shown)?
+        o.push("output", text(head_tail(shown, INLINE_LIMIT, "\n[full output saved to $path]")))
+        o.push("output_file", text(path))
+    } else { o.push("output", text(shown)) }
+    if timed_out { o.push("error", text("Command timed out after ${timeout_s}s and was killed")) }
+    o.finish()
+}
+
+priv fn start_job(ctx: ToolContext, command: str, workdir: str, pty: bool, notify: bool) -> Job
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, ToolState, HostTools } fails { std.sys.IoError, NotStarted, nako_agent.vault.BadToken }
+{
+    let shell = shell_of(ctx)
+    let cwd = if workdir == "" { shell.cwd.clone() } else { expand_path(workdir, shell.cwd) }
+    let _ = nako_agent.vault.read_secrets(ctx.root_home)?
+    if !is_dir(cwd) { fail NotStarted { why: "Working directory not found: $cwd" } }
+    if pty && !installed("script") { fail NotStarted { why: "pty=true needs the script command (util-linux)" } }
+    let work = work_env(ctx, shell.env)? ?? fail NotStarted { why: "Chat unavailable" }
+    let dir = "${scratch_dir(ctx.root_home)?}/job-${random_name()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let cmd = std.sys.command("bash")
+    for a in ["-c", LAUNCH.clone(), "launch", dir.clone(), command.clone(), if pty { "pty" } else { "" }] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(work.env.clone())
+    let ran = std.sys.Process.run_status(cmd)?
+    let pid = std.num.parse_u64(nako_agent.text.trim(ran.stdout)) ?? fail NotStarted { why: "The job didn't start: ${nako_agent.text.trim(ran.stderr)}" }
+    let job = Job {
+        id: "proc_${ToolState.next_job()}", session: ctx.session.clone(), command: command.clone(), cwd, pty, pid, dir,
+        root_home: ctx.root_home.clone(), started_ns: std.sys.Clock.now(),
+        started_at: std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0, notify, platform: ctx.platform.clone(), chat_id: ctx.chat_id.clone(), turn: ctx.turn.clone(),
+        scope: work_scope(ctx), secrets: work.secrets.clone(),
+    }
+    ToolState.put_job(job)
+    job
+}
+
+pub struct NotStarted { pub why: str }
+
+/// The job with its exit code filled in once it has ended.
+priv fn refresh(id: str) -> Option<Job> needs { std.sys.Fs, std.sys.Process, ToolState } {
+    let .Some(job) = ToolState.job(id) else { return .None }
+    if job.exit_code.is_some() { return .Some(job) }
+    // Look for the process first: one that ends in between has written its code by the read below.
+    let alive = try { std.sys.Process.kill(job.pid, 0)?; true } catch { std.os.Errno { .. } => false }
+    let code = (try std.num.parse_i64(nako_agent.text.trim(std.sys.Fs.read_text("${job.dir}/exit") ?? ""))).ok()
+    if code.is_none() && !alive { code = .Some(137) }
+    if code.is_some() {
+        job.exit_code = code
+        ToolState.put_job(job)
+    }
+    .Some(job)
+}
+
+priv fn read_part(path: str, from: u64, count: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    while bytes.len() < count { if std.sys.Fs.read_at(fd, from + bytes.len(), count - bytes.len(), mut bytes)? == 0 { break } }
+    bytes
+}
+
+priv struct Output { shown: str, end: u64 }
+
+/// Output after `after`, at most the newest 2 MB, without secrets, and how far it reaches. What may be the start of a
+/// secret, or part of a character, waits until the job prints more.
+priv fn read_output(job: Job, after: u64) -> Output needs { std.sys.Fs, std.sys.Clock } fails { nako_agent.vault.BadToken } {
+    let none = Output { shown: "", end: after }
+    let path = "${job.dir}/out"
+    let size = match stat_of(path) { .Some(st) => st.len, .None => 0 }
+    if size <= after { return none }
+    let secrets = hidden(job.secrets, job.root_home)?
+    let from = std.num.max(after, if size > JOB_OUTPUT_LIMIT { size - JOB_OUTPUT_LIMIT } else { 0 })
+    let bytes = read_part(path, from, size - from) ?? return none
+    // Skipping old output may land inside a secret, whose rest would no longer be recognized.
+    let start = if from > after { rest_of_secret(path, from, secrets) } else { 0 }
+    let end = bytes.len()
+    if job.exit_code.is_none() {
+        end = nako_agent.vault.readable_end(bytes.view_of(), secrets)
+        let back: u64 = 1
+        while back <= 3 && back <= end {
+            let b = bytes.view_of()[end - back]
+            if b >= 0xc0 {
+                let wide: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+                if wide > back { end -= back }
+                break
+            }
+            if b < 0x80 { break }
+            back += 1
+        }
+    }
+    if end <= start { return none }
+    Output { shown: nako_agent.vault.redact(std.text.from_utf8_lossy(bytes.view_of()[start..end]), secrets), end: from + end }
+}
+
+/// Output the agent hasn't read yet.
+priv fn take_new(id: str) -> str needs { std.sys.Fs, std.sys.Clock, ToolState } fails { nako_agent.vault.BadToken } {
+    let .Some(job) = ToolState.job(id) else { return "" }
+    let new = read_output(job, job.delivered)?
+    if new.end > job.delivered { job.delivered = new.end; ToolState.put_job(job) }
+    new.shown
+}
+
+/// Every background command that still runs.
+pub fn running_jobs() -> Vec<Job> needs { std.sys.Fs, std.sys.Process, ToolState } {
+    let out: Vec<Job> = []
+    for job in ToolState.jobs() { if refresh(job.id) is .Some(now) && now.exit_code.is_none() { out.push(now.clone()) } }
+    out
+}
+
+/// The background jobs a chat started, with what became of them.
+pub fn session_jobs(session: str) -> Vec<Job> needs { std.sys.Fs, std.sys.Process, ToolState } {
+    let out: Vec<Job> = []
+    for held in ToolState.jobs() { if held.session == session && refresh(held.id) is .Some(job) { out.push(job.clone()) } }
+    out
+}
+
+/// The last lines of a job's output. `total_chars` counts UTF-16 units of all of it.
+pub struct JobLog { pub lines: str, pub total_chars: u64 }
+
+/// A job's output for a person to look at. The agent still gets all of it. None when `session` has no such job.
+pub fn job_log(session: str, id: str, lines: u64) -> Option<JobLog> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ToolState } fails { nako_agent.vault.BadToken } {
+    let .Some(job) = refresh(id) else { return .None }
+    if job.session != session { return .None }
+    let all = read_output(job, 0)?.shown
+    let rows = all.split("\n")
+    let keep = std.num.min(std.num.max(lines, 1), rows.len())
+    .Some(JobLog { lines: std.text.join(rows.slice(rows.len() - keep, rows.len()), "\n"), total_chars: nako_agent.text.units(all) })
+}
+
+/// How many bytes after `from` still belong to a secret that began before it.
+priv fn rest_of_secret(path: str, from: u64, secrets: Vec<nako_agent.vault.Secret>) -> u64 needs { std.sys.Fs } {
+    let reach: u64 = 0
+    for s in secrets { reach = std.num.max(reach, s.value.len()) }
+    let back = std.num.min(reach, from)
+    let around = read_part(path, from - back, back + reach) ?? return 0
+    nako_agent.vault.past_secret(around.view_of(), back, secrets) - back
+}
+
+priv fn describe(job: Job) -> std.json.ObjectBuilder needs { std.sys.Clock } {
+    let o = std.json.object()
+    o.push("session_id", text(job.id))
+    o.push("command", text(job.command))
+    o.push("cwd", text(job.cwd))
+    o.push("pty", yes_no(job.pty))
+    o.push("status", text(if job.exit_code.is_none() { "running" } else { "exited" }))
+    o.push("exit_code", match job.exit_code { .Some(code) => int(code), .None => .Null })
+    o.push("uptime_s", int(uptime(job)))
+    o
+}
+
+priv fn uptime(job: Job) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - job.started_ns + 500_000_000) / 1_000_000_000).to_i64() }
+
+/// Ends a job and everything it started.
+priv fn kill_job(id: str) needs { std.sys.Fs, std.sys.Process, ToolState } fails { std.sys.IoError } {
+    let .Some(job) = refresh(id) else { return }
+    if job.exit_code.is_some() { return }
+    job.killed = true
+    ToolState.put_job(job)
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["bash", "-c", "kill -KILL -- -${job.pid}"]))?
+}
+
+priv fn terminal(args: std.json.Value, ctx: ToolContext) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, ToolState, HostTools } fails { std.sys.IoError, nako_agent.vault.BadToken }
+{
+    let command = arg_text(args, "command")
+    let timeout = arg_int(args, "timeout")
+    let background = arg_bool(args, "background")
+    let chat = can_resume(ctx)
+    let wanted = searched_skill(command)
+    if wanted != "" && nako_agent.skills.find_skill(ctx.root_home, wanted)? is .Some(skill) {
+        return error("Search not started. $wanted is in ${skill.dir}. Use that folder or skill_view instead of scanning the disk.")
+    }
+    if !background && searches_whole_disk(command) {
+        return error("Command not started. A find over the whole disk or home folder usually times out. Search the likely folders, add -maxdepth, or run it with background=true.")
+    }
+    let waits = shell_wait(command)
+    let head = nako_agent.text.trim(command)
+    let looping = matches(r"^(while|until|for)\s", head) && (waits == "poll: ci or review" || waits == "poll: process" || waits == "poll: systemd unit")
+    if !background && chat && looping && timeout > 30 {
+        return error("Polling loop not started. Run it with background=true, tell the user it started, and end the turn.")
+    }
+    let long = timeout > FOREGROUND_LIMIT_S
+    let asked = background || (chat && standalone_watch(command))
+    if !asked && !long { return run_foreground(ctx, command, timeout, arg_text(args, "workdir"))? }
+    let notify = if !asked { true } else { match args.get_view("notify") { .Some(v) => v.as_bool() ?? chat, .None => chat } }
+    try {
+        let job = start_job(ctx, command, arg_text(args, "workdir"), arg_bool(args, "pty"), notify)?
+        let o = describe(job)
+        if asked {
+            o.push("notify", yes_no(notify))
+            o.push("note", text(if notify { "Job started. Tell the user now; this chat will hear when it exits." } else { "Job started. Tell the user now; exit notifications are off." }))
+        } else {
+            o.push("note", text("A foreground command may run ${FOREGROUND_LIMIT_S}s at most, so this one runs in the background. This chat is told when it exits: end the turn instead of waiting on it."))
+        }
+        o.finish()
+    } catch {
+        NotStarted { why } => error(why)
+        nako_agent.vault.BadToken { why } => error(why)
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+priv fn process_manage(args: std.json.Value, ctx: ToolContext) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolState } fails { std.sys.IoError, nako_agent.vault.BadToken }
+{
+    let action = arg_text(args, "action")
+    if action == "list" {
+        let all: buf<std.json.Value> = std.buf.new()
+        for held in ToolState.jobs() { if held.scope == work_scope(ctx) && refresh(held.id) is .Some(job) { all.push(describe(job).finish()) } }
+        let o = std.json.object()
+        o.push("processes", .List { items: move all })
+        return o.finish()
+    }
+    let id = arg_text(args, "session_id")
+    if id == "" { return error("$action needs session_id") }
+    let .Some(job) = refresh(id) else { return error("No process $id") }
+    if job.scope != work_scope(ctx) { return error("No process $id") }
+    if action == "write" || action == "submit" {
+        let .Some(data) = arg_opt(args, "data") else { return error("$action needs data") }
+        if job.exit_code.is_some() { return error("$id has exited") }
+        let sent = if action == "write" { data.clone() } else { "$data${if job.pty { "\r" } else { "\n" }}" }
+        let fd = std.sys.Fs.open("${job.dir}/in", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, sent)?
+        return describe(job).finish()
+    }
+    if action == "kill" { kill_job(id)? }
+    let chat = can_resume(ctx)
+    if action == "wait" && chat && job.session != ctx.session { return error("This job belongs to another chat.") }
+    // A job that was just killed is gone within moments; a wait outside a chat lasts as long as asked.
+    let seconds = if action == "kill" { 5.0 } else if action == "wait" && !chat {
+        std.num.min((match args.get_view("timeout") { .Some(v) => v.as_f64() ?? 30.0, .None => 30.0 }), FOREGROUND_LIMIT_S.to_f64())
+    } else { 0.0 }
+    let deadline = std.sys.Clock.now() + (seconds * 1_000_000_000.0).to_u64()
+    while std.sys.Clock.now() < deadline && !call_over(ctx) {
+        if refresh(id) is .Some(now_at) && now_at.exit_code.is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let latest = refresh(id) ?? job.clone()
+    let o = describe(latest)
+    o.push("output", text(take_new(id)?))
+    if action == "wait" {
+        if chat { o.push("notify", yes_no(latest.notify)) }
+        if chat && latest.exit_code.is_none() { o.push("note", text("Still running. Report its status now instead of waiting.")) }
+        else { o.push("timed_out", yes_no(latest.exit_code.is_none())) }
+    }
+    o.finish()
+}
+
+/// A job that ended on its own; `text` is what its chat should be told.
+pub struct JobNotice { pub session: str, pub job: str, pub platform: str, pub chat_id: str, pub turn: str, pub text: str }
+
+/// The jobs that ended since the last call and asked for a notice. A job Nako killed is not news.
+pub fn take_notices() -> Vec<JobNotice> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolState } {
+    let out: Vec<JobNotice> = []
+    for held in ToolState.jobs() {
+        if !held.notify || held.told { continue }
+        let .Some(job) = refresh(held.id) else { continue }
+        let .Some(code) = job.exit_code else { continue }
+        let output = ""
+        let command = ""
+        try {
+            output = nako_agent.text.tail(nako_agent.text.trim_end(take_new(job.id)?), NOTICE_LIMIT)
+            command = nako_agent.vault.redact(job.command, hidden(job.secrets, job.root_home)?)
+        } catch { nako_agent.vault.BadToken { why } => { output = "Hidden: $why"; command = "hidden" } }
+        if ToolState.job(job.id) is .Some(done) { done.told = true; ToolState.put_job(done) }
+        if job.killed { continue }
+        let tail = if output == "" { "It printed nothing new." } else { "Last output:\n$output" }
+        out.push(JobNotice {
+            session: job.session.clone(), job: job.id.clone(), platform: job.platform.clone(), chat_id: job.chat_id.clone(), turn: job.turn.clone(),
+            text: "[Background process ${job.id} exited with code $code after ${uptime(job)}s. This is not a message from the user.\nCommand: ${nako_agent.text.head(command, 300)}\n$tail]",
+        })
+    }
+    out
+}
+
+/// Ends every job and removes its files, and ends running code.
+pub fn stop_jobs() needs { std.sys.Fs, std.sys.Process, ToolState } {
+    ToolState.stop_all_code()
+    for job in ToolState.jobs() {
+        let _ = (try kill_job(job.id)).ok()
+        let _ = (try std.sys.Fs.remove_tree(job.dir)).ok()
+    }
+}
+
+/// Ends the jobs one turn started.
+pub fn stop_turn_jobs(turn: str) needs { std.sys.Fs, std.sys.Process, ToolState } {
+    for job in ToolState.jobs() { if job.turn == turn { let _ = (try kill_job(job.id)).ok() } }
+}
+
+/// Ends the jobs a chat started, and its running code. Their output goes when Nako stops.
+pub fn stop_session_jobs(session: str) needs { std.sys.Fs, std.sys.Process, ToolState } {
+    ToolState.stop_code(session)
+    for job in ToolState.jobs() { if job.session == session { let _ = (try kill_job(job.id)).ok() } }
+}

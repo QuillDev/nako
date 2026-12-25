@@ -1,0 +1,161 @@
+/// Using and saving passkeys through an authenticator made up inside Chrome for a moment. Ported from gateway/auth/passkeys.ts.
+namespace nako_server
+
+priv struct Authenticator { id: str, script: str }
+
+/// `why` is a problem worth telling. Without one, and not asserted, the page went on without asking.
+priv struct PasskeyUse { asserted: bool, why: str, info: Option<PasskeyInfo> }
+
+@derive(std.Json)
+priv struct PasskeySaved { status: str, @std.Json(omit_empty: true) passkey: Option<PasskeyInfo> = .None, url: str, @std.Json(omit_empty: true) reason: Option<str> = .None, message: str }
+
+priv struct RegisterAsk { home: str, url: str, selector: str, click_text: str, account: str, name: str, label: str, until: u64 }
+
+/// Fills `a` as it goes, so what was made is also removed when this fails halfway.
+priv fn open_authenticator(mut a: Authenticator, mut t: SignInTab, mut h: PrivateHold) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    keep_hold(mut h)?
+    t.news = []
+    let _ = t.ask("WebAuthn.enable", [("enableUI", js_flag(false))])?
+    let options = js_object([("protocol", js_text("ctap2")), ("transport", js_text("internal")), ("hasResidentKey", js_flag(true)), ("hasUserVerification", js_flag(true)), ("isUserVerified", js_flag(true)), ("automaticPresenceSimulation", js_flag(true))])
+    a.id = nako_gateway.json_text(t.ask("WebAuthn.addVirtualAuthenticator", [("options", options)])?, "authenticatorId") ?? fail Snag { why: "Chrome made no authenticator" }
+    a.script = nako_gateway.json_text(t.ask("Page.addScriptToEvaluateOnNewDocument", [("source", js_text(NATIVE_ON))])?, "identifier") ?? ""
+}
+
+/// Takes the passkey out of Chrome again, also in a stopped turn. Closing the connection does the same.
+priv fn close_authenticator(a: Authenticator, mut t: SignInTab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+    if a.script != "" { t.tidy("Page.removeScriptToEvaluateOnNewDocument", [("identifier", js_text(a.script))]) }
+    t.tidy("Runtime.evaluate", [("expression", js_text(NATIVE_OFF))])
+    if a.id != "" { t.tidy("WebAuthn.removeVirtualAuthenticator", [("authenticatorId", js_text(a.id))]) }
+    t.tidy("WebAuthn.disable", [])
+    // Reports can carry the private key.
+    t.news = []
+}
+
+priv fn kept_passkeys(a: Authenticator, mut t: SignInTab) -> Vec<std.json.Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    list_items(nako_gateway.json_get(t.ask("WebAuthn.getCredentials", [("authenticatorId", js_text(a.id))])?, "credentials"))
+}
+
+/// What Chrome reported about its credential, newest last.
+priv fn reported(a: Authenticator, t: SignInTab, method: str) -> Vec<std.json.Value> {
+    [nako_gateway.json_get(n.params, "credential") for n in t.news if n.method == method && nako_gateway.json_text(n.params, "authenticatorId") == .Some(a.id.clone())]
+}
+
+/// Presses the button given by selector or text, else the only passkey button. Answers why it couldn't, or "".
+priv fn press_passkey_button(mut t: SignInTab, selector: str, click_text: str, register: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    if selector != "" { return if t.is_true(CLICK_SELECTOR, [js_text(selector)])? { "" } else { "No visible element matched selector $selector." } }
+    if click_text != "" {
+        let said = t.run(CLICK_TEXT, [js_text(std.text.lower(nako_agent.text.trim(click_text)))], CDP_NS)?
+        if nako_gateway.json_flag(said, "clicked") { return "" }
+        return if nako_gateway.json_flag(said, "ambiguous") { "Multiple visible buttons matched \"$click_text\"; pass a more specific selector." } else { "No visible button matched \"$click_text\"." }
+    }
+    if t.is_true(CLICK_PASSKEY, [js_text(if register { ADD_PASSKEY_LABELS } else { USE_PASSKEY_LABELS })])? { return "" }
+    "No single passkey ${if register { "registration" } else { "sign-in" }} button found; pass selector or click_text."
+}
+
+priv fn passkey_param(k: SavedPasskey) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("credentialId", js_text(k.credential_id)), ("isResidentCredential", js_flag(k.resident)), ("rpId", js_text(k.rp_id)), ("privateKey", js_text(k.private_key)), ("signCount", std.json.Value.from_i64(k.sign_count))]
+    if (k.user_handle ?? "") != "" { fields.push(("userHandle", js_text(k.user_handle ?? ""))) }
+    if k.backup_eligibility is .Some(b) { fields.push(("backupEligibility", js_flag(b))) }
+    if k.backup_state is .Some(b) { fields.push(("backupState", js_flag(b))) }
+    js_object(fields)
+}
+
+/// Lends one saved passkey to the page, and takes it back whatever happens.
+priv fn use_passkey(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, e: PasskeyEntry, early: bool) -> PasskeyUse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    let a = Authenticator { id: "", script: "" }
+    let done = try { lend_passkey(mut a, mut f, mut t, mut h, s, e, early)? }
+    close_authenticator(a, mut t)
+    done?
+}
+
+priv fn lend_passkey(mut a: Authenticator, mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, e: PasskeyEntry, early: bool) -> PasskeyUse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    let until = std.num.min(f.plan.until, std.sys.Clock.now() + 10_000 * MS)
+    open_authenticator(mut a, mut t, mut h)?
+    // Making it took a few steps, so the page and the hold are checked again.
+    if check_target(f, mut t, mut h, s, "passkey")?.is_some() { fail Snag { why: "The page changed" } }
+    let _ = t.ask("WebAuthn.addCredential", [("authenticatorId", js_text(a.id)), ("credential", passkey_param(e.key))])?
+    let _ = t.ask("Runtime.evaluate", [("expression", js_text(NATIVE_ON))])?
+    let (pressed, why) = ask_for_passkey(a, mut f, mut t, mut h, s, early)?
+    if why != "" { return PasskeyUse { asserted: false, why, info: .None } }
+    let seen = reported(a, t, "WebAuthn.credentialAsserted")
+    if !pressed && seen.len() == 0 { return PasskeyUse { asserted: false, why: "", info: .None } }
+    while seen.len() == 0 && std.sys.Clock.now() < until {
+        keep_hold(mut h)?
+        for c in kept_passkeys(a, mut t)? { if nako_gateway.json_text(c, "credentialId") == .Some(e.key.credential_id.clone()) && (nako_gateway.json_get(c, "signCount").as_i64() ?? 0) > e.key.sign_count { seen.push(c.clone()) } }
+        if seen.len() == 0 { t.pause(150)?; seen = reported(a, t, "WebAuthn.credentialAsserted") }
+    }
+    if seen.len() == 0 { return PasskeyUse { asserted: false, why: "", info: .None } }
+    t.pause(200)?
+    for c in kept_passkeys(a, mut t)? { if nako_gateway.json_text(c, "credentialId") == .Some(e.key.credential_id.clone()) { seen.push(c.clone()) } }
+    let count = e.key.sign_count
+    let backed_up = e.key.backup_state
+    for c in seen {
+        count = std.num.max(count, nako_gateway.json_get(c, "signCount").as_i64() ?? 0)
+        if nako_gateway.json_get(c, "backupState").as_bool() is .Some(b) { backed_up = .Some(b) }
+    }
+    let info = count_passkey_use(f.plan.home, e.name, count, backed_up) ?? fail Snag { why: "The passkey could not be saved" }
+    PasskeyUse { asserted: true, why: "", info }
+}
+
+/// Makes the page ask for the passkey. Answers whether it may ask now, and why not when something went wrong.
+priv fn ask_for_passkey(a: Authenticator, mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, early: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    if reported(a, t, "WebAuthn.credentialAsserted").len() > 0 { return (true, "") }
+    if !early { return (true, click_passkey(f, mut t, mut h, s)?) }
+    if s.chooser_has { let _ = choose_way(mut f, mut t, s)? } else { let _ = enter_account(mut f, mut t, mut h, s)? }
+    if reported(a, t, "WebAuthn.credentialAsserted").len() > 0 { return (true, "") }
+    let next = read_page(mut t, f.expected, CDP_NS)?
+    if next.origin != s.origin || next.password.is_some() || next.totp.is_some() || next.failed || next.device_prompt || next.captcha { return (false, "") }
+    if !next.passkey_option || reported(a, t, "WebAuthn.credentialAsserted").len() > 0 { return (true, "") }
+    (true, click_passkey(f, mut t, mut h, next)?)
+}
+
+// Registering
+
+priv fn catch_passkey(mut a: Authenticator, ask: RegisterAsk, mut t: SignInTab, mut h: PrivateHold) -> (Option<std.json.Value>, str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+    open_authenticator(mut a, mut t, mut h)?
+    keep_hold(mut h)?
+    let why = press_passkey_button(mut t, ask.selector, ask.click_text, true)?
+    if why != "" { t.pause(300)?; if reported(a, t, "WebAuthn.credentialAdded").len() == 0 { return (.None, why) } }
+    while std.sys.Clock.now() < ask.until {
+        keep_hold(mut h)?
+        // The list has the newest count, so it is used even after a report.
+        let kept = kept_passkeys(a, mut t)?
+        if kept.len() > 0 { return (.Some(kept[0].clone()), "") }
+        t.pause(150)?
+    }
+    (.None, "")
+}
+
+/// Has the site make a passkey, saves it in the vault and takes it out of Chrome.
+priv fn register_passkey(ask: RegisterAsk, mut t: SignInTab, mut h: PrivateHold) -> PasskeySaved needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag, Refused } {
+    if ask.url != "" { if (t.address() ?? "") != ask.url { t.go(ask.url, std.num.max(ask.until, std.sys.Clock.now() + 3_000 * MS))? } }
+    let live = t.address()?
+    let shown = clean_uri(live)
+    let page = try { passkey_page(live)? } catch { Refused { message, .. } => return PasskeySaved { status: "origin_mismatch", url: shown, reason: .Some("disallowed_origin"), message } }
+    let a = Authenticator { id: "", script: "" }
+    let got = try { catch_passkey(mut a, ask, mut t, mut h)? }
+    close_authenticator(a, mut t)
+    // Chrome's own words stay out of the answer, since they could repeat the key.
+    let (found, why) = try { got? } catch { Snag { why } => return PasskeySaved { status: "failed", url: shown, reason: .Some("cdp_error"), message: if why == CANCELLED || why == HOLD_LOST || why == CDP_GONE { why } else { "Chrome could not register the passkey." } } }
+    if why != "" { return PasskeySaved { status: "failed", url: shown, reason: .Some("trigger_not_found"), message: why } }
+    let .Some(c) = found else { return PasskeySaved { status: "timeout", url: clean_uri(t.address() ?? live), reason: .Some("registration_timeout"), message: "Timed out waiting for the site to register a passkey." } }
+    let host = std.text.lower(page.host)
+    let rp = std.text.lower(nako_agent.text.trim(nako_gateway.json_text(c, "rpId") ?? host))
+    if !rp_matches(rp, host) { return PasskeySaved { status: "origin_mismatch", url: shown, reason: .Some("rp_id_mismatch"), message: "Refused to store passkey: RP ID \"$rp\" does not match page host \"$host\"." } }
+    let w = PasskeyWrite {
+        name: some_text(.Some(ask.name.clone())), rp_id: rp, origin: page.origin(), account: if ask.account != "" { .Some(ask.account.clone()) } else { nako_gateway.json_text(c, "userName") }, label: .Some(ask.label.clone()),
+        credential_id: nako_gateway.json_text(c, "credentialId") ?? "", private_key: nako_gateway.json_text(c, "privateKey") ?? "", user_handle: nako_gateway.json_text(c, "userHandle"),
+        is_resident_credential: .Some(nako_gateway.json_get(c, "isResidentCredential").as_bool() ?? true), sign_count: .Some(nako_gateway.json_get(c, "signCount").as_i64() ?? 0),
+        backup_eligibility: nako_gateway.json_get(c, "backupEligibility").as_bool(), backup_state: nako_gateway.json_get(c, "backupState").as_bool(),
+        user_name: nako_gateway.json_text(c, "userName"), user_display_name: nako_gateway.json_text(c, "userDisplayName"),
+    }
+    let info = try { save_passkey(ask.home, w)? } catch { Refused { status, message } => fail Refused { status, message }, _ => fail refuse("The passkey could not be saved") }
+    let end = std.sys.Clock.now() + 1_200 * MS
+    let after = live.clone()
+    while after == live && std.sys.Clock.now() < end {
+        if (try t.pause(150)).is_err() { break }
+        after = t.address() ?? after
+    }
+    let who = info.account ?? ""
+    PasskeySaved { status: "registered", url: clean_uri(after), message: "Saved passkey ${info.name} for ${info.rp_id}${if who == "" { "" } else { " ($who)" }}.", passkey: .Some(info) }
+}

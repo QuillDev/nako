@@ -1,0 +1,106 @@
+/// Desktop alerts, through the notification service on the session bus.
+namespace nako_desktop
+
+/// `session` is the chat a click opens, or empty for a test alert.
+pub struct Alert { pub session: str, pub title: str, pub body: str }
+
+priv const SERVICE: str = "org.freedesktop.Notifications"
+priv const PLACE: str = "/org/freedesktop/Notifications"
+priv const LISTEN_NS: u64 = 200_000_000
+
+/// `text` as a quoted GVariant string.
+priv fn quoted(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "").replace("\0", "")}'" }
+
+priv fn bus_call(method: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Refused } {
+    let all: Vec<str> = ["call", "--session", "--timeout", "5", "--dest", SERVICE, "--object-path", PLACE, "--method", "$SERVICE.$method", "--"]
+    all.append_cloned(args)
+    let out = std.sys.run_bytes(std.sys.Command { program: "gdbus", args: all, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 8_000_000_000 }, 0)?
+    if !(out.status is .Code { code: 0 }) { fail Refused { message: "Desktop notification was not delivered" } }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+/// The number after "uint32 ", or empty.
+priv fn number_in(text: str) -> str {
+    let at = text.find("uint32 ") ?? return ""
+    let from = at + "uint32 ".len()
+    let to = from
+    while to < text.len() && text.byte(to) >= '0' && text.byte(to) <= '9' { to += 1 }
+    cut(text, from, to)
+}
+
+/// Shows an alert and returns its number.
+priv fn show_alert(alert: Alert) -> str needs { std.sys.Process } fails { std.sys.IoError, Refused } {
+    let can = bus_call("GetCapabilities", [])?
+    let body = if can.contains("'body-markup'") { alert.body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") } else { alert.body.clone() }
+    let actions = if can.contains("'actions'") && alert.session.len() > 0 { "['default', '']" } else { "@as []" }
+    number_in(bus_call("Notify", [quoted("Nako Blood"), "uint32 0", quoted(""), quoted(alert.title), quoted(body), actions, "{'urgency': <byte 1>, 'sound-name': <'message-new-instant'>}", "int32 -1"])?)
+}
+
+/// Prints every signal the service sends. `setpriv` ends it with this app, even when the app is killed.
+pub fn bus_listener(service: str, place: str) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in ["setpriv", "--pdeathsig", "TERM", "gdbus", "monitor", "--session", "--dest", service.clone(), "--object-path", place.clone()] {
+        let b = std.bytes.Bytes.new()
+        b.push_str(word)
+        argv.push(move b)
+    }
+    std.sys.RawCommand.new(move argv)
+}
+
+/// Handles the whole lines in `heard`, and keeps the rest for later.
+priv fn hear_clicks(mut heard: std.bytes.Bytes, mut shown: Map<str, str>, mut token: str, news: std.sync.Channel<News>) {
+    let text = std.text.from_utf8_lossy(heard.view_of())
+    let lines = [line.clone() for line in text.split("\n")]
+    let rest = lines[lines.len() - 1].clone()
+    for i in 0..lines.len() - 1 {
+        let id = number_in(lines[i])
+        if lines[i].contains(".ActivationToken (") {
+            // It comes just before the click it belongs to.
+            let parts = lines[i].split("'")
+            token = if parts.len() > 1 { parts[1].clone() } else { "" }
+        } else if lines[i].contains(".ActionInvoked (") {
+            if shown.lookup(id) is .Some(session) { let _ = news.send(News.AlertClicked { session: session.clone(), token: std.mem.replace(mut token, "") }) }
+        } else if lines[i].contains(".NotificationClosed (") { let _ = shown.remove(id) }
+    }
+    heard.clear()
+    heard.push_str(rest)
+}
+
+/// Shows alerts while listening for clicks on them. Returns when either stops.
+priv fn show_and_listen(first: Alert, asks: std.sync.Channel<Alert>, news: std.sync.Channel<News>) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let ear = std.sys.spawn_stdout_raw(bus_listener(SERVICE, PLACE), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    defer std.sys.ReadPipeChild.abort(move ear)
+    let shown: Map<str, str> = Map.new()
+    let heard = std.bytes.Bytes.new()
+    let token: str = ""
+    let next: Option<Alert> = .Some(Alert { session: first.session.clone(), title: first.title.clone(), body: first.body.clone() })
+    loop {
+        if move next is .Some(alert) {
+            let id = (try show_alert(alert)).ok() ?? ""
+            if id.len() == 0 { let _ = news.send(News.AlertFailed) } else if alert.session.len() > 0 { shown.insert(id, alert.session.clone()) } else { let _ = news.send(News.AlertShown) }
+        }
+        next = .None
+        match asks.recv_timeout(LISTEN_NS) {
+            .Ok(alert) => next = .Some(alert),
+            .Err(why) => if why is .Closed { return true },
+        }
+        let got = try { ear.read_within(mut heard, 1_000_000)? } catch { e => { if !(e.kind is .TimedOut) { fail e }; continue } }
+        if got == 0 {
+            // The bus went away. The next alert starts over.
+            if move next is .Some(alert) { let _ = asks.send(alert) }
+            return false
+        }
+        hear_clicks(mut heard, mut shown, mut token, news)
+    }
+}
+
+pub fn answer_alerts(asks: std.sync.Channel<Alert>, news: std.sync.Channel<News>) needs { std.sys.Process } {
+    while (try asks.recv()).ok() is .Some(alert) {
+        match (try show_and_listen(alert, asks, news)) {
+            .Ok(done) => if done { return },
+            .Err(_) => { let _ = news.send(News.AlertFailed) },
+        }
+    }
+}

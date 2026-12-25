@@ -1,0 +1,39 @@
+/// Tools supplied by the program around the agent, such as sending a Slack message.
+namespace nako_agent.tools
+
+pub shareable service HostTools {
+    /// Always found through tool_search, never sent with a request. Built-in names win over these.
+    fn specs() -> Vec<ToolSpec>;
+    /// Runs on a worker, so it may block. The arguments already fit the tool's schema.
+    fn call(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.Value;
+    /// Opens web links under the owner's https setting, one answer for each. Slow, like `call`.
+    fn open(links: Vec<LinkAsk>, turn: str) -> Vec<LinkReply>;
+    /// Runs one browser helper. Slow, like `call`.
+    fn browse(ask: BrowserAsk) -> BrowserSaid;
+    /// Takes a desktop's Chrome for one piece of code, if this chat may drive it. `let_go` must follow.
+    fn desktop(name: str, ctx: ToolContext) -> DesktopClaim;
+    fn let_go(move hold: DesktopHold);
+    /// The sender's own login for one use, read after checking that their turn may still go on. Slow, like `call`.
+    fn login(_service: str, _ctx: ToolContext) -> Option<HeldLogin> { .None }
+    /// The tools of the sender's own ERP login. Asks the ERP once a turn, so it is slow.
+    fn work_specs(_ctx: ToolContext) -> Vec<ToolSpec> { [] }
+    /// Whether a turn with connected accounts may still go on.
+    fn may_work(_ctx: ToolContext) -> bool { false }
+}
+
+/// For programs that supply none.
+pub layer HostTools.None: HostTools needs { std.sys.Fs } {
+    fn specs() -> Vec<ToolSpec> { [] }
+    fn call(name: str, _args: std.json.Value, _ctx: ToolContext) -> std.json.Value { error(if name == "secret_request" { "No chat surface is connected that can show a secret request" } else { "Unknown tool \"$name\"" }) }
+    fn open(links: Vec<LinkAsk>, _turn: str) -> Vec<LinkReply> { links.map({ _ => link_problem("Links can't be opened here") }) }
+    fn browse(_ask: BrowserAsk) -> BrowserSaid { no_browser() }
+    fn desktop(_name: str, _ctx: ToolContext) -> DesktopClaim { .Missing }
+    fn let_go(move hold: DesktopHold) { drop_hold(move hold) }
+}
+
+pub fn no_browser() -> BrowserSaid { BrowserSaid { raised: .Some("No browser can be used here") } }
+
+pub fn drop_hold(move hold: DesktopHold) needs { std.sys.Fs } {
+    let DesktopHold { session: _, port: _, old: _, leaves: _, lock } = move hold
+    match move lock { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}

@@ -1,0 +1,114 @@
+/// The slow half of a turn: model calls and tools, run away from the database thread.
+namespace nako_agent.turn
+
+pub enum Work {
+    /// `preset` is added to the system prompt of the first route only.
+    Reply { routes: Vec<nako_agent.model.Route>, request: nako_agent.model.Request, preset: str },
+    Tool { index: u64, call: nako_agent.db.ToolCall },
+    /// Counts the owner's connected servers, for `/status`.
+    CountServers,
+    /// Ends a reply the turn no longer waits for.
+    Stop,
+}
+
+/// `step` counts the turn's model calls and tool rounds; news from an earlier one is ignored.
+pub struct Job { pub turn: str, pub step: u64, pub context: nako_agent.tools.ToolContext, pub work: Work }
+
+pub enum What {
+    Event { route: u64, event: nako_agent.model.StreamEvent },
+    FellBack { route: u64, error: str },
+    ReplyEnded { error: Option<nako_agent.model.ModelError> },
+    ToolEnded { index: u64, result: std.json.Value },
+    ServersCounted { connected: u64, total: u64 },
+}
+
+pub struct News { pub turn: str, pub step: u64, pub what: What }
+
+priv fn tell(news: std.sync.Channel<News>, job: Job, what: What) {
+    let _ = news.send(News { turn: job.turn.clone(), step: job.step, what: what.clone() })
+}
+
+/// Tries each route until one answers. A dropped connection is tried twice more on the same route. So is a server error on the
+/// last one, since no other route can answer then.
+/// Once output has started, an error ends the reply.
+priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent.model.Request, preset: str, news: std.sync.Channel<News>, cancel: std.tasks.CancelToken) -> Option<nako_agent.model.ModelError>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+{
+    for i in 0..routes.len() {
+        let asked = request.clone()
+        if i == 0 && preset != "" { asked.system = if asked.system == "" { preset.clone() } else { "${asked.system}\n\n$preset" } }
+        let waits: [u64; 2] = [1_000_000_000, 3_000_000_000]
+        for attempt in 0..3 {
+            let started = false
+            let failed: Option<nako_agent.model.ModelError> = try {
+                if routes[i].claude is .Some(plan) {
+                    nako_agent.model.stream_claude(routes[i], plan, asked, cancel) { e =>
+                        if !(e is .Note { .. }) { started = true }
+                        tell(news, job, .Event { route: i, event: e.clone() })
+                        // Claude Code is still leaving when the reply is done, and the chat needn't wait for that.
+                        if e is .Done { .. } { tell(news, job, .ReplyEnded { error: .None }) }
+                    }?
+                } else if routes[i].agy is .Some(plan) {
+                    nako_agent.model.stream_agy(routes[i], plan, asked, job.context, cancel) { e =>
+                        if !(e is .Ask { .. } | .AskClosed { .. }) { started = true }
+                        tell(news, job, .Event { route: i, event: e.clone() })
+                    }?
+                } else {
+                    nako_agent.model.stream_reply(routes[i], asked, cancel) { e =>
+                        if !(e is .Note { .. }) { started = true }
+                        tell(news, job, .Event { route: i, event: e.clone() })
+                    }?
+                }
+                .None
+            } catch { nako_agent.model.ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(nako_agent.model.ModelError { kind, message, status, body, retry_after, limit_bytes }) }
+            let .Some(error) = failed else { return .None }
+            if cancel.is_cancelled() { return .Some(nako_agent.model.ModelError { kind: .Interrupted, message: "Interrupted" }) }
+            if started || !error.retryable() { return .Some(error) }
+            if (error.kind == .Connection || (error.server_failed() && i + 1 == routes.len())) && attempt < 2 {
+                if cancel.wait_timeout(waits[attempt]) { return .Some(nako_agent.model.ModelError { kind: .Interrupted, message: "Interrupted" }) }
+                continue
+            }
+            if i + 1 == routes.len() { return .Some(error) }
+            tell(news, job, .FellBack { route: i, error: error.message.clone() })
+            break
+        }
+    }
+    .Some(nako_agent.model.ModelError { kind: .Other, message: "No model routes configured" })
+}
+
+pub fn run_job(job: Job, news: std.sync.Channel<News>)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+{
+    match job.work {
+        .Stop => nako_agent.tools.ToolState.stop(job.turn),
+        .CountServers => {
+            let all = nako_agent.tools.Servers.list()
+            let connected: u64 = 0
+            for i in 0..all.len() { if nako_agent.tools.arg_text(all.at(i) ?? std.json.Value.Null, "status") == "connected" { connected += 1 } }
+            tell(news, job, .ServersCounted { connected, total: all.len() })
+        }
+        .Tool { index, call } => {
+            let result = nako_agent.tools.call_tool(call.name, call.arguments, job.context)
+            // One that was refused never got in line, so this also lets the next one go.
+            if job.context.code_place is .Some(place) { nako_agent.tools.ToolState.end_code_place(place) }
+            tell(news, job, .ToolEnded { index, result })
+        }
+        .Reply { routes, request, preset } => {
+            let call = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move call)
+            // Stopping the turn cancels the call from the thread that stops it. A task that waits for the stop might never get a thread.
+            let watched = nako_agent.tools.ToolState.watch(job.turn, call)
+            defer nako_agent.tools.ToolState.unwatch(watched)
+            let error = reply(job, routes, request, preset, news, call.token())
+            // After a reply that already ended, the turn has moved on and ignores this.
+            tell(news, job, .ReplyEnded { error })
+        }
+    }
+}
+
+/// Takes jobs until the channel closes.
+pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+{
+    while (try jobs.recv()).ok() is .Some(job) { run_job(job, news) }
+}

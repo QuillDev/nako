@@ -1,0 +1,78 @@
+/// The sound of a Dive call: the microphone and the speaker, each through a `pacat` of its own.
+namespace nako_desktop
+
+/// `id` names one call, so what an ended one still sends can be told apart.
+pub enum CallAsk { Start { id: u64 }, Play(Vec<u8>), End }
+pub enum Heard { Sound { id: u64, pcm: Vec<u8> }, Lost { id: u64, error: str } }
+
+priv const MIC_NS: u64 = 20_000_000
+/// Sounds that may wait behind the one playing. More are dropped, so the call never lags behind.
+priv const MOST_WAITING: u64 = 3
+
+priv fn pacat_words(mode: str) -> Vec<str> { [mode.clone(), "--raw", "--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=60"] }
+
+priv fn listener() -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in ["pacat"] { let b = std.bytes.Bytes.new(); b.push_str(word); argv.push(move b) }
+    for word in pacat_words("--record") { let b = std.bytes.Bytes.new(); b.push_str(word); argv.push(move b) }
+    std.sys.RawCommand.new(move argv)
+}
+
+/// Writes what the speaker takes now, and leaves the rest in `waiting`.
+priv fn play_some(mut speaker: std.sys.IoChild, mut waiting: Vec<Vec<u8>>, mut at: u64) -> bool {
+    while waiting.len() > 0 {
+        let wrote = try { speaker.write_some(waiting[0][at..waiting[0].len()])? } catch { e => return e.kind is .WouldBlock }
+        at += wrote
+        if at < waiting[0].len() { continue }
+        let _ = (try waiting.remove(0)).ok()
+        at = 0
+    }
+    true
+}
+
+priv fn run_call(id: u64, asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process } fails { Refused } {
+    let mic = try { std.sys.spawn_stdout_raw(listener(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })? } catch {
+        _ => fail Refused { message: "Could not start pacat for microphone input." },
+    }
+    defer std.sys.ReadPipeChild.abort(move mic)
+    let speaker = try { std.sys.spawn_io(std.sys.Command { program: "pacat", args: pacat_words("--playback"), cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })? } catch {
+        _ => fail Refused { message: "Could not start pacat for speaker output." },
+    }
+    defer std.sys.IoChild.abort(move speaker)
+    let waiting: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let pcm = std.bytes.Bytes.new()
+    loop {
+        loop {
+            match asks.try_recv() {
+                .Ok(.Play(sound)) => if waiting.len() < MOST_WAITING && sound.len() > 0 { waiting.push(sound.clone()) },
+                .Ok(.Start { .. }) => (),
+                .Ok(.End) => return,
+                .Err(why) => if why is .Closed { return } else { break },
+            }
+        }
+        let gone = (try speaker.try_wait()).ok()
+        if !(gone is .Some(.None)) || !play_some(mut speaker, mut waiting, mut at) { fail Refused { message: "Check your microphone and speakers." } }
+        let got = try { mic.read_within(mut pcm, MIC_NS)? } catch {
+            e => { if !(e.kind is .TimedOut) { fail Refused { message: "Check your microphone and speakers." } }; continue },
+        }
+        if got == 0 { fail Refused { message: "Check your microphone and speakers." } }
+        // Half a sample waits for its other half.
+        let whole = pcm.len() - pcm.len() % 2
+        let piece = std.bytes.Bytes.with_capacity(whole)
+        piece.push_bytes(pcm.view_of()[0..whole])
+        let sound = std.bytes.Bytes.into_vec(move piece)
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(pcm.view_of()[whole..pcm.len()])
+        pcm.clear()
+        pcm.push_bytes(rest.view_of())
+        if sound.len() > 0 { let _ = heard.send(Heard.Sound { id, pcm: sound }) }
+    }
+}
+
+pub fn answer_calls(asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process } {
+    while (try asks.recv()).ok() is .Some(ask) {
+        let .Start { id } = ask else { continue }
+        let _ = try { run_call(id, asks, heard)? } catch { Refused { message } => { let _ = heard.send(Heard.Lost { id, error: message }) } }
+    }
+}

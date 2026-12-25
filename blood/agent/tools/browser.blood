@@ -1,0 +1,270 @@
+/// browser_exec and browser_vault. The code runs in the same kind of process as execute_code's, with helpers that drive Chrome.
+namespace nako_agent.tools
+
+/// What a helper answered, or why it failed. `shot` is the picture it saved.
+/// `hand` is where it left the mouse in a desktop's Chrome.
+pub struct BrowserSaid { pub value: std.json.Value = .Null, pub raised: Option<str> = .None, pub shot: str = "", pub hand: Option<BrowserHand> = .None }
+
+/// A place in a browser window of that size.
+pub struct BrowserHand { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+/// A desktop's Chrome, held for one piece of code. `old` is the session its name had before, whose code and connection are over.
+pub linear struct DesktopHold {
+    pub session: str, pub port: u64, pub old: str = "",
+    /// Drops the connection after the code, because this desktop can be taken private.
+    pub leaves: bool = false,
+    pub lock: Option<std.os.Fd>,
+}
+
+pub linear enum DesktopClaim { Missing, Refused { why: str }, Yours { hold: DesktopHold } }
+
+// Only this package can build these, so hosts call these.
+pub fn no_desktop() -> DesktopClaim { .Missing }
+pub fn refuse_desktop(why: str) -> DesktopClaim { .Refused { why: why.clone() } }
+pub fn hand_desktop(session: str, port: u64, leaves: bool, move lock: Option<std.os.Fd>) -> DesktopClaim { .Yours { hold: DesktopHold { session: session.clone(), port, leaves, lock: move lock } } }
+
+priv const HELPERS: str = r#"{"new_tab":["url"],"goto_url":["url"],"wait_for_load":["timeout_s"],"page_info":[],"js":["expr"],"cdp":["method","params"],"click_at_xy":["x","y"],"fill_input":["selector","text"],"capture_screenshot":["full_page"],"ensure_real_tab":[]}"#
+priv const PAGE_INFO: str = "({url: location.href, title: document.title, width: innerWidth, height: innerHeight, scrollY: Math.round(scrollY), pageHeight: document.documentElement.scrollHeight})"
+priv const WINDOW: str = "({ width: outerWidth || innerWidth, height: outerHeight || innerHeight, top: Math.max(0, (outerHeight || innerHeight) - innerHeight) })"
+priv const LOAD_NS: u64 = 30_000_000_000
+priv const MOST_PICTURES: u64 = 3
+
+priv fn fields(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for p in pairs { o.push(p.0, p.1) }
+    o.finish()
+}
+
+/// As `String(value)` makes it.
+priv fn as_words(args: std.json.Value, key: str) -> str {
+    let v = args.get(key) ?? return "undefined"
+    v.as_str() ?? v.encode()
+}
+
+/// As `Number(value)` makes it. What isn't a number is null, as in JSON.
+priv fn as_number(args: std.json.Value, key: str) -> std.json.Value {
+    let v = args.get(key) ?? return .Null
+    if v.as_f64().is_some() { return v }
+    if v.is_null() { return int(0) }
+    if v.as_bool() is .Some(b) { return int(if b { 1 } else { 0 }) }
+    let words = nako_agent.text.trim(v.as_str() ?? return .Null)
+    if words == "" { return int(0) }
+    std.json.Value.from_f64(std.num.parse_f64(words) ?? return .Null)
+}
+
+/// Runs a helper for code, or for browser_vault. May take as long as the page does.
+pub fn browse(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk) -> BrowserSaid
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState }
+{
+    try {
+        if ask.name == "capture_screenshot" {
+            let path = take_picture(room, settings, ask)?
+            return BrowserSaid { value: text(path), shot: path }
+        }
+        let hand: Option<BrowserHand> = .None
+        let value = run_helper(room, settings, ask, mut hand)?
+        BrowserSaid { value, hand }
+    } catch { Raised { why } => BrowserSaid { raised: .Some(why) } }
+}
+
+priv fn run_helper(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, mut hand: Option<BrowserHand>) -> std.json.Value
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    match ask.name {
+        "new_tab" => {
+            open_tab(room, settings, ask, true)?
+            let url = arg_opt(ask.args, "url") ?? "about:blank"
+            if url == "about:blank" { page_js(room, settings, ask, PAGE_INFO)? } else { go_to(room, settings, ask, url)? }
+        }
+        "goto_url" => go_to(room, settings, ask, as_words(ask.args, "url"))?,
+        "wait_for_load" => yes_no(wait_for_load(room, settings, ask, match ask.args.get_view("timeout_s") { .Some(v) => v.as_f64() ?? 15.0, .None => 15.0 })?),
+        "page_info" | "ensure_real_tab" => page_js(room, settings, ask, PAGE_INFO)?,
+        "js" => page_js(room, settings, ask, as_words(ask.args, "expr"))?,
+        "cdp" => {
+            let params = ask.args.get("params") ?? std.json.Value.Null
+            if !params.is_object() {
+                let rest = std.json.object()
+                match ask.args { .Object { keys, values } => for i in 0..keys.len() { if keys.get(i) != "method" && keys.get(i) != "params" { rest.push(keys.get(i), values.get(i)) } }, _ => {} }
+                params = rest.finish()
+            }
+            let method = as_words(ask.args, "method")
+            let said = cdp(room, settings, ask, method, params)?
+            if method == "Input.dispatchMouseEvent" { hand = hand_at(room, settings, ask, params.get("x") ?? std.json.Value.Null, params.get("y") ?? std.json.Value.Null) }
+            said
+        }
+        "click_at_xy" => {
+            for kind in ["mousePressed", "mouseReleased"] {
+                let _ = cdp(room, settings, ask, "Input.dispatchMouseEvent", fields([("type", text(kind)), ("x", as_number(ask.args, "x")), ("y", as_number(ask.args, "y")), ("button", text("left")), ("clickCount", int(1))]))?
+            }
+            hand = hand_at(room, settings, ask, as_number(ask.args, "x"), as_number(ask.args, "y"))
+            yes_no(true)
+        }
+        "fill_input" => { hand = fill(room, settings, ask, as_words(ask.args, "selector"), as_words(ask.args, "text"))?; yes_no(true) }
+        _ => error("Unknown browser helper ${ask.name}"),
+    }
+}
+
+/// A place on the page as one in the browser's window. None outside a desktop, or while the page is being replaced.
+priv fn hand_at(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, x: std.json.Value, y: std.json.Value) -> Option<BrowserHand>
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState }
+{
+    if ask.page.endpoint == "" { return .None }
+    let across = x.as_f64() ?? return .None
+    let down = y.as_f64() ?? return .None
+    let window = page_js(room, settings, ask, WINDOW) ?? return .None
+    hand_in(window, across, down + ((window.get("top") ?? std.json.Value.Null).as_f64() ?? return .None))
+}
+
+/// None for a window without a size.
+pub fn hand_in(window: std.json.Value, x: f64, y: f64) -> Option<BrowserHand> {
+    let width = (window.get("width") ?? std.json.Value.Null).as_f64() ?? return .None
+    let height = (window.get("height") ?? std.json.Value.Null).as_f64() ?? return .None
+    if width < 2.0 || height < 2.0 { return .None }
+    .Some(BrowserHand { x: std.num.clamp(x, 0.0, width), y: std.num.clamp(y, 0.0, height), width, height })
+}
+
+/// The value of an expression, waiting for a promise.
+priv fn page_js(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, expression: str) -> std.json.Value
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    let said = cdp(room, settings, ask, "Runtime.evaluate", fields([("expression", text(expression)), ("returnByValue", yes_no(true)), ("awaitPromise", yes_no(true))]))?
+    if said.get_view("exceptionDetails") is .Some(wrong) {
+        let own: Option<str> = match wrong.get_view("exception") { .Some(e) => arg_opt(e, "description"), .None => .None }
+        fail Raised { why: own ?? arg_text(wrong, "text") }
+    }
+    let result = said.get("result") ?? return .Null
+    let value = result.get("value") ?? std.json.Value.Null
+    if value.is_null() { result.get("description") ?? std.json.Value.Null } else { value }
+}
+
+priv fn go_to(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, url: str) -> std.json.Value
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    let _ = cdp(room, settings, ask, "Page.enable", std.json.object().finish())?
+    let before = loads_of(room, ask.page.key)
+    let late = std.sys.Clock.now() + LOAD_NS
+    let said = cdp(room, settings, ask, "Page.navigate", fields([("url", text(url))]))?
+    let problem = arg_text(said, "errorText")
+    if problem != "" { fail Raised { why: "Navigation to $url failed: $problem" } }
+    while loads_of(room, ask.page.key) == before && std.sys.Clock.now() < late { wait_on(ask, 2)? }
+    page_js(room, settings, ask, PAGE_INFO)?
+}
+
+priv fn wait_for_load(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, seconds: f64) -> bool
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    let late = std.sys.Clock.now() + (std.num.clamp(seconds, 0.0, 1_000_000.0) * 1_000_000_000.0).to_u64()
+    while std.sys.Clock.now() < late {
+        // It fails while a page is being replaced.
+        let now = page_js(room, settings, ask, "document.readyState") ?? std.json.Value.Null
+        if now.as_str() == .Some("complete") { return true }
+        wait_on(ask, 100)?
+    }
+    false
+}
+
+priv fn fill(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, selector: str, value: str) -> Option<BrowserHand>
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    let found = page_js(room, settings, ask, "(() => { const el = document.querySelector(${text(selector).encode()}); if (!el) return null; el.focus(); if ('value' in el) el.value = ''; const r = el.getBoundingClientRect(); const w = $WINDOW; return { x: r.left + r.width / 2, y: r.top + r.height / 2 + w.top, width: w.width, height: w.height }; })()")?
+    if !found.is_object() { fail Raised { why: "No element matches $selector" } }
+    let _ = cdp(room, settings, ask, "Input.insertText", fields([("text", text(value))]))?
+    if ask.page.endpoint == "" { return .None }
+    hand_in(found, (found.get("x") ?? std.json.Value.Null).as_f64() ?? return .None, (found.get("y") ?? std.json.Value.Null).as_f64() ?? return .None)
+}
+
+/// Saves a picture of the page in the session's folder and answers its path.
+priv fn take_picture(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk) -> str
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    let given = ask.args.get("full_page") ?? std.json.Value.Null
+    let full = given.as_bool() ?? !(given.is_null() || given.as_str() == .Some("") || given.as_f64() == .Some(0.0))
+    let said = cdp(room, settings, ask, "Page.captureScreenshot", fields([("format", text("png")), ("captureBeyondViewport", yes_no(full))]))?
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(arg_text(said, "data")), .Standard) ?? fail Raised { why: "The picture can't be read" }
+    let path = "${ask.page.folder}/screenshot-${std.sys.Clock.wall().ns / 1_000_000}.png"
+    try { save_bytes(path, bytes)? } catch { std.sys.IoError { kind, .. } => fail Raised { why: "$kind: $path" } }
+    path
+}
+
+/// Writes a file whole.
+pub fn save_bytes(path: str, body: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, body)?
+}
+
+priv fn browser_exec(args: std.json.Value, ctx: ToolContext) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools } fails { std.sys.IoError, nako_agent.vault.BadToken }
+{
+    // Read first: without the vault nothing could be hidden from the output.
+    let _ = nako_agent.vault.read_secrets(ctx.root_home)?
+    let named = "${work_prefix(ctx)}${arg_text(args, "session")}"
+    let name = arg_text(args, "desktop")
+    if name == "" { return run_browser(args, named, BrowserPage { key: "browser:$named", own: own_profile(ctx, named) }, ctx)? }
+    // Two calls for one desktop must take its lock in the order they were made.
+    wait_place(ctx)
+    match move HostTools.desktop(name, ctx) {
+        .Missing => error("no desktop $name; open it with the desktop tool first"),
+        .Refused { why } => error(why),
+        .Yours { hold } => {
+            if hold.old != "" { for language in ["python", "bun"] { end_worker(CodeWorkers.drop_key(worker_key(hold.old, language))) } }
+            let session = hold.session.clone()
+            defer HostTools.let_go(move hold)
+            run_browser(args, session, BrowserPage { key: "desktop:$session", endpoint: "http://127.0.0.1:${hold.port}" }, ctx)?
+        }
+    }
+}
+
+/// People with connected accounts get a Chrome and a profile of their own for each session, so nobody else's sign-ins are in it.
+priv fn own_profile(ctx: ToolContext, session: str) -> str {
+    if ctx.work is .None { return "" }
+    let out = "chrome-"
+    for b in std.crypto.sha256(std.bytes.of_str(session)) { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+    out
+}
+
+priv fn worker_key(session: str, language: str) -> str { "browser\n$session:$language" }
+
+priv fn run_browser(args: std.json.Value, session: str, page: BrowserPage, ctx: ToolContext) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools } fails { std.sys.IoError, nako_agent.vault.BadToken }
+{
+    let folder = "${ctx.root_home}/browser/workspace/$session"
+    std.sys.Fs.make_dir_all(folder)?
+    let language = arg_text(args, "language")
+    let work = work_env(ctx, ToolState.env())? ?? return error("Chat unavailable")
+    work.env.push("NAKO_BROWSER_WORKSPACE=$folder")
+    let job = CodeJob {
+        key: worker_key(session, language), language, code: arg_text(args, "code"), seconds: arg_int(args, "timeout_s"), most: 500, cwd: folder.clone(),
+        env: work.env.clone(), mark: work.mark.clone(), page: .Some(BrowserPage { folder: folder.clone(), ..page.clone() }),
+    }
+    let ran = try { run_queued(job, ctx)? } catch { NotStarted { why } => return error(why), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+    let secrets = hidden(work.secrets, ctx.root_home)?
+    let said = fields([
+        ("stdout", text(head_tail(nako_agent.vault.redact(ran.stdout, secrets), CODE_OUTPUT_LIMIT, ""))), ("stderr", text(nako_agent.vault.redact(ran.stderr, secrets))),
+        ("error", match ran.error { .Some(why) => text(nako_agent.vault.redact(why, secrets)), .None => .Null }), ("workspace", text(folder)),
+    ])
+    if ran.shots.len() == 0 { return said }
+    let parts: buf<std.json.Value> = std.buf.new()
+    parts.push(fields([("type", text("text")), ("text", text(said.encode()))]))
+    for i in ran.shots.len() - std.num.min(ran.shots.len(), MOST_PICTURES)..ran.shots.len() {
+        parts.push(fields([("type", text("image")), ("mimeType", text("image/png")), ("base64", text(std.enc.base64_str(std.sys.Fs.read(ran.shots[i])?, .Standard)))]))
+    }
+    fields([("content", .List { items: move parts })])
+}
+
+/// Types a saved secret into a page, or lists what is saved. The value itself is never answered.
+priv fn browser_vault(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, HostTools } fails { nako_agent.vault.BadToken } {
+    if arg_text(args, "action") == "list" {
+        let all: buf<std.json.Value> = std.buf.new()
+        for s in nako_agent.vault.list_secrets(ctx.root_home)? { all.push(fields([("name", text(s.name)), ("note", text(s.note)), ("origin", text(s.origin))])) }
+        return fields([("secrets", .List { items: move all })])
+    }
+    let name = arg_text(args, "name")
+    let selector = arg_text(args, "selector")
+    if name == "" || selector == "" { return error("fill needs name and selector") }
+    let value = nako_agent.vault.read_secret(ctx.root_home, name)? ?? return error("No secret named $name")
+    let session = "${work_prefix(ctx)}${arg_text(args, "session")}"
+    let said = HostTools.browse(BrowserAsk { page: BrowserPage { key: "browser:$session", own: own_profile(ctx, session) }, name: "fill_input", args: fields([("selector", text(selector)), ("text", text(value))]), until: ctx.until, turn: ctx.turn.clone() })
+    if said.raised is .Some(why) { return error(why) }
+    fields([("filled", yes_no(true)), ("name", text(name)), ("selector", text(selector))])
+}

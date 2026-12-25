@@ -1,0 +1,102 @@
+/// The providers and models known without asking anyone, and what each model offers.
+namespace nako_agent.model
+
+@derive(std.Json)
+pub struct CatalogModel {
+    pub id: str, pub name: str,
+    @std.Json(rename: "contextWindow") pub context_window: i64,
+    pub efforts: Vec<str>, pub speeds: Vec<str>,
+}
+
+pub struct ProviderInfo { pub id: str, pub label: str, pub aliases: Vec<str> }
+
+pub fn all_providers() -> Vec<ProviderInfo> {
+    [
+        ProviderInfo { id: "claude-subscription", label: "Claude subscription", aliases: ["claude-subscription-directsdk-experimental", "claude-code"] },
+        ProviderInfo { id: "anthropic", label: "Anthropic API", aliases: [] },
+        ProviderInfo { id: "openai-codex", label: "ChatGPT (Codex)", aliases: ["codex"] },
+        ProviderInfo { id: "openai", label: "OpenAI API", aliases: [] },
+        ProviderInfo { id: "openrouter", label: "OpenRouter", aliases: [] },
+        ProviderInfo { id: "fireworks", label: "Fireworks Nexus", aliases: ["nexus", "fireworks-nexus"] },
+        ProviderInfo { id: "gemini", label: "Gemini API", aliases: ["google"] },
+        ProviderInfo { id: "antigravity", label: "Antigravity (agy)", aliases: ["antigravity-oauth", "google-antigravity", "agy-oauth"] },
+    ]
+}
+
+pub fn canonical_provider(id: str) -> str {
+    let lower = std.text.lower(nako_agent.text.trim(id))
+    for p in all_providers() { if p.id == lower || p.aliases.contains(lower) { return p.id.clone() } }
+    lower
+}
+
+priv const CLAUDE: [(str, str, i64); 8] = [
+    ("claude-opus-5-6", "Claude Opus 5.6", 1_000_000), ("claude-sonnet-5-6", "Claude Sonnet 5.6", 1_000_000), ("claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000), ("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000), ("claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
+    ("claude-opus-5", "Claude Opus 5", 1_000_000), ("claude-haiku-4-5-20251001", "Claude Haiku 4.5", 200_000),
+]
+priv const CLAUDE_LONG: [(str, str, i64); 2] = [("claude-opus-5-5[1m]", "Claude Opus 5.5 (1M)", 1_000_000), ("claude-fable-5-2[1m]", "Claude Fable 5.2 (1M)", 1_000_000)]
+priv const CODEX: [(str, str, i64); 11] = [
+    ("gpt-6.2-sol", "GPT-6.2 Sol", 500_000), ("gpt-6.3-astra", "GPT-6.3 Astra", 272_000), ("gpt-6.2-astra", "GPT-6.2 Astra", 272_000), ("gpt-6-sol", "GPT-6 Sol", 400_000),
+    ("gpt-6-luna", "GPT-6 Luna", 400_000), ("gpt-5.6-sol", "GPT-5.6 Sol", 400_000), ("gpt-5.6-terra", "GPT-5.6 Terra", 400_000), ("gpt-5.6-luna", "GPT-5.6 Luna", 400_000),
+    ("gpt-5.5", "GPT-5.5", 400_000), ("gpt-5.4", "GPT-5.4", 400_000), ("gpt-5.4-mini", "GPT-5.4 mini", 400_000),
+]
+priv const GEMINI: [(str, str, i64); 3] = [("gemini-3-pro-preview", "Gemini 3 Pro", 1_048_576), ("gemini-2.5-pro", "Gemini 2.5 Pro", 1_048_576), ("gemini-2.5-flash", "Gemini 2.5 Flash", 1_048_576)]
+
+priv fn known(provider: str) -> Vec<(str, str, i64)> {
+    let out: Vec<(str, str, i64)> = []
+    if provider == "claude-subscription" || provider == "anthropic" { for m in CLAUDE { out.push(m.clone()) } }
+    if provider == "claude-subscription" { for m in CLAUDE_LONG { out.push(m.clone()) } }
+    if provider == "openai" || provider == "openai-codex" { for m in CODEX { out.push(m.clone()) } }
+    if provider == "gemini" { for m in GEMINI { out.push(m.clone()) } }
+    if provider == "fireworks" { out.push(("auto", "Nexus Auto", 200_000)) }
+    out
+}
+
+priv fn like(pattern: str, body: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? return false
+    m.find_bytes_at(body, 0).is_some()
+}
+
+pub fn context_window_for(model: str) -> i64 {
+    let long = model.ends_with("[1m]")
+    let base = if long { model[..model.len() - 4].clone() } else { model.clone() }
+    for p in all_providers() { for m in known(p.id) { if m.0 == base { return m.2 } } }
+    if long { return 1_000_000 }
+    if !model.starts_with("claude-") { return 200_000 }
+    if like(r"^claude-(3|(opus|sonnet|haiku)-4(-[015])?(-\d{8})?$)", model) { 200_000 } else { 1_000_000 }
+}
+
+priv fn default_efforts(provider: str, model: str) -> Vec<str> {
+    let standard: Vec<str> = ["low", "medium", "high"]
+    if provider == "openai" || provider == "openai-codex" { return if like(r"^(gpt-[56]|o\d)", model) { standard } else { [] } }
+    if provider == "anthropic" || provider == "claude-subscription" { return if model.starts_with("claude-haiku-4") { [] } else { standard } }
+    if provider == "gemini" {
+        if model.starts_with("gemini-3-pro") { return ["low", "high"] }
+        if like(r"^gemini-4-(neon|hydrogen)", model) { return ["low", "medium", "high", "xhigh"] }
+        if like(r"^gemini-(3\.1-pro|3\.8-flash|4-(carbon|argon))", model) { return standard }
+        if like(r"^gemini-3(\.[156])?-flash", model) { return ["minimal", "low", "medium", "high"] }
+    }
+    []
+}
+
+/// A model someone typed in, with what its name tells.
+pub fn named_model(provider: str, id: str) -> CatalogModel {
+    let name = id.clone()
+    for m in known(provider) { if m.0 == id { name = m.1.clone() } }
+    CatalogModel { id: id.clone(), name, context_window: context_window_for(id), efforts: default_efforts(provider, id), speeds: [] }
+}
+
+/// What a provider offers when its own list was never fetched.
+pub fn fallback_models(provider: str) -> Vec<CatalogModel> {
+    let out: Vec<CatalogModel> = []
+    for m in known(provider) {
+        let row = named_model(provider, m.0)
+        row.context_window = m.2
+        if provider == "openai-codex" {
+            if m.0 == "gpt-6.2-sol" || m.0 == "gpt-6.2-astra" { row.speeds = ["normal", "fast", "ultrafast"] }
+            if m.0 == "gpt-6.3-astra" { row.speeds = ["normal", "fast"] }
+        }
+        out.push(row)
+    }
+    out
+}

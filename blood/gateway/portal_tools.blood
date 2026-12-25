@@ -1,0 +1,188 @@
+/// The tools that work through the Portal itself: `spawn_thread`, the group tools, `preset_manage`, `user_location` and `wake_owner`. A worker calls this server's main
+/// port as the owner, as the TypeScript does through its private API. The database thread first says whether the caller may.
+namespace nako_gateway
+
+/// Where this server answers, and its own token.
+pub struct PortalDoor { pub port: u16, pub token: str }
+
+/// A chat to start or write to. `target` is empty for a new one. `origin` is saved once the message is in.
+pub struct SpawnPlan { pub path: str, pub body: std.json.Value, pub target: str, pub origin: Option<TaskOrigin> }
+
+pub fn portal_specs() -> Vec<nako_agent.tools.ToolSpec> {
+    [
+        nako_agent.tools.ToolSpec { name: "preset_manage", description: r#"List, create, edit or remove named presets. Instructions are Markdown. For edit, supply the preset name or ID and only the fields to change. Does not switch the current chat."#, schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","create","edit","remove"]},"preset":{"type":"string"},"name":{"type":"string"},"icon":{"type":"string"},"instructions":{"type":"string","maxLength":16000},"pick":{"type":"object","properties":{"provider":{"type":"string"},"model":{"type":"string"},"effort":{"type":"string"},"speed":{"type":"string"}}}},"required":["action"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_list", description: r#"List the chat groups in the portal sidebar with id, name, color, lead_session, goal, counts and chats."#, schema: r#"{"type":"object","properties":{}}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_overview", description: r#"Inspect a chat group's live progress: lead chat, child/worker thread states, summaries, and extracted artifacts."#, schema: r#"{"type":"object","properties":{"group":{"type":"string","minLength":1}},"required":["group"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_create", description: r#"Create a chat group in the portal sidebar, optionally with a lead_session and shared goal."#, schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1},"color":{"type":"string","enum":["blue","green","yellow","orange","red","teal","purple","grey"]},"lead_session":{"type":["string","null"]},"goal":{"type":"string"}},"required":["name"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_update", description: r#"Rename a chat group, change its color, set/clear its lead_session, or set/clear its shared goal."#, schema: r#"{"type":"object","properties":{"group":{"type":"string","minLength":1},"name":{"type":"string"},"color":{"type":"string","enum":["blue","green","yellow","orange","red","teal","purple","grey"]},"lead_session":{"type":["string","null"]},"goal":{"type":"string"}},"required":["group"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_thread_update", description: r#"Update a portal thread's explicit task_state, short summary, or attached artifact links shown in its group overview. 'working' is transient and only shows while a turn is live; use 'waiting' for background waits like CI and 'needs_you', 'done', or 'idle' for handoff states."#, schema: r#"{"type":"object","properties":{"session":{"type":"string"},"task_state":{"anyOf":[{"type":"string","enum":["working","needs_you","waiting","idle","done"]},{"type":"null"}]},"summary":{"type":["string","null"]},"links":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"url":{"type":"string"},"kind":{"type":"string","enum":["pr","preview","branch","link"]}},"required":["label","url"]}}}}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_delete", description: r#"Delete a chat group. Its chats stay; they just show ungrouped again."#, schema: r#"{"type":"object","properties":{"group":{"type":"string","minLength":1}},"required":["group"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_add", description: r#"Put portal chats in a group, moving each out of any group it was in."#, schema: r#"{"type":"object","properties":{"group":{"type":"string","minLength":1},"sessions":{"type":"array","items":{"type":"string"}},"create":{"type":"boolean"},"color":{"type":"string","enum":["blue","green","yellow","orange","red","teal","purple","grey"]},"lead_session":{"type":["string","null"]},"goal":{"type":"string"}},"required":["group"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "spawn_thread", description: r#"For coworkers, pass a brief (or to + brief for a follow-up): the model and return chat are automatic. For the owner: start a working portal thread that runs the brief as its first turn using a required named preset, or with `to` send a follow-up to an existing thread (queues or steers it if busy). Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id."#, schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"preset":{"type":"string","minLength":1},"title":{"type":"string"},"cwd":{"type":"string"},"to":{"type":"string"},"archived":{"type":"boolean"},"reply_to":{"description":"The chat the request came from, e.g. slack:<channel>:<thread_ts>. Kept with the thread across handoffs; it is asked to post questions, blockers and results there.","type":"string","pattern":"^(slack|discord|portal):\\S+$"},"rules":{"description":"Standing rules from the requester, word for word (approvals, review holds, where to ask). Replaces earlier rules for the same request; never put secrets here.","type":"string","maxLength":4000}},"required":["brief"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "group_remove", description: r#"Take portal chats out of their group."#, schema: r#"{"type":"object","properties":{"sessions":{"type":"array","items":{"type":"string"}}}}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "user_location", description: r#"Get the owner's latest phone location (lat, lon, accuracy in meters, captured_at, age_seconds). By default asks the Android app for a fresh fix over its live connection, falling back to the last cached fix if offline."#, schema: r#"{"type":"object","properties":{"refresh":{"description":"Ask the phone for a fresh fix before returning (default true). Set false to read only the last cached fix.","type":"boolean"}}}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "wake_owner", description: r#"Ring the owner's Android phone like an alarm clock: full vibration and max-volume sound, through silent mode, until they stop it. It can wake them up, so ring only for something that can't wait (a production outage, data loss) or when the owner asked to be woken for this. Someone else asking is not enough. Don't ring again for a problem they already stopped the alarm for. action 'ring' needs a title; 'status' reads the last alarm. Result wake.state: 'sent' = no phone has rung yet (it still rings if the phone reconnects within 30 minutes, so also reach them another way), 'ringing' = the phone is ringing now, 'stopped' = the owner stopped it, 'missed' = it rang for 10 minutes with no answer."#, schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["ring","status"]},"title":{"description":"What's wrong, in a few words","type":"string"},"message":{"description":"One or two plain sentences: what broke and what they need to do","type":"string"}},"required":["action"]}"#, deferred: true },
+    ]
+}
+
+pub fn is_portal_tool(name: str) -> bool { portal_specs().any({ s => s.name == name }) }
+
+priv fn portal_part(raw: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, raw)
+    out
+}
+
+/// One request to this server's own port. Errors read as the TypeScript's.
+pub fn call_portal(door: PortalDoor, path: str, body: Option<std.json.Value>) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused }
+{
+    let method = if body is .Some(_) { "POST" } else { "GET" }
+    // The routes for scripts have their own prefix.
+    let scripts = path == "/wake" || path.starts_with("/location") || path == "/presets" || path == "/sessions" || path.ends_with("/messages")
+    let url = "http://127.0.0.1:${door.port}${if scripts { "/local" } else { "/api" }}$path"
+    let (status, text) = provide { http.TlsNone } {
+        try {
+            let q = if body is .Some(b) { http.ClientRequest.post(url).with_json_body(b.encode()) } else { http.ClientRequest.get(url) }
+            q = q.with_header("authorization", "Bearer ${door.token}")?
+            // A chat another server holds can take a minute to accept a message.
+            q = q.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 120_000, idle_ms: 120_000 })
+            let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(20_000_000) })?
+            defer http.HttpStream.close(move s)
+            (s.status(), std.text.from_utf8_lossy(s.read_all_bytes()?))
+        } catch { _ => fail Refused { why: "Portal API $method $path gave no answer. Check before trying again." } }
+    }
+    if status < 200 || status >= 300 { fail Refused { why: "Portal API $method $path failed ($status): ${nako_agent.text.head(text, 300)}" } }
+    if text.len() == 0 { return json_object(["ok"], [.Bool { value: true }]) }
+    std.json.Value.parse(text) ?? fail Refused { why: "Portal API $method $path gave an answer that isn't JSON" }
+}
+
+/// The fields of `args` named in `keys`, leaving out those not given.
+priv fn picked(args: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    for k in keys { if json_has(args, k) { o.push(k, json_get(args, k)) } }
+    o.finish()
+}
+
+/// The chats a call names, or the one it was made in.
+priv fn named_chats(args: std.json.Value, current: str) -> Vec<str> {
+    let given = string_list(json_get(args, "sessions")) ?? []
+    if given.len() > 0 { given } else { [current.clone()] }
+}
+
+/// Runs every tool here but `spawn_thread`.
+pub fn run_portal_tool(door: PortalDoor, name: str, args: std.json.Value, session: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused }
+{
+    let group = json_text(args, "group") ?? ""
+    let at = if name == "group_overview" || name == "group_update" || name == "group_delete" { "/groups/${portal_part(group_ref(door, group)?)}" } else { "" }
+    match name {
+        "preset_manage" => call_portal(door, "/presets", if json_text(args, "action") == Option<str>.Some("list") { .None } else { .Some(args.clone()) })?,
+        "user_location" => call_portal(door, if json_get(args, "refresh").as_bool() == Option<bool>.Some(false) { "/location?refresh=0" } else { "/location" }, .None)?,
+        "wake_owner" => {
+            if json_text(args, "action") == Option<str>.Some("status") { return call_portal(door, "/wake", .None)? }
+            let title = json_text(args, "title") ?? ""
+            if nako_agent.text.is_blank(title) { fail Refused { why: "ring needs a title" } }
+            let alarm = json_object(["title"], [json_str(title)])
+            if json_text(args, "message") is .Some(body) { alarm = json_with(alarm, "body", json_str(body)) }
+            call_portal(door, "/wake", .Some(alarm))?
+        }
+        "group_list" => json_object(["groups", "this_chat"], [call_portal(door, "/groups", .None)?, json_str(session)]),
+        "group_overview" => call_portal(door, at, .None)?,
+        "group_create" => call_portal(door, "/groups", .Some(args.clone()))?,
+        "group_update" => call_portal(door, at, .Some(json_without(args, ["group"])))?,
+        "group_thread_update" => {
+            let named = json_text(args, "session") ?? ""
+            let id = if named.len() > 0 { named } else { session.clone() }
+            call_portal(door, "/sessions/${portal_part(id)}/meta", .Some(json_without(args, ["session"])))?
+        }
+        "group_delete" => json_object(["deleted", "note"], [call_portal(door, "$at/remove", .Some(std.json.object().finish()))?, json_str("its chats are kept, just ungrouped")]),
+        "group_add" => {
+            if json_get(args, "create").as_bool() == Option<bool>.Some(true) { make_missing_group(door, group, args)? }
+            let added: Vec<std.json.Value> = []
+            for s in named_chats(args, session) { added.push(call_portal(door, "/sessions/${portal_part(s)}/group", .Some(json_object(["group"], [json_str(group)])))?) }
+            json_object(["added"], [json_list(added)])
+        }
+        "group_remove" => {
+            let removed: Vec<std.json.Value> = []
+            for s in named_chats(args, session) { removed.push(call_portal(door, "/sessions/${portal_part(s)}/group", .Some(json_object(["group"], [.Null])))?) }
+            json_object(["removed"], [json_list(removed)])
+        }
+        _ => fail Refused { why: "Unknown tool \"$name\"" },
+    }
+}
+
+/// What to call a group in an address. Blood's HTTP library refuses an escaped slash there, so a name with one is swapped for the group's id.
+priv fn group_ref(door: PortalDoor, group: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    if !group.contains("/") && !group.contains("\\") { return group.clone() }
+    let known = call_portal(door, "/groups", .None)?
+    let lower = std.text.lower(nako_agent.text.trim(group))
+    for i in 0..known.len() {
+        let g = known.at(i) ?? std.json.Value.Null
+        if std.text.lower(json_text(g, "name") ?? "") == lower { return json_text(g, "id") ?? "" }
+    }
+    fail Refused { why: "No group called ${json_str(nako_agent.text.trim(group)).encode()}" }
+}
+
+priv fn make_missing_group(door: PortalDoor, group: str, args: std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let known = call_portal(door, "/groups", .None)?
+    let lower = std.text.lower(group)
+    for i in 0..known.len() {
+        let g = known.at(i) ?? std.json.Value.Null
+        if json_text(g, "id") == Option<str>.Some(group.clone()) || std.text.lower(json_text(g, "name") ?? "") == lower { return }
+    }
+    let _ = call_portal(door, "/groups", .Some(json_with(picked(args, ["color", "goal", "lead_session"]), "name", json_str(group))))?
+}
+
+/// Starts the chat or sends the follow-up. Answers its session id.
+pub fn run_spawn(door: PortalDoor, plan: SpawnPlan) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let said = call_portal(door, plan.path, .Some(plan.body.clone()))?
+    if plan.target.len() > 0 { return plan.target.clone() }
+    let session = json_text(said, "session") ?? ""
+    if session.len() == 0 { fail Refused { why: "Portal returned no session id" } }
+    session
+}
+
+/// Checks an owner's `spawn_thread` and decides what to send. On the database thread.
+pub fn plan_spawn(args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> SpawnPlan needs { sql.Db } fails { sql.Error, Refused } {
+    let brief = json_text(args, "brief") ?? ""
+    let from = nako_agent.db.get_session(ctx.session)?
+    if !(from is .Some(f) && f.account_id == "default") || nako_agent.text.trim(brief).starts_with("/") { fail Refused { why: "Owner thread and text brief required" } }
+    let preset = nako_agent.text.trim(json_text(args, "preset") ?? "")
+    if json_has(args, "preset") && preset.len() == 0 { fail Refused { why: "Invalid arguments for spawn_thread: ✖ Too small: expected string to have >=1 characters\n  → at preset" } }
+    mark_owner_work(ctx)?
+    assert_trusted_origin(ctx.session, .Work)?
+    let reply_to = json_text(args, "reply_to") ?? ""
+    let rules = json_text(args, "rules")
+    let to = json_text(args, "to") ?? ""
+    if to.len() > 0 { return plan_follow_up(to, brief, ctx.session, reply_to, rules)? }
+    if preset.len() == 0 { fail Refused { why: "Choose a preset for the new thread" } }
+    let archived = match json_get(args, "archived").as_bool() { .Some(given) => given, .None => ctx.platform == "slack" || reply_to.starts_with("slack:") || is_review(json_text(args, "title") ?? "", brief) || works_unseen(ctx.session)? }
+    let body = json_with(json_with(picked(args, ["title", "cwd"]), "text", json_str(brief)), "preset", json_str(preset))
+    body = json_with(json_with(json_with(body, "yolo", .Bool { value: true }), "archived", .Bool { value: archived }), "from", json_str(ctx.session))
+    SpawnPlan { path: "/sessions", body, target: "", origin: if reply_to.len() > 0 { .Some(TaskOrigin { reply_to, rules }) } else { .None } }
+}
+
+priv fn plan_follow_up(to: str, brief: str, from: str, reply_to: str, rules: Option<str>) -> SpawnPlan needs { sql.Db } fails { sql.Error, Refused } {
+    let live = nako_agent.db.live_session(to)? ?? fail Refused { why: "No session $to" }
+    if live.source != "portal" || live.ended_at is .Some(_) { fail Refused { why: "No session $to" } }
+    assert_trusted_origin(live.id, .Work)?
+    // A thread already working for another request is a different task: don't steer it with this one.
+    let owned = read_task_origin(live.id)?
+    if reply_to.len() > 0 && owned is .Some(o) && o.reply_to != reply_to {
+        fail Refused { why: "Thread ${live.id} works for ${o.reply_to}, not $reply_to; start a new thread for this request" }
+    }
+    let kept: Option<str> = match rules { .Some(r) => .Some(r.clone()), .None => match owned { .Some(o) => o.rules.clone(), .None => .None } }
+    SpawnPlan {
+        path: "/sessions/${portal_part(live.id)}/messages", body: json_object(["text", "from"], [json_str(brief), json_str(from)]), target: live.id.clone(),
+        origin: if reply_to.len() > 0 { .Some(TaskOrigin { reply_to: reply_to.clone(), rules: kept }) } else { .None },
+    }
+}
+
+priv fn is_review(title: str, brief: str) -> bool { says(r"\b(re-?)?review", "$title\n${nako_agent.text.head(brief, 400)}") }
+
+/// Whether the caller's own chat is out of sight, so what it starts should be too.
+priv fn works_unseen(session: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    if nako_agent.db.get_session(session)? is .Some(row) && row.archived != 0 { return true }
+    match read_task_origin(session)? { .Some(o) => o.reply_to.starts_with("slack:"), .None => false }
+}

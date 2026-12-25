@@ -1,0 +1,171 @@
+/// Puts Nakopass, signed in, into the Chrome of desktops the owner opened. Chrome forgets unpacked extensions when it restarts, so this looks
+/// every five seconds. Ported from `provisionNakopass` in desktops/nakopass.ts and modules/desktops/index.ts.
+/// The desktop's token is part of a script Chrome runs, so nothing Chrome answers is ever logged or passed on.
+namespace nako_server
+
+priv const LOOK_NS: u64 = 5_000_000_000
+priv const LOAD_NS: u64 = 5_000_000_000
+/// How long a run of Chrome that a load failed on is left alone.
+priv const RETRY_NS: u64 = 60_000_000_000
+priv const LOADING: str = "loading"
+priv const SIGNING_IN: str = "signing in"
+priv const STORE_VALUES: str = "globalThis.chrome?.storage ? chrome.storage.local.set(VALUES).then(() => true) : location.protocol === \"chrome-extension:\" ? false : null"
+
+@derive(std.Json)
+priv struct ExtensionValues { @std.Json(rename: "portalUrl") portal: str, @std.Json(rename: "vaultToken") token: str }
+
+/// The run of Chrome a load failed on, why, and when.
+pub struct FailedLoad { priv run: str, priv why: str, priv at: u64 }
+
+/// The extension's folder, or "" when `raw` isn't one.
+pub fn extension_folder(raw: str) -> str needs { std.sys.Fs } { if raw.starts_with("/") && is_there("$raw/manifest.json") { raw.clone() } else { "" } }
+
+/// Said once at startup, so a missing setting doesn't go unnoticed.
+pub fn warn_no_extension(site: Site) needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if site.background && site.extension == "" && module_config(site, "desktops") is .Some(_) { std.sys.Stdio.eprintln("desktops: Nakopass won't be loaded, because NAKO_BLOOD_EXTENSION isn't the full path of the extension's folder") }
+}
+
+/// Whether this server puts Nakopass into desktops, which takes a thread of its own.
+pub fn loads_nakopass(site: Site) -> bool { site.background && site.extension != "" }
+
+/// Looks after hosted desktops until the server stops: Nakopass every five seconds, idle and finished ones every five minutes.
+/// Only with the extension. Without it `may_run_reaper` does the second part.
+pub fn keep_desktops(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+{
+    let reap_at = std.sys.Clock.now() + REAP_NS
+    while !is_closing(realm) {
+        let reaps = std.sys.Clock.now() >= reap_at
+        if reaps { reap_at = std.sys.Clock.now() + REAP_NS }
+        if module_config(site, "desktops") is .Some(config) {
+            if reaps { reap_desktops(config, site, nako_agent.db.now(), realm) }
+            let r = desktop_root(config, site, nako_agent.tools.ToolState.env())
+            for d in list_desktops(r) { if !is_closing(realm) { let _ = load_nakopass(r, d, site, realm, false) } }
+        }
+        let next = std.sys.Clock.now() + LOOK_NS
+        while !is_closing(realm) && std.sys.Clock.now() < next { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+}
+
+/// Loads it into a desktop that was just opened, so the first page there has it.
+pub fn load_on_open(r: DesktopRoot, name: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+{
+    if !loads_nakopass(site) { return }
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while !is_closing(realm) && std.sys.Clock.now() < until {
+        let .Some(d) = read_desktop(r, name) else { return }
+        if load_nakopass(r, d, site, realm, true) { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+// Who uses a desktop's Chrome. The seat lock does this for most desktops, but older ones have none.
+
+priv fn chrome_key(r: DesktopRoot, d: HostedDesktop) -> str { "${r.root}/${d.name}" }
+
+/// Claims it, or answers what it is used for now.
+priv fn claim_chrome(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str, work: str) -> str {
+    realm.with_mutex { mut all =>
+        if all.nakopass.chromes.lookup(key) is .Some(now) { return now.clone() }
+        all.nakopass.chromes.insert(key.clone(), work.clone())
+        ""
+    }
+}
+
+pub fn free_chrome(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str) { realm.with_mutex { mut all => let _ = all.nakopass.chromes.shift_remove(key) } }
+
+/// Claims a desktop's Chrome for a sign-in, after a load that is under way. False when another sign-in has it.
+pub fn claim_for_sign_in(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str, turn: str) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    while !is_closing(realm) && !nako_agent.tools.ToolState.stopped(turn) {
+        let now = claim_chrome(realm, key, SIGNING_IN)
+        if now == "" { return true }
+        if now != LOADING { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+// Loading
+
+/// The address of this very run of Chrome, or "". It changes when Chrome restarts.
+priv fn chrome_run(port: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    nako_gateway.json_text(cdp_ask(port, "/json/version", false) ?? return "", "webSocketDebuggerUrl") ?? ""
+}
+
+/// False when something else uses the desktop, so it is worth another try soon. `opened` also tries where a load failed a moment ago.
+priv fn load_nakopass(r: DesktopRoot, d: HostedDesktop, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, opened: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+{
+    let dir = "${r.root}/${d.name}"
+    if !is_there("$dir/$OWNER_MARK") { return true }
+    let key = chrome_key(r, d)
+    if claim_chrome(realm, key, LOADING) != "" { return false }
+    defer free_chrome(realm, key)
+    // Private or held means a sign-in, also one of the main Nako's.
+    let generation = shared_generation(r, d) ?? return false
+    let run = chrome_run(d.cdp_port)
+    if run == "" { return true }
+    // The lock is only taken for a new Chrome, or tools would find the desktop busy every few seconds.
+    if realm.with_mutex({ mut all => all.nakopass.loaded.lookup(key) }) == .Some(run.clone()) && is_there("$dir/$TOKEN_FILE") { return true }
+    let failed = realm.with_mutex { mut all => all.nakopass.failed.lookup(key) }
+    if failed is .Some(f) { if !opened && f.run == run && std.sys.Clock.now() < f.at + RETRY_NS { return true } }
+    let seat = lock_seat(r, d) ?? return false
+    defer SeatLock.release(move seat)
+    if !((try still_same(r, d, generation)).ok() ?? false) { return false }
+    let up = match (try desktop_status(r, d, realm)).ok() { .Some(now) => now.state == "running", .None => false }
+    if !up || !is_there("$dir/$OWNER_MARK") || chrome_run(d.cdp_port) != run { return true }
+    let why = match (try desk_token(dir)).ok() { .Some(token) => provision(d.cdp_port, run, site.extension, ExtensionValues { portal: "http://127.0.0.1:${site.port}", token }), .None => "its token can't be saved" }
+    let fresh = realm.with_mutex { mut all =>
+        if why == "" { all.nakopass.loaded.insert(key.clone(), run.clone()); let _ = all.nakopass.failed.shift_remove(key); return false }
+        let same = match all.nakopass.failed.lookup(key) { .Some(f) => f.run == run && f.why == why, .None => false }
+        all.nakopass.failed.insert(key.clone(), FailedLoad { run: run.clone(), why: why.clone(), at: std.sys.Clock.now() })
+        !same
+    }
+    if fresh { std.sys.Stdio.eprintln("desktops: Nakopass on ${d.name} couldn't be loaded: $why") }
+    true
+}
+
+/// The desktop's vault token, made on first use after it starts.
+priv fn desk_token(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let saved = nako_agent.text.trim(std.sys.Fs.read_text("$dir/$TOKEN_FILE") ?? "")
+    if saved != "" { return saved }
+    let made = "$DESK_TOKEN${random_token(32)?}"
+    write_private("$dir/$TOKEN_FILE", made)?
+    made
+}
+
+/// Loads the extension when this Chrome lacks it, and stores the values in it. Answers what went wrong, in words of its own.
+priv fn provision(port: u64, run: str, folder: str, values: ExtensionValues) -> str
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+{
+    let t = connect_devtools(port, run, "") ?? return "Chrome didn't answer"
+    defer SignInTab.close(move t)
+    if store_values(mut t, values) { return "" }
+    let said = t.send("Extensions.loadUnpacked", [("path", js_text(folder))], LOAD_NS, false) ?? return "Chrome didn't take the extension"
+    if nako_gateway.json_text(said, "id") != .Some(EXTENSION[19..].clone()) { return "the folder holds another extension" }
+    if store_values(mut t, values) { "" } else { "its storage can't be written" }
+}
+
+/// Writes them from a hidden page of the extension's own, which shows no tab.
+priv fn store_values(mut t: SignInTab, values: ExtensionValues) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nako_agent.tools.ToolState } {
+    let made = t.send("Target.createTarget", [("url", js_text("$EXTENSION/manifest.json")), ("background", js_flag(true)), ("hidden", js_flag(true))], LOAD_NS, false) ?? return false
+    let target = nako_gateway.json_text(made, "targetId") ?? return false
+    let done = (try write_values(mut t, target, values)).ok() ?? false
+    t.session = ""
+    t.tidy("Target.closeTarget", [("targetId", js_text(target))])
+    done
+}
+
+priv fn write_values(mut t: SignInTab, target: str, values: ExtensionValues) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nako_agent.tools.ToolState } fails { Snag } {
+    let joined = t.send("Target.attachToTarget", [("targetId", js_text(target)), ("flatten", js_flag(true))], LOAD_NS, false)?
+    t.session = nako_gateway.json_text(joined, "sessionId") ?? return false
+    let script = STORE_VALUES.replace("VALUES", std.json.encode(values))
+    // The page starts blank and has the extension's functions once it has loaded.
+    for _ in 0..20 {
+        let said = t.send("Runtime.evaluate", [("expression", js_text(script)), ("awaitPromise", js_flag(true)), ("returnByValue", js_flag(true))], LOAD_NS, false)?
+        if nako_gateway.json_get(nako_gateway.json_get(said, "result"), "value").as_bool() is .Some(done) { return done }
+        t.pause(100)?
+    }
+    false
+}

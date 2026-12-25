@@ -1,0 +1,223 @@
+/// Reads replies aloud. Clips are named after their text and kept in a folder the TypeScript server also uses, so the text has to come out as it does there.
+namespace nako_server
+
+priv const PIECE_CHARS: u64 = 4500
+priv const MAX_SPEECH: u64 = 20_000
+
+/// The patterns of portal/server/voice/voice.ts, with JavaScript's own spaces and line ends.
+pub struct SpeechRules { priv steps: Vec<SpeechStep>, priv gap: regex.PcreMatcher }
+
+/// `keep` is the group that stays, and 0 puts `with` there instead.
+priv struct SpeechStep { find: regex.PcreMatcher, keep: u64, with: str }
+
+pub fn SpeechRules.compile() -> SpeechRules fails { regex.Refused } {
+    let blank = "\\t\\x0b\\f\\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+    let start = "(?<![^\\n\\r\u{2028}\u{2029}])"
+    let end = "(?![^\\n\\r\u{2028}\u{2029}])"
+    let steps: Vec<SpeechStep> = []
+    for (source, keep, with) in [
+        ("(?i)<signoff>[\\s\\S]*?</signoff>", 0u64, " "),
+        ("```[\\s\\S]*?(?:```|\\z)", 0u64, " "),
+        ("(?i)$start[$blank]*(?:MEDIA|SECRET):[^\\n]*$end", 0u64, ""),
+        ("$start[$blank]*\\|[^\\n]*$end", 0u64, ""),
+        ("!?\\[([^\\]]*)\\]\\([^)]*\\)", 1u64, ""),
+        ("<?https?://[^\\n$blank]+?>?(?=[\\n$blank]|\\)|[.,;:!?](?:[\\n$blank]|\\z)|\\z)", 0u64, ""),
+        ("$start[$blank]*#{1,6}[$blank]+", 0u64, ""),
+        ("$start[$blank]*(?:[-*+]|[0-9]+[.)])[$blank]+", 0u64, ""),
+        ("[*_~`>]+", 0u64, ""),
+    ] { steps.push(SpeechStep { find: regex.compile_pcre(source)?, keep, with: with.clone() }) }
+    SpeechRules { steps, gap: regex.compile_pcre("\\n[\\n$blank]*\\n")? }
+}
+
+priv fn replace_step(step: SpeechStep, text: str) -> str fails { regex.MatchLimitExceeded } {
+    let out = ""
+    let at: u64 = 0
+    while step.find.try_captures_at(text, at)? is .Some(groups) {
+        let .Some(hit) = groups[0] else { break }
+        if hit.hi <= at { break }
+        out.push(text[at..hit.lo])
+        if step.keep == 0 { out.push(step.with) } else if groups[step.keep] is .Some(kept) { out.push(text[kept.lo..kept.hi]) }
+        at = hit.hi
+    }
+    out.push(text[at..])
+    out
+}
+
+/// A reply without its code, tables, links and marks.
+pub fn speakable(rules: SpeechRules, text: str) -> str fails { regex.MatchLimitExceeded } {
+    let plain = text.clone()
+    for step in rules.steps { plain = replace_step(step, plain)? }
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while rules.gap.try_find_at(plain, at)? is .Some(hit) {
+        parts.push(nako_agent.text.squash(plain[at..hit.lo]))
+        at = hit.hi
+    }
+    parts.push(nako_agent.text.squash(plain[at..]))
+    parts.retain { p => p != "" }
+    std.text.join(parts, "\n\n")
+}
+
+/// Sentences, cut after each paragraph and at the space after one.
+priv fn speech_units(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 1..text.len() {
+        if i <= from { continue }
+        let before = text.byte(i - 1)
+        if before == '\n' && i >= 2 && text.byte(i - 2) == '\n' { out.push(text[from..i].clone()); from = i }
+        else if text.byte(i) == ' ' && (before == '.' || before == '!' || before == '?') { out.push(text[from..i].clone()); from = i + 1 }
+    }
+    out.push(text[from..].clone())
+    out
+}
+
+/// The text in parts the provider takes, cut between sentences where they fit.
+pub fn speech_pieces(text: str, size: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = ""
+    for whole in speech_units(text) {
+        let unit = whole.clone()
+        while nako_agent.text.count_chars(unit) > size {
+            let head = nako_agent.text.head_chars(unit, size)
+            // A space at the very start would cut nothing off, so a word that long is cut in the middle.
+            let cut = head.rfind(" ") ?? 0
+            if cut == 0 { cut = head.len() }
+            out.push(nako_agent.text.trim(unit[..cut]))
+            unit = unit[cut..].clone()
+        }
+        if current != "" && nako_agent.text.count_chars(current) + nako_agent.text.count_chars(unit) > size {
+            out.push(nako_agent.text.trim(current))
+            current = ""
+        }
+        if current != "" && !current.ends_with("\n") { current.push(" ") }
+        current.push(unit)
+    }
+    out.push(nako_agent.text.trim(current))
+    out.retain { p => p != "" }
+    out
+}
+
+priv fn round3(x: f64) -> f64 { std.f64.floor(x * 1000.0 + 0.5) / 1000.0 }
+
+/// Each word with when it starts and ends.
+pub fn speech_words(chars: Vec<nako_agent.model.SpokenChar>, offset: f64) -> Vec<(str, f64, f64)> {
+    let out: Vec<(str, f64, f64)> = []
+    let open = false
+    for c in chars {
+        if c.text != "" && nako_agent.text.is_blank(c.text) { open = false; continue }
+        if open {
+            let last = out.len() - 1
+            out[last] = ("${out[last].0}${c.text}", out[last].1, round3(c.end + offset))
+        } else { out.push((c.text.clone(), round3(c.start + offset), round3(c.end + offset))) }
+        open = true
+    }
+    out
+}
+
+/// The provider and key a worker needs, read before the request leaves the database thread. An empty key means none is saved.
+pub struct VoiceTicket { priv provider: VoiceProvider, priv key: str }
+
+@derive(std.Json)
+priv struct SpeakText { text: str }
+
+@derive(std.Json)
+priv struct SpokenClip { clip: str, words: std.json.Value }
+
+pub fn admit_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, route: Route, req: http.Request, request: u64, site: Site) needs { PortalStore, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let saved = saved_voice()?
+    let id = if route is .Speak { saved.active.clone() ?? fail refuse("No voice provider is on") } else { path_param(req) }
+    let provider = saved.providers.find({ p => p.id == id }) ?? fail refuse("No such voice provider")
+    if provider.kind != "elevenlabs" { fail Refused { status: 500, message: "no voice provider kind ${provider.kind}" } }
+    if route is .Speak && provider.voice == "" { fail refuse("Pick a voice in Settings") }
+    let key = nako_agent.vault.read_secret(site.home, provider.secret) ?? fail Refused { status: 500, message: "The saved API key couldn't be read" }
+    let ticket = VoiceTicket { provider: provider.clone(), key: key ?? "" }
+    realm.with_mutex { mut r => r.voices.insert(request, ticket.clone()) }
+}
+
+priv fn voice_refusal(why: str, refused: bool) -> Refused { Refused { status: if refused { 400 } else { 500 }, message: why.clone() } }
+
+/// Runs on a worker, since it waits for the voice provider.
+pub fn answer_speak(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+{
+    let ticket = realm.with_mutex({ mut r => r.voices.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch(HELPERS_OVER, call)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    try {
+        if route is .VoiceOptions {
+            if ticket.key == "" { fail refuse(NO_VOICE_KEY) }
+            return json_reply(nako_agent.model.voice_options(site.reach, ticket.key, call.token())?)
+        }
+        json_reply(speak(ticket, read_body<SpeakText>(req, NOTHING_TO_SAY)?.text, site, call.token())?)
+    } catch {
+        Refused { status, message } => fail Refused { status, message },
+        nako_agent.model.VoiceFailed { why, refused } => fail voice_refusal(why, refused),
+        regex.MatchLimitExceeded { .. } => fail refuse("That reply is too long to read aloud"),
+        std.sys.IoError { .. } => fail Refused { status: 500, message: "The recording couldn't be saved" },
+    }
+}
+
+priv const NO_VOICE_KEY: str = "Add ElevenLabs in Settings > Providers"
+priv const NOTHING_TO_SAY: str = "Nothing in that reply to read aloud"
+
+pub fn clip_name(kind: str, voice: str, model: str, spoken: str) -> str {
+    let parts: Vec<str> = [kind.clone(), voice.clone(), model.clone(), spoken.clone()]
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(parts))))
+}
+
+priv fn speak(ticket: VoiceTicket, text: str, site: Site, cancel: std.tasks.CancelToken) -> SpokenClip
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    fails { Refused, nako_agent.model.VoiceFailed, regex.MatchLimitExceeded, std.sys.IoError }
+{
+    let spoken = nako_agent.text.head_chars(speakable(site.speech, text)?, MAX_SPEECH)
+    if spoken == "" { fail refuse(NOTHING_TO_SAY) }
+    let p = ticket.provider.clone()
+    let clip = clip_name(p.kind, p.voice, p.model, spoken)
+    let path = "${site.clips}/$clip"
+    if std.sys.Fs.exists("$path.mp3")? && std.sys.Fs.exists("$path.json")? {
+        if (try std.json.Value.parse(std.text.from_utf8_lossy(std.sys.Fs.read("$path.json")?))).ok() is .Some(words) { return SpokenClip { clip, words } }
+    }
+    if ticket.key == "" { fail refuse(NO_VOICE_KEY) }
+    let audio: Vec<u8> = []
+    let words: Vec<(str, f64, f64)> = []
+    let offset = 0.0
+    for piece in speech_pieces(spoken, PIECE_CHARS) {
+        let said = nako_agent.model.speak_piece(site.reach, ticket.key, p.voice, p.model, piece, cancel)?
+        audio.append_cloned(said.audio)
+        words.append_move(speech_words(said.chars, offset))
+        let longest = 0.0
+        for c in said.chars { longest = std.f64.max(longest, c.end) }
+        offset += longest
+    }
+    std.sys.Fs.make_dir_all(site.clips)?
+    // Both servers may be making this clip, so each file appears whole.
+    let rows: buf<std.json.Value> = std.buf.new()
+    for w in words {
+        let row: buf<std.json.Value> = std.buf.new()
+        row.push(std.json.Value.Str { value: w.0.clone() })
+        row.push(std.json.Value.from_f64(w.1))
+        row.push(std.json.Value.from_f64(w.2))
+        rows.push(std.json.Value.List { items: move row })
+    }
+    let shown = std.json.Value.List { items: move rows }
+    let timing = shown.encode()
+    std.sys.Fs.write_atomic("$path.json", std.bytes.of_str(timing))?
+    std.sys.Fs.write_atomic("$path.mp3", audio)?
+    SpokenClip { clip, words: shown }
+}
+
+/// 32 bytes as lowercase hex.
+pub fn is_hex64(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    s.len() == 64
+}
+
+pub fn send_clip(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome needs { std.sys.Fs } fails { Refused } {
+    let clip = path_param(req)
+    let path = "${site.clips}/$clip.mp3"
+    if !is_hex64(clip) || !(std.sys.Fs.exists(path) ?? false) { fail Refused { status: 404, message: "No such clip" } }
+    send_path(req, request_id, path, "audio/mpeg", [("Cache-Control", "private, max-age=31536000, immutable")], .None, realm)?
+}

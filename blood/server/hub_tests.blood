@@ -1,0 +1,90 @@
+namespace nako_server
+
+priv fn frames(mut h: Hub, client: u64) -> str {
+    let out: Vec<str> = []
+    for o in h.owed { if o.client == client { out.push(o.frame.clone()) } }
+    h.owed = []
+    std.text.join(out, "\n")
+}
+
+test "only watchers get a chat's events, and everyone gets its status" {
+    let h = Hub.new()
+    let near = h.join()
+    let far = h.join()
+    h.watch(near, .Some("s1"))
+    h.owed = []
+    h.turn_started("c1", "s1")
+    let copy = h.owed.clone()
+    assert frames(mut h, near).contains("\"message.start\"")
+    h.owed = copy
+    let other = frames(mut h, far)
+    assert other.contains("\"status\":\"working\"") && !other.contains("message.start")
+}
+
+test "a window that starts watching mid-reply gets the reply so far, and nothing once it ended" {
+    let h = Hub.new()
+    let _ = h.join()
+    h.turn_started("c1", "s1")
+    h.outgoing("c1", "s1", "m", "Half a rep", false, 0)
+    let late = h.join()
+    h.owed = []
+    h.watch(late, .Some("s1"))
+    let sent = frames(mut h, late)
+    assert sent.contains("\"turn.synced\"") && sent.contains("Half a rep")
+    h.turn_finished("c1", .Some("s1"), "success", false)
+    h.owed = []
+    h.watch(late, .Some("s1"))
+    assert !frames(mut h, late).contains("turn.synced")
+}
+
+test "a finished chat is unread until someone looks, and stays quiet while archived or snoozed" {
+    let h = Hub.new()
+    let client = h.join()
+    h.titles.insert("s1", "Billing")
+    h.turn_started("c1", "s1")
+    h.outgoing("c1", "s1", "m", "All **set**.\n\n<signoff>bye</signoff>", false, 0)
+    h.owed = []
+    h.turn_finished("c1", .Some("s1"), "success", false)
+    let sent = frames(mut h, client)
+    assert h.unread.contains("s1") && sent.contains("\"title\":\"Billing\",\"body\":\"All set.\"")
+    h.watch(client, .Some("s1"))
+    assert h.unread.contains("s1")
+    h.look(client, true)
+    assert !h.unread.contains("s1")
+
+    h.turn_started("c2", "s2")
+    h.owed = []
+    h.turn_finished("c2", .Some("s2"), "success", true)
+    assert !h.unread.contains("s2") && !frames(mut h, client).contains("\"kind\":\"alert\"")
+}
+
+test "a handoff between turns clears the old thread and moves its viewers" {
+    let h = Hub.new()
+    let client = h.join()
+    h.watch(client, .Some("old"))
+    h.turn_started("c1", "old")
+    h.owed = []
+    h.turn_started("c1", "new")
+    assert !h.running.contains("old") && !h.status.contains("old") && h.running.contains("new")
+    let sent = frames(mut h, client)
+    assert sent.contains("{\"kind\":\"session.moved\",\"from\":\"old\",\"to\":\"new\"}") && sent.contains("message.start")
+}
+
+test "a question holds the chat at needs you until it is settled" {
+    let h = Hub.new()
+    let _ = h.join()
+    h.turn_started("c1", "s1")
+    h.ask("c1", "s1", PortalRequest { id: "r", method: "approval", params: "{\"choices\":[\"once\"]}", answerable: true })
+    assert h.status.lookup("s1") == .Some("needs you") && h.requests_for("s1").len() == 1
+    h.settle("r")
+    assert h.status.lookup("s1") == .Some("working") && h.requests_for("s1").len() == 0
+}
+
+test "an owner's window is told the server's version, and a member's isn't" {
+    let h = Hub.new()
+    h.build = .Some(AgentBuild { version: "1.2.3-made-up", build: "1.2.3-made-up", queued: .None })
+    let owner = h.join(true)
+    assert frames(mut h, owner).contains(r#"{"kind":"hub.connected","hermes":{"version":"1.2.3-made-up","build":"1.2.3-made-up"}}"#)
+    let member = h.join(false)
+    assert frames(mut h, member).contains(r#"{"kind":"hub.connected","hermes":null}"#)
+}

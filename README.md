@@ -6,31 +6,9 @@ Nako is a personal agent that can use tools, search past conversations and docum
 
 ## Install
 
-**macOS / Linux**
+Use the [Windows app](https://github.com/QuillDev/nako/releases/tag/blood-windows-nightly), [Android app](https://github.com/QuillDev/nako/releases/tag/blood-android-nightly) or the web app on your Nako server. The apps check for their own updates.
 
-```bash
-curl -fsSL https://nako.bot/install.sh | bash
-```
-
-For nightly instead of stable:
-
-```bash
-curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly
-```
-
-**Windows (PowerShell)**
-
-```powershell
-iex (irm https://nako.bot/install.ps1)
-```
-
-For nightly on Windows:
-
-```powershell
-& ([scriptblock]::Create((irm https://nako.bot/install.ps1))) -Nightly
-```
-
-On first run, open the one-time link in Chrome or Edge, register a passkey and set up a model provider. The installer sets up a background service. To update, use the button next to Nako's version in Portal or rerun the installer for your channel.
+The [Linux server release](https://github.com/QuillDev/nako/releases/tag/blood-nightly) includes the web app. Its updater expects an existing service configuration. For a local sandbox see [development](docs/development.md). The old shell and PowerShell installers download the legacy TypeScript release, not Blood.
 
 ## Guides
 
@@ -39,7 +17,7 @@ On first run, open the one-time link in Chrome or Edge, register a passkey and s
 - [Team access](docs/team.md): invite people, connect accounts and set permissions.
 - [Slack and GitHub](docs/slack-and-github.md): configure draft pull requests, thread links and reviews.
 - [Desktops](docs/desktops.md): run browser tasks, sign in and take control.
-- [Development](docs/development.md): run locally, embed the agent and understand releases.
+- [Development](docs/development.md): build, run locally and understand releases.
 
 ## Contributing
 

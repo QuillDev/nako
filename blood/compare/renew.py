@@ -1,9 +1,8 @@
-"""Renews made-up ChatGPT logins through a pretend login service: python3 renew.py <server binary> [TypeScript checkout]. Each renewal token there works once, as the real ones do.
-The saved file is compared with what the TypeScript saves from the same start. That is this checkout's own unless another is named."""
+"""Renews made-up ChatGPT logins through a pretend login service: python3 renew.py <server binary>. Each renewal token there works once, as the real ones do."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import base64, hashlib, http.server, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); ts_root = os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else here + "/../.."); top = tempfile.mkdtemp(prefix="nako-renew-"); home = top + "/home"; bad = 0
-lock = threading.Lock(); live = {}; spent = []; renewals = []; asked = []; count = 0; during = None; mode = ""; revoked = set()
+top = tempfile.mkdtemp(prefix="nako-renew-"); home = top + "/home"; bad = 0
+lock = threading.Lock(); live = {}; spent = []; issued = {}; renewals = []; asked = []; count = 0; during = None; mode = ""; revoked = set()
 def token(who, secs):
     global count
     count += 1; b = lambda s: base64.urlsafe_b64encode(json.dumps(s).encode()).decode().rstrip("=")
@@ -35,7 +34,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if during: during()
             if mode == "down": return self.say(503, {"error": "busy " + str(r)})
             if mode == "deny" or who is None: return self.say(400, {"error": "invalid_grant"})
-            with lock: new = pair(who, 3600)
+            with lock: new = pair(who, 3600); issued.update(new, refresh_token=r if mode == "same refresh" else new["refresh_token"])
             return self.say(200, new if mode != "same refresh" else {"access_token": new["access_token"]})
         body = json.loads(raw)
         if not self.allowed(): return self.say(401, {"error": "expired"})
@@ -55,12 +54,7 @@ def put(at, auth): os.makedirs(at, exist_ok=True); open(at + "/auth.json.new", "
 def got(at=home): return json.load(open(at + "/auth.json"))
 def active(p, **more): return {"kept": {"a": 1}, "providers": {"other": {"x": 1}, "openai-codex": {"tokens": {**p, "id_token": "madeup-id"}, "auth_mode": "chatgpt"}}, **more}
 def now(at=home): return got(at)["providers"]["openai-codex"]["tokens"]
-def shape(v, names):
-    """The file with each login named by when it was first seen, and times blanked."""
-    if isinstance(v, str): return names.setdefault(v, f"T{len(names)}") if v.startswith("madeup") and v != "madeup-id" else "WHEN" if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", v) else v
-    if isinstance(v, list): return [shape(x, names) for x in v]
-    return {k: shape(x, names) for k, x in v.items()} if isinstance(v, dict) else v
-def reset(): global mode, during; mode = ""; during = None; renewals.clear(); spent.clear(); asked.clear(); revoked.clear()
+def reset(): global mode, during; mode = ""; during = None; renewals.clear(); spent.clear(); issued.clear(); asked.clear(); revoked.clear()
 def until(f, secs=30):
     end = time.time() + secs
     while time.time() < end:
@@ -95,15 +89,14 @@ try:
     q.execute("insert into logins values(?, x'01', 1, ?)", (hashlib.sha256(b"login-ann").hexdigest(), time.time() + 99999)); q.close()
     try:
         r, _ = turn(); settle(); check("a good login is used as it is", r == "Hello" and not renewals, [r, renewals])
-        # What is saved, against the TypeScript.
-        shared = pair(); other = pair("two", 3600)
         cases = {"only the login in use": lambda: active(pair()), "the same login in the pool": lambda: (lambda a: active(a, credential_pool={"openai-codex": [{"id": "p0", **pair("two", 3600)}, {"id": "p1", **a, "last_refresh": "old"}], "else": [1]}))(pair()),
           "only the pool": lambda: {"kept": 1, "credential_pool": {"openai-codex": [{"id": "p1", "label": "é", **pair()}]}}, "a login without its own renewal token": lambda: (lambda a: {"providers": {"openai-codex": {"tokens": {"access_token": a["access_token"]}}}, "credential_pool": {"openai-codex": [{"id": "p1", **a}]}})(pair())}
         for what, make in cases.items():
             for m in ("", "same refresh"):
-                reset(); mode = m; first = make(); put(top + "/ts", first); names = {}; shape(first, names); subprocess.run([shutil.which("bun"), here + "/renew.ts", top + "/ts", site + "/openai-auth/oauth/token", ts_root], env=env, check=True, timeout=60); ts = shape(got(top + "/ts"), names); theirs = list(renewals)
-                reset(); mode = m; first = make(); put(home, first); names = {}; shape(first, names); r, _ = turn(); settle(); mine = shape(got(), names)
-                check(f"{what}{', keeping its renewal token' if m else ''}: renewed once, and saved as the TypeScript does", r == "Hello" and len(renewals) == 1 and renewals == theirs and json.dumps(mine) == json.dumps(ts), [r, renewals, theirs, mine, ts])
+                reset(); mode = m; first = make(); put(home, first); r, _ = turn(); settle(); saved = got()
+                copies = [row for row in saved.get("credential_pool", {}).get("openai-codex", []) if row["id"] == "p1"]
+                if "providers" in first: copies.append(saved["providers"]["openai-codex"]["tokens"])
+                check(f"{what}{', keeping its renewal token' if m else ''}: renewed once and saved every copy", r == "Hello" and len(renewals) == 1 and len(copies) == int("providers" in first) + int("credential_pool" in first) and all(issued.items() <= row.items() for row in copies), [r, renewals, saved])
         check("only this user can read the file, and nothing is left beside it", os.stat(home + "/auth.json").st_mode & 0o777 == 0o600 and not [f for f in os.listdir(home) if ".tmp" in f], os.listdir(home))
         reset(); put(home, active(pair(secs=200))); r, _ = turn(); settle(); check("a login about to expire is renewed early", r == "Hello" and len(renewals) == 1, [r, renewals])
         reset(); put(home, active(pair())); all_ = [new(f"hi {i}") for i in range(6)]; [idle(s) for s in all_]; settle(); r = [said(s) for s in all_]; check("six chats at once share one renewal", r == ["Hello"] * 6 and len(renewals) == 1, [r, renewals])

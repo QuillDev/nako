@@ -1,7 +1,7 @@
-"""Has the built server's agent open image links and web pages, and search, in real turns, over plain http with https off: python3 links.py <server binary>. Everything is on this machine and made up. Needs ImageMagick and bun."""
+"""Has the built server's agent open image links and web pages, and search, in real turns, over plain http with https off: python3 links.py <server binary>. Everything is on this machine and made up. Needs ImageMagick."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
-import gzip, http.server, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, zlib
-root = os.path.realpath(os.path.dirname(os.path.abspath(__file__)) + "/../.."); top = tempfile.mkdtemp(prefix="nako-links-"); home = top + "/home"; os.makedirs(home); bad = 0; seen = []; dropped = []
+import gzip, http.server, json, os, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, zlib
+top = tempfile.mkdtemp(prefix="nako-links-"); home = top + "/home"; os.makedirs(home); bad = 0; seen = []; dropped = []
 png = subprocess.run(["magick", "-size", "40x30", "gradient:red-blue", "png:-"], capture_output=True, check=True).stdout
 def check(what, ok, got=""):
     global bad
@@ -76,15 +76,11 @@ try:
     for _ in range(200):
         try: call("/me"); break
         except OSError: time.sleep(.05)
-    # Every address both versions can open or refuse, with the TypeScript's own answers.
     paths = ["/pic", "/hop-1", "/hop-5", "/hop-126", "/hop-127", "/round", *[f"/code-{n}" for n in (300, 301, 302, 303, 304, 307, 308, 500)], "/noloc", "/ftp", "/words", "/missing"]
-    open(top + "/t.ts", "w").write(f'import {{ createVisionTools }} from "{root}/agent/src/tools/vision.ts"; const t = createVisionTools()[0]!;\nfor (const p of {json.dumps(paths)}) console.log(JSON.stringify(await t.execute({{ image_url: "{site}" + p, question: "Describe this image." }}, {{ cwd: "/", rootHome: "/" }} as any).catch((e: Error) => ({{ error: e.message }}))));')
-    p = subprocess.run(["bun", top + "/t.ts"], capture_output=True, text=True); ts = [picture(l) for l in p.stdout.splitlines()]
-    if len(ts) != len(paths): sys.exit(p.stderr[-1500:])
-    seen.clear(); blood = [picture(look(site + x)) for x in paths]; OWN = {"/hop-127", "/round", "/ftp"}
-    for path, a, b in zip(paths, ts, blood):
-        # A failed redirect is worded differently, but both must fail.
-        check(f"{path} answers as in the TypeScript", (isinstance(a, str) and isinstance(b, str)) if path in OWN else a == b, [a, b])
+    seen.clear(); blood = [picture(look(site + x)) for x in paths]
+    for path, result_image in zip(paths, blood):
+        allowed = path in ("/pic", "/hop-1", "/hop-5", "/hop-126", "/code-301", "/code-302", "/code-303", "/code-307", "/code-308")
+        check(f"{path}: {'opens the image' if allowed else 'gives an error'}", isinstance(result_image, list if allowed else str), result_image)
     check("a link is opened as an image", isinstance(blood[0], list) and len(blood[0][2]) > 100, blood[0])
     check("no login, key or cookie is sent", seen and not any({"authorization", "cookie", "x-api-key", "x-goog-api-key", "proxy-authorization"} & set(h) or "made-up" in json.dumps(h) for _, h in seen), seen[:2])
     r = [picture(look("https://127.0.0.1:1/pic")), picture(look(site + "/secure"))]; check("https is refused while it is off, and so is a redirect to it", all("https is turned off" in x for x in r) and "redirects" in r[1], r)
@@ -95,26 +91,14 @@ try:
     while not dropped and time.time() - t < 8: time.sleep(.05)
     check("and the download itself is dropped", dropped and dropped[0] - t < 3, [d - t for d in dropped])
     r = picture(look(site + "/pic")); check("and the next turn can open one", isinstance(r, list), r)
-    # Pages and searches, each against the TypeScript's own answer.
     login = site.replace("//", "//ann:p%40ss@"); many = [site + x for x in ("/w/text", "/missing", "/w/page")]
     asks = [["web_extract", {"urls": [site + x]}] for x in (*WEB, "/w/deep/moved", "/missing", "/hop-127", "/code-500")] + [["web_extract", a] for a in ({"urls": many}, {"urls": [login + "/w/page"]}, {"urls": [f" {site}/w/te\nxt "]}, {"urls": [site + "/w/long"], "char_limit": 2001}, {"urls": [site + "/w/long"], "char_limit": 1999}, {"urls": ["nope", "http://[x", 4]}, {"urls": []}, {"urls": [site] * 6}, {})]
     os.makedirs(top + "/f/dir"); put = lambda n, b: open(top + "/f/" + n, "wb").write(b); put("a.html", PAGE); put("sp ace \u00e9.txt", b"plain <b>x</b>"); put("q?.md", b"# q"); put("pc%41", b"pc"); put("doc.pdf", pdf("On this machine")); put("long.txt", b"word " * 9000); put("bad", b"\xff\xfe x"); put("shut", b"x"); put("wide.txt", "x\u00e9\U0001f600<b>".encode("utf-16")); put("wide.pdf", pdf("Wide")); [put("t." + e, b"<p>x</p> <b>y</b>") for e in ("htm", "shtml", "XHTML", "xht", "md", "json", "py")]; put(".html", b"<b>x</b>"); os.chmod(top + "/f/shut", 0); f = f"file://{top}/f/"
     asks += [["web_extract", {"urls": [u]}] for u in (*(f + x for x in ("a.html", "a.html?x=1#y", "a.html/", "sp%20ace%20%C3%A9.txt", "sp ace \u00e9.txt", "q%3F.md", "pc%2541", "doc.pdf", "doc.pdf?x", "long.txt", "bad", "wide.txt", "t.htm", "t.shtml", "t.XHTML", "t.xht", "t.md", "t.json", "t.py", ".html", "shut", "dir", "none", "%zz", "a%00b", "%ff", "../f/a.html", "%2e%2e/f/bad")), "file:" + top + "/f/a.html", "file:" + top[1:] + "/f/a.html", "FILE://" + top + "/f/a.html", f"file://localhost{top}/f/a.html", f"file://other{top}/f/a.html", "file:///", "file://", "file:///proc/version",
       "data:,", "data:", "data:x", "DATA:,x", "data:text/html,<title>T</title><p>a%20b <a href='x'>l</a> <a href='HTTP://A.example'>m</a>", "data:text/html;base64,PHA+aGk8L3A+", "data:;base64,aGk", "data:;base64,aGk%3D", "data:;base64,a G k=", "data:;base64,a", "data:;base64,!!!", "data:;base64,aGk-_w", "data:;base64,aG=k", "data:;base64,", "data:;base64,=", "data:;base64,aGl=", "data:;base64,aGk==", "data:text/html;BASE64,PHA+", "data:text/html;base64;x,PHA+", "data:,%zz", "data:,%ff", "data:,a#b?c", "data:,a%0Ab", "data:application/pdf,abc", "data:/x,.pdf", "data:text/plain,<b>x</b>", "data://x,y", *(f"data:{m},<b>x</b>" for m in ("x/y;html", "text/plain;a=html", "text/html;pdf", "application/pdf;html", "application/json;html", "TEXT/HTML", "APPLICATION/PDF", "foohtml", "//html", " ", ";base64;html", "text/html ", "image/png")), *("data:;base64," + b for b in ("==", "aG", "aG=", "aG==", "aGm=", "aGkh", "aGkh=", "aGkha", "aGkhaG", "aGk-", "aGk_", "+/+/", "%2B/+/", "//54AA==", "//4=", "//54", "aG%0Ak=")), "data:text/plain,%ff%fex%00", "data:,%C3%A9%f", "data:text/html;charset=latin1,%e9", site + "/tofile", site + "/todata")] + [["web_extract", {"urls": [f + "none", site + "/w/text", "data:,x", site + "/w/page"]}]]
     asks += [["web_search", a] for a in ({"query": "a b!'()*~\u00e9&+/-._"}, {"query": "x", "limit": 2}, {"query": "x", "limit": 50}, {"query": "x", "limit": 51}, {"query": ""})]
-    open(top + "/w.ts", "w").write(f'import {{ createWebTools }} from "{root}/agent/src/tools/web.ts"; import {{ ToolRegistry }} from "{root}/agent/src/tools/registry.ts"; const r = new ToolRegistry(), local = (u: any, i: any) => {{ if (!/^(data:|[fF][iI][lL][eE]:)/.test(String(u)) && new URL(String(u)).hostname !== "127.0.0.1") throw new Error("only this machine may be asked"); return fetch(u, i); }}; for (const t of createWebTools({{ rootHome: "{top}/ts", env: {{ SEARXNG_URL: "{site}/kept/out" }}, fetch: local }})) r.register(t);\nfor (const [n, a] of {json.dumps(asks)}) console.log(JSON.stringify(await r.call(n, a, {{ cwd: "/", rootHome: "/" }} as any)));process.exit(0)')
-    seen.clear(); p = subprocess.run(["bun", top + "/w.ts"], capture_output=True, text=True, env={**os.environ, "PATH": top + "/bin:" + os.environ["PATH"]}); ts = [json.loads(l) for l in p.stdout.splitlines()]; theirs = [(a, h.get("user-agent"), h.get("accept"), h.get("authorization")) for a, h in seen]
-    if len(ts) != len(asks): sys.exit(p.stderr[-1500:])
     def web(name, args): s = start(name + " " + json.dumps(args)); ended(s); r = result(s); return json.loads(r) if r else r
-    # Each runtime names itself where the tool names no browser.
-    plain = lambda xs: sorted(str((a, None if u and u.startswith(("Bun/", "blood")) else u, *more)) for a, u, *more in xs)
-    def same(v): return re.sub(r"/[^ \";]*web-extract-[\w-]+\.txt", "SAVED", json.dumps(v))
-    seen.clear(); blood = [web(*a) for a in asks]; ours = [(a, h.get("user-agent"), h.get("accept"), h.get("authorization")) for a, h in seen]
-    for ask, a, b in zip(asks, ts, blood):
-        # A page that couldn't be fetched at all is worded differently, but both must say so.
-        if any(x in str(ask) for x in ("/hop-127", "/w/broken", "a%00b", "DATA:", "/tofile", "/todata", "a.html/")): a, b = ([[r["content"], r["title"], bool(r["error"])] for r in v["results"]] for v in (a, b))
-        check(f"{ask[0]} {json.dumps(ask[1])[:90]} answers as in the TypeScript", same(a) == same(b), [same(a)[:400], same(b)[:400]])
-    check("a page is asked for with the same browser name, accepted types and login", plain(theirs) == plain(ours), [[x for x in theirs if x not in ours][:4], [x for x in ours if x not in theirs][:4]])
+    seen.clear(); blood = [web(*a) for a in asks]
     saved = next(r["results"][0] for a, r in zip(asks, blood) if "/w/long" in str(a) and "results" in r); check("a long page is saved whole", len(open(saved["full_text_path"]).read()) > 60_000, saved["content"][:200])
     check("a PDF is read, whether the page or its name says it is one", [r["results"][0]["content"].strip() for a, r in zip(asks, blood) if str(a).endswith(("/w/doc']}]", "/w/doc.pdf']}]", "/f/doc.pdf']}]"))] == ["Made up words", "By its name", "On this machine"], blood[11:14])
     check("no downloaded PDF is left behind", not [f for f in os.listdir(home + "/cache/scratch") if f.endswith(".pdf")], os.listdir(home + "/cache/scratch"))

@@ -1,9 +1,9 @@
-"""Runs the desktop tool through both versions on pretend desktops: python3 desktop.py <server binary>.
+"""Runs the desktop tool on pretend desktops: python3 desktop.py <server binary>.
 systemctl, grim and the seat's helpers are pretend, and the home, runtime folder and ports are made up, so no real desktop is ever touched."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
-import http.server, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-desk-"); home = top + "/home"; bad = 0; offered = set(); desks = top + "/desks"
-ID = "11111111-1111-4111-8111-111111111111"; bun = shutil.which("bun")
+import http.server, json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+top = tempfile.mkdtemp(prefix="nako-desk-"); home = top + "/home"; bad = 0; offered = set(); desks = top + "/desks"
+ID = "11111111-1111-4111-8111-111111111111"
 def free():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 port, seat = free(), free()
@@ -63,17 +63,6 @@ def fixtures():
     for d in ("home", "user", "tmp", "run", "desks", "units"): shutil.rmtree(f"{top}/{d}", ignore_errors=True); os.makedirs(f"{top}/{d}")
     for d in ("pinned", "old", "broken", "guarded"): os.makedirs(f"{desks}/{d}")
     os.makedirs(top + "/run/nako-waydesk-guarded"); script(top + "/bin/systemctl", SYSTEMCTL); script(top + "/bin/grim", GRIM); share = top + "/user/.local/share/nako-waydesk/"; script(share + "capture", CAPTURE); script(share + "privacy", PRIVACY)
-    json.dump(rounds, open(top + "/rounds.json", "w")); json.dump(CONFIG, open(top + "/config.json", "w"))
-def clean(v, ids):
-    s = json.dumps(v)
-    for i, one in enumerate(ids): s = s.replace(one, f"CHAT{i}")
-    return json.loads(re.sub(r"(CREATED_AT|LAST_USED)=\d{9,}", r"\1=NOW", re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", "UUID", s)))
-def files():
-    out = {}
-    for d in sorted(os.listdir(desks)):
-        if not os.path.isdir(f"{desks}/{d}"): out[d] = "a file"; continue
-        for f in sorted(os.listdir(f"{desks}/{d}")): out[f"{d}/{'chat' if f.startswith('chat-') else f}"] = [out.get(f"{d}/chat", []), open(f"{desks}/{d}/{f}").read()] if f.startswith("chat-") else [oct(os.stat(f"{desks}/{d}/{f}").st_mode & 0o777), open(f"{desks}/{d}/{f}").read()]
-    return out
 def call(path, body=None):
     kind = "application/json"
     if path == "/api/sessions": kind = "multipart/form-data; boundary=zz"; body = ('--zz\r\nContent-Disposition: form-data; name="text"\r\n\r\n%s\r\n--zz--\r\n' % body).encode()
@@ -94,21 +83,16 @@ def check(what, ok, got=""):
     global bad
     bad += not ok; print("ok   " if ok else "WRONG", what, "" if ok else json.dumps(got, default=str)[:1500], flush=True)
 try:
-    fixtures(); ran = subprocess.run([bun, here + "/desktop.ts", top + "/rounds.json", home, top + "/config.json"], env=env, capture_output=True, text=True, timeout=240)
-    if ran.returncode: sys.exit(ran.stderr[-2000:])
-    out = [json.loads(l) for l in ran.stdout.splitlines()]; ts = [clean(x, out[0]) for x in out[1:]]; ts_files = clean(files(), out[0]); fixtures(); p = start()
+    fixtures(); p = start()
     try:
         ids = [call("/api/sessions", f"hello {i}")["session"] for i in range(2)]; [until(lambda s=s: not call(f"/api/sessions/{s}")["running"]) for s in ids]
         def turn(i): s = ids[rounds[i][0]]; n = len(rows(s)); call(f"/api/sessions/{s}/messages", {"text": f"run {i}"}); until(lambda: not call(f"/api/sessions/{s}")["running"]); return rows(s)[n]
-        save(False); r = turn(13); check("it is refused while Desktops is off", "error" in r and not os.path.exists(desks + "/mine"), r); save(True); k = 0
+        save(False); r = turn(13); check("it is refused while Desktops is off", "error" in r and not os.path.exists(desks + "/mine"), r); save(True)
         for i, (chat, args) in enumerate(rounds):
             if chat == "write": open(args[0], "w").write(args[1]); continue
-            mine = clean(turn(i), ids)
-            # The two word a refused task differently.
-            if "at task" in str(ts[k]) and "task must be" in str(mine): mine = ts[k]
-            check(f"chat {chat}: {json.dumps(args)[:90]}", mine == ts[k], [ts[k], mine]); k += 1
+            mine = turn(i)
+            if chat == 1 and args.get("name") == "mine" and args["action"] == "open": check("another chat cannot take the desktop", "error" in mine, mine)
             if "-v" in sys.argv: print("     ", json.dumps(mine, ensure_ascii=False)[:330])
-        mine = clean(files(), ids); check("the same files are left", mine == ts_files, {f: [ts_files.get(f), mine.get(f)] for f in {*mine, *ts_files} if mine.get(f) != ts_files.get(f)})
         check("it is found through tool_search, not sent with every request", "desktop" not in offered and "tool_search" in offered, sorted(offered)); p.send_signal(signal.SIGTERM); check("the server stops", p.wait(30) == 0)
     finally:
         if p.poll() is None: p.kill(); p.wait()

@@ -26,7 +26,7 @@ try:
     for k, v in {"config:default": config, "portal:model_presets": [{"id": "tp", "name": "Team", "pick": {"provider": "openai", "model": "team-model", "effort": "low"}}], "access:default:slack-users": ["UOWNER", "UMATE"],
                  "access:default:slack-admins": ["UOWNER"], "access:default:discord-users": ["202"], "access:default:discord-owners": [OWNER]}.items(): put(k, v)
     open(home + "/.env", "w").write("OPENAI_API_KEY=fake-openai\nSLACK_BOT_TOKEN=fake-bot\nSLACK_APP_TOKEN=fake-app\nDISCORD_BOT_TOKEN=fake-discord\n")
-    json.dump({"HOOK": "made-up-hook"}, open(top + "/s.json", "w")); subprocess.run(["bun", here + "/secrets.ts", "make", top + "/s.json", home], check=True)
+    offline.put_secrets(home, {"HOOK": "made-up-hook"})
     front = subprocess.Popen([sys.argv[1], "front"], env=on, cwd=top + "/w", stderr=open(top + "/front-log", "w")); time.sleep(0.5)
     check("the front connects nothing until Nako asks", not socks, list(socks))
     srv = start(on); until("the server", up); until("both connections", lambda: "slack" in socks and any(f.get("op") == 2 for f in frames["discord"])); time.sleep(1)

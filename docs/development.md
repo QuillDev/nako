@@ -1,30 +1,36 @@
 # Developing Nako
 
-Start with the [design principles](design.md) and [contributor rules](../AGENTS.md). For a normal install, use the [released build](../README.md#install).
-
 ## Local setup
 
-On Linux or macOS, use Bun (the release workflow uses 1.4.2). From the repository root:
+Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). From the repository root:
 
-```sh
-bun run setup
-bun run check
+```bash
+bash scripts/setup.sh
+cd blood
+blood check
+sandbox=$(mktemp -d)
+blood build nako_server.main -o "$sandbox/nako"
+bash web/build.sh
+cp -r web/dist "$sandbox/web"
 ```
 
-This installs dependencies, then runs static checks and tests for the agent and Portal server. Set `NAKO_TEST_POSTGRES_URL` to a disposable database to include Postgres integration tests. Verification is local. There is no PR CI. For Rune changes, see [clients](../clients/README.md).
+Use a temporary home, an empty environment and a free loopback port. Never inherit the live router settings, copy real credentials, open a live database or contact live services. For example, on Linux with bubblewrap:
+
+```bash
+env -i HOME="$sandbox" PATH="$PATH" NAKO_BUN_HOME="$sandbox" \
+  NAKO_BLOOD_DB="$sandbox/nako.db" NAKO_BLOOD_PORT=19001 NAKO_BLOOD_TOKEN=made-up \
+  bwrap --dev-bind / / --unshare-net --die-with-parent "$sandbox/nako"
+```
+
+Use `blood check` while working. Review `blood lint` for new findings. Run `bash scripts/check.sh` from the root once at the end. Build the affected clients too: `android/build.sh`, `windows/build.sh` or `web/build.sh` from `blood/`. Check the UI by using it. See the [workspace notes](../blood/PORTING.md) for platform requirements and offline scenarios.
 
 ## Where changes belong
 
-The [architecture](architecture.md) decides the layer. This section and the rest of this guide cover the TypeScript version, which the [Blood version](../blood/PORTING.md) replaces.
-
-- [Agent](../agent/README.md): `agent/src/agent/` runs conversations, calls models and executes tools. The core manages history, memory, context and skills.
-- [Portal](../portal/README.md): `portal/server/gateway/` hosts the agent, verifies senders, supplies tools and context sources, schedules work and handles delivery. The HTTP and WebSocket server in `portal/server/` authenticates clients and talks to the gateway over an authenticated loopback link. Neither needs an open client.
-- [Custom modules](modules.md) add integrations from outside this repository.
-- [Clients](../clients/README.md): `clients/core/` and `clients/crates/` share Rune UI, state and API code. Platform code lives in `clients/desktop/`, `clients/web/` and `clients/android/`. Clients use Portal, not the agent database.
+Read the [architecture](architecture.md) first. The [agent](../blood/agent/) calls models and tools, the [gateway](../blood/gateway/) connects services, and the [server](../blood/server/) hosts the Portal API. The [desktop](../blood/desktop/) UI also runs on Android and the web. Keep [server](../blood/server/contracts.blood) and [client](../blood/desktop/core/contracts.blood) JSON compatible with installed apps.
 
 ### Context
 
-The [core search tool](../agent/src/tools/context-core.ts) exposes `search_context` over local chats and cached documents. [Portal](../portal/server/gateway/context.ts) adds logged Slack, Discord and GitHub PR events and determines the reader's scope. For a new source, log eligible records through the shared event log, register the source and check that both text search and SQL return the original source link for an authorized reader.
+[Context search](../blood/gateway/context_search.blood) exposes `search_context` over local chats, cached documents and logged Slack, Discord and GitHub PR events within the reader's scope. For a new source, log eligible records through the shared event log, register the source and check that both text search and SQL return the original source link for an authorized reader.
 
 Use `query` for ranked text matches, `doc_id` for a whole cached document or `sql` for one read-only SQLite query. For example, to trace a decision across sources:
 
@@ -37,69 +43,18 @@ ORDER BY at DESC LIMIT 10;
 
 `at` is UTC in Unix seconds. With `query` and `sql` together, `hits` contains the ranked matches. Use the service itself for Gmail, Calendar, GitHub code and CI, events predating logging or anything that needs live data.
 
-Google Drive sync runs each cycle in a [child process](../portal/server/gateway/docs/drive-cycle.ts) because indexing a large sheet blocks its thread. Keep heavy synchronous document work out of the gateway process. Documents from custom modules sync in the gateway.
+[Google Drive sync](../blood/server/doc_sync.blood) runs on a worker thread. Keep heavy synchronous document work off the server's main thread.
 
 ### Prompts
 
-Keep prompt wording in [`agent/src/prompts/defaults.yaml`](../agent/src/prompts/defaults.yaml), never in code. Code decides which prompts apply and fills their `{placeholders}`, using `prompt(config, "group.name", values)` or `ctx.prompt` in a module. Identity and permission checks stay in code.
+Keep shipped wording in [prompt defaults](../blood/agent/prompts/defaults.blood). Code picks which prompt to use and fills its placeholders. Identity and permission checks stay in code.
 
-`prompts.<group>.<name>` in the config replaces one default:
-
-```bash
-nako config set prompts.agent.name_chat 'Name this chat in three words.' --string --profile default
-nako config unset prompts.agent.name_chat --profile default
-```
-
-Replacements must keep the default's placeholders. Blank or incomplete wording falls back to the default. System instructions are saved when a chat starts, so changes to them reach new chats only.
-
-## Embed the standalone agent
-
-Import the core directly from the repository root. Run the example in a clean environment with `NAKO_BUN_HOME` pointing to an isolated directory configured with a test model. The standalone default trusts its caller. Don't expose it directly to external messages.
-
-```ts
-import { CoreRuntime } from "./agent/src/agent/runtime.ts";
-import { createCoreAgent } from "./agent/src/agent/facade.ts";
-import { openDatabase } from "./agent/src/db/database.ts";
-
-const rootHome = process.env.NAKO_BUN_HOME;
-if (!rootHome) throw new Error("Set NAKO_BUN_HOME to an isolated agent home");
-const runtime = new CoreRuntime({ rootHome, database: await openDatabase(`${rootHome}/state.db`) });
-runtime.facade = createCoreAgent(runtime, { connectMcp: false });
-try {
-  const result = await runtime.handleInbound({ platform: "local", chatId: "example", text: "hello" });
-  console.log(result.text);
-} finally {
-  await runtime.close();
-}
-```
-
-## Run the gateway locally
-
-`bun run agent serve` starts the gateway via `agent/bin/nako-bun.ts`. `--no-portal` disables the server link, not the gateway or its tools. Use a fresh home and a clean environment so the process cannot inherit a running router's address or credentials:
-
-```sh
-sandbox=$(mktemp -d)
-env -i HOME="$sandbox" PATH="$PATH" NAKO_BUN_HOME="$sandbox/agent" \
-  bun run agent serve --port 0 --no-portal --no-cron --no-doc-sync --no-discord --no-slack --no-mcp
-```
-
-To include the Portal server, start `bun run portal /path/to/sandbox/server.json` first in the same clean environment. Use a sandbox data directory, fresh tokens and two unused consecutive ports for the server and its control endpoint. Replace `--no-portal` in the gateway command with `--portal-dir /path/to/sandbox/data` pointing at that server's data directory. Never run a second writer against a live store.
-
-## Client contracts
-
-[Portal contracts](../portal/server/contracts/index.ts) describe the public HTTP routes and live socket, not the internal gateway protocol. Portal owns the Zod schemas. Rune builds from committed bindings and does not need Bun to compile.
-
-1. Add the operation in its domain under `portal/server/contracts/`. Export named schemas for JSON bodies, queries and replies. Use `.optional()` for an omitted key and `.nullable()` for a required key that can be `null`. Mark binary, streaming and redirect responses explicitly. Register any new domain in `index.ts`.
-2. Implement the matching route. Check access before reading input. Use `readBody` for JSON and `json` for replies. Portal checks successful JSON before returning it, without stripping extra keys. Startup compares the assembled routes in both directions, including in server tests.
-3. Run `bun run contracts` at the root. Commit changes to `clients/crates/contracts/src/contracts.rs`, `clients/crates/api/src/api.rs`, `clients/android/src/bot/nako/rune/WakeContracts.kt` and `clients/web/public/push-api.js` with the schema. Use the generated operation rather than building URLs or JSON in the client. Extend the generator and decoder together for any unsupported shape.
-4. Run `bun run check` and `(cd clients && cargo test --locked && cargo check --locked --lib --target wasm32-unknown-unknown)` locally to catch stale bindings, hand-written API paths, and web compilation errors.
-
-Clients ignore extra object keys. Add optional fields first and keep old keys until older clients and servers have rolled over. New enum variants also need a coordinated rollout.
+`prompts.<group>.<name>` in the configuration replaces one default. Replacements must keep the default's placeholders. Blank or incomplete wording falls back to the default. System instructions are saved when a chat starts, so changes to them reach new chats only.
 
 ## Releases
 
-Squash feature PRs into `develop`. Promote `develop` to `main` by PR with a merge commit. Never push directly to either branch.
+Open a PR against `develop` and squash merge. Promotion from `develop` to `main` uses a PR with a merge commit. Never push to either branch directly.
 
-Only the [release workflow](../.github/workflows/release.yml) publishes the agent and Portal. Each merge to `develop` replaces `nightly`. A `v*` tag on a `main` commit publishes a stable release. The source archive includes the latest published Rune web build in `portal/web-dist/`, not necessarily the same commit. Publish Rune builds separately with the [local release script](../scripts/release/release-desktop-local.sh).
+The release service runs [release.sh](../blood/release/release.sh) on `develop`. It tests and publishes the server with the web app as `blood-nightly`, then publishes changed apps as `blood-android-nightly` and `blood-windows-nightly`. Don't publish by hand or edit an installed release.
 
-Use the update button beside Nako's version in Portal. Don't edit an installed release or run services from a checkout. The [installer](../scripts/install.sh) remembers the channel. On Linux with a configured Portal, the [systemd](../scripts/systemd/) supervisor runs a router that owns incoming connections. An update sends new work to the new gateway worker while the old one finishes active turns. The Portal server has its own lifecycle. [macOS launch agents](../scripts/launchd/) and [Windows scheduled tasks](../scripts/install.ps1) restart the agent on update.
+The TypeScript agent and Rune clients are retired. Their source and cross-runtime comparisons are in Git at `d75c799d`. An existing installation may still use the old CLI for [commands not yet supported in Blood](../blood/PORTING.md#the-nako-command). The legacy installers use the last published bundles.

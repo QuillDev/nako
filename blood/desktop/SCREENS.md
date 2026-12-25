@@ -1,6 +1,6 @@
 # Screens compared with the Rust desktop app
 
-Every screen and state of the desktop app in `clients/`, taken from its code. Phone, web, macOS and Windows layouts are left out, except where a row says so.
+Every screen and state of the desktop app at `d75c799d:clients/`, taken from its code. Phone, web, macOS and Windows layouts are left out, except where a row says so.
 
 Each row is rendered dark and light at 1180x780 and 1x. Rows about a window size say so. The chat, new chat, settings and desktops screens are also rendered at 2x, and at 800 and 1920 points wide.
 

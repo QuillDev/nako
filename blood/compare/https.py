@@ -1,5 +1,5 @@
 """Checks https to model providers at their real addresses, in a sandbox with no network where those names mean this machine: python3 https.py <server binary>.
-Every login, authority and provider is made up. A small library moves port 443 to the fake provider's port, since the sandbox can't listen on 443, and one public address to this machine. Needs bwrap, openssl, cc and bun."""
+Every login, authority and provider is made up. A small library moves port 443 to the fake provider's port, since the sandbox can't listen on 443, and one public address to this machine. Needs bwrap, openssl and cc."""
 import base64, hashlib, http.server, json, os, shutil, socket, sqlite3, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 NAMES = ["chatgpt.com", "openrouter.ai", "api.elevenlabs.io", "api.anthropic.com", "box.example", "landed.example", "api.search.brave.com", "api.tavily.com", "html.duckduckgo.com"]; PUBLIC = ["public.example", "mixed.example"]; ROOTS = os.path.realpath("/etc/ssl/certs/ca-certificates.crt")
 SLUG = "custom-" + "a" * 20; ON = {"NAKO_BLOOD_HTTPS": "1"}; CA = {"NAKO_BLOOD_TEST_CA": "/w/good.crt"}; PROXY = {"NAKO_BLOOD_PROVIDER_PROXY": "http://127.0.0.1:9444"}
@@ -46,6 +46,7 @@ def inside(case):
         print("ok   " if ok else "WRONG", f"[{case}]", what, "" if ok else json.dumps(got, default=str)[:900], flush=True)
     try: socket.create_connection(("1.1.1.1", 443), 2); check("the sandbox has no network", False); return 1
     except OSError: pass
+    subprocess.run(["/app", "secret", "set", "ELEVENLABS_API_KEY"], input="made-up-voice", text=True, check=True, env={"PATH": "/usr/bin:/bin", "HOME": "/w/home", "NAKO_BUN_HOME": "/w/home"})
     db = lambda f="nako.db": sqlite3.connect("/w/home/" + f, timeout=10, isolation_level=None)
     def config(provider, model, url): d = db(); d.execute("create table if not exists kv(key text primary key, value text not null)"); d.execute("insert or replace into kv values('config:default', ?)", (json.dumps({"model": {"provider": provider, "default": model}, "custom_providers": [{"slug": SLUG, "label": "Box", "base_url": url, "models": ["m"], "icon": ""}]}),)); d.close()
     near = not CASES[case][1]; box = "https://localhost:9443/v1" if near else "https://box.example/v1"; config("openrouter", "made/up", box)
@@ -129,7 +130,7 @@ def inside(case):
     return len(bad)
 def main():
     path = os.environ["PATH"]; os.environ.clear(); os.environ["PATH"] = path  # Nothing else from the shell reaches what this starts.
-    here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-https-"); clean = top + "/clean"; os.makedirs(clean + "/claude-logins/one"); os.makedirs(top + "/bin"); sh = lambda *a: subprocess.run(a, cwd=top, check=True, capture_output=True)
+    top = tempfile.mkdtemp(prefix="nako-https-"); clean = top + "/clean"; os.makedirs(clean + "/claude-logins/one"); os.makedirs(top + "/bin"); sh = lambda *a: subprocess.run(a, cwd=top, check=True, capture_output=True)
     for a in ("good", "other"): sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", a + ".key", "-out", a + ".crt", "-days", "2", "-subj", "/CN=made up " + a)
     for n, ca, names in (("ok", "good", [*NAMES, *PUBLIC, "localhost"]), ("host", "good", ["elsewhere.example"]), ("unknown", "other", NAMES + PUBLIC)):
         open(f"{top}/{n}.ext", "w").write("subjectAltName=" + ",".join("DNS:" + x for x in names)); sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", n + ".key", "-out", n + ".csr", "-subj", "/CN=x"); sh("openssl", "x509", "-req", "-in", n + ".csr", "-CA", ca + ".crt", "-CAkey", ca + ".key", "-CAcreateserial", "-out", n + ".crt", "-days", "2", "-extfile", n + ".ext")
@@ -139,9 +140,7 @@ def main():
     json.dump({"version": 1, "providers": {"openai-codex": {"tokens": {"access_token": tok, "refresh_token": "r"}}}}, open(clean + "/auth.json", "w")); open(clean + "/.env", "w").write("OPENROUTER_API_KEY=made-up-router\nBRAVE_API_KEY=made-up-brave\nTAVILY_API_KEY=made-up-tavily\n")
     json.dump({"claudeAiOauth": {"accessToken": "c-one", "expiresAt": 4000000000000}}, open(clean + "/claude-logins/one/.credentials.json", "w")); json.dump({"oauthAccount": {"emailAddress": "me@x.test", "accountUuid": "u-one", "organizationUuid": "org-one"}}, open(clean + "/claude-logins/one/.claude.json", "w"))
     open(top + "/bin/claude", "w").write('#!/usr/bin/python3 -I\nimport json,sys\nif sys.argv[1:]==["--version"]: print("9.8.7 (Claude Code)"); sys.exit()\nq=json.loads(sys.stdin.readline()); print(json.dumps({"type":"control_response","response":{"request_id":q["request_id"],"response":{"rate_limits":{"five_hour":{"utilization":10}}}}}))\n'); os.chmod(top + "/bin/claude", 0o755)
-    json.dump({"ELEVENLABS_API_KEY": "made-up-voice"}, open(top + "/s.json", "w")); bun = os.path.realpath(shutil.which("bun")); repo = os.path.dirname(os.path.dirname(here)); bad = 0
-    # The TypeScript that writes the made-up vault sees no network, no home and no settings of ours.
-    subprocess.run(["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", bun, "/bun", "--ro-bind", repo, "/repo", "--bind", top, "/w", "--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin:/bin", "/bun", "/repo/blood/compare/secrets.ts", "make", "/w/s.json", "/w/clean"], check=True)
+    bad = 0
     try:
         for case, (_, trusted, *_) in CASES.items():
             shutil.rmtree(top + "/home", ignore_errors=True); shutil.copytree(clean, top + "/home")

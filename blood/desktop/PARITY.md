@@ -1,6 +1,6 @@
 # Desktop feature parity
 
-What the Rust desktop app in `clients/` does, and where the Blood app stands. Taken from the `clients/` source. Android, iOS and web are left out. Update a row in the commit that changes it.
+What the Rust desktop app at `d75c799d:clients/` does, and where the Blood app stands. Android, iOS and web are left out. Update a row in the commit that changes it.
 
 | Status | Count | Meaning |
 |---|---|---|
@@ -228,4 +228,4 @@ What the Rust desktop app in `clients/` does, and where the Blood app stands. Ta
 | Environment list and stop | Real server | Desktop app on both servers, browser app on the TypeScript server, with a made-up environments command |
 | Environment links and open chat | Real server | Desktop app on both servers, with a made-up environments command and a stand-in for the browser |
 
-Votes are not listed: the server has a votes route, but no desktop screen in `clients/` uses it.
+Votes are not listed: the server has a votes route, but no desktop screen at `d75c799d:clients/` uses it.

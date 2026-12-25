@@ -1,5 +1,5 @@
 """Runs execute_code through a built server with a scripted model: python3 code.py <server binary>.
-Covers what tools.py can't: calls at the same time, stopping, deleting a chat and shutting down."""
+Covers calls at the same time, stopping, deleting a chat and shutting down."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import http.server, json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 top = tempfile.mkdtemp(prefix="nako-code-"); home = top + "/home"; os.makedirs(home); os.makedirs(top + "/w"); bad = 0

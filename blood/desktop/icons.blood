@@ -1,4 +1,4 @@
-/// Lucide icons (ISC, see clients/ for the license), drawn in the text color. Dim them with opacity.
+/// Lucide icons (ISC, see extensions/nako-passkeys/LICENSE-lucide), drawn in the text color. Dim them with opacity.
 namespace nako_desktop
 
 pub struct Icon { pub name: str, pub body: str }

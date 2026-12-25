@@ -1,4 +1,4 @@
-/// The JSON in portal/server/contracts that the window reads and writes.
+/// The server JSON that the window reads and writes.
 namespace nako_desktop
 
 @derive(std.Json)

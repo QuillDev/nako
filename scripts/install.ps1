@@ -1,6 +1,6 @@
-# Installs or updates Nako on Windows from a published release. Running it again updates in place.
+# Installs or updates the legacy TypeScript version of Nako on Windows from a published release. Running it again updates in place.
 #   iex (irm https://nako.bot/install.ps1)                                    stable
-#   & ([scriptblock]::Create((irm https://nako.bot/install.ps1))) -Nightly    nightly (every merge to develop)
+#   & ([scriptblock]::Create((irm https://nako.bot/install.ps1))) -Nightly    nightly (last TypeScript build)
 # -Check prints the channel's newest version and changes nothing.
 param([switch]$Nightly, [switch]$Stable, [switch]$Check)
 $ErrorActionPreference = "Stop"

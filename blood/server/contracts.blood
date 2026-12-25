@@ -1,4 +1,4 @@
-/// Public JSON, field for field what portal/server/contracts declares.
+/// Public JSON shared with the apps.
 namespace nako_server
 
 @derive(std.Json)

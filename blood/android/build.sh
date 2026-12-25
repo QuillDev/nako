@@ -42,7 +42,7 @@ cp ../desktop/{nako,antigravity}.png dist/apk/assets/things/
 kotlinc -cp "$jar" -jvm-target 11 -d dist/classes.jar src/bot/nako/blood/*.kt
 stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
 "$tools/d8" --release --lib "$jar" --min-api $api --output dist/dex dist/classes.jar "$stdlib" 2>dist/d8.log || { cat dist/d8.log; exit 1; }
-"$tools/aapt2" compile --dir ../../clients/android/res -o dist/res.zip
+"$tools/aapt2" compile --dir res -o dist/res.zip
 "$tools/aapt2" link -I "$jar" --manifest AndroidManifest.xml --version-code "$code" --version-name "$version" --auto-add-overlay -o dist/raw.apk dist/res.zip
 cp dist/dex/classes*.dex dist/apk/
 (cd dist/apk && zip -q -r ../raw.apk .)

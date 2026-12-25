@@ -3,7 +3,9 @@
 namespace nako_server
 
 /// `folder` holds `local-token` and `local-url`. `takes_url` lets this server put its own address over another one.
-pub struct LocalPort { port: u16, token: str, folder: str, takes_url: bool = false }
+pub struct LocalPort { port: u16, token: str, folder: str, takes_url: bool = false,
+    /// The port it opens, when the proxy has the one everyone uses.
+    pub listens: u16 = 0 }
 
 /// `Transcribe` takes the sound as base64 in JSON, which the main port doesn't. `Refused` ones belong to the TypeScript's agent process and updates.
 @derive(Copy)
@@ -50,7 +52,7 @@ priv fn make_token(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.s
 }
 
 /// Reads the port and token. A token that is there is never changed, and anyone else who could read it would be the owner.
-pub fn read_local_port(given: str, main_port: u64, folder: str, takes_url: bool = false) -> Option<LocalPort> needs { std.sys.Fs, std.sys.Random } fails { BadCommand } {
+pub fn read_local_port(given: str, main_port: u64, folder: str, takes_url: bool = false, listens: Option<u16> = .None) -> Option<LocalPort> needs { std.sys.Fs, std.sys.Random } fails { BadCommand } {
     if given == "" { return .None }
     let port = std.num.parse_u64(given) ?? 0
     if port == 0 || port > 65_535 || port == main_port { fail BadCommand { why: "NAKO_BLOOD_LOCAL_PORT must be a free port other than NAKO_BLOOD_PORT" } }
@@ -61,7 +63,7 @@ pub fn read_local_port(given: str, main_port: u64, folder: str, takes_url: bool 
     if (st.mode & 0o077) != 0 { fail BadCommand { why: "other users can read $path. Run chmod 600 on it" } }
     let token = nako_agent.text.trim(std.sys.Fs.read_text(path) ?? fail BadCommand { why: "$path can't be read" })
     if token == "" { fail BadCommand { why: "$path is empty" } }
-    .Some(LocalPort { port: port.to_u16(), token, folder: folder.clone(), takes_url })
+    .Some(LocalPort { port: port.to_u16(), token, folder: folder.clone(), takes_url, listens: listens ?? port.to_u16() })
 }
 
 /// Whether anything takes connections at an address on this machine. None when it isn't one, so it can't be told.
@@ -160,7 +162,7 @@ pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<Loc
     let local = set.clone() ?? return
     let config = http.PipeConfig { client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 } }
     try {
-        let (server, handle) = bind_or_take(held, http.ServerConfig { port: local.port, tick_ms: .Some(100), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
+        let (server, handle) = bind_or_take(held, http.ServerConfig { port: local.listens, tick_ms: .Some(100), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
         defer http.ServerHandle.release(move handle)
         std.sys.Stdio.eprintln("private API on http://127.0.0.1:${local.port}. Anyone with its token is the owner")
         save_local_url(local)
@@ -169,7 +171,7 @@ pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<Loc
         _ => {}
     }
     if !is_closing(realm) {
-        std.sys.Stdio.eprintln("nako stopped: the private API can't use port ${local.port}")
+        std.sys.Stdio.eprintln("nako stopped: the private API can't use port ${local.listens}")
         realm.with_mutex { mut r => r.local_failed = true }
     }
 }

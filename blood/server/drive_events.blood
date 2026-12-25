@@ -351,7 +351,7 @@ priv fn event_file(message: std.json.Value) -> str {
     if nako_gateway.text_matches("[A-Za-z0-9_-]+", id) { id } else { "" }
 }
 
-priv fn listens_to(realm: std.sync.Shared<std.sync.Mutex<Realm>>, topic: str) -> bool { !is_closing(realm) && realm.with_mutex({ mut r => match r.watch.live { .Some(s) => s.topic == topic, .None => false } }) }
+priv fn listens_to(realm: std.sync.Shared<std.sync.Mutex<Realm>>, topic: str) -> bool needs { nako_agent.tools.ToolState } { !is_closing(realm) && !nako_agent.tools.ToolState.stopped(nako_agent.turn.EASING) && realm.with_mutex({ mut r => match r.watch.live { .Some(s) => s.topic == topic, .None => false } }) }
 
 /// Waits for events and checks the files they name. One is acknowledged only once its file was read, so a failure brings it back.
 priv fn receive_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, topic: str, name: str)

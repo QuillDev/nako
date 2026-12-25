@@ -41,8 +41,8 @@ pub struct SlackTurns { runner: Runner<SlackLive> = Runner {},
     moves: Vec<SlackMove> = [], switches: Vec<Run<SlackLive>> = [], done: Vec<SlackDone> = [], watched: Vec<SlackWatch> = [], checks: Vec<SlackCheck> = [], checked: u64 = 0, queue: Vec<SlackNext> = [], ended: Vec<nako_agent.tools.JobNotice> = [], places: Map<str, JobPlace> = Map.new(), count: u64 = 0,
     /// Discord's connection has ended and everything it brought was handed to the workers. Slack's is in its own state.
     heard_all: bool = false,
-    /// Turns the last run left were looked for.
-    resumed: bool = false,
+    /// When turns the last run left were looked for.
+    looked: u64 = 0,
     /// Checks a worker waits for before it changes something, with Slack's answer once it is in.
     writes: Map<str, Option<bool>> = Map.new(),
     /// Calls to a turn's own tools that a worker waits for.
@@ -496,6 +496,11 @@ priv fn check_running(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.tur
     let now = std.sys.Clock.now()
     if now < all.checked + 500_000_000 { return }
     all.checked = now
+    for session in stops_asked(all) ?? [] {
+        let .Some(live) = all.runner.live.remove(session) else { continue }
+        let stopped = try { live.turn.stop()?; keep_turn(mut all, jobs, live)?; true } catch { _ => false }
+        if !stopped { std.sys.Stdio.eprintln("chats: a stopped turn couldn't be saved") }
+    }
     for session in all.runner.live.keys() {
         let .Some(live) = all.runner.live.remove(session) else { continue }
         let plan = live.with.plan.clone()

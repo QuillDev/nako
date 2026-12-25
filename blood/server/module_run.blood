@@ -162,6 +162,11 @@ priv fn ModuleBoard.follow(mut b: ModuleBoard, wants: Vec<OwnWant>, now: u64) ->
     start
 }
 
+/// Lets every program finish its calls and leave.
+pub fn ModuleBoard.leave(mut b: ModuleBoard, now: u64) { for row in mut b.rows { row.offered = false; if row.running && row.stop == 0 { row.stop = now + OWN_FINISH } } }
+
+pub fn ModuleBoard.is_still(b: ModuleBoard) -> bool { !b.rows.any({ r => r.running }) }
+
 /// How many modules to start now. A thread was taken for each, and `run_own` picks them up.
 pub fn plan_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> u64 needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
     if !does_background(site) { return 0 }

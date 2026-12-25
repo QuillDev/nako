@@ -60,6 +60,8 @@ pub fn plan_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -
     true
 }
 
+pub fn ReviewBoard.is_running(b: ReviewBoard) -> bool { b.running }
+
 pub fn reviews_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => !r.review.running } }
 
 /// Does what is due, on the thread `plan_reviews` took. Only one pass runs at a time, so two can't report the same thing.

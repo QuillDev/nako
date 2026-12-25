@@ -2,10 +2,10 @@ namespace nako_gateway
 
 /// What a saved record leads to after a restart, with Slack confirming whoever is asked about: the model call, or none.
 priv fn resume_record(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, jobs: std.sync.Channel<nako_agent.turn.Job>, key: str, record: std.json.Value) -> Option<nako_agent.turn.Job>
-    needs { sql.Db, SlackAgent, std.sys.Stdio } fails { sql.Error }
+    needs { sql.Db, SlackAgent, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error }
 {
     nako_agent.db.set_kv(key, record.encode())?
-    turns.with_mutex({ mut t => t.resumed = false; resume_saved(mut t, "slack", "TEAM", "UBOT")? })
+    turns.with_mutex({ mut t => t.looked = 0; resume_saved(mut t, "slack", "TEAM", "UBOT")? })
     for _ in 0..2 {
         let _ = SlackAgent.next_done()
         while SlackAgent.next_check() is .Some(check) { SlackAgent.end_check(check.id, true) }

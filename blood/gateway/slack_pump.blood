@@ -63,7 +63,7 @@ pub fn pump_slack(mut s: SlackState, news: std.sync.Channel<SlackNews>, calls: s
     while news.try_recv() is .Ok(item) {
         match item {
             .Event { team, event } => { note_arrival(mut s, event); s.handling += 1; let _ = work.send(SlackWork.Event { team: team.clone(), event: event.clone() }) }
-            .Ready => { s.accepted = true; std.sys.Stdio.eprintln("slack: connected") }
+            .Ready => { s.accepted = true; s.heard_all = false; std.sys.Stdio.eprintln("slack: connected") }
             .Down { why } => std.sys.Stdio.eprintln("slack: $why"),
             .Refused { why } => { s.accepted = false; std.sys.Stdio.eprintln("slack: $why") }
             .Ended => s.heard_all = true,

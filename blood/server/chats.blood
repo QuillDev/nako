@@ -51,6 +51,7 @@ pub struct Realm {
     pub alarm: WakeDesk,
     pub release: ReleaseBoard,
     pub restart: RestartBoard,
+    pub handover: HandoverDesk,
     pub signs: SignInDesk,
     pub names: NameDesk,
     pub whereabouts: Whereabouts,
@@ -69,7 +70,7 @@ pub struct Realm {
     pub streams: Vec<VideoStream>,
 }
 
-pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], environments: EnvBoard {}, speech: SpeechDesk.new(), nakopass: Nakopass.new(), providers: Map.new(), modules: ModuleDesk.new(), usage: UsageDesk.new(), custom: CustomDesk.new(), own: ModuleBoard {}, voices: Map.new(), refreshes: RefreshDesk.new(), work: WorkDesk.new(), watch: WatchDesk.new(), review: ReviewBoard {}, alarm: WakeDesk {}, release: ReleaseBoard {}, restart: RestartBoard {}, signs: SignInDesk.new(), names: NameDesk.new(), sends: [], sends_done: [], whereabouts: Whereabouts.new(), local_failed: false, desktops: Map.new(), old_desks: Map.new(), viewers: [], machines: MachineDesk.new(), dives: DiveDesk {}, streams: [], asks: AskBoard.new() } }
+pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], environments: EnvBoard {}, speech: SpeechDesk.new(), nakopass: Nakopass.new(), providers: Map.new(), modules: ModuleDesk.new(), usage: UsageDesk.new(), custom: CustomDesk.new(), own: ModuleBoard {}, voices: Map.new(), refreshes: RefreshDesk.new(), work: WorkDesk.new(), watch: WatchDesk.new(), review: ReviewBoard {}, alarm: WakeDesk {}, release: ReleaseBoard {}, restart: RestartBoard {}, handover: HandoverDesk {}, signs: SignInDesk.new(), names: NameDesk.new(), sends: [], sends_done: [], whereabouts: Whereabouts.new(), local_failed: false, desktops: Map.new(), old_desks: Map.new(), viewers: [], machines: MachineDesk.new(), dives: DiveDesk {}, streams: [], asks: AskBoard.new() } }
 
 pub fn owner_session(id: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
     let .Some(row) = nako_agent.db.get_session(id)? else { return .None }

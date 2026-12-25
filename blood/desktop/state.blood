@@ -78,6 +78,14 @@ pub enum Modal {
     Secret { name: str, replacing: bool },
     Provider { slug: str, replacing: bool },
     AddProvider,
+    /// The connected providers.
+    Providers,
+    /// The ways to connect one company, such as a subscription or an API key.
+    ProviderWays(str),
+    /// Adds a model, from the provider `only` when set. `goal` is the setting it is for, or empty.
+    PickModel { only: str, goal: str },
+    Voice,
+    Dictation,
     /// A provider at any address, or empty for a new one.
     CustomProvider(str),
     ProviderSignIn { slug: str, step: SignInStep },
@@ -222,6 +230,8 @@ pub enum Msg {
     Keep(SecretOp),
     Provider(ProviderOp),
     Preset(PresetOp),
+    Models(ModelsOp),
+    Voice(VoiceOp),
     Foot(FootOp),
     TypeIn { key: str, text: str },
     /// Sends a settings change.
@@ -393,6 +403,8 @@ pub struct State {
     pub new_shots: Vec<Pixels> = [],
     pub tab_asks: Vec<TabAsk> = [],
     pub provider_asks: Vec<ProviderAsk> = [],
+    /// Counts changes to your models, so only the answer to the last one is shown.
+    pub preset_turn: u64 = 0,
     /// Which provider dialog answers belong to.
     pub provider_turn: u64 = 0,
     /// A sign-in's code field is about to be drawn.
@@ -1116,7 +1128,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         },
         "model.changed" => if f.session == s.open { return [Ask.ChatModel { session: f.session.clone() }] },
         "secrets.changed" => if s.tab == "secrets" { load_tab(mut s) },
-        "providers.changed" => if s.tab == "providers" { load_tab(mut s) },
+        "providers.changed" => if s.tab == "models" { read_models(mut s) },
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
         "alert" => {
             hear_news(mut s, f.session, f.title, f.body)
@@ -1379,10 +1391,11 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             // The window reads these on its own, so a page that doesn't show them shouldn't show their errors.
             if path == "/api/owner-requests/count" || path == "/api/commands" || (path == "/api/environments" && s.tab != "environments") || (path == MASTER && error == MISSING) { return [] }
             if path == "/api/modules" { s.modules_failed = s.desks_on is .None; if s.tab != "modules" { return [] } }
-            if s.tab != "models" && (path == "/api/dictation" || path == "/api/model" || path == "/api/model-picks") { return [] }
+            if (s.tab != "modules" && path == "/api/dictation") || (s.tab != "models" && (path == "/api/model" || path == "/api/model-picks")) { return [] }
             s.set.busy = false
             s.set.testing = ""
-            if s.tab == "models" && path.len() > 0 { s.set.failed.insert(path, error); return [] }
+            if path == "/api/model" { s.set.finding = false }
+            if (s.tab == "models" && path.len() > 0) || path == "/api/voice" || path == "/api/dictation" { s.set.failed.insert(path, error); return [] }
             if path.len() == 0 && s.set.doing.len() > 0 { let key = s.set.doing.clone(); unflip_tool(mut s, key); settle(mut s, key, error) } else { s.set.wrong_at = ""; s.set.error = move error }
         },
         .NoPicker => s.ask_path = true,
@@ -1514,6 +1527,7 @@ priv fn is_saving(s: State, key: str) -> bool {
 /// Closes what is on top, then goes from a chat or page to the chat list, then leaves the app.
 priv fn go_back(mut s: State) -> Vec<Ask> needs { std.sys.Clock } {
     if s.viewer is .Some(_) { return act(mut s, .Dive(.Escape)) }
+    if s.set.trail.len() > 0 { return act(mut s, .Models(.Back)) }
     if !(s.modal is .None) { return act(mut s, .CloseModal) }
     if s.picking { return act(mut s, .ClosePicker) }
     if s.menu.session.len() + s.menu.snoozed.len() + s.menu.group.len() + s.menu.desk.len() > 0 { return act(mut s, .CloseMenu) }
@@ -1580,6 +1594,8 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Keep(op) => return act_secret(mut s, move op),
         .Provider(op) => act_provider(mut s, move op),
         .Preset(op) => act_preset(mut s, move op),
+        .Models(op) => return act_models(mut s, move op),
+        .Voice(op) => act_voice(mut s, move op),
         .Foot(op) => return act_foot(mut s, move op),
         .Master(op) => act_master(mut s, move op),
         .ShowSecret => { s.secret_shown = !s.secret_shown; show_dots(mut s) },
@@ -1587,7 +1603,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             if s.speech.phase is .Recording { finish_dictation(mut s, true); return [] }
             if s.replying.len() > 0 { send_reply(mut s); return [] }
             if needs_model(s) && s.speech.phase is .Idle && (s.draft.trim().len() > 0 || s.attached.len() > 0) {
-                if needs_provider(s) { open_tab(mut s, "providers"); return [] }
+                if needs_provider(s) { return act(mut s, .Models(.Start)) }
                 return act(mut s, .OpenPicker)
             }
             if !can_send(s) { return [] }
@@ -1742,11 +1758,11 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             s.set.unfolded = if s.set.unfolded == key { "" } else { key }
             let _ = s.set.typed.remove("menu-filter")
             s.set.menu_x = 0.0
-            if s.set.unfolded == "speech-model" && s.dictation is .Some(d) && d.models is .None { s.tab_asks.push(.Read { part: "dictation", path: "/api/dictation?models=1" }) }
         },
         .TypeIn { key, text } => {
             if is_saving(s, key) { return [] }
             if key == s.set.wrong_at { s.set.wrong_at = ""; s.set.error = "" }
+            if key.starts_with("find-") { s.set.at = 0; s.set.stepped = false; s.set.follow = true }
             s.set.typed.insert(key, text)
         },
         .DesktopMenu { name, x, y } => s.menu = Menu { desk: name, x, y },
@@ -1966,7 +1982,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             asks.append_move(open_chat(mut s, hit.id.clone()))
             return asks
         },
-        .CloseModal => if s.modal is .Access(_) { close_access(mut s) } else if s.modal is .Service(_) { close_service(mut s) } else if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { close_module(mut s) } else if s.modal is .Secret { .. } { close_secret(mut s) } else if is_provider_dialog(s.modal) { close_provider(mut s) } else if s.modal is .EditPreset || (s.modal is .Confirmed { .. } && s.set.preset.saved) { open_presets(mut s) } else { s.modal = .None },
+        .CloseModal => if s.modal is .Access(_) { close_access(mut s) } else if s.modal is .Service(_) { close_service(mut s) } else if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { close_module(mut s) } else if s.modal is .Secret { .. } { close_secret(mut s) } else if is_models_dialog(s.modal) { close_dialogs(mut s) } else if s.modal is .Voice || s.modal is .Dictation { clear_secret(mut s); s.set.unfolded = ""; s.set.error = ""; s.modal = .None } else { s.modal = .None },
         .Approve { request, choice } => {
             let result = s.pages.approve(mut s.page, request, choice)
             return [Ask.Answer { request, result }]

@@ -211,7 +211,7 @@ pub fn draw_model_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let st = v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: if ready { veil(0.06) } else { .None }, bg: if s.picking { veil(0.06) } else { .None } })
     v.row("model", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: st }) { mut v =>
         if ready { v.on_click(.OpenPicker) }
-        v.describe(0, "Choose preset")
+        v.describe(0, "Choose model")
         if preset is .Some(p) { preset_icon(s, mut v, p.icon) }
         words_in(mut v, "name", label, 12.0, SANS_MEDIUM, if !ready { FAINT } else if s.picking { TEXT } else { MUTED })
         icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.4)
@@ -279,9 +279,7 @@ pub fn draw_route(s: State, mut v: ui.View<Msg>, r: ModelRoute, choice: Option<M
     }
 }
 
-pub fn no_picks(s: State, presets: u64) -> str { if !is_owner(s) { "No matching models or presets." } else if presets == 0 { "No presets yet." } else { "No preset matches." } }
-
-pub fn picks_hint(s: State) -> str { if is_owner(s) { "Search presets..." } else { "Search models and presets..." } }
+pub fn no_picks(s: State, presets: u64) -> str { if !is_owner(s) { "No matching models." } else if presets == 0 { "No models yet." } else { "No model matches." } }
 
 pub fn draw_picker(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if !s.picking { return }
@@ -298,7 +296,7 @@ pub fn draw_picker(s: State, mut v: ui.View<Msg>) needs { Theme } {
     overlay(mut v, "picker", FLOAT, 0.0, left, menu_top(s, end - 42.0, end - 2.0, height, v.height()), PICKER_W, .ClosePicker) { mut v =>
         v.row("filter-row", ui.Box { h: .Fixed(35.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
             icon_in(s, mut v, "icon", "search", 13.0, 0.4)
-            v.field("filter", picks_hint(s), s.preset_query, ui.FieldSpec { h: .Fixed(30.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if s.preset_query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.FilterPresets(move text) }
+            v.field("filter", "Search models", s.preset_query, ui.FieldSpec { h: .Fixed(30.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if s.preset_query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.FilterPresets(move text) }
             if choice is .Some(c) && c.overridden {
                 v.row("reset", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
                     v.on_click(.ResetModel)
@@ -333,7 +331,7 @@ pub fn draw_picker(s: State, mut v: ui.View<Msg>) needs { Theme } {
             v.row("manage", ui.Box { h: .Fixed(30.0), gap: 7.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
                 v.on_click(.Tab("models"))
                 icon_in(s, mut v, "icon", "sliders_horizontal", 13.0, 0.6)
-                line_in(mut v, "label", "Manage presets", 12.0, SANS, MUTED)
+                line_in(mut v, "label", "Manage models", 12.0, SANS, MUTED)
             }
         }
     }

@@ -56,9 +56,9 @@ priv fn hash_of(url: str, origin: str) -> Option<str> {
 /// The page of this window for a settings address, or empty when it has none.
 priv fn page_of(slug: str) -> str {
     match slug {
-        "nako" => "models",
+        "nako" | "providers" => "models",
         "logs" | "gateway-log" => "context",
-        "general" | "notifications" | "account" | "models" | "errors" | "performance" | "usage" | "context" | "providers" | "secrets" | "mcp" | "modules" | "environments" => slug.clone(),
+        "general" | "notifications" | "account" | "models" | "errors" | "performance" | "usage" | "context" | "secrets" | "mcp" | "modules" | "environments" => slug.clone(),
         _ => "",
     }
 }

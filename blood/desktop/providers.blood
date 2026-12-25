@@ -1,4 +1,4 @@
-/// The Providers page and its dialogs: details, adding one, a custom one, and signing in to an account.
+/// The dialogs of one AI provider: its details, a custom one, and signing in to an account.
 namespace nako_desktop
 
 /// Where a sign-in to a provider's account has got to.
@@ -26,7 +26,7 @@ pub enum ProviderOp {
     Open(str), Add, Custom(str), Replace(str), SignIn(str), OpenPage, Finish, SaveKey, SaveCustom, Remove(str),
     RemoveAccount { slug: str, account: str },
     Name(str), Url(str), Model { at: u64, text: str }, AddModel, DropModel(u64), PickIcon, DropIcon, ClearKey,
-    /// The page opened by itself, so the cursor goes to the code once its field is drawn.
+    /// A dialog opened, so the cursor goes to its field once that is drawn.
     CodeShown, FocusCode,
 }
 
@@ -45,8 +45,10 @@ pub enum ProviderNews {
     /// Without `prompt` the start failed.
     Started { turn: u64, slug: str, prompt: Option<SignInPrompt>, error: str },
     Progress { attempt: str, state: SignInState },
-    /// `error` is empty when it saved.
-    Saved { turn: u64, error: str },
+    /// `error` is empty when it saved. `slug` is the provider, or empty when the server doesn't say.
+    Saved { turn: u64, slug: str, error: str },
+    /// The models after asking every provider again.
+    Relisted { model: Option<ModelChoice>, error: str },
     IconRead { turn: u64, icon: str, error: str },
 }
 
@@ -59,10 +61,11 @@ pub struct SignInResult { pub outcome: str }
 @derive(std.Json)
 pub struct SignInState { pub status: str, pub result: Option<SignInResult> = .None, pub error: str = "" }
 
-priv const DETAIL_W: f32 = 440.0
-priv const CUSTOM_W: f32 = 460.0
 /// The server takes icons up to this many bytes.
 priv const ICON_MOST: u64 = 65_536
+@derive(std.Json)
+priv struct CustomSaved { slug: str = "" }
+
 priv const FORM_ICON: str = "provider form"
 
 // The server's side
@@ -102,17 +105,23 @@ pub fn answer_provider(server: Server, ask: ProviderAsk) -> Option<News>
             let _ = try call(server, http.ClientRequest.post("${server.url}${signin_path(slug)}/${segment(attempt)}/cancel").with_json_body("{}"))
             .None
         },
-        .SaveKey { turn, slug, body } => .Some(News.Provider(.Saved { turn, error: refusal(server, "/api/providers/${segment(slug)}/key", body) })),
-        .SaveCustom { turn, body } => .Some(News.Provider(.Saved { turn, error: refusal(server, "/api/providers/custom", body) })),
+        .SaveKey { turn, slug, body } => .Some(News.Provider(.Saved { turn, slug: slug.clone(), error: refusal(server, "/api/providers/${segment(slug)}/key", body) })),
+        .SaveCustom { turn, body } => {
+            let item = try {
+                let said = call(server, http.ClientRequest.post("${server.url}/api/providers/custom").with_json_body(body))?
+                ProviderNews.Saved { turn, slug: (std.json.decode<CustomSaved>(said) ?? CustomSaved {}).slug.clone(), error: "" }
+            } catch { Refused { message } => ProviderNews.Saved { turn, slug: "", error: message } }
+            .Some(News.Provider(item))
+        },
         .Refresh => {
             let item = try {
                 let said = call(server, http.ClientRequest.post("${server.url}/api/model/refresh").with_json_body("{}"))?
-                News.Part { part: .Model(std.json.decode<ModelChoice>(said)?), path: "/api/model" }
+                ProviderNews.Relisted { model: .Some(std.json.decode<ModelChoice>(said)?), error: "" }
             } catch {
-                Refused { message } => News.Failed { error: message },
-                std.json.Bad { .. } => News.Failed { error: "The server sent a bad reply" },
+                Refused { message } => ProviderNews.Relisted { model: .None, error: message },
+                std.json.Bad { .. } => ProviderNews.Relisted { model: .None, error: "The server sent a bad reply" },
             }
-            .Some(item)
+            .Some(News.Provider(item))
         },
     }
 }
@@ -174,12 +183,6 @@ priv fn cancel_provider_sign_in(mut s: State) {
     }
 }
 
-pub fn close_provider(mut s: State) {
-    cancel_provider_sign_in(mut s)
-    fresh_provider(mut s)
-    s.modal = .None
-}
-
 priv fn sign_in_failed(mut s: State, move error: str) {
     cancel_provider_sign_in(mut s)
     clear_secret(mut s)
@@ -188,8 +191,7 @@ priv fn sign_in_failed(mut s: State, move error: str) {
 }
 
 priv fn start_provider_sign_in(mut s: State, slug: str) {
-    fresh_provider(mut s)
-    s.modal = .ProviderSignIn { slug: slug.clone(), step: .Starting }
+    go_dialog(mut s, .ProviderSignIn { slug: slug.clone(), step: .Starting })
     s.provider_asks.push(.Start { turn: s.provider_turn, slug: slug.clone() })
 }
 
@@ -235,18 +237,16 @@ pub fn act_provider(mut s: State, move op: ProviderOp) {
     match move op {
         .Open(slug) => {
             if s.me.role == "owner" && slug == "antigravity" { start_provider_sign_in(mut s, slug); return }
-            fresh_provider(mut s)
-            s.modal = .Provider { slug, replacing: false }
+            go_dialog(mut s, .Provider { slug, replacing: false })
         },
-        .Replace(slug) => { fresh_provider(mut s); s.modal = .Provider { slug, replacing: true } },
-        .Add => { fresh_provider(mut s); s.set.typed.insert("provider-filter", ""); s.modal = .AddProvider },
+        .Replace(slug) => go_dialog(mut s, .Provider { slug, replacing: true }),
+        .Add => go_dialog(mut s, .AddProvider),
         .Custom(slug) => {
-            fresh_provider(mut s)
+            go_dialog(mut s, .CustomProvider(slug.clone()))
             if provider_of(s, slug) is .Some(p) {
                 s.set.provider = ProviderForm { name: p.label.clone(), url: p.base_url.clone(), models: p.models.clone(), icon: p.icon.clone() }
                 show_provider_icon(mut s, FORM_ICON, p.icon)
             }
-            s.modal = .CustomProvider(slug)
         },
         .SignIn(slug) => start_provider_sign_in(mut s, slug),
         .OpenPage => open_sign_in_page(mut s),
@@ -277,7 +277,7 @@ pub fn act_provider(mut s: State, move op: ProviderOp) {
                 .Err(why) => s.set.error = why.clone(),
             }
         },
-        .Remove(slug) => { close_provider(mut s); post_tab(mut s, "/api/providers/${segment(slug)}/remove", "{}") },
+        .Remove(slug) => { step_back(mut s); post_tab(mut s, "/api/providers/${segment(slug)}/remove", "{}") },
         .RemoveAccount { slug, account } => post_tab(mut s, "/api/providers/${segment(slug)}/accounts/${segment(account)}/remove", "{}"),
         .Name(text) => s.set.provider.name = text,
         .Url(text) => s.set.provider.url = text,
@@ -311,29 +311,26 @@ pub fn learn_provider(mut s: State, move item: ProviderNews) needs { std.sys.Clo
             if attempt_of(step) != attempt { return }
             if state.status == "error" { sign_in_failed(mut s, state.error); return }
             if state.status == "done" {
-                let again = state.result is .Some(r) && r.outcome == "refreshed"
-                let title = provider_title(s, slug)
-                fresh_provider(mut s)
-                confirm(mut s, move title, DETAIL_W, if again && s.me.role != "owner" { "Account refreshed" } else { "Signed in" })
-                read_providers(mut s)
-                s.provider_asks.push(.Refresh)
+                // Nothing is left to cancel.
+                let slug = slug.clone()
+                s.modal = .None
+                provider_ready(mut s, slug)
+                relist(mut s)
                 return
             }
             if step is .Device { url, code, every_ns, .. } { s.modal = .ProviderSignIn { slug: slug.clone(), step: .Device { attempt, url: url.clone(), code: code.clone(), every_ns, poll_at: std.sys.Clock.now() + every_ns } } }
         },
-        .Saved { turn, error } => {
-            if error.len() == 0 {
-                read_providers(mut s)
-                if s.me.role == "owner" { s.tab_asks.push(.Read { part: "model", path: "/api/model" }) } else { s.provider_asks.push(.Refresh) }
-            }
+        .Saved { turn, slug, error } => {
+            if error.len() == 0 { relist(mut s) }
             if turn != s.provider_turn { return }
             s.set.provider.saving = false
             if error.len() > 0 { s.set.error = error; return }
-            match s.modal {
-                .Provider { slug, .. } => { let title = provider_title(s, slug); fresh_provider(mut s); confirm(mut s, move title, DETAIL_W, "API key saved") },
-                .CustomProvider(slug) => { let title: str = if slug.len() > 0 { provider_title(s, slug) } else { "OpenAI-compatible" }; fresh_provider(mut s); confirm(mut s, move title, CUSTOM_W, "Provider saved") },
-                _ => (),
-            }
+            provider_ready(mut s, slug)
+        },
+        .Relisted { model, error } => {
+            s.set.finding = false
+            if model is .Some(m) { s.default_model = .Some(m.clone()); if s.tab == "models" { s.set.model = .Some(m) } }
+            if error.len() > 0 && s.tab == "models" { s.set.error = error }
         },
         .IconRead { turn, icon, error } => {
             if turn != s.provider_turn || !(s.modal is .CustomProvider(_)) { return }
@@ -345,7 +342,12 @@ pub fn learn_provider(mut s: State, move item: ProviderNews) needs { std.sys.Clo
     }
 }
 
-priv fn read_providers(mut s: State) { if s.tab == "providers" { load_tab(mut s) } }
+/// Asks every provider for its models again, now that one was added or changed.
+priv fn relist(mut s: State) {
+    if s.tab == "models" { s.tab_asks.push(.Read { part: "providers", path: "/api/providers" }) }
+    s.set.finding = true
+    s.provider_asks.push(.Refresh)
+}
 
 // Icons. A custom provider's own is kept with the other pictures under "provider <slug>".
 
@@ -378,50 +380,14 @@ priv fn draw_provider_mark(s: State, mut v: ui.View<Msg>, slug: str, size: f32) 
 
 // The page
 
-priv fn provider_note(p: Provider) -> str {
-    let accounts = p.accounts ?? []
-    if p.kind == "custom" { return "OpenAI-compatible" }
-    if p.slug == "antigravity" { return if accounts.len() > 0 && accounts[0].email.len() > 0 { accounts[0].email.clone() } else { "signed in" } }
-    if p.kind == "key" { return "API key" }
-    if accounts.any({ a => !a.signed_in }) { "needs sign-in" } else { "signed in" }
-}
-
-/// Goes to the Providers page, for someone with no model to use yet.
-pub fn connect_button(s: State, mut v: ui.View<Msg>) needs { Theme } { neutral_with_icon(s, mut v, "connect", "plug", "Connect a provider", .Tab("providers")) }
+/// Goes to add a first model, for someone with no model to use yet.
+pub fn connect_button(s: State, mut v: ui.View<Msg>) needs { Theme } { neutral_with_icon(s, mut v, "connect", "plug", "Connect a provider", .Models(.Start)) }
 
 priv fn neutral_with_icon(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
     v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, bg: ink(BUTTON), hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON), radius: 12.0, pad: ui.Insets.xy(11.0, 0.0) }) }) { mut v =>
         v.on_click(move msg)
         icon_in(s, mut v, "icon", icon, 13.0, 1.0)
         words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
-    }
-}
-
-priv fn draw_providers(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
-        v.row("top", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
-            line_in(mut v, "text", "Connected providers", 11.0, SANS, MUTED)
-            neutral_with_icon(s, mut v, "add", "plus", "Add", .Provider(.Add))
-        }
-        let .Some(all) = s.set.providers else {
-            draw_loading(s, mut v, 4, true, 6.0)
-            return
-        }
-        let any = false
-        for p in all {
-            if !p.connected && (p.accounts ?? []).len() == 0 { continue }
-            any = true
-            v.row("provider-${p.slug}", ui.Box { h: .Fixed(51.0), gap: 12.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
-                v.on_click(.Provider(if p.slug.starts_with("custom-") { .Custom(p.slug.clone()) } else { .Open(p.slug.clone()) }))
-                if !draw_provider_mark(s, mut v, p.slug, 18.0) { icon_in(s, mut v, "icon", "plug", 16.0, 0.6) }
-                name_and_note(mut v, p.label, SANS, 13.0, 20.0, provider_note(p))
-                icon_in(s, mut v, "arrow", "chevron_right", 15.0, 0.6)
-            }
-        }
-        if !any { draw_none(mut v, "Nothing set up yet.", 8.0) }
-        if s.me.role != "owner" && s.default_model is .Some(_) && !needs_provider(s) {
-            v.row("next", ui.Box { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => submit_button(mut v, "new", "New chat", true, .NewChat) }
-        }
     }
 }
 
@@ -436,11 +402,11 @@ pub fn pink_with_icon(s: State, mut v: ui.View<Msg>, key: str, icon: str, label:
     }
 }
 
-priv fn wrapped(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", DETAIL_W - 40.0) }
+priv fn wrapped(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", MODELS_W - 40.0) }
 
 priv fn draw_provider_sign_in(s: State, mut v: ui.View<Msg>, slug: str, step: SignInStep) needs { Theme } {
     let google = slug == "antigravity"
-    module_frame(s, mut v, provider_title(s, slug), "", DETAIL_W, false, true, { mut v =>
+    module_frame(s, mut v, provider_title(s, slug), "", MODELS_W, false, true, { mut v =>
         v.col("all", ui.Box { gap: 12.0 }) { mut v =>
             match step {
                 .Starting => wrapped(mut v, "says", "Getting your sign-in link…"),
@@ -490,27 +456,23 @@ priv fn draw_provider_account(s: State, mut v: ui.View<Msg>, slug: str, a: Provi
     }
 }
 
+/// Whether it signs in to accounts, rather than taking a key.
+pub fn signs_in(p: Provider) -> bool { p.accounts is .Some(_) || p.kind == "signin" || p.login.len() > 0 }
+
 priv fn draw_provider(s: State, mut v: ui.View<Msg>, slug: str, replacing: bool) needs { Theme } {
     let .Some(p) = provider_of(s, slug) else { return }
-    let signs_in = p.accounts is .Some(_) || p.kind == "signin" || p.login.len() > 0
-    let typing = !signs_in && p.kind == "key" && (!p.connected || replacing)
-    module_frame(s, mut v, p.label, "", DETAIL_W, false, true, { mut v =>
+    let accounted = signs_in(p)
+    let typing = !accounted && p.kind == "key" && (!p.connected || replacing)
+    module_frame(s, mut v, p.label, "", MODELS_W, false, true, { mut v =>
         v.col("all", ui.Box { gap: 12.0 }) { mut v =>
-            if s.me.role == "owner" || p.description.len() > 0 {
-                v.row("about", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    let _ = draw_provider_mark(s, mut v, p.slug, 20.0)
-                    help_with(mut v, "text", p.description, "", DETAIL_W - 70.0)
-                }
-            }
-            if signs_in {
+            if accounted {
                 let accounts = p.accounts ?? []
                 v.col("accounts", ui.Box { gap: 4.0 }) { mut v =>
                     if accounts.len() == 0 { wrapped(mut v, "none", "No accounts yet.") }
                     for a in accounts { draw_provider_account(s, mut v, p.slug, a) }
                 }
             } else if typing {
-                wrapped(mut v, "says", "Paste your API key.")
-                draw_secret_entry(s, mut v, "Paste ${if p.env_var.len() > 0 { p.env_var } else { "API key" }}", .Some(Msg.Provider(.SaveKey)))
+                draw_secret_entry(s, mut v, "Paste your API key", .Some(Msg.Provider(.SaveKey)))
                 if p.signup_url.len() > 0 {
                     let site = if p.signup_url.starts_with("https://") { cut(p.signup_url, "https://".len(), p.signup_url.len()) } else { p.signup_url.clone() }
                     while site.ends_with("/") { site = cut(site, 0, site.len() - 1) }
@@ -522,48 +484,14 @@ priv fn draw_provider(s: State, mut v: ui.View<Msg>, slug: str, replacing: bool)
             if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
         }
     }) { mut v =>
-        if signs_in { big_button(mut v, "sign-in", if s.me.role == "owner" { "Add an account" } else { "Add or refresh account" }, BUTTON, true, .Provider(.SignIn(p.slug.clone()))) } else if typing {
-            bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
-            big_button(mut v, "save", "Save key", PRIMARY, !s.set.provider.saving && s.secret.trim().len() > 0, .Provider(.SaveKey))
+        if accounted { big_button(mut v, "sign-in", if s.me.role == "owner" { "Add an account" } else { "Add or refresh account" }, BUTTON, true, .Provider(.SignIn(p.slug.clone()))) } else if typing {
+            big_button(mut v, "save", if s.set.provider.saving { "Connecting…" } else if replacing { "Save key" } else { "Connect" }, PRIMARY, !s.set.provider.saving && s.secret.trim().len() > 0, .Provider(.SaveKey))
         } else if p.kind == "key" {
             bare_button(s, mut v, "remove", "", "Remove", true, .Provider(.Remove(p.slug.clone())))
             v.spacer("between", .Fill, .Fixed(1.0))
             big_button(mut v, "replace", "Replace key", BUTTON, true, .Provider(.Replace(p.slug.clone())))
         }
     }
-}
-
-priv fn add_row(s: State, mut v: ui.View<Msg>, key: str, label: str, done: bool, move msg: Msg, mark: |mut ui.View<Msg>| -> ()) needs { Theme } {
-    v.row(key, ui.Box { h: .Fixed(36.0), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
-        v.on_click(move msg)
-        mark(mut v)
-        line_in(mut v, "name", label, 13.0, SANS, TEXT)
-        if done { icon_in(s, mut v, "done", "check_pink", 15.0, 1.0) }
-        icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
-    }
-}
-
-priv fn draw_add_provider(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let owner = s.me.role == "owner"
-    let query = lower(typed_in(s, "provider-filter").trim())
-    module_frame(s, mut v, "Add a provider", "", DETAIL_W, false, false, { mut v =>
-        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
-            typed_field(s, mut v, "provider-filter", "Search providers")
-            v.scroll("rows", ui.Box { h: .Hug, max_h: if owner { 320.0 } else { 360.0 }, gap: 2.0 }) { mut v =>
-                for p in s.set.providers ?? [] {
-                    if p.kind == "custom" || !(lower(p.label).contains(query) || lower(p.slug).contains(query) || lower(p.description).contains(query)) { continue }
-                    let straight = !owner && p.kind == "signin" && (p.accounts ?? []).len() == 0
-                    add_row(s, mut v, "add-${p.slug}", p.label, p.connected, .Provider(if straight { .SignIn(p.slug.clone()) } else { .Open(p.slug.clone()) })) { mut v =>
-                        if !draw_provider_mark(s, mut v, p.slug, 18.0) && !owner { icon_in(s, mut v, "mark", "plug", 18.0, 0.6) }
-                    }
-                }
-                if "openai-compatible".contains(query) || "openai compatible".contains(query) || (!owner && "custom".contains(query)) {
-                    v.row("line", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) }) }
-                    add_row(s, mut v, "add-custom", "OpenAI-compatible", false, .Provider(.Custom(""))) { mut v => icon_in(s, mut v, "mark", "plug", 18.0, 1.0) }
-                }
-            }
-        }
-    }) { mut v => () }
 }
 
 priv fn tall_field(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| -> Msg) needs { Theme } {
@@ -586,7 +514,7 @@ priv fn draw_custom_provider(s: State, mut v: ui.View<Msg>, slug: str) needs { T
     let f = s.set.provider
     let saved = provider_of(s, slug)
     let has_key = saved is .Some(p) && p.has_key && !f.key_cleared
-    module_frame(s, mut v, if saved is .Some(p) { p.label.clone() } else { "OpenAI-compatible" }, "", CUSTOM_W, false, true, { mut v =>
+    module_frame(s, mut v, if saved is .Some(p) { p.label.clone() } else { "OpenAI-compatible" }, "", MODELS_W, false, true, { mut v =>
         v.col("all", ui.Box { gap: 14.0 }) { mut v =>
             labelled(mut v, "name", "Provider name", false) { mut v =>
                 v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -629,8 +557,7 @@ priv fn draw_custom_provider(s: State, mut v: ui.View<Msg>, slug: str) needs { T
             bare_button(s, mut v, "remove", "", "Remove", !f.saving, .Provider(.Remove(slug.clone())))
             v.spacer("between", .Fill, .Fixed(1.0))
         }
-        bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
-        big_button(mut v, "save", if f.saving { "Checking models…" } else if slug.len() > 0 { "Save" } else { "Add provider" }, PRIMARY, !f.saving, .Provider(.SaveCustom))
+        big_button(mut v, "save", if f.saving { "Looking for models…" } else if slug.len() > 0 { "Save" } else { "Connect" }, PRIMARY, !f.saving, .Provider(.SaveCustom))
     }
 }
 
@@ -640,7 +567,6 @@ pub fn last_model_id(s: State) -> ui.Id { ui.Id.root().child("all").child("modal
 pub fn draw_provider_dialog(s: State, mut v: ui.View<Msg>) needs { Theme } {
     match s.modal {
         .Provider { slug, replacing } => draw_provider(s, mut v, slug, replacing),
-        .AddProvider => draw_add_provider(s, mut v),
         .CustomProvider(slug) => draw_custom_provider(s, mut v, slug),
         .ProviderSignIn { slug, step } => draw_provider_sign_in(s, mut v, slug, step),
         _ => (),

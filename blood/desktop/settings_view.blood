@@ -7,7 +7,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     let nako: Vec<TabInfo> = [
         TabInfo { id: "models", icon: "sparkles", label: "Models" }, TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }
         TabInfo { id: "performance", icon: "gauge", label: "Performance" }, TabInfo { id: "usage", icon: "chart_line", label: "Usage" }, TabInfo { id: "context", icon: "library", label: "Context" }
-        TabInfo { id: "providers", icon: "plug", label: "Providers" }, TabInfo { id: "secrets", icon: "key_round", label: "Secrets" }
+        TabInfo { id: "secrets", icon: "key_round", label: "Secrets" }
         TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
     ]
     let out: Vec<(str, Vec<TabInfo>)> = []
@@ -17,7 +17,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     if has_connections(s) {
         // The rest is the owner's.
         app.retain { t => t.id != "notifications" }
-        nako.retain { t => t.id == "models" || t.id == "usage" || t.id == "providers" }
+        nako.retain { t => t.id == "models" || t.id == "usage" }
     }
     out.push(("App", app))
     out.push(("Nako", nako))
@@ -120,7 +120,7 @@ priv fn chooser(s: State, mut v: ui.View<Msg>, key: str, label: str, icon: str, 
 }
 
 /// Whether `key` names a menu of the Models page.
-pub fn is_model_menu(key: str) -> bool { match key { "default" | "judge" | "voice" | "speed" | "speech-model" => true, _ => false } }
+pub fn is_model_menu(key: str) -> bool { key == "default" || key == "judge" }
 
 /// Keeps the open menu under its button. Returns whether it moved.
 pub fn place_menu(mut s: State, scene: ui.Scene<Msg>) -> bool {
@@ -146,20 +146,7 @@ priv fn menu_row(s: State, mut v: ui.View<Msg>, key: str, text: str, on: bool, f
 pub fn draw_model_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let key = s.set.unfolded.clone()
     if s.tab != "models" || !is_model_menu(key) || s.set.menu_x <= 0.0 { return }
-    if key == "default" || key == "judge" { draw_preset_menu(s, mut v, key == "judge"); return }
-    if key == "speech-model" { draw_speech_menu(s, mut v); return }
-    let .Some(voice) = s.set.voice else { return }
-    overlay(mut v, "choices", FLOAT, 0.0, s.set.menu_x - 240.0, s.set.menu_y + 6.0, 240.0, .Unfold("")) { mut v =>
-        v.col("rows", ui.Box { gap: 2.0, pad: ui.Insets.all(4.0) }) { mut v =>
-            if key == "speed" {
-                for o in SPEEDS { menu_row(s, mut v, o.0, o.1, o.0 == speed_id(voice), FLOAT, .Post { path: "/api/voice/speed", body: "{\"speed\":${o.0}}" }) }
-                return
-            }
-            let active = voice.active ?? ""
-            menu_row(s, mut v, "off", "Off", active.len() == 0, FLOAT, .Post { path: "/api/voice/active", body: "{\"active\":null}" })
-            for p in voice.providers { menu_row(s, mut v, "voice-${p.id}", voice_name(p), p.id == active, FLOAT, .Post { path: "/api/voice/active", body: json_id("active", p.id) }) }
-        }
-    }
+    draw_preset_menu(s, mut v, key == "judge")
 }
 
 priv fn draw_preset_menu(s: State, mut v: ui.View<Msg>, judge: bool) needs { Theme } {
@@ -173,7 +160,7 @@ priv fn draw_preset_menu(s: State, mut v: ui.View<Msg>, judge: bool) needs { The
         v.row("filter-row", ui.Box { h: .Fixed(36.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
             icon_in(s, mut v, "icon", "search", 13.0, 0.4)
             let typed = typed_in(s, "menu-filter")
-            v.field("filter", picks_hint(s), typed, ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.TypeIn { key: "menu-filter", text } }
+            v.field("filter", "Search models", typed, ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.TypeIn { key: "menu-filter", text } }
             if judge && now.len() > 0 {
                 v.row("reset", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
                     v.on_click(.Post { path: path.clone(), body: std.json.encode(ModelSelection { reset: .Some(true) }) })
@@ -186,9 +173,8 @@ priv fn draw_preset_menu(s: State, mut v: ui.View<Msg>, judge: bool) needs { The
         v.col("menu", ui.Box { pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 5.0 } }) { mut v =>
             if many == 0 {
                 v.row("none", ui.Box { h: .Fixed(38.0), align: .Center, justify: .Center }) { mut v => words_in(mut v, "text", no_picks(s, s.set.presets.len()), 12.0, SANS, MUTED) }
-                return
             }
-            v.scroll("presets", ui.Box { h: .Fixed(tall), gap: 2.0 }) { mut v =>
+            if many > 0 { v.scroll("presets", ui.Box { h: .Fixed(tall), gap: 2.0 }) { mut v =>
                 for r in starred { draw_route(s, mut v, r, s.set.model, .Post { path: path.clone(), body: std.json.encode(ModelSelection { provider: .Some(r.provider.clone()), model: .Some(r.model.clone()) }) }) }
                 for p in rows {
                     let ok = is_available(s.default_model, p)
@@ -203,23 +189,14 @@ priv fn draw_preset_menu(s: State, mut v: ui.View<Msg>, judge: bool) needs { The
                     }
                 }
                 for r in rest { draw_route(s, mut v, r, s.set.model, .Post { path: path.clone(), body: std.json.encode(ModelSelection { provider: .Some(r.provider.clone()), model: .Some(r.model.clone()) }) }) }
-            }
+            } }
         }
-    }
-}
-
-priv fn draw_speech_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let .Some(d) = s.set.dictation else { return }
-    let models = d.models ?? []
-    let query = lower(typed_in(s, "menu-filter").trim())
-    let shown = [m.clone() for m in models if (lower(speech_label(m)).contains(query) || lower(m.id).contains(query))]
-    let tall = std.num.clamp(shown.len().to_f32() * 34.5 - 3.0, 0.0, 240.0)
-    overlay(mut v, "choices", CARD, 0.0, s.set.menu_x - 300.0, s.set.menu_y + 4.0, 300.0, .Unfold("")) { mut v =>
-        v.col("menu", ui.Box { gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
-            typed_field(s, mut v, "menu-filter", "Filter dictation models...")
-            if models.len() == 0 { menu_row(s, mut v, "now", d.model, true, CARD, .Unfold("")); return }
-            v.scroll("rows", ui.Box { h: .Fixed(tall), gap: 3.0 }) { mut v =>
-                for m in shown { menu_row(s, mut v, "model-${m.id}", speech_label(m), m.id == d.model, CARD, .Post { path: "/api/dictation", body: json_id("model", m.id) }) }
+        v.rect("foot-line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
+        v.col("foot", ui.Box { pad: ui.Insets.all(5.0) }) { mut v =>
+            v.row("add", ui.Box { h: .Fixed(30.0), gap: 7.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+                v.on_click(.Models(.Add(if judge { "judge" } else { "default" })))
+                icon_in(s, mut v, "icon", "plus", 13.0, 0.6)
+                line_in(mut v, "text", "Add model", 13.0, SANS, MUTED)
             }
         }
     }
@@ -350,46 +327,26 @@ priv fn icon_of_preset(s: State, id: str) -> str {
     ""
 }
 
-priv const SPEEDS: [(str, str); 4] = [("0.9", "0.9x"), ("1", "1.0x"), ("1.15", "1.15x"), ("1.25", "1.25x")]
-
-/// Which of `SPEEDS` a voice reads at, or empty for another speed.
-priv fn speed_id(v: Voice) -> str { match "${(v.speed * 100.0 + 0.5).to_u64()}" { "90" => "0.9", "100" => "1", "115" => "1.15", "125" => "1.25", _ => "" } }
-
-priv fn voice_name(p: VoiceProvider) -> str { "${p.kind} · ${if p.voice_name.len() > 0 { p.voice_name } else { p.voice }}" }
-
 priv fn draw_missing(s: State, mut v: ui.View<Msg>, label: str, path: str) needs { Theme } {
     if s.set.failed.lookup(path) is .Some(why) { setting_row(mut v, "missing-$path", label) { mut v => quiet(mut v, "why", why) } }
 }
 
+/// Whether nothing is connected that could answer a chat.
+priv fn no_models(s: State) -> bool { s.default_model is .Some(m) && !(m.providers ?? []).any({ p => p.models.len() > 0 }) }
+
 priv fn draw_models(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    if needs_provider(s) { setting_row(mut v, "default", "Default model") { mut v => connect_button(s, mut v) }; return }
-    if s.set.model is .Some(m) { chooser(s, mut v, "default", "Default model", icon_of_preset(s, m.preset), preset_name(s, s.set.model, "")) }
-    draw_missing(s, mut v, "Default model", "/api/model")
     let owner = is_owner(s)
+    if s.set.model is .Some(m) {
+        if no_models(s) { setting_row(mut v, "default", "Default model") { mut v => small_button(mut v, "add", if needs_connecting(s) { "Connect a provider" } else { "Add model" }, true, .Models(.Add("default"))) } } else { chooser(s, mut v, "default", "Default model", icon_of_preset(s, m.preset), preset_name(s, s.set.model, "")) }
+    }
+    draw_missing(s, mut v, "Default model", "/api/model")
     if owner && s.set.judge is .Some(j) { chooser(s, mut v, "judge", "Slack triage judge", icon_of_preset(s, j.preset), preset_name(s, s.set.judge, "Chat's model")) }
     if owner { draw_missing(s, mut v, "Slack triage judge", "/api/slack-judge") }
-    if s.set.failed.lookup("/api/model-picks") is .Some(_) { draw_missing(s, mut v, "Presets", "/api/model-picks") } else { setting_row(mut v, "presets", "Presets") { mut v => small_button(mut v, "manage", "Manage", true, .Preset(.Manage)) } }
-    if !owner { return }
-    if s.set.voice is .Some(voice) {
-        heading(mut v, "replies", "Replies")
-        let active = voice.active ?? ""
-        let shown: str = "Off"
-        for p in voice.providers { if p.id == active { shown = voice_name(p) } }
-        chooser(s, mut v, "voice", "Voice", "", shown)
-        if active.len() > 0 {
-            let hundredths = (voice.speed * 100.0 + 0.5).to_u64()
-            let speed = "${hundredths / 100}.${cut("${hundredths % 100 + 100}", 1, 3)}x"
-            for o in SPEEDS { if o.0 == speed_id(voice) { speed = o.1.clone() } }
-            chooser(s, mut v, "speed", "Voice speed", "", speed)
-        }
-    }
-    draw_missing(s, mut v, "Replies", "/api/voice")
-    draw_missing(s, mut v, "Dictation", "/api/dictation")
-    if s.set.dictation is .Some(d) {
-        if !d.available { return }
-        heading(mut v, "dictation-head", "Dictation")
-        setting_row(mut v, "dictation", "Dictation") { mut v => switch_in(mut v, "switch", "Dictation", d.enabled, .Post { path: "/api/dictation", body: "{\"enabled\":${!d.enabled}}" }) }
-        if d.enabled { draw_speech_model(s, mut v, d) }
+    if s.set.failed.lookup("/api/model-picks") is .Some(_) { draw_missing(s, mut v, "Your models", "/api/model-picks") } else { setting_row(mut v, "mine", "Your models") { mut v => small_button(mut v, "manage", "Manage", true, .Models(.Mine)) } }
+    if s.set.failed.lookup("/api/providers") is .Some(_) { draw_missing(s, mut v, "AI providers", "/api/providers"); return }
+    setting_row(mut v, "providers", "AI providers") { mut v =>
+        if lapsed_provider(s) is .Some(p) { amber_button(mut v, "fix", "Sign in to ${p.label} again", .Provider(.SignIn(p.slug.clone()))) }
+        small_button(mut v, "manage", "Manage", true, .Models(.Providers))
     }
 }
 
@@ -405,27 +362,6 @@ priv fn speech_status(d: Dictation) -> str {
         "verifying" => "Verifying…",
         "loading" => "Loading…",
         _ => "",
-    }
-}
-
-priv fn draw_speech_model(s: State, mut v: ui.View<Msg>, d: Dictation) needs { Theme } {
-    let models = d.models ?? []
-    let shown = d.model.clone()
-    for m in models { if m.id == d.model { shown = speech_label(m) } }
-    v.row("speech-model", ui.Box { min_h: 36.0, gap: 8.0, align: .Center }) { mut v =>
-        line_in(mut v, "label", "Dictation model", 13.0, SANS, TEXT)
-        let status = speech_status(d)
-        if status.len() > 0 {
-            v.row("status", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                icon_in(s, mut v, "icon", "loader", 12.0, 0.6)
-                words_in(mut v, "text", status, 11.0, SANS, MUTED)
-            }
-        }
-        if d.status == "error" {
-            if d.error is .Some(why) { words_in(mut v, "failed", if why.len() > 80 { "${cut(why, 0, why.floor_char_boundary(80))}…" } else { why }, 11.0, SANS, DANGER) }
-            small_button(mut v, "retry", "Retry", !s.set.busy, .Post { path: "/api/dictation", body: "{\"prepare\":true}" })
-        }
-        draw_pill(s, mut v, "trigger", "", shown, "Choose dictation model", .Unfold("speech-model"))
     }
 }
 
@@ -597,7 +533,7 @@ priv fn account_loading(mut v: ui.View<Msg>, room: f32) needs { Theme } {
 /// Whether the server has no route for the open page, so nothing will ever load.
 priv fn page_missing(s: State) -> bool {
     if s.set.error != MISSING { return false }
-    match s.tab { "providers" => s.set.providers is .None, "secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, _ => false }
+    match s.tab { "secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, _ => false }
 }
 
 priv fn draw_usage_loading(s: State, mut v: ui.View<Msg>) needs { Theme } {
@@ -783,6 +719,7 @@ priv fn draw_modules(s: State, mut v: ui.View<Msg>) needs { Theme } {
             draw_loading(s, mut v, 3, false, 0.0)
             return
         }
+        draw_built_in(s, mut v)
         let custom = false
         for m in all {
             if m.custom && !custom { custom = true; v.row("custom", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets { left: 6.0, top: 16.0, right: 0.0, bottom: 6.0 } }) { mut v => quiet(mut v, "text", "Custom. These run as you, so only turn on ones you trust.") } }
@@ -902,7 +839,6 @@ priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
         "errors" => draw_errors(s, mut v),
         "performance" => draw_performance(s, mut v),
         "usage" => draw_usage(s, mut v),
-        "providers" => draw_providers(s, mut v),
         "secrets" => draw_secrets(s, mut v),
         "mcp" => draw_mcp(s, mut v),
         "modules" => draw_modules(s, mut v),
@@ -950,7 +886,7 @@ pub fn draw_settings(s: State, mut v: ui.View<Msg>) needs { Theme } {
                         }
                     } else { v.row("name", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 11.0 } }) { mut v => words_in(mut v, "text", tab_label(s), 14.0, SANS_MEDIUM, TEXT) } } }
                     if page_missing(s) { quiet(mut v, "missing", "Unavailable on this portal."); return }
-                    if s.set.error.len() > 0 && s.set.wrong_at.len() == 0 && !(s.tab == "usage" && s.set.usage is .None) && !(s.modal is .Secret { .. }) && !(s.modal is .ModuleSecret { .. }) && !is_provider_dialog(s.modal) && !(s.modal is .Presets) && !(s.modal is .EditPreset) && s.tab != "users" && s.tab != "connections" { problem(s, mut v, s.set.error) }
+                    if s.set.error.len() > 0 && s.set.wrong_at.len() == 0 && !(s.tab == "usage" && s.set.usage is .None) && !(s.modal is .Secret { .. }) && !(s.modal is .ModuleSecret { .. }) && !is_models_dialog(s.modal) && !(s.modal is .Voice) && !(s.modal is .Dictation) && s.tab != "users" && s.tab != "connections" { problem(s, mut v, s.set.error) }
                     draw_tab(s, mut v)
                 }
             }

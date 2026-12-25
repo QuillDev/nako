@@ -65,11 +65,11 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let panel_box = msg is .Panel(.Type) || msg is .Panel(.Show(_))
     let look = msg is .View { .. }
     let film = msg is .PlayFile { .. } || msg is .Play(.Step(_)) || msg is .Play(.Rate(_))
-    let eye = msg is .ShowSecret || msg is .Keep(.Replace(_)) || msg is .Provider(.Replace(_)) || msg is .Provider(.OpenPage) || msg is .Provider(.FocusCode)
+    let eye = msg is .ShowSecret || msg is .Keep(.Replace(_)) || msg is .Provider(.OpenPage)
+    let field = msg is .Provider(.FocusCode)
     let code = msg is .Provider(.CodeShown)
     let new_model = msg is .Provider(.AddModel)
-    let add_provider = msg is .Provider(.Add)
-    let module_menu = msg is .Module(.Menu { .. }) || msg is .Preset(.Menu { .. })
+    let module_menu = msg is .Module(.Menu { .. })
     let search = msg is .Context(.Begin { .. }) || msg is .Context(.Pick(_)) || msg is .Context(.Remove(_)) || msg is .Context(.Clear) || msg is .Context(.Focus)
     let server = msg is .EditServer
     let new_secret = msg is .Module(.NewSecret(_)) || msg is .Keep(.New)
@@ -80,7 +80,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     // A dialog opened from the loop isn't declared until the next draw, so focus it after that.
     if code { cmds.after(std.time.millis(20), .Provider(.FocusCode)) }
     if new_model { cmds.focus(last_model_id(s)) }
-    if add_provider { cmds.focus(ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("provider-filter")) }
+    if field { cmds.focus(dialog_field(s)) }
     if later { cmds.after(std.time.millis(20), .FocusTyped) }
     // The cover shown over a drop takes the cursor, and is gone after the next draw.
     if took_drop { cmds.after(std.time.millis(20), .FocusDraft) }
@@ -174,7 +174,7 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
         if s.stale { build_blocks(mut s); s.stale = false; changed = true }
         if make_folder(mut s, mut lw.sh) { changed = true }
         if s.modal is .Search && s.found_at != s.found_seen { s.found_seen = s.found_at; if follow_found(s, mut lw.session.scene) { changed = true } }
-        if fade_presets(mut s, lw.session.scene) { changed = true }
+        if follow_row(mut s, mut lw.session.scene) { changed = true }
         if place_reply(mut s, lw.session.scene) { changed = true }
         if place_menu(mut s, lw.session.scene) { changed = true }
         if prepare_context(mut s, mut w, lw.sh, lw.session.scene) { changed = true }
@@ -508,6 +508,7 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
     poll_machines(mut s)
     if poll_services(mut s) { changed = true }
     if poll_confirmed(mut s) { changed = true }
+    if poll_preset(mut s) { changed = true }
     poll_provider_sign_in(mut s)
     ask_all(l.asks, l.pages, [Ask.Provider(ask.clone()) for ask in std.mem.replace(mut s.provider_asks, [])])
     if poll_master(mut s) { changed = true }

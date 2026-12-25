@@ -261,8 +261,8 @@ pub fn draw_modal(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if s.modal is .Service(d) { draw_service_dialog(s, mut v, d); return }
     if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { draw_module(s, mut v); return }
     if s.modal is .Secret { name, replacing } { draw_saved_secret(s, mut v, name, replacing); return }
-    if is_provider_dialog(s.modal) { draw_provider_dialog(s, mut v); return }
-    if s.modal is .Presets || s.modal is .EditPreset { draw_preset_dialog(s, mut v); return }
+    if is_models_dialog(s.modal) { draw_models_dialog(s, mut v); return }
+    if s.modal is .Voice || s.modal is .Dictation { draw_voice_dialog(s, mut v); return }
     if s.modal is .Confirmed { title, wide, message } { draw_confirmed(s, mut v, title, wide, message); return }
     if s.modal is .Snooze { .. } { draw_snooze(s, mut v); return }
     if s.modal is .Update { draw_update(s, mut v); return }

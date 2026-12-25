@@ -1,4 +1,4 @@
-/// Settings > Providers: what is connected, API keys, and removing accounts.
+/// Settings > Models > AI providers: what is connected, API keys, and removing accounts.
 namespace nako_server
 
 /// The rows of one request, waiting for a worker to ask Antigravity's command who is signed in.

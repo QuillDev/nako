@@ -33,7 +33,7 @@ class BloodActivity : Activity() {
         dress(light)
         if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { Phone.back() }
         view.requestFocus()
-        Phone.start(filesDir.path, cacheDir.path, File(things, "fonts").path)
+        Phone.start(filesDir.path, cacheDir.path, File(things, "fonts").path, packageManager.getPackageInfo(packageName, 0).versionName.orEmpty())
     }
 
     /** Keeps the app clear of the status bar, the navigation bar and the keyboard. */

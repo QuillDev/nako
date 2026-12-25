@@ -28,7 +28,7 @@ object Phone {
     const val KEY = 7
     const val TEXT = 8
 
-    @JvmStatic external fun start(home: String, temp: String, fonts: String)
+    @JvmStatic external fun start(home: String, temp: String, fonts: String, version: String)
     @JvmStatic external fun window(surface: Surface?, w: Int, h: Int, scale: Float)
     @JvmStatic external fun event(kind: Int, mods: Int, a: Int, b: Int)
     @JvmStatic external fun light(on: Boolean)
@@ -49,6 +49,15 @@ object Phone {
     @JvmStatic fun open(url: ByteArray): Boolean {
         val at = activity ?: return false
         return runCatching { at.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(String(url)))) }.isSuccess
+    }
+
+    /** Android asks the owner, and refuses a build signed by anyone else. */
+    @JvmStatic fun install(path: ByteArray): Boolean {
+        val at = activity ?: return false
+        return runCatching {
+            File(String(path)).copyTo(UpdateProvider.file(at), overwrite = true)
+            at.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(UpdateProvider.uri, UpdateProvider.TYPE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        }.isSuccess
     }
 
     @JvmStatic fun copy(text: ByteArray): Boolean {

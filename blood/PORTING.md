@@ -13,7 +13,7 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 - Tests of `tls/` stay on this machine with made-up authorities.
 - The server's main thread owns the database. Slow work runs in other tasks and reports back through channels.
 - A server leaves work that must happen once per home to the TypeScript Nako: renewing MCP logins, waking snoozed chats, sending answers, Slack, Discord and scheduled jobs. `NAKO_BLOOD_BACKGROUND=1` makes it do that work. It then holds the TypeScript's `gateway-supervisor.lock` until it stops: whichever starts second refuses to start. `compare/both.ts` checks this with both servers.
-- `android/` runs `desktop/` on a phone, as `bot.nako.blood` beside the Rune app. `android/build.sh` makes the APK. `kit/ui/android/` is its window, `phone/` is what the app asks of the phone. It has dictation, but no notifications, alarms, calls, sound or updates yet.
+- `android/` runs `desktop/` on a phone, as `bot.nako.blood` beside the Rune app. `android/build.sh` makes the APK. `kit/ui/android/` is its window, `phone/` is what the app asks of the phone. `release/android.sh` publishes it to `blood-android-nightly`, where the app finds its updates. It has dictation, but no notifications, alarms, calls or sound yet.
 - Pin Blood 0.0.20.
 - Run `blood pkg fetch` once in each checkout, or the build refuses for lack of the `image` package.
 - Run `sqlite/fetch.sh` once in each checkout before building. It downloads the SQLite source, checks its hash and builds the library once.

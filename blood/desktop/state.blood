@@ -371,6 +371,7 @@ pub struct State {
     pub relaunch: bool = false,
     /// This app's own update, since when it stands so, and whether its install was asked for.
     pub app: AppUpdate = .Idle,
+    pub app_version: str = APP_VERSION,
     pub app_at: u64 = 0,
     pub app_sent: bool = false,
     pub updates_on: bool = false,

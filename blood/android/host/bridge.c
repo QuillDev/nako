@@ -105,6 +105,7 @@ int nako_phone_microphone(int on) {
     return threw(env) ? 0 : r;
 }
 int nako_phone_hear(uint8_t *out, size_t n) { return (int)fill_from("hear", true, out, n); }
+int nako_phone_install(const uint8_t *path, size_t n) { return call_bytes("install", path, n, NULL, 0, false); }
 int nako_phone_typing(int on) { return call_on("onTyping", on != 0); }
 int nako_phone_light(void) { return atomic_load(&light); }
 int nako_phone_leave(void) { return call_on("leave", true); }
@@ -179,8 +180,8 @@ static void set_env(JNIEnv *env, const char *name, jstring value) {
     (*env)->ReleaseStringUTFChars(env, value, text);
 }
 
-// `home` is the app's private folder, `temp` its cache, and `fonts` where its fonts were copied.
-static void start(JNIEnv *env, jclass c, jstring home, jstring temp, jstring fonts) {
+// `home` is the app's private folder, `temp` its cache, `fonts` where its fonts were copied, and `version` this build's.
+static void start(JNIEnv *env, jclass c, jstring home, jstring temp, jstring fonts, jstring version) {
     (void)c;
     static atomic_bool started;
     if (atomic_exchange(&started, true)) return;
@@ -188,6 +189,7 @@ static void start(JNIEnv *env, jclass c, jstring home, jstring temp, jstring fon
     set_env(env, "NAKO_CONFIG_DIR", home);
     set_env(env, "TMPDIR", temp);
     set_env(env, "NAKO_BLOOD_FONTS", fonts);
+    set_env(env, "NAKO_BLOOD_VERSION", version);
     int ends[2];
     pthread_t t;
     if (pipe(ends) == 0) {
@@ -223,7 +225,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *given, void *reserved) {
     if (!found) return JNI_ERR;
     phone = (*env)->NewGlobalRef(env, found);
     static const JNINativeMethod METHODS[] = {
-        { "start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", start }, { "window", "(Landroid/view/Surface;IIF)V", set_window }, { "event", "(IIII)V", event },
+        { "start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", start }, { "window", "(Landroid/view/Surface;IIF)V", set_window }, { "event", "(IIII)V", event },
         { "light", "(Z)V", set_light }, { "front", "(Z)V", set_front }, { "back", "()V", back },
     };
     return (*env)->RegisterNatives(env, phone, METHODS, sizeof METHODS / sizeof *METHODS) == 0 ? JNI_VERSION_1_6 : JNI_ERR;

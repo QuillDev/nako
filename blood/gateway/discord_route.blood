@@ -101,12 +101,16 @@ pub fn discord_message(v: std.json.Value) -> Option<DiscordMessage> {
 
 /// The chat token this person has now. `self` is only ever the configured owner's.
 priv fn discord_access(c: Config, my_account: str, user: str) -> DiscordAccess needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { discord_access_from(AccessData {}, c, my_account, user)? }
+}
+
+priv fn discord_access_from(data: AccessData, c: Config, my_account: str, user: str) -> DiscordAccess needs { AccessRows } fails { sql.Error, Refused } {
     if !c.module_enabled("discord") { return DiscordAccess { token: .None, team: false } }
     let owner = c.my_account("discord") == Option<str>.Some(user.clone())
-    let allowed = access_list("discord-users")?
+    let allowed = list_from(data, "discord-users")?
     if (!owner || allowed.len() > 0) && !allowed.contains(user) { return DiscordAccess { token: .None, team: !owner } }
-    if owner { return DiscordAccess { token: if user == my_account && access_list("discord-owners")?.contains(user) { .Some("self") } else { .None }, team: false } }
-    let who = work_identity(c, "discord", user)?
+    if owner { return DiscordAccess { token: if user == my_account && list_from(data, "discord-owners")?.contains(user) { .Some("self") } else { .None }, team: false } }
+    let who = work_identity_from(data, c, "discord", user)?
     DiscordAccess { token: if workspace_enabled(c) { .Some(team_discord_token(c, user, who.token)) } else { .None }, team: true }
 }
 
@@ -121,16 +125,30 @@ pub fn parse_discord_chat(chat: str) -> Option<DiscordChat> {
 
 /// Whether the chat's sender may still get replies there. Asked before every post.
 pub fn discord_chat_current(my_account: str, chat: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { discord_chat_current_from(AccessData {}, my_account, chat)? }
+}
+
+priv fn discord_chat_current_from(data: AccessData, my_account: str, chat: str) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let at = parse_discord_chat(chat) ?? return false
-    discord_access(get_config()?, my_account, at.user)?.token == Option<str>.Some(at.token.clone())
+    discord_access_from(data, config_from(data)?, my_account, at.user)?.token == Option<str>.Some(at.token.clone())
 }
 
-priv fn discord_decided(m: DiscordMessage, detail: str, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    log_event(LogEvent { platform: "discord", kind: "decision", channel: m.channel.clone(), target_id: .Some(m.id.clone()), user_id: .Some(m.user.clone()), detail: .Some(detail.clone()), reason: if reason.len() > 0 { .Some(reason.clone()) } else { .None } })?
+/// Side effects of routing one Discord message. Only save these once the decision is complete.
+priv struct DiscordLog { events: Vec<LogEvent> = [], admission: Option<(str, str)> = .None }
+
+priv fn save_discord_route(log: DiscordLog, next: DiscordNext) -> DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let asked = false
+    if log.admission is .Some(who) { asked = request_admission("discord", who.0, who.1)? }
+    for event in log.events { log_event(event)? }
+    if asked { .Asked } else { next.clone() }
 }
 
-priv fn discord_said(m: DiscordMessage, kind: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    log_event(LogEvent { platform: "discord", kind: kind.clone(), channel: m.channel.clone(), message_id: .Some(m.id.clone()), user_id: .Some(m.user.clone()), user_name: .Some(m.name.clone()), text: .Some(m.text.clone()), raw: .Some(m.raw.encode()) })?
+priv fn discord_decided(mut log: DiscordLog, m: DiscordMessage, detail: str, reason: str) {
+    log.events.push(LogEvent { platform: "discord", kind: "decision", channel: m.channel.clone(), target_id: .Some(m.id.clone()), user_id: .Some(m.user.clone()), detail: .Some(detail.clone()), reason: if reason.len() > 0 { .Some(reason.clone()) } else { .None } })
+}
+
+priv fn discord_said(mut log: DiscordLog, m: DiscordMessage, kind: str) {
+    log.events.push(LogEvent { platform: "discord", kind: kind.clone(), channel: m.channel.clone(), message_id: .Some(m.id.clone()), user_id: .Some(m.user.clone()), user_name: .Some(m.name.clone()), text: .Some(m.text.clone()), raw: .Some(m.raw.encode()) })
 }
 
 /// In a server a teammate must tag the bot in the text itself. A reply's automatic mention isn't enough.
@@ -142,50 +160,62 @@ priv fn discord_addressed(bot: str, m: DiscordMessage) -> bool {
 
 /// The first look at a new or edited message.
 pub fn begin_discord(bot: str, my_account: str, v: std.json.Value, edit: bool) -> DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let log = DiscordLog {}
+    let next = provide { AccessRows.Db } { begin_discord_from(AccessData {}, mut log, bot, my_account, v, edit)? }
+    save_discord_route(log, next)?
+}
+
+priv fn begin_discord_from(data: AccessData, mut log: DiscordLog, bot: str, my_account: str, v: std.json.Value, edit: bool) -> DiscordNext needs { AccessRows } fails { sql.Error, Refused } {
     let m = discord_message(v) ?? return .Done
-    if m.user == bot || contains_link_code(m.raw)? || (edit && m.text.len() == 0) { return .Done }
-    if !m.human { discord_decided(m, "ignored", "from a bot")?; return .Done }
-    let who = discord_access(get_config()?, my_account, m.user)?
+    if m.user == bot || contains_link_code_from(data, m.raw)? || (edit && m.text.len() == 0) { return .Done }
+    if !m.human { discord_decided(mut log, m, "ignored", "from a bot"); return .Done }
+    let who = discord_access_from(data, config_from(data)?, my_account, m.user)?
     if who.team {
-        if edit || !discord_addressed(bot, m) { discord_decided(m, "ignored", "not addressed")?; return .Done }
+        if edit || !discord_addressed(bot, m) { discord_decided(mut log, m, "ignored", "not addressed"); return .Done }
         if who.token is .None {
             if m.guild is .None { return .AskPlace { m, token: "", team: true } }
-            return ask_discord_access(m, true)?
+            return ask_discord_access(mut log, m, true)
         }
     }
     // Discord gives out no link codes, and an attempt must never reach a model or the log.
     if says(r"!link(?![A-Za-z0-9_])", m.text) { return .Done }
-    let token = who.token ?? { discord_decided(m, "ignored", "no access")?; return .Done }
-    if edit { discord_said(m, "edited")?; return .Done }
+    let token = who.token ?? { discord_decided(mut log, m, "ignored", "no access"); return .Done }
+    if edit { discord_said(mut log, m, "edited"); return .Done }
     if m.guild is .None { return .AskPlace { m, token, team: who.team } }
-    answer_discord(bot, m, token, who.team, false)?
+    answer_discord(mut log, bot, m, token, who.team, false)
 }
 
 /// Only a server mention or a verified direct message counts as asking.
-priv fn ask_discord_access(m: DiscordMessage, counts: bool) -> DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
-    let asked = counts && request_admission("discord", m.user, m.name)?
-    discord_decided(m, "ignored", "no access")?
-    if asked { .Asked } else { .Done }
+priv fn ask_discord_access(mut log: DiscordLog, m: DiscordMessage, counts: bool) -> DiscordNext {
+    if counts { log.admission = .Some((m.user.clone(), m.name.clone())) }
+    discord_decided(mut log, m, "ignored", "no access")
+    .Done
 }
 
 /// Goes on once Discord has said what kind of channel this is.
 pub fn place_discord(bot: str, my_account: str, m: DiscordMessage, token: str, team: bool, place: DiscordPlace) -> DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
-    if place is .Unclear { return .Done }
-    if token.len() == 0 { return ask_discord_access(m, place is .Private)? }
-    if place is .NotTheirs || (team && !(place is .Private)) { discord_decided(m, "ignored", "unverified DM")?; return .Done }
-    // Access may have changed while Discord answered.
-    if discord_access(get_config()?, my_account, m.user)?.token != Option<str>.Some(token.clone()) { return .Done }
-    answer_discord(bot, m, token, team, place is .Private)?
+    let log = DiscordLog {}
+    let next = provide { AccessRows.Db } { place_discord_from(AccessData {}, mut log, bot, my_account, m, token, team, place)? }
+    save_discord_route(log, next)?
 }
 
-priv fn answer_discord(bot: str, m: DiscordMessage, token: str, team: bool, direct: bool) -> DiscordNext needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn place_discord_from(data: AccessData, mut log: DiscordLog, bot: str, my_account: str, m: DiscordMessage, token: str, team: bool, place: DiscordPlace) -> DiscordNext needs { AccessRows } fails { sql.Error, Refused } {
+    if place is .Unclear { return .Done }
+    if token.len() == 0 { return ask_discord_access(mut log, m, place is .Private) }
+    if place is .NotTheirs || (team && !(place is .Private)) { discord_decided(mut log, m, "ignored", "unverified DM"); return .Done }
+    // Access may have changed while Discord answered.
+    if discord_access_from(data, config_from(data)?, my_account, m.user)?.token != Option<str>.Some(token.clone()) { return .Done }
+    answer_discord(mut log, bot, m, token, team, place is .Private)
+}
+
+priv fn answer_discord(mut log: DiscordLog, bot: str, m: DiscordMessage, token: str, team: bool, direct: bool) -> DiscordNext {
     let scope = if token == "self" { if direct { "owner" } else { "owner-channel" } } else if direct { "$token:dm" } else { "$token:team" }
-    discord_said(m, "message")?
-    if !direct && !m.mentions.contains(bot) { discord_decided(m, "ignored", "not addressed")?; return .Done }
+    discord_said(mut log, m, "message")
+    if !direct && !m.mentions.contains(bot) { discord_decided(mut log, m, "ignored", "not addressed"); return .Done }
     let said = nako_agent.text.trim(m.text.replace("<@$bot>", "").replace("<@!$bot>", ""))
     // A teammate's turn needs words that Discord delivered, so their files alone don't start one.
-    if said.len() == 0 && (team || m.files == 0) { discord_decided(m, "ignored", "empty")?; return .Done }
-    discord_decided(m, "turn", "")?
+    if said.len() == 0 && (team || m.files == 0) { discord_decided(mut log, m, "ignored", "empty"); return .Done }
+    discord_decided(mut log, m, "turn", "")
     let text = said.clone()
     if !team && !(direct && said.starts_with("/")) {
         text = "[Discord: from <@${m.user}>, the owner (${m.name}), full access; ${if direct { "DM" } else { "channel" }} ${m.channel}; you are <@$bot>]\n$said"

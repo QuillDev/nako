@@ -86,10 +86,16 @@ priv fn read_slack(rules: SlackRules, text: str) -> Option<SlackText> {
 }
 
 @derive(sql.Row)
-priv struct LoggedName { user_id: str, name: str }
+pub struct LoggedName { pub user_id: str, pub name: str }
+
+/// What Slack last called these people.
+priv fn logged_names(users: Vec<str>) -> Vec<LoggedName> needs { sql.Db } fails { sql.Error } {
+    let ids = sql.list(users)
+    sql"SELECT user_id, max(user_name) AS name FROM platform_events WHERE platform = 'slack' AND user_id IN $ids AND user_name IS NOT NULL GROUP BY user_id".query_as<LoggedName>()?
+}
 
 /// Names the speaker, folds out the earlier messages, and turns Slack ids and links into readable ones.
-priv fn readable_slack(mut rows: Vec<Entry>) needs { sql.Db } fails { sql.Error } {
+priv fn readable_slack(k: Kept, mut rows: Vec<Entry>) needs { ChatRows } fails { sql.Error } {
     let rules = SlackRules.compile() ?? return
     let read: Vec<Option<SlackText>> = [if e.role == "user" { read_slack(rules, e.text ?? "") } else { .None } for e in rows]
     let names: Map<str, str> = Map.new()
@@ -104,10 +110,7 @@ priv fn readable_slack(mut rows: Vec<Entry>) needs { sql.Db } fails { sql.Error 
         let text = e.text.clone() ?? ""
         let _ = swap(rules.mention, text, { g => if !names.contains(g[1]) && !unknown.contains(g[1]) { unknown.push(g[1].clone()) }; "" })
     }
-    if unknown.len() > 0 {
-        let ids = sql.list(unknown)
-        for row in sql"SELECT user_id, max(user_name) AS name FROM platform_events WHERE platform = 'slack' AND user_id IN $ids AND user_name IS NOT NULL GROUP BY user_id".query_as<LoggedName>()? { names.insert(row.user_id.clone(), row.name.clone()) }
-    }
+    if unknown.len() > 0 { for row in ChatRows.names(k, unknown)? { names.insert(row.user_id.clone(), row.name.clone()) } }
     for i in 0..rows.len() {
         if read[i] is .Some(p) {
             rows[i].text = .Some(readable(rules, p.body, names))

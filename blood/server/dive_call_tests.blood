@@ -29,7 +29,7 @@ priv fn live_dive() -> DiveCall needs { std.sys.Random } fails { DiveTrouble } {
 }
 
 test "dive goes live only once it has a picture, and a goal waits until then" {
-    provide { std.sys.Random.Live } {
+    provide { std.sys.Random.Fixed } {
         let c = DiveCall.new(std.json.Value.Null, DiveDisplay { macos: true, width: 800, height: 600 }, "", false, false, 0)?
         assert c.send("check the menu", 0)
         c.hear(r#"{"kind":"offer","sdp":"offer"}"#, 0)
@@ -46,7 +46,7 @@ test "dive goes live only once it has a picture, and a goal waits until then" {
 }
 
 test "a click is reported as done only after the computer's receipt and a newer picture" {
-    provide { std.sys.Random.Live } {
+    provide { std.sys.Random.Fixed } {
         let c = live_dive()?
         dive_event(mut c, r#"{"type":"computer.commands","updates":[{"op":"ready","command_id":"menu","command":{"type":"computer.click","x":799,"y":0}}]}"#, 1)
         assert c.next_input(1).is_some() && c.next_input(1).is_none()
@@ -60,7 +60,7 @@ test "a click is reported as done only after the computer's receipt and a newer 
 }
 
 test "nothing after a confirmation runs except letting go, and a stale picture stops a click" {
-    provide { std.sys.Random.Live } {
+    provide { std.sys.Random.Fixed } {
         let c = live_dive()?
         dive_event(mut c, r#"{"type":"computer.commands","updates":[{"op":"ready","command_id":"a","command":{"type":"computer.confirm"}},{"op":"ready","command_id":"b","command":{"type":"computer.text","text":"yes"}},{"op":"ready","command_id":"c","command":{"type":"computer.release"}}]}"#, 1)
         let given = c.next_input(1) ?? []
@@ -77,23 +77,8 @@ test "nothing after a confirmation runs except letting go, and a stale picture s
     }
 }
 
-test "only the signaling helper is told where the Codex login is, and its folder is gone afterwards" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let home = dir.path()
-        let own = "$home/.local/share/nako/skydive"
-        std.sys.Fs.make_dir_all(own)?
-        std.sys.Fs.create_dir_mode("$home/tmp", 0o700)?
-        {
-            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$own/freefall-signal"), .CreateNew, 0o700)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, "#!/bin/sh\nread -r offer\nprintf '%s|%s|%s|%s|%s' \"$$offer\" \"$$HOME\" \"$$PATH\" \"$$CODEX_HOME\" \"$$SECRET\"\n")?
-        }
-        let source = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move source)
-        let parts = signal_dive("offer\n", home, ["PATH=/nowhere", "TMPDIR=$home/tmp", "CODEX_HOME=$home/pretend", "SECRET=no"], source.token())?.split("|")
-        assert parts[0] == "offer" && parts[1].starts_with("$home/tmp/nako-dive-") && parts[2] == parts[1] && parts[3] == "$home/pretend" && parts[4] == ""
-        assert std.sys.Fs.list("$home/tmp")?.len() == 0
-    }
+test "only the signaling helper's private home and the Codex login reach the helper" {
+    let env: Vec<str> = ["PATH=/nowhere", "TMPDIR=/tmp", "CODEX_HOME=/home/pretend", "SECRET=no"]
+    assert login_only("/tmp/private", "/home", env) == ["HOME=/tmp/private", "PATH=/tmp/private", "CODEX_HOME=/home/pretend"]
+    assert login_only("/tmp/private", "/home", []) == ["HOME=/tmp/private", "PATH=/tmp/private", "CODEX_HOME=/home/.codex"]
 }

@@ -2,80 +2,52 @@ namespace nako_gateway
 
 priv const OVERDUE: str = r#"{"id":"often","prompt":"x","schedule":{"kind":"interval","minutes":30},"next_run_at":"2020-01-01T00:00:00Z"},{"id":"once","prompt":"x","schedule":{"kind":"once","run_at":"2020-01-01T00:00:00Z"}},{"id":"later","prompt":"x","schedule":{"kind":"interval","minutes":30},"next_run_at":"2999-01-01T00:00:00Z"}"#
 
-/// Takes the home, opens the scheduler and lets go. True when this server would have run jobs.
-priv fn starts(home: str, on: bool, read_only: bool) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
-    let news = std.sync.Shared.new_mutex(HostNews {})
-    defer std.sync.Shared.release_mutex(move news)
-    let lease = hold_home(home, on) ?? return false
-    let runs = open_cron(home, on, read_only, news)
-    HomeLease.release(move lease)
-    runs && news.with_mutex({ mut n => n.cron.on })
+priv layer CronStart.Memory: CronStart {
+    fn first(data: CronData) -> bool { !data.marks.contains(CRON_STARTED) }
+    fn mark(mut data: CronData, key: str) { data.marks.push(key.clone()) }
 }
 
 test "a server that is off, read-only or beside another Nako leaves the jobs file alone" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Fs = std.sys.SystemFs, std.sys.Process = std.sys.SystemProcess, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, nako_agent.tools.ToolState.Memory(["TZ=UTC"]) } {
-        nako_agent.db.migrate()?
-        let tmp = std.r#test.TempDir.with_prefix("nako-cron-line")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = tmp.path().clone()
-        write_jobs(home, OVERDUE)?
-        let before = std.sys.Fs.read_text(jobs_path(home))?
-        assert !starts(home, false, false)
-        assert !std.sys.Fs.exists(std.path.join(home, SUPERVISOR_LOCK))?
-        assert !starts(home, true, true)
-        let sock = std.path.join(home, "gateway-${std.sys.Process.pid()}.sock")
-        write_private(sock, "")?
-        assert !starts(home, true, false)
-        std.sys.Fs.remove(sock)?
-        let other = take_lock(home)?
-        assert !starts(home, true, false)
-        std.sys.Fs.close_quiet(move other)
-        assert std.sys.Fs.read_text(jobs_path(home))? == before
-        assert starts(home, true, false)
+    provide { CronStart.Memory, JobStore.Memory, CronZones.Utc } {
+        let data = scheduled(OVERDUE)?
+        let before = data.file.clone()
+        assert !start_jobs(mut data, false, false)?
+        let read_only: Option<bool> = try start_jobs(mut data, true, true)
+        assert read_only.is_none()
+        assert (try check_home(gateway_pid("gateway-321.sock"))).is_err()
+        assert (try check_lock(.WouldBlock)).is_err()
+        assert data.file == before && data.marks.len() == 0
+        assert start_jobs(mut data, true, false)?
     }
 }
 
 test "turning it on for the first time fires nothing overdue, and later starts leave the times alone" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Fs = std.sys.SystemFs, std.sys.Process = std.sys.SystemProcess, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, nako_agent.tools.ToolState.Memory(["TZ=UTC"]) } {
-        nako_agent.db.migrate()?
-        let tmp = std.r#test.TempDir.with_prefix("nako-cron-line")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = tmp.path().clone()
-        write_jobs(home, OVERDUE)?
-        assert starts(home, true, false)
-        for job in list_jobs(home)? { assert !is_due(job, now_ms().to_i64())? }
-        let once = job_named(home, "once")?
+    provide { CronStart.Memory, JobStore.Memory, CronZones.Utc } {
+        let data = scheduled(OVERDUE)?
+        assert start_jobs(mut data, true, false)?
+        for job in scheduled_jobs(data.file) { assert !is_due(job, FRIDAY)? }
+        let once = job_named(data, "once")?
         assert json_text(once, "state") == .Some("paused") && json_get(once, "enabled").as_bool() == .Some(false)
-        assert json_text(job_named(home, "later")?, "next_run_at") == .Some("2999-01-01T00:00:00Z")
-        write_jobs(home, OVERDUE)?
-        let before = std.sys.Fs.read_text(jobs_path(home))?
-        assert starts(home, true, false) && std.sys.Fs.read_text(jobs_path(home))? == before
+        assert json_text(job_named(data, "often")?, "next_run_at") == .Some("2026-11-27T17:30:00.000+00:00")
+        assert json_text(job_named(data, "later")?, "next_run_at") == .Some("2999-01-01T00:00:00Z")
+        let before = scheduled(OVERDUE)?.file
+        data.file = before.clone()
+        assert start_jobs(mut data, true, false)? && data.file == before
     }
 }
 
 test "once the server is stopping a due job stays due for the next start, while one a turn asks for still runs" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Process = std.sys.SystemProcess, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, nako_agent.tools.ToolState.Memory(["TZ=UTC", "PATH=/usr/bin:/bin"]) } {
-        let tmp = std.r#test.TempDir.with_prefix("nako-cron-line")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = tmp.path().clone()
-        let news = std.sync.Shared.new_mutex(HostNews {})
-        defer std.sync.Shared.release_mutex(move news)
-        let calls: std.sync.Channel<CronCall> = std.sync.Channel.unbounded()
-        defer calls.close_drain({ move c => drop_cron_call(move c) })
-        // No database thread answers here, so its questions end at once.
-        calls.close()
-        write_jobs(home, r#"{"id":"often","script":"hi.sh","no_agent":true,"deliver":"local","schedule":{"kind":"interval","minutes":30},"next_run_at":"2020-01-01T00:00:00Z"}"#)?
-        write_private(std.path.join(home, "scripts/hi.sh"), "echo hi\n")?
-        let before = std.sys.Fs.read_text(jobs_path(home))?
-        provide { CronHost.Remote(calls, news, home) } {
-            assert cron_idle(news)
-            drain_cron(news)
-            assert cron_tick(home).len() == 0 && std.sys.Fs.read_text(jobs_path(home))? == before && cron_idle(news)
-            // A runner took it but hasn't claimed it yet.
-            news.with_mutex { mut n => n.cron.asked.push(CronRun { id: "run-1", job: job_named(home, "often") ?? .Null, taken: true }) }
-            assert !cron_idle(news)
-            news.with_mutex { mut n => n.cron.asked = [] }
-            assert run_job(home, job_named(home, "often")?, now_ms().to_i64())?.text == "hi" && cron_idle(news)
-        }
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"often","script":"hi.sh","no_agent":true,"deliver":"local","schedule":{"kind":"interval","minutes":30},"next_run_at":"2020-01-01T00:00:00Z"}"#)?
+        data.scripts.insert("hi.sh", ScriptExit { out: "hi\n" })
+        let before = data.file.clone()
+        let job = job_named(data, "often")?
+        assert data.room.idle() && is_due(job, FRIDAY)?
+        data.room.draining = true
+        assert cron_tick(mut data).len() == 0 && data.file == before && data.room.idle()
+        data.room.asked.push(CronRun { id: "run-1", job: job.clone(), taken: true })
+        assert !data.room.idle()
+        data.room.asked = []
+        assert run_job(mut data, job, FRIDAY)?.text == "hi" && data.room.idle()
     }
 }

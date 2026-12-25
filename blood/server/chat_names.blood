@@ -35,37 +35,48 @@ priv fn start_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync
         let pick = nako_agent.model.Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
         let routes = nako_agent.model.turn_routes(setup.reach, config, pick)?
         let n = Naming { rules: nako_agent.prompts.prompt(config, "agent.name_chat"), key: "", session: row.clone(), said: said.clone(), routes }
-        if !nako_agent.text.is_blank(said) { ask_name(jobs, mut n, said) }
+        if !nako_agent.text.is_blank(said) { let _ = jobs.send(name_job(mut n, said)) }
         desk.with_mutex { mut d => d.names.push(n.clone()) }
     } catch { _ => std.sys.Stdio.eprintln("agent: a new chat couldn't be named") }
 }
 
-priv fn ask_name(jobs: std.sync.Channel<nako_agent.turn.Job>, mut n: Naming, text: str) needs { std.sys.Clock, std.sys.Random } {
+priv fn name_job(mut n: Naming, text: str) -> nako_agent.turn.Job needs { std.sys.Clock, std.sys.Random } {
     n.key = new_id()
     n.heard = ""
     n.until = std.sys.Clock.now() + NAME_TIME
     let said = nako_agent.model.ChatMessage { role: "user", content: .Text { text: "<chat>\n${nako_agent.text.head(text, 4000)}\n</chat>" } }
     // No session: it would touch what the provider keeps for the chat itself.
     let request = nako_agent.model.Request { source: n.session.source.clone(), system: n.rules.clone(), messages: [said], max_tokens: .Some(1000), effort: "low" }
-    let _ = jobs.send(nako_agent.turn.Job { turn: n.key.clone(), step: 0, context: nako_agent.tools.ToolContext { session: "", root_home: "", cwd: "", turn: n.key.clone() }, work: .Reply { routes: n.routes.clone(), request, preset: "" } })
+    nako_agent.turn.Job { turn: n.key.clone(), step: 0, context: nako_agent.tools.ToolContext { session: "", root_home: "", cwd: "", turn: n.key.clone() }, work: .Reply { routes: n.routes.clone(), request, preset: "" } }
 }
 
 /// Asks again with the reply once there is one, and forgets the naming when there is nothing more to ask.
 priv fn go_on_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, move n: Naming) needs { std.sys.Clock, std.sys.Random } {
-    if n.key == "" && n.reply is .Some(text) {
-        if text == "" || n.with_reply { return }
-        n.with_reply = true
-        ask_name(jobs, mut n, "${n.said}\n\n[Nako's reply]\n$text")
+    match continue_name(mut n) {
+        .Done => return,
+        .Ask { job } => { let _ = jobs.send(job.clone()) }
+        .Wait => {}
     }
     desk.with_mutex { mut d => d.names.push(n.clone()) }
 }
 
+priv enum NameStep { Done, Wait, Ask { job: nako_agent.turn.Job } }
+
+priv fn continue_name(mut n: Naming) -> NameStep needs { std.sys.Clock, std.sys.Random } {
+    if n.key != "" || n.reply.is_none() { return .Wait }
+    if n.reply == .Some("") || n.with_reply { return .Done }
+    n.with_reply = true
+    let text = "${n.said}\n\n[Nako's reply]\n${n.reply ?? ""}"
+    .Ask { job: name_job(mut n, text) }
+}
+
 priv fn take_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, wanted: |Naming| -> bool) -> Option<Naming> {
-    desk.with_mutex { mut d =>
-        let found: Option<u64> = .None
-        for i in 0..d.names.len() { if found is .None && wanted(d.names[i]) { found = .Some(i) } }
-        match found { .Some(i) => (try d.names.remove(i)).ok(), .None => .None }
-    }
+    desk.with_mutex { mut d => take_name(mut d.names, wanted) }
+}
+
+priv fn take_name(mut names: Vec<Naming>, wanted: |Naming| -> bool) -> Option<Naming> {
+    let i = names.find_index(wanted) ?? return .None
+    (try names.remove(i)).ok()
 }
 
 /// Two accounts can have a chat with the same id.
@@ -74,9 +85,14 @@ priv fn names_chat(n: Naming, account: str, chat: str) -> bool { chat != "" && n
 /// The chat's first turn ended with this text, or with "" when it gave no answer. Every way a turn can end must come here,
 /// or a later reply would be taken for the first.
 priv fn name_from_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, account: str, chat: str, text: str) needs { std.sys.Clock, std.sys.Random } {
-    let .Some(n) = take_naming(desk, { n => names_chat(n, account, chat) && n.reply is .None }) else { return }
-    n.reply = .Some(text.clone())
+    let .Some(n) = desk.with_mutex({ mut d => for_reply(mut d.names, account, chat, text) }) else { return }
     go_on_naming(desk, jobs, move n)
+}
+
+priv fn for_reply(mut names: Vec<Naming>, account: str, chat: str, text: str) -> Option<Naming> {
+    let n = take_name(mut names, { n => names_chat(n, account, chat) && n.reply is .None }) ?? return .None
+    n.reply = .Some(text.clone())
+    .Some(n)
 }
 
 /// Takes news of a naming call. False when it is about something else.
@@ -116,10 +132,19 @@ priv fn end_late_names(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.
 
 /// Stops naming one chat.
 priv fn stop_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, row: nako_agent.db.Session) needs { nako_agent.tools.ToolState } {
-    let chat: str = row.chat_id.clone() ?? ""
-    while take_naming(desk, { n => names_chat(n, row.account_id, chat) }) is .Some(n) { if n.key != "" { nako_agent.tools.ToolState.stop(n.key) } }
+    let keys = desk.with_mutex { mut d => drop_names(mut d.names, .Some(row.clone())) }
+    for key in keys { nako_agent.tools.ToolState.stop(key) }
 }
 
 priv fn stop_all_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { nako_agent.tools.ToolState } {
-    while take_naming(desk, { _ => true }) is .Some(n) { if n.key != "" { nako_agent.tools.ToolState.stop(n.key) } }
+    let keys = desk.with_mutex { mut d => drop_names(mut d.names, .None) }
+    for key in keys { nako_agent.tools.ToolState.stop(key) }
+}
+
+priv fn drop_names(mut names: Vec<Naming>, target: Option<nako_agent.db.Session>) -> Vec<str> {
+    let keys: Vec<str> = []
+    while take_name(mut names, { n => match target { .Some(row) => names_chat(n, row.account_id, row.chat_id ?? ""), .None => true } }) is .Some(n) {
+        if n.key != "" { keys.push(n.key.clone()) }
+    }
+    keys
 }

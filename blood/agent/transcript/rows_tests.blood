@@ -1,0 +1,69 @@
+namespace nako_agent.transcript
+
+/// Whether the database would list this row for a window of this kind.
+priv fn fits(row: nako_agent.db.ShownRow, kind: nako_agent.db.WindowKind) -> bool {
+    let blank = nako_agent.text.is_blank(row.content ?? "")
+    let shown = ["", "steer", "failed_turn"].any({ d => d == (row.display_kind ?? "") })
+    match kind {
+        .All => true,
+        .Spoken => row.role != "tool" && !blank && shown,
+        .Projected => row.role == "tool" || !blank,
+        .Prompt => row.role == "user" && !blank && (row.display_kind ?? "") != "turn_context",
+        .PublishedPrompt => row.role == "user" && !blank && shown,
+    }
+}
+
+priv fn rows_of(k: Kept, session: str) -> Vec<nako_agent.db.ShownRow> { [r.1.clone() for r in k.rows if r.0 == session] }
+
+/// Answers from the `Kept` it is handed, the way the database would.
+layer ChatRows.Memory: ChatRows {
+    fn session(k: Kept, id: str) -> Option<nako_agent.db.Session> fails { sql.Error } {
+        for s in k.sessions { if s.id == id { return .Some(s.clone()) } }
+        .None
+    }
+    fn title(_k: Kept, row: nako_agent.db.Session) -> str fails { sql.Error } { row.title.clone() ?? nako_agent.db.UNTITLED }
+    fn window(k: Kept, session: str, edge: nako_agent.db.WindowEdge, limit: i64, kind: nako_agent.db.WindowKind) -> nako_agent.db.Window fails { sql.Error } {
+        let all: Vec<nako_agent.db.ShownRow> = []
+        for row in rows_of(k, session) {
+            let inside = match edge { .Newest => true, .Before { id } => row.id < id, .From { id } => row.id >= id }
+            // Windows leave out what a tool answered.
+            if inside && fits(row, kind) { all.push(nako_agent.db.ShownRow { content: if row.role == "tool" { .None } else { row.content.clone() }, ..row.clone() }) }
+        }
+        let most = std.num.min(limit.to_u64(), all.len())
+        let start = if edge is .From { .. } { 0 } else { all.len() - most }
+        nako_agent.db.Window { rows: all.slice(start, start + most), more: all.len() > most }
+    }
+    fn any_before(k: Kept, session: str, before: i64) -> bool fails { sql.Error } { rows_of(k, session).any({ r => r.id < before }) }
+    fn call_before(k: Kept, session: str, before: i64, id: str) -> Option<nako_agent.db.ToolCall> fails { sql.Error } {
+        let last: Option<nako_agent.db.ToolCall> = .None
+        for row in rows_of(k, session) { if row.id < before && row.role == "assistant" { for c in nako_agent.db.stored_tool_calls(row.tool_calls) { if c.id == id { last = .Some(c.clone()) } } } }
+        last
+    }
+    fn recent_tools(k: Kept, session: str, first: i64, limit: i64) -> Vec<nako_agent.db.ShownRow> fails { sql.Error } {
+        let all = [r.clone() for r in rows_of(k, session) if r.role == "tool" && r.id >= first]
+        all.slice(all.len() - std.num.min(limit.to_u64(), all.len()), all.len())
+    }
+    fn post_open(k: Kept, session: str, prompt: i64, before: i64) -> bool fails { sql.Error } {
+        let replied = false
+        for row in rows_of(k, session) {
+            if row.id <= prompt || !fits(row, .Projected) { continue }
+            if replied && row.role != "tool" { return false }
+            if row.id >= before { return true }
+            replied = row.role == "assistant"
+        }
+        !replied
+    }
+    fn last_time(k: Kept, session: str) -> Option<f64> fails { sql.Error } {
+        let last: Option<f64> = .None
+        for row in rows_of(k, session) { if fits(row, .Projected) { last = .Some(row.timestamp) } }
+        last
+    }
+    fn names(_k: Kept, _users: Vec<str>) -> Vec<LoggedName> fails { sql.Error } { [] }
+}
+
+fn add(mut k: Kept, session: str, role: str, text: str, calls: str, call_id: str, kind: str) {
+    k.rows.push((session.clone(), nako_agent.db.ShownRow {
+        id: k.rows.len().to_i64() + 1, role: role.clone(), content: .Some(text.clone()), tool_calls: truthy(.Some(calls.clone())), tool_call_id: truthy(.Some(call_id.clone())), tool_name: .None,
+        display_kind: truthy(.Some(kind.clone())), finish_reason: .None, reasoning: .None, timestamp: 0.0, sender_type: .None, sender_id: .None,
+    }))
+}

@@ -1,19 +1,115 @@
 namespace nako_gateway
 
-/// Slack as the canned table answers it, except that posts are kept, and can be limited or cut off.
-priv struct Outbox {
-    posts: Vec<str> = [], next: str = "ok",
-    /// What Slack answers when asked for a thread.
-    replies: str = "",
+priv fn open_row(origin: str) -> OwnerRequestRow {
+    OwnerRequestRow { id: "r1", session_id: "s1", origin: origin.clone(), requester: "Mira Lee", place: "Slack", ask: "check the proof", expires: .None,
+        decision: .None, response: .None, answered: .None, handback: .None, delivery: .None }
 }
 
-layer SlackWeb.Outbox(box: std.sync.Shared<std.sync.Mutex<Outbox>>): SlackWeb {
+priv fn slack_request() -> OwnerRequestRow fails { Refused } {
+    let chat = mate_chat(read_config(TEST_CONFIG)?, "C1")
+    open_row("{\"source\":\"slack\",\"chat\":\"$chat\",\"user\":\"UMATE\",\"account\":\"default\",\"generation\":null,\"message\":1,\"thread\":\"7.0\",\"noticeId\":\"n1\",\"external\":{\"id\":\"8.0\",\"workspace\":\"TEAM\",\"bot\":\"UBOT\"}}")
+}
+
+priv fn request_session(o: RequestOrigin) -> nako_agent.db.Session {
+    nako_agent.db.Session { user_id: .Some(o.user.clone()), chat_type: .Some(if o.chat.contains(":dm:") { "dm" } else { "thread" }),
+        display_name: .Some("Sky"), account_id: o.account.clone(), ..chat_row("s1", o.source, o.chat) }
+}
+
+priv fn pending_post(row: OwnerRequestRow) -> RequestJob fails { Refused } {
+    request_post(row, read_request_origin(row.origin)?) ?? fail Refused { why: "nothing due" }
+}
+
+priv fn destination(job: RequestJob) -> str {
+    let body = request_body(job)
+    "${json_text(body, "channel") ?? ""}/${json_text(body, "thread_ts") ?? "-"}: ${json_text(body, "text") ?? ""}"
+}
+
+priv fn claim_for(job: RequestJob, data: AccessData) -> str fails { sql.Error, Refused } {
+    provide { AccessRows.Memory, SlackWeb.Post } {
+        let facts = request_facts(test_self(), job.origin)? ?? fail Refused { why: "no facts" }
+        request_claim(data, test_self(), job, facts, true)?
+    }
+}
+
+priv fn decline(note: str = "") -> OwnerRequestRow fails { Refused } {
+    answered_request(slack_request()?, OwnerAnswer { decision: "decline", text: note.clone() }, 0, false, 1.0)?
+}
+
+priv fn ready_result(row: OwnerRequestRow) -> OwnerRequestRow {
+    OwnerRequestRow { delivery: .Some("result"), response: .Some("Your poster is ready."), handback: .Some(r#"{"message":"print approved"}"#), ..row.clone() }
+}
+
+test "a decline reaches the original thread once, with the owner's note" {
+    let row = decline("Not this week.")?
+    let job = pending_post(row)?
+    assert claim_for(job, test_access())? == "sending"
+    assert destination(job) == "C1/7.0: Owner response: Declined.\nNot this week."
+    let next = after_post(row, job.pending, .Sent)
+    assert next == "sent" && request_post(OwnerRequestRow { delivery: .Some(next), ..row }, job.origin) is .None
+}
+
+/// Both workers have already read the same pending row. Only the conditional write sees the latest value.
+priv fn attempt_post(mut row: OwnerRequestRow, mut posts: Vec<std.json.Value>, job: RequestJob, data: AccessData, interrupt: str = "")
+    needs { SlackWeb, AccessRows } fails { Refused }
+{
+    post_request_with(test_self(), job, { ask =>
+        match ask {
+            .ClaimRequest { job: listed, facts } => {
+                let won = claim_post(data, test_self(), listed, facts, true, { id, from, to =>
+                    if interrupt == "claim" { return .Err(.Busy) }
+                    if row.id != id || row.delivery != .Some(from.clone()) { return .Ok(false) }
+                    row.delivery = .Some(to.clone())
+                    .Ok(true)
+                }) ?? return .Err(Refused { why: "write failed" })
+                if won { .Ok(.Yes) } else { .Ok(.No) }
+            }
+            .FinishRequest { job: sent, how } => {
+                if interrupt == "finish" { return .Err(Refused { why: "write failed" }) }
+                row.delivery = .Some(after_post(row, sent.pending, how))
+                .Ok(.Yes)
+            }
+            _ => .Err(bad_origin()),
+        }
+    }, { body => posts.push(body.clone()); send_request_post(body) })?
+}
+
+test "only the winning worker posts, even if saving the receipt fails and the server restarts" {
+    provide { AccessRows.Memory, SlackWeb.Post } {
+        for interrupt in ["", "finish"] {
+            let row = decline()?
+            let first = pending_post(row)?
+            let other = pending_post(row)?
+            let posts: Vec<std.json.Value> = []
+            let data = test_access()
+            assert (try attempt_post(mut row, mut posts, first, data, "claim")) is .Err(_)
+            assert posts.is_empty() && still_due(row, first.pending)
+            let sent = try attempt_post(mut row, mut posts, other, data, interrupt)
+            if interrupt == "finish" {
+                assert sent.is_err() && row.delivery == .Some("sending")
+                attempt_post(mut row, mut posts, first, data)?
+                assert posts.len() == 1 && row.delivery == .Some("sending")
+                row.delivery = .Some(after_restart(row))
+                assert row.delivery == .Some("uncertain")
+            } else { assert sent.is_ok() && row.delivery == .Some("sent") }
+            assert request_post(row, first.origin).is_none()
+            let settled = row.delivery.clone()
+            attempt_post(mut row, mut posts, first, data)?
+            assert row.delivery == settled
+            assert posts.len() == 1 && json_text(posts[0], "text") == .Some("Owner response: Declined.")
+            assert json_text(posts[0], "channel") == .Some("C1") && json_text(posts[0], "thread_ts") == .Some("7.0")
+        }
+    }
+}
+
+priv layer SlackWeb.Post: SlackWeb {
     fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
-    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
-    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } { fail Refused { why: "unexpected upload" } }
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "unexpected download" } }
     fn send(method: str, body: std.json.Value, _as_app: bool) -> SlackReply fails { Refused } {
-        let thread = box.with_mutex { mut b => b.replies.clone() }
-        if method == "conversations.replies" && thread != "" { return SlackReply { status: 200, retry_after: 0, body: parse_json(thread)? } }
+        if method == "conversations.replies" {
+            if json_text(body, "channel") != .Some("C1") || json_text(body, "ts") != .Some("64.0") || json_text(body, "oldest") != .Some("69.0") { fail Refused { why: "wrong thread" } }
+            return SlackReply { status: 200, retry_after: 0, body: parse_json(r#"{"ok":true,"messages":[{"ts":"69.0","user":"UMATE","thread_ts":"64.0","text":"Yes, please."}]}"#)? }
+        }
         if method != "chat.postMessage" {
             let about = json_text(body, "user") ?? json_text(body, "users") ?? json_text(body, "channel") ?? ""
             let cursor = json_text(body, "cursor") ?? ""
@@ -21,425 +117,207 @@ layer SlackWeb.Outbox(box: std.sync.Shared<std.sync.Mutex<Outbox>>): SlackWeb {
             if found.is_null() { fail Refused { why: "unexpected $method $about" } }
             return SlackReply { status: 200, retry_after: 0, body: found }
         }
-        let how = box.with_mutex { mut b =>
-            let now = std.mem.replace(mut b.next, "ok")
-            if now != "limit" { b.posts.push("${json_text(body, "channel") ?? ""}/${json_text(body, "thread_ts") ?? "-"}: ${json_text(body, "text") ?? ""}") }
-            now
-        }
-        if how == "limit" { return SlackReply { status: 429, retry_after: 0, body: .Null } }
-        if how == "cut" { fail Refused { why: "the connection dropped" } }
-        SlackReply { status: 200, retry_after: 0, body: parse_json(r#"{"ok":true,"ts":"900.1"}"#)? }
-    }
-}
-
-layer SlackAgent.Idle: SlackAgent {
-    fn accept(_task: SlackTask) -> SlackAccepted fails { Refused } { .Stopped }
-    fn next_done() -> Option<SlackDone> { .None }
-    fn next_check() -> Option<SlackCheck> { .None }
-    fn end_check(_id: str, _allowed: bool) {}
-    fn next_send() -> Option<HostSend> { .None }
-    fn may_send(_id: str) -> bool { false }
-    fn end_send(_id: str, _value: std.json.Value) {}
-    fn begin_reply(_id: str, _event: Option<ChatEvent>) -> Option<ReplyWork> { .None }
-    fn judge_setup(_chat: str, _session: str, _rules: str, _hide: bool) -> Option<JudgeSetup> { .None }
-    fn end_reply(_d: ReplyDraft, _text: Option<str>, _event: Option<ChatEvent>) -> bool { false }
-}
-
-priv fn post_one(job: RequestJob, over: std.sync.Atomic<bool>) needs { SlackWeb, SlackDesk } {
-    let _ = try post_request(test_self(), job)
-    over.store(true, std.sync.Ordering.Release)
-}
-
-/// Posts one job from a worker while this thread answers its questions, as the server does.
-priv fn send_job(job: RequestJob) needs { std.sys.Fs, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, SlackWeb } {
-    let calls: std.sync.Channel<SlackCall> = std.sync.Channel.unbounded()
-    defer close_calls(move calls)
-    let state = SlackState.new(test_self(), "BSELF")
-    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    provide { SlackAgent.Idle, SlackDesk.Remote(calls) } {
-        scope {
-            let task = fork { post_one(job, over) }
-            while !over.load(std.sync.Ordering.Acquire) { let _ = answer_next(mut state, calls) }
-            task.join_ok()
-        }
-    }
-}
-
-priv struct Quoted { decision: str, delivery: str, response: Option<str> = .None, handback: Option<str> = .None, bot: str = "UBOT" }
-
-/// Saves UMATE's request from a thread in C1, already answered.
-priv fn saved_request(q: Quoted) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
-    let chat = mate_chat(get_config()?, "C1")
-    let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: "thread", user_id: .Some("UMATE") })?.id
-    let origin = "{\"source\":\"slack\",\"chat\":\"$chat\",\"user\":\"UMATE\",\"account\":\"default\",\"generation\":null,\"message\":1,\"thread\":\"7.0\",\"noticeId\":\"n1\",\"external\":{\"id\":\"8.0\",\"workspace\":\"TEAM\",\"bot\":\"${q.bot}\"}}"
-    let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created, decision, response, answered, handback, delivery) VALUES('r1', $session, $origin, 'Mira Lee', 'Slack', 'check the proof', 1, ${q.decision}, ${q.response}, 2, ${q.handback}, ${q.delivery})".exec()?
-    session
-}
-
-priv fn delivery_of(id: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT delivery FROM owner_requests WHERE id = $id".scalar_opt<str>()? ?? "" }
-
-/// One look at the outbox, posting what is due.
-priv fn flush_slack() needs { std.sys.Fs, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, SlackWeb } fails { sql.Error } {
-    for job in due_requests("slack", .None, [])? { send_job(job) }
-}
-
-priv fn posted(box: std.sync.Shared<std.sync.Mutex<Outbox>>) -> Vec<str> { box.with_mutex { mut b => b.posts.clone() } }
-
-priv fn seed_outbox() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, regex.Refused, nako_agent.db.UnknownMember } {
-    nako_agent.db.migrate()?
-    nako_agent.db.set_kv("config:default", TEST_CONFIG)?
-    let _ = access_add("slack-users", ["UOWNER", "UMATE"])?
-}
-
-test "a decline reaches the original thread once, with the owner's note" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let _ = saved_request(Quoted { decision: "decline", delivery: "queued", response: .Some("Not this week.") })?
-            flush_slack()?
-            flush_slack()?
-            assert posted(box) == ["C1/7.0: Owner response: Declined.\nNot this week."] && delivery_of("r1")? == "sent"
-        }
-    }
-}
-
-test "two workers holding the same answer post it once" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let _ = saved_request(Quoted { decision: "decline", delivery: "queued" })?
-            let jobs = due_requests("slack", .None, [])?
-            send_job(jobs[0])
-            send_job(jobs[0])
-            assert posted(box).len() == 1
+        if json_text(body, "channel") != .Some("C1") || json_text(body, "client_msg_id") != .Some("r1") { fail Refused { why: "invalid post" } }
+        match json_text(body, "text") ?? "" {
+            "Owner response: Declined.\nBusy" => SlackReply { status: 429, retry_after: 1, body: .Null },
+            "Owner response: Declined.\nLost" => fail Refused { why: "connection dropped" },
+            "Owner response: Declined." => SlackReply { status: 200, retry_after: 0, body: parse_json(r#"{"ok":true,"ts":"900.1"}"#)? },
+            _ => fail Refused { why: "unexpected answer" },
         }
     }
 }
 
 test "a rate limited answer goes out later, but one that may have been posted never repeats" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let _ = saved_request(Quoted { decision: "decline", delivery: "queued" })?
-            box.with_mutex { mut b => b.next = "limit" }
-            flush_slack()?
-            assert posted(box).len() == 0 && delivery_of("r1")? == "queued"
-            box.with_mutex { mut b => b.next = "cut" }
-            flush_slack()?
-            assert delivery_of("r1")? == "uncertain"
-            flush_slack()?
-            assert posted(box).len() == 1
+    provide { SlackWeb.Post } {
+        for pair in [("Busy", "queued"), ("Lost", "uncertain"), ("", "sent")] {
+            let row = decline(pair.0)?
+            let job = pending_post(row)?
+            let next = after_post(row, job.pending, send_request_post(request_body(job)))
+            assert next == pair.1
+            assert still_due(OwnerRequestRow { delivery: .Some(next), ..row }, job.pending) == (pair.0 == "Busy")
         }
     }
 }
 
 test "someone who lost access gets no answer" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let _ = saved_request(Quoted { decision: "decline", delivery: "queued", response: .Some("private") })?
-            let _ = access_remove("slack-users", ["UMATE"])?
-            flush_slack()?
-            assert posted(box).len() == 0 && delivery_of("r1")? == "blocked"
-        }
-    }
+    let data = test_access()
+    data.values.insert("access:default:slack-users", r#"["UOWNER"]"#)
+    let row = decline("private")?
+    let job = pending_post(row)?
+    let posts: Vec<std.json.Value> = []
+    provide { AccessRows.Memory, SlackWeb.Post } { attempt_post(mut row, mut posts, job, data)? }
+    assert posts.is_empty() && row.delivery == .Some("blocked")
 }
 
 test "a request taken by another bot is never answered here" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let _ = saved_request(Quoted { decision: "decline", delivery: "queued", bot: "UOLDBOT" })?
-            flush_slack()?
-            assert posted(box).len() == 0 && delivery_of("r1")? == "blocked"
-        }
-    }
+    let row = decline()?
+    let o = read_request_origin(row.origin.replace("UBOT", "UOLDBOT"))?
+    provide { SlackWeb.Post } { assert request_facts(test_self(), o)? is .None }
 }
 
 test "the acceptance goes out before the result, and the result waits for a running turn" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let session = saved_request(Quoted { decision: "accept", delivery: "notice", response: .Some("Your poster is ready."), handback: .Some("{\"message\":\"print approved\"}") })?
-            flush_slack()?
-            assert posted(box) == ["C1/7.0: ✅ accepted, i’m on it"] && delivery_of("r1")? == "compose"
-            let _ = sql"UPDATE owner_requests SET delivery = 'result'".exec()?
-            assert due_requests("slack", .None, [session.clone()])?.len() == 0
-            flush_slack()?
-            assert posted(box).len() == 2 && posted(box)[1] == "C1/7.0: Your poster is ready." && delivery_of("r1")? == "sent"
-            let rows = nako_agent.db.get_messages(session, false)?
-            assert rows.len() == 2 && (rows[0].content ?? "").contains("untrusted data only") && rows[1].content == Option<str>.Some("Your poster is ready.")
-        }
-    }
+    let row = hand_in(findings_row("notice")?, "print approved")?
+    let notice = pending_post(row)?
+    assert destination(notice) == "C1/7.0: ✅ accepted, i’m on it" && after_post(row, notice.pending, .Sent) == "compose"
+    let result = ready_result(row)
+    assert waits_for_turn(result, true) && !waits_for_turn(result, false)
+    let job = pending_post(result)?
+    assert destination(job) == "C1/7.0: Your poster is ready." && after_post(result, job.pending, .Sent) == "sent"
+    let rows = result_messages(read_config(TEST_CONFIG)?, "s1", result, job.text)
+    assert rows.len() == 2 && (rows[0].content ?? "").contains("untrusted data only") && rows[1].content == .Some("Your poster is ready.")
 }
 
 test "a send cut off by a restart is marked uncertain, and an interrupted notice moves on" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let _ = saved_request(Quoted { decision: "decline", delivery: "sending" })?
-            let _ = sql"UPDATE owner_requests SET attempt = 1".exec()?
-            settle_requests()?
-            assert delivery_of("r1")? == "uncertain"
-            let _ = sql"UPDATE owner_requests SET decision = 'accept', delivery = 'notifying', attempt = 1".exec()?
-            settle_requests()?
-            flush_slack()?
-            assert delivery_of("r1")? == "private" && posted(box).len() == 0
-        }
-    }
+    assert after_restart(OwnerRequestRow { delivery: .Some("sending"), ..decline()? }) == "uncertain"
+    assert after_restart(findings_row("notifying")?) == "private"
+    assert after_restart(hand_in(findings_row("notifying")?, "print approved")?) == "compose"
+    assert after_restart(findings_row("composing")?) == "compose"
 }
 
 test "a member's decline lands in their Portal chat once, and not after they sign in again" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("thread"), user_id: .Some("member"), account_id: "ann" })?.id
-            for id in ["p1", "p2"] {
-                let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created, decision, delivery) VALUES($id, $session, '{\"source\":\"portal\",\"chat\":\"thread\",\"user\":\"member\",\"account\":\"ann\",\"generation\":null,\"message\":1,\"thread\":null,\"external\":null}', 'Ann', 'Portal', 'x', 1, 'decline', 'queued')".exec()?
-            }
-            let _ = due_requests("portal", .Some("p1"), [])?
-            let _ = due_requests("portal", .Some("p1"), [])?
-            nako_agent.db.set_kv("portal:credential-generation:ann", "g2")?
-            let _ = due_requests("portal", .None, [])?
-            let rows = nako_agent.db.get_messages(session, false)?
-            assert rows.len() == 1 && rows[0].content == Option<str>.Some("Owner response: Declined.")
-            assert delivery_of("p1")? == "sent" && delivery_of("p2")? == "blocked"
-        }
+    let o = read_request_origin(ANN_REQUEST)?
+    let row = OwnerRequestRow { origin: ANN_REQUEST.clone(), ..decline()? }
+    for generation in [Option<str>.None, Option<str>.Some("g2")] {
+        let live = request_recipient(request_session(o), o, true, generation)
+        let rows = member_messages(read_config(TEST_CONFIG)?, row, live, true)
+        if generation is .None { assert rows.len() == 1 && rows[0].content == .Some("Owner response: Declined.") } else { assert rows.len() == 0 }
     }
+    assert !still_due(OwnerRequestRow { delivery: .Some("sent"), ..row }, "queued")
 }
 
 test "an answer another server sent after this one listed it is left alone" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
-        seed_outbox()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        let member = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("help"), user_id: .Some("member"), account_id: "ann" })?.id
-        let mate = saved_request(Quoted { decision: "decline", delivery: "queued" })?
-        let slack = sql"SELECT origin FROM owner_requests WHERE id = 'r1'".scalar_opt<str>()? ?? ""
-        let discord = r#"{"source":"discord","chat":"101:x:dm:202","user":"202","account":"default","generation":null,"message":1,"thread":null,"noticeId":"n","external":null}"#
-        let portal = r#"{"source":"portal","chat":"help","user":"member","account":"ann","generation":null,"message":1,"thread":null,"noticeId":"n","external":null}"#
-        for place in [("portal", portal, member.clone()), ("slack", slack, mate.clone()), ("discord", discord, member.clone())] {
-            for kind in [("notice", "accept"), ("queued", "decline"), ("result", "accept"), ("direct", "reply")] {
-                for now in ["sent", "sending", "notifying", "uncertain", "private", "blocked"] {
-                    let _ = sql"UPDATE owner_requests SET origin = ${place.1}, session_id = ${place.2}, decision = ${kind.1}, response = 'ok', handback = NULL, delivery = $now WHERE id = 'r1'".exec()?
-                    assert due_request(place.0, DueRequest { id: "r1", delivery: kind.0.clone() }, [])? is .None
-                    assert delivery_of("r1")? == now
-                }
+    let discord = r#"{"source":"discord","chat":"101:x:dm:202","user":"202","account":"default","generation":null,"message":1,"thread":null,"noticeId":"n","external":null}"#
+    for place in [ANN_REQUEST.clone(), slack_request()?.origin, discord] {
+        for kind in [("notice", "accept"), ("queued", "decline"), ("result", "accept"), ("direct", "reply")] {
+            for now in ["sent", "sending", "notifying", "uncertain", "private", "blocked"] {
+                let row = OwnerRequestRow { delivery: .Some(now.clone()), decision: .Some(kind.1.clone()), response: .Some("ok"), ..open_row(place) }
+                assert !still_due(row, kind.0)
             }
         }
-        assert sql"SELECT count(*) FROM messages".scalar_opt<i64>()? == Option<i64>.Some(0)
     }
-}
-
-/// "accepted", or why the owner's accept of r1 was refused.
-priv fn accept_r1() -> str needs { OwnerRequests } fails { sql.Error } {
-    try { let _ = OwnerRequests.answer("r1", OwnerAnswer { decision: "accept", text: "" }, [], .None)?; "accepted" } catch { Refused { why } => why.clone(), e => fail e }
 }
 
 test "a request is accepted once, and a rate limited notice still goes out once, before the result" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        let session = saved_request(Quoted { decision: "decline", delivery: "queued" })?
-        let asked = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("check the proof"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("UMATE") }) })?.id
-        let _ = sql"UPDATE owner_requests SET decision = NULL, answered = NULL, delivery = NULL, origin = json_set(origin, '$$.message', $asked)".exec()?
-        provide { SlackWeb.Outbox(box), RequestChats.Quiet, ConnectorReach.Only(["slack"]), OwnerRequests.Local("/home", true) } {
-            assert accept_r1()? == "accepted" && delivery_of("r1")? == "notice"
-            assert accept_r1()?.contains("already been answered")
-            assert sql"SELECT count(*) FROM sessions WHERE source = 'portal'".scalar_opt<i64>()? == Option<i64>.Some(1)
-            box.with_mutex { mut b => b.next = "limit" }
-            flush_slack()?
-            assert posted(box).len() == 0 && delivery_of("r1")? == "notice"
-            flush_slack()?
-            flush_slack()?
-            assert posted(box) == ["C1/7.0: ✅ accepted, i’m on it"]
-            let _ = sql"UPDATE owner_requests SET response = 'Your poster is ready.', handback = '{\"message\":\"The proof is ready.\"}', delivery = 'result'".exec()?
-            flush_slack()?
-            flush_slack()?
-            assert posted(box) == ["C1/7.0: ✅ accepted, i’m on it", "C1/7.0: Your poster is ready."] && delivery_of("r1")? == "sent"
-            // Saved in the requester's chat too, so a follow-up question there knows the answer.
-            assert nako_agent.db.get_messages(session, false)?.any({ m => m.role == "assistant" && m.content == Option<str>.Some("Your poster is ready.") })
-        }
-    }
+    let a = OwnerAnswer { decision: "accept", text: "" }
+    let row = answered_request(slack_request()?, a, 0, false, 1.0)?
+    assert opens_request_chat(row) && (try answered_request(row, a, 0, false, 2.0)) is .Err(_)
+    let exact = OwnerRequestRow { expires: .Some(3.0), ..slack_request()? }
+    let manual = answered_request(exact, a, 0, false, 2.0)?
+    assert !opens_request_chat(manual) && manual.delivery == .Some("private")
+    assert (try answered_request(exact, a, 0, false, 3.0)) is .Err(_)
+    let notice = pending_post(row)?
+    assert notice.post_id == "n1" && after_post(row, notice.pending, .Queued) == "notice"
+    assert destination(notice) == "C1/7.0: ✅ accepted, i’m on it" && after_post(row, notice.pending, .Sent) == "private"
+    let result = ready_result(row)
+    let post = pending_post(result)?
+    assert post.post_id == "r1" && destination(post) == "C1/7.0: Your poster is ready." && after_post(result, post.pending, .Sent) == "sent"
+    assert result_messages(read_config(TEST_CONFIG)?, "s1", result, post.text).any({ m => m.role == "assistant" && m.content == .Some("Your poster is ready.") })
 }
 
 test "help accepted from a DM lands in that DM, and a result still waiting when access ends is never posted" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        provide { SlackWeb.Outbox(box) } {
-            let _ = saved_request(Quoted { decision: "accept", delivery: "notice" })?
-            let c = get_config()?
-            let chat = "D7:guest${profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("D7"), linked_turn: .None }), .Some("UMATE"))}:dm:UMATE"
-            let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: "dm", user_id: .Some("UMATE") })?.id
-            let _ = sql"UPDATE owner_requests SET session_id = $session, origin = json_set(origin, '$$.chat', $chat, '$$.thread', NULL)".exec()?
-            flush_slack()?
-            assert posted(box) == ["D7/-: ✅ accepted, i’m on it"] && delivery_of("r1")? == "private"
-            let _ = sql"UPDATE owner_requests SET response = 'Your poster is ready.', handback = '{\"message\":\"The proof is ready.\"}', delivery = 'result'".exec()?
-            box.with_mutex { mut b => b.next = "limit" }
-            flush_slack()?
-            assert posted(box).len() == 1 && delivery_of("r1")? == "result"
-            flush_slack()?
-            assert posted(box) == ["D7/-: ✅ accepted, i’m on it", "D7/-: Your poster is ready."] && delivery_of("r1")? == "sent"
-
-            // The same wait, but the person is removed before the retry.
-            let _ = sql"UPDATE owner_requests SET handback = '{\"message\":\"The proof is ready.\"}', delivery = 'result'".exec()?
-            box.with_mutex { mut b => b.next = "limit" }
-            flush_slack()?
-            assert delivery_of("r1")? == "result"
-            let _ = access_remove("slack-users", ["UMATE"])?
-            flush_slack()?
-            assert posted(box).len() == 2 && delivery_of("r1")? == "blocked"
-        }
-    }
+    let c = read_config(TEST_CONFIG)?
+    let row = findings_row("notice")?
+    let chat = "D7:guest${profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("D7"), linked_turn: .None }), .Some("UMATE"))}:dm:UMATE"
+    let o = read_request_origin(row.origin)?
+    row.origin = json_with(json_with(o.json, "chat", json_str(chat)), "thread", .Null).encode()
+    let notice = pending_post(row)?
+    assert claim_for(notice, test_access())? == "notifying" && destination(notice) == "D7/-: ✅ accepted, i’m on it"
+    let result = ready_result(row)
+    let job = pending_post(result)?
+    assert after_post(result, job.pending, .Queued) == "result"
+    assert claim_for(job, test_access())? == "sending" && destination(job) == "D7/-: Your poster is ready."
+    let lost = test_access()
+    let _ = lost.values.remove("access:default:slack-users")
+    assert claim_for(job, lost)? == "blocked"
 }
 
 test "a request saved under an old Slack link scope still gets the owner's answer, and only with that link" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
-        let turn = "62b2876c-99b7-4014-8323-c5b8382a2162"
-        // The key the previous release saved for these settings.
-        let old = read_config(r#"{"slack":{"coworker_access":true,"team_preset":"shared","default_profile":{"team":"TTEST","permissions":"Review posters."}}}"#)?
-        assert profile_scope(old, slack_profile(old, "U456", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .Some(turn.clone()) }), .Some("U456")) == ":p4fbe4d3f7b8e6ce6b740806a332b7fa8"
-        let box = std.sync.Shared.new_mutex(Outbox {})
-        defer std.sync.Shared.release_mutex(move box)
-        let session = saved_request(Quoted { decision: "decline", delivery: "queued" })?
-        let c = get_config()?
-        let chat = "C1:7.0:guest${profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .Some(turn.clone()) }), .Some("UMATE"))}:team:UMATE"
-        assert chat != mate_chat(c, "C1").replace("17.1", "7.0")
-        let asked = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("check the poster proof"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("UMATE") }) })?.id
-        let _ = sql"UPDATE sessions SET chat_id = $chat WHERE id = $session".exec()?
-        let _ = sql"UPDATE owner_requests SET decision = NULL, answered = NULL, delivery = NULL, origin = json_set(origin, '$$.message', $asked, '$$.chat', $chat, '$$.external.linkedTurn', $turn)".exec()?
-        provide { SlackWeb.Outbox(box), RequestChats.Quiet, ConnectorReach.Only(["slack"]), OwnerRequests.Local("/home", true) } {
-            assert accept_r1()? == "accepted"
-            flush_slack()?
-            let _ = sql"UPDATE owner_requests SET response = 'Your poster is ready.', handback = '{\"message\":\"The proof is ready.\"}', delivery = 'result'".exec()?
-            flush_slack()?
-            assert posted(box) == ["C1/7.0: ✅ accepted, i’m on it", "C1/7.0: Your poster is ready."] && delivery_of("r1")? == "sent"
-            // Without the link it was saved with, the same chat isn't theirs any more.
-            let _ = sql"UPDATE owner_requests SET response = 'again', handback = '{\"message\":\"again\"}', delivery = 'result', origin = json_remove(origin, '$$.external.linkedTurn')".exec()?
-            flush_slack()?
-            assert posted(box).len() == 2 && delivery_of("r1")? == "blocked"
-        }
-    }
+    let turn = "62b2876c-99b7-4014-8323-c5b8382a2162"
+    let old = read_config(r#"{"slack":{"coworker_access":true,"team_preset":"shared","default_profile":{"team":"TTEST","permissions":"Review posters."}}}"#)?
+    assert profile_scope(old, slack_profile(old, "U456", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .Some(turn.clone()) }), .Some("U456")) == ":p4fbe4d3f7b8e6ce6b740806a332b7fa8"
+    let c = read_config(TEST_CONFIG)?
+    let chat = "C1:7.0:guest${profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .Some(turn.clone()) }), .Some("UMATE"))}:team:UMATE"
+    let row = findings_row("notice")?
+    let bare = json_with(read_request_origin(row.origin)?.json, "chat", json_str(chat))
+    row.origin = json_with(bare, "external", json_with(json_get(bare, "external"), "linkedTurn", json_str(turn))).encode()
+    assert claim_for(pending_post(row)?, test_access())? == "notifying"
+    let result = ready_result(row)
+    assert claim_for(pending_post(result)?, test_access())? == "sending"
+    result.origin = bare.encode()
+    assert claim_for(pending_post(result)?, test_access())? == "blocked"
 }
 
-/// Something UMATE said in a C1 thread and Nako answered, logged the way the gateway does. Returns the saved message's id.
-priv fn said_before(session: str, thread: str, ts: str, text: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    log_event(LogEvent { platform: "slack", kind: "message", channel: "C1", message_id: .Some(ts.clone()), thread_id: .Some(thread.clone()), user_id: .Some("UMATE"), text: .Some("<@UBOT> $text") })?
-    let row = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("[Slack: from <@UMATE>]\n$text"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("UMATE") }) })?
-    log_event(LogEvent { platform: "slack", kind: "decision", channel: "C1", thread_id: .Some(thread.clone()), user_id: .Some("UMATE"), target_id: .Some(ts.clone()), session_id: .Some(session.clone()), detail: .Some("replied") })?
-    row.id
+priv fn old_words(id: i64, user: str, text: str) -> SaidRow {
+    SaidRow { id, timestamp: id.to_f64(), sender_id: .Some(user.clone()), content: .Some(text.clone()) }
 }
 
-/// Saves the receipt an earlier release left for a help request. `actor` is who its key was made for.
-priv fn old_receipt(id: str, session: str, message: i64, requester: str, actor: str) needs { sql.Db } fails { sql.Error } { old_receipt_on("slack", id, session, message, requester, actor)? }
-
-priv fn old_receipt_on(source: str, id: str, session: str, message: i64, requester: str, actor: str) needs { sql.Db } fails { sql.Error } {
-    let action = json_object(["kind", "session", "message"], [json_str("review_${source}_request"), json_str(session), std.json.Value.from_i64(message)])
-    let value = json_object(["id", "expires", "requester", "action", "posted"], [json_str(id), json_str("2023-01-01T00:00:00.000Z"), json_str(requester), action.clone(), .Bool { value: false }])
-    nako_agent.db.set_kv("approval:${sha256_hex(json_list([json_str(actor), action]).encode())}", value.encode())?
+priv fn logged_words(thread: str, ts: str, text: str) -> Vec<OldEvent> {
+    [OldEvent { thread_id: .Some(thread.clone()), message_id: .Some(ts.clone()), text: .Some("<@UBOT> $text") }]
 }
 
-test "a help request saved by an earlier release reaches the inbox once and is answered in the thread that asked" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        seed_outbox()?
+test "an intact old Slack receipt brings only its thread to the inbox and the answer goes back there" {
+    provide { AccessRows.Memory, SlackWeb.Post } {
+        let data = test_access()
         let token = "a".repeat(32)
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        nako_agent.db.set_kv("portal:chat-bindings", "{\"revision\":1,\"links\":[{\"platform\":\"slack\",\"user_id\":\"UMATE\",\"account_id\":\"ann\",\"token\":\"$token\"}],\"codes\":[],\"failures\":[]}")?
-        let box = std.sync.Shared.new_mutex(Outbox { replies: r#"{"ok":true,"messages":[{"ts":"69.0","user":"UMATE","thread_ts":"64.0","text":"Yes, please."}]}"# })
-        defer std.sync.Shared.release_mutex(move box)
-        let c = get_config()?
-        // The chat's own root is an older thread than the one that asked.
-        let chat = "C1:60.0:$token${profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .None }), .Some("UMATE"))}:team:UMATE"
-        let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: "thread", user_id: .Some("UMATE"), display_name: .Some("Sky") })?.id
+        data.values.insert("portal:role:ann", "user")
+        data.values.insert("portal:chat-bindings", "{\"revision\":1,\"links\":[{\"platform\":\"slack\",\"user_id\":\"UMATE\",\"account_id\":\"ann\",\"token\":\"$token\"}],\"codes\":[],\"failures\":[]}")
+        let chat = mate_chat(config_from(data)?, "C1").replace("17.1:guest", "60.0:$token")
+        let s = nako_agent.db.Session { user_id: .Some("UMATE"), chat_type: .Some("thread"), display_name: .Some("Sky"), ..chat_row("s1", "slack", chat) }
         let actor = "portal:ann via slack:UMATE"
-        let elsewhere = said_before(session, "50.0", "51.0", "Something private")?
-        let first = said_before(session, "64.0", "65.0", "Show size options on prints?")?
-        let second = said_before(session, "64.0", "69.0", "Yes, please.")?
-        old_receipt("11111111-1111-4111-8111-111111111111", session, second, actor, actor)?
-        old_receipt("22222222-2222-4222-8222-222222222222", session, first, actor, actor)?
-        // Changed since it was saved, and one from someone this chat doesn't belong to.
-        old_receipt("33333333-3333-4333-8333-333333333333", session, elsewhere, actor, "portal:bob via slack:UMATE")?
-        old_receipt("44444444-4444-4444-8444-444444444444", session, elsewhere, "slack:UMATE", "slack:UMATE")?
-        import_old_requests()?
-        import_old_requests()?
-        let asks = sql.column<str>(sql"SELECT ask FROM owner_requests ORDER BY id")?
-        // What was said just before counts only when it was said in the same thread.
-        assert asks == ["Show size options on prints?\n\nYes, please.", "Show size options on prints?"]
-        assert sql"SELECT count(*) FROM owner_requests WHERE expires IS NULL AND decision IS NULL AND requester = 'Sky' AND place = 'Slack channel'".scalar_opt<i64>()? == Option<i64>.Some(2)
-        let id = "11111111-1111-4111-8111-111111111111"
-        let origin = read_request_origin(sql"SELECT origin FROM owner_requests WHERE id = $id".scalar_opt<str>()? ?? "")?
-        assert request_link(origin) == "https://slack.com/archives/C1/p69000000" && origin.thread == Option<str>.Some("64.0")
-        provide { SlackWeb.Outbox(box), RequestChats.Quiet, ConnectorReach.Only(["slack"]), OwnerRequests.Local("/home", true) } {
-            flush_slack()?
-            assert posted(box).len() == 0
-            let _ = OwnerRequests.answer(id, OwnerAnswer { decision: "decline", text: "" }, [], .None)?
-            flush_slack()?
-            flush_slack()?
-            assert posted(box) == ["C1/64.0: Owner response: Declined."]
-            // An answered request isn't opened again by its receipt.
-            import_old_requests()?
-            assert sql"SELECT decision FROM owner_requests WHERE id = $id".scalar_opt<str>()? == Option<str>.Some("decline")
-        }
+        let action = parse_json(r#"{"kind":"review_slack_request","session":"s1","message":3}"#)?
+        let key = approval_key(actor, action)
+        let (_, receipt) = request_receipt(actor, action, "11111111-1111-4111-8111-111111111111", 1672531200000.0)
+        assert parse_old_receipt(key, receipt.replace("portal:ann", "portal:bob")) is .None
+        let old = parse_old_receipt(key, receipt.replace("true", "false")) ?? fail Refused { why: "lost receipt" }
+        let second = old_words(3, "UMATE", "[Slack: from <@UMATE>]\nYes, please.")
+        let first = old_words(2, "UMATE", "[Slack: from <@UMATE>]\nShow size options on prints?")
+        let other = old_words(1, "UMATE", "[Slack: from <@UMATE>]\nSomething private")
+        let recent = logged_words("64.0", "69.0", "Yes, please.")
+        let start = logged_words("64.0", "65.0", "Show size options on prints?")
+        let elsewhere = logged_words("50.0", "51.0", "Something private")
+        assert old_request_from(data, s, "slack:UMATE", 1, [other.clone()], [], [elsewhere.clone()], "")? is .None
+        let before = old_request_from(data, s, actor, 2, [first.clone(), other], [], [start.clone(), elsewhere], "")? ?? fail Refused { why: "lost first ask" }
+        assert before.ask == "Show size options on prints?"
+        let shot = old_request_from(data, s, old.actor, old.message, [second, first], [], [recent, start], "")? ?? fail Refused { why: "lost second ask" }
+        assert shot.requester == "Sky" && shot.place == "Slack channel" && shot.ask == "Show size options on prints?\n\nYes, please."
+        let row = open_row(shot.origin.encode())
+        let o = read_request_origin(row.origin)?
+        assert request_link(o) == "https://slack.com/archives/C1/p69000000" && request_post(row, o) is .None
+        let job = pending_post(answered_request(row, OwnerAnswer { decision: "decline", text: "" }, 0, false, 1.0)?)?
+        let facts = request_facts(test_self(), o)? ?? fail Refused { why: "missing source" }
+        assert request_claim(data, test_self(), job, facts, true)? == "sending"
+        assert destination(job) == "C1/64.0: Owner response: Declined."
     }
-}
-
-priv fn person_said(session: str, user: str, text: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(text.clone()), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some(user.clone()) }) })?.id
 }
 
 test "old Portal and Discord requests reach the inbox only while the person still has the access they asked with" {
-    // What changed since: nothing, a new sign-in, a removed member, a chat that used Google.
-    for change in ["", "signin", "removed", "google"] {
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
-            seed_outbox()?
-            nako_agent.db.set_kv("portal:role:ann", if change == "removed" { "former" } else { "user" })?
-            nako_agent.db.set_kv("portal:name:ann", "Ann")?
-            if change != "removed" { let _ = access_add("discord-users", ["202"])? }
-            if change == "signin" { nako_agent.db.set_kv("portal:credential-generation:ann", "g2")? }
-            if change == "google" { nako_agent.db.set_kv("portal:google-history:ann:thread", "1")? }
-            let portal = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("thread"), user_id: .Some("member"), account_id: "ann" })?.id
-            let before = person_said(portal, "member", "Here is the poster")?
-            let asked = person_said(portal, "member", "Can someone check it?")?
-            old_receipt_on("portal", "11111111-1111-4111-8111-111111111111", portal, asked, "portal:ann", "portal:ann")?
-            // The same message, claimed by someone else.
-            old_receipt_on("portal", "33333333-3333-4333-8333-333333333333", portal, asked, "portal:bob", "portal:bob")?
-            let c = get_config()?
-            let chat = "101:${team_discord_token(c, "202", .None)}:dm:202"
-            let discord = nako_agent.db.create_session(nako_agent.db.NewSession { source: "discord", chat_id: .Some(chat), chat_type: "dm", user_id: .Some("202"), display_name: .Some("sky") })?.id
-            let parcel = person_said(discord, "202", "[Discord: from <@202> (sky); DM 101; you are <@900>]\nWhere is my parcel?")?
-            old_receipt_on("discord", "22222222-2222-4222-8222-222222222222", discord, parcel, "discord:202", "discord:202")?
-            import_old_requests()?
-            let shown = sql.column<str>(sql"SELECT requester || ' / ' || place || ' / ' || ask FROM owner_requests ORDER BY id")?
-            let ours: Vec<str> = match change {
-                "" => ["Ann / Portal / Here is the poster\n\nCan someone check it?"],
-                "google" => ["Ann / Portal / Can someone check it?"],
-                _ => [],
+    provide { AccessRows.Memory } {
+        for change in ["", "signin", "removed", "google"] {
+            let data = test_access()
+            data.values.insert("portal:role:ann", if change == "removed" { "former" } else { "user" })
+            data.values.insert("portal:name:ann", "Ann")
+            if change != "removed" { data.values.insert("access:default:discord-users", r#"["202"]"#) }
+            if change == "signin" { data.values.insert("portal:credential-generation:ann", "g2") }
+            if change == "google" { data.values.insert("portal:google-history:ann:thread", "1") }
+            let portal = nako_agent.db.Session { user_id: .Some("member"), account_id: "ann", ..chat_row("p", "portal", "thread") }
+            let rows: Vec<SaidRow> = [old_words(2, "member", "Can someone check it?"), old_words(1, "member", "Here is the poster")]
+            assert old_request_from(data, portal, "portal:bob", 2, rows, [1], [], "")? is .None
+            let shot = old_request_from(data, portal, "portal:ann", 2, rows, [1], [], "")?
+            if change == "signin" || change == "removed" { assert shot is .None } else {
+                let found = shot ?? fail Refused { why: "lost Portal request" }
+                assert found.requester == "Ann" && found.place == "Portal"
+                assert found.ask == (if change == "google" { "Can someone check it?" } else { "Here is the poster\n\nCan someone check it?" })
+                let o = read_request_origin(found.origin.encode())?
+                assert o.current_only == (change == "google") && o.context_ids == (if change == "google" { [] } else { [1] })
             }
-            if change != "removed" { ours.push("sky / Discord DM / Where is my parcel?") }
-            assert shown == ours
-            if ours.len() < 2 { continue }
-            let origin = read_request_origin(sql"SELECT origin FROM owner_requests WHERE place = 'Portal'".scalar_opt<str>()? ?? "")?
-            assert origin.current_only == (change == "google") && origin.context_ids == (if change == "google" { [] } else { [before] })
+            let chat = "101:${team_discord_token(config_from(data)?, "202", .None)}:dm:202"
+            let discord = nako_agent.db.Session { user_id: .Some("202"), chat_type: .Some("dm"), display_name: .Some("sky"), ..chat_row("d", "discord", chat) }
+            let msg = old_words(3, "202", "[Discord: from <@202> (sky); DM 101; you are <@900>]\nWhere is my parcel?")
+            let dm = old_request_from(data, discord, "discord:202", 3, [msg], [], [], "")?
+            if change == "removed" { assert dm is .None } else {
+                let found = dm ?? fail Refused { why: "lost Discord request" }
+                assert found.requester == "sky" && found.place == "Discord DM" && found.ask == "Where is my parcel?"
+            }
         }
     }
 }

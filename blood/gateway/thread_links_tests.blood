@@ -12,43 +12,70 @@ priv struct LinkCase {
     logged_by: str = "UMATE", logged_in: str = "C2", logged_ts: str = "12.123456", later: str = "",
 }
 
-/// The canned answers, in a form workers can share.
-priv layer SlackWeb.Shared(table: std.sync.Shared<std.sync.Mutex<str>>): SlackWeb {
-    fn attached(text: str) -> Attached { Attached { text: text.clone() } }
+@derive(Copy)
+priv enum LinkSample { Normal, Outside, Restricted, NotListed, Shared, Public, PublicSource, ExtraReader, Left, LoggedByOther, LoggedElsewhere, OtherAuthor, Bot, Edited, LinkCommand, Malformed, Later, Same, NoRule, Changed, NewReader }
+
+priv fn link_sample(scenario: LinkSample) -> LinkCase {
+    let public = CHANNEL.replace("\"is_private\":true", "\"is_private\":false")
+    match scenario {
+        .Normal => LinkCase {},
+        .Outside => LinkCase { team: "TOTHER" },
+        .Restricted => LinkCase { human: HUMAN.replace("\"is_restricted\":false", "\"is_restricted\":true") },
+        .NotListed => LinkCase { listed: false },
+        .Shared => LinkCase { shared: true },
+        .Public => LinkCase { info: public.clone() },
+        .PublicSource => LinkCase { source_info: public },
+        .ExtraReader => LinkCase { here: "\"UMATE\",\"UOWNER\",\"UNEW\"" },
+        .Left => LinkCase { here: "\"UOWNER\"" },
+        .LoggedByOther => LinkCase { logged_by: "UOWNER" },
+        .LoggedElsewhere => LinkCase { logged_in: "C3" },
+        .OtherAuthor => LinkCase { author: "UOWNER" },
+        .Bot => LinkCase { extra: "\"bot_id\":\"B1\"," },
+        .Edited => LinkCase { said: "edited" },
+        .LinkCommand => LinkCase { said: "blue posters !link" },
+        .Malformed => LinkCase { logged_ts: "12" },
+        .Later => LinkCase { logged_ts: "99.000000" },
+        .Same => LinkCase { later: link_config(LINK_RULE) },
+        .NoRule => LinkCase { later: link_config("") },
+        .Changed => LinkCase { later: link_config(LINK_RULE).replace("\"read\"", "\"write\"") },
+        .NewReader => LinkCase { later: link_config(LINK_RULE), here: "\"UMATE\",\"UNEW\"" },
+    }
+}
+
+priv layer SlackWeb.Links(scenario: LinkSample): SlackWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
     fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
     fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
     fn send(method: str, body: std.json.Value, _as_app: bool) -> SlackReply fails { Refused } {
-        let about = json_text(body, "user") ?? json_text(body, "channel") ?? ""
-        let raw: str = table.with_mutex { mut t => t.clone() }
-        let found = json_get(parse_json(raw)?, "$method $about")
+        let about = json_text(body, "user") ?? json_text(body, "users") ?? json_text(body, "channel") ?? ""
+        let cursor = json_text(body, "cursor") ?? ""
+        let found = json_get(parse_json(links_table(link_sample(scenario)))?, if cursor.len() > 0 { "$method $about $cursor" } else { "$method $about" })
         if found.is_null() { fail Refused { why: "unexpected $method $about" } }
         SlackReply { status: 200, retry_after: 1, body: found }
     }
 }
 
-priv fn seek_links(l: EventLinks, query: str, reply: bool, said: std.sync.Shared<std.sync.Mutex<Option<str>>>) needs { SlackWeb, SlackDesk } {
-    let out: str = if reply { if links_current(test_self(), l, true) { "sent" } else { "held" } } else {
-        try { let found = find_links(test_self(), l, query)?; if found.len() == 0 { "none" } else { std.text.join(found, " ") } } catch { Refused { .. } => "refused" }
-    }
-    said.with_mutex { mut s => s = .Some(out.clone()) }
-}
-
-/// Runs a worker while this thread answers its questions, as the server does.
-priv fn ask_links(l: EventLinks, query: str, reply: bool) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, SlackWeb } {
-    let calls: std.sync.Channel<SlackCall> = std.sync.Channel.unbounded()
-    defer close_calls(move calls)
-    let said = std.sync.Shared.new_mutex(Option<str>.None)
-    defer std.sync.Shared.release_mutex(move said)
-    let state = SlackState.new(test_self(), "BSELF")
-    provide { SlackAgent.Idle, SlackDesk.Remote(calls) } {
-        scope {
-            let task = fork { seek_links(l, query, reply, said) }
-            while said.with_mutex({ mut s => s.is_none() }) { let _ = answer_next(mut state, calls) }
-            task.join_ok()
+priv layer SlackDesk.Links(scenario: LinkSample): SlackDesk {
+    fn ask(ask: SlackAsk) -> SlackAnswer fails { Refused } {
+        let k = link_sample(scenario)
+        let config = if k.later == "" { link_config(k.rule) } else { k.later.clone() }
+        let data = test_access()
+        data.values.insert("config:default", config.clone())
+        if !k.listed { data.values.insert("access:default:slack-users", r#"["UOWNER"]"#) }
+        provide { AccessRows.Memory } {
+            match ask {
+                .MayLink { links, facts, given } => if links_allowed_from(data, test_self(), links, facts, given) ?? false { .Yes } else { .No },
+                .LinkRows { links, phrase } => {
+                    let text = "the blue posters are done"
+                    let found = links.user == k.logged_by && links.source == k.logged_in && text.contains(phrase)
+                    let row = SlackPast { ts: k.logged_ts.clone(), user: k.logged_by.clone(), thread: .Some("10.000000"), bot: "", text, raw: .Null }
+                    .Past { messages: if found { [row] } else { [] }, until: "" }
+                }
+                .IsOwnMessage { links, phrase, m } => if own_message_from(data, test_self(), links, phrase, m) ?? false { .Yes } else { .No },
+                _ => fail Refused { why: "unexpected link question" },
+            }
         }
     }
-    let got: Option<str> = said.with_mutex { mut s => s.clone() }
-    got ?? ""
 }
 
 priv fn links_table(k: LinkCase) -> str {
@@ -57,74 +84,57 @@ priv fn links_table(k: LinkCase) -> str {
 
 /// The links this gives, "none" for an empty list, "no" when the message may not ask and "refused" when the search says no. With `later` it
 /// answers whether a reply holding the link may still go out once the settings are those.
-priv fn links_for(k: LinkCase) -> str needs { nako_sqlite.C, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error, Refused, std.os.Errno, regex.Refused, nako_agent.db.UnknownMember } {
-    let table = std.sync.Shared.new_mutex(links_table(k))
-    defer std.sync.Shared.release_mutex(move table)
-    provide { nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Stdio.Null, SlackWeb.Shared(table) } { try_links(k)? }
-}
-
-priv fn try_links(k: LinkCase) -> str needs { sql.Db, std.sys.Fs, std.sys.Stdio, SlackWeb, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error, Refused, std.os.Errno, regex.Refused, nako_agent.db.UnknownMember } {
-    nako_agent.db.migrate()?
-    nako_agent.db.set_kv("config:default", link_config(k.rule))?
-    let _ = access_add("slack-users", if k.listed { ["UOWNER", "UMATE"] } else { ["UOWNER"] })?
-    log_event(LogEvent { platform: "slack", kind: "message", channel: k.logged_in.clone(), message_id: .Some(k.logged_ts.clone()), thread_id: .Some("10.000000"), user_id: .Some(k.logged_by.clone()), text: .Some("the blue posters are done") })?
-    let m = SlackMessage { kind: "message", channel: "C1", channel_type: k.kind.clone(), user: "UMATE", text: k.text.clone(), ts: "71.000000", thread: .None, parent_user: "", files: [] }
-    let f = SlackFacts { user: "UMATE", channel: "C1", person: slack_person(test_self(), "UMATE")?, member: true, channel_type: "channel" }
-    let l = admit_links(get_config()?, test_self(), "TEAM", m, f, slack_words(m, test_self()).body) ?? return "no"
-    if k.later != "" { nako_agent.db.set_kv("config:default", k.later)? }
-    ask_links(l, k.query, k.later != "")
+priv fn links_for(scenario: LinkSample, k: LinkCase = LinkCase {}) -> str fails { Refused } {
+    let input = if scenario is .Normal { k.clone() } else { link_sample(scenario) }
+    let initial = link_config(input.rule)
+    provide { SlackWeb.Links(scenario), SlackDesk.Links(scenario) } {
+        let m = SlackMessage { kind: "message", channel: "C1", channel_type: input.kind.clone(), user: "UMATE", text: input.text.clone(), ts: "71.000000", thread: .None, parent_user: "", files: [] }
+        let f = SlackFacts { user: "UMATE", channel: "C1", person: slack_person(test_self(), "UMATE")?, member: true, channel_type: "channel" }
+        let l = admit_links(read_config(initial)?, test_self(), "TEAM", m, f, slack_words(m, test_self()).body) ?? return "no"
+        if input.later != "" { return if links_current(test_self(), l, true) { "sent" } else { "held" } }
+        try { let found = find_links(test_self(), l, input.query)?; if found.len() == 0 { "none" } else { std.text.join(found, " ") } } catch { Refused { .. } => "refused" }
+    }
 }
 
 priv const LINK: str = "https://slack.com/archives/C2/p12123456?thread_ts=10.000000&cid=C2"
 
 test "someone with a rule gets the link to their own message, whichever case it was written in" {
-    provide { nako_sqlite.C, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        assert links_for(LinkCase {})? == LINK
-        assert links_for(LinkCase { kind: "group", query: " Blue Posters " })? == LINK
-    }
+    assert links_for(.Normal)? == LINK
+    assert links_for(.Normal, LinkCase { kind: "group", query: " Blue Posters " })? == LINK
 }
 
 test "the tool is there only for a tagged channel message from the person, channel and team the rule names" {
-    provide { nako_sqlite.C, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        for rule in ["", LINK_RULE.replace("UMATE", "UOTHER"), LINK_RULE.replace("\"C1\"", "\"C3\""), LINK_RULE.replace("TEAM", "TOTHER")] { assert links_for(LinkCase { rule: rule.clone() })? == "no" }
-        assert links_for(LinkCase { text: "find thread about blue posters" })? == "no"
-        for kind in ["im", "mpim", ""] { assert links_for(LinkCase { kind: kind.clone() })? == "no" }
-        assert links_for(LinkCase { team: "TOTHER" })? == "no"
-        assert links_for(LinkCase { human: HUMAN.replace("\"is_restricted\":false", "\"is_restricted\":true") })? == "no"
-    }
+    for rule in ["", LINK_RULE.replace("UMATE", "UOTHER"), LINK_RULE.replace("\"C1\"", "\"C3\""), LINK_RULE.replace("TEAM", "TOTHER")] { assert links_for(.Normal, LinkCase { rule: rule.clone() })? == "no" }
+    assert links_for(.Normal, LinkCase { text: "find thread about blue posters" })? == "no"
+    for kind in ["im", "mpim", ""] { assert links_for(.Normal, LinkCase { kind: kind.clone() })? == "no" }
+    assert links_for(.Outside)? == "no"
+    assert links_for(.Restricted)? == "no"
 }
 
 test "no link is given unless the current message says the phrase and everyone here can also see the other channel" {
-    provide { nako_sqlite.C, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        for query in ["red posters", "bl"] { assert links_for(LinkCase { query: query.clone() })? == "refused" }
-        // Said, but it would match any message.
-        assert links_for(LinkCase { text: "<@UBOT> find blue% or %%% posters", query: "%%%" })? == "refused"
-        assert links_for(LinkCase { listed: false })? == "refused"
-        assert links_for(LinkCase { shared: true })? == "refused"
-        let public = CHANNEL.replace("\"is_private\":true", "\"is_private\":false")
-        assert links_for(LinkCase { info: public.clone() })? == "refused" && links_for(LinkCase { source_info: public })? == "refused"
-        // A reader of this channel who isn't in the other one, and a sender who left.
-        assert links_for(LinkCase { here: "\"UMATE\",\"UOWNER\",\"UNEW\"" })? == "refused"
-        assert links_for(LinkCase { here: "\"UOWNER\"" })? == "refused"
-    }
+    for query in ["red posters", "bl"] { assert links_for(.Normal, LinkCase { query: query.clone() })? == "refused" }
+    // Said, but it would match any message.
+    assert links_for(.Normal, LinkCase { text: "<@UBOT> find blue% or %%% posters", query: "%%%" })? == "refused"
+    assert links_for(.NotListed)? == "refused"
+    assert links_for(.Shared)? == "refused"
+    assert links_for(.Public)? == "refused" && links_for(.PublicSource)? == "refused"
+    // A reader of this channel who isn't in the other one, and a sender who left.
+    assert links_for(.ExtraReader)? == "refused"
+    assert links_for(.Left)? == "refused"
 }
 
 test "only the person's own message, as Slack has it now, is linked" {
-    provide { nako_sqlite.C, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        assert links_for(LinkCase { logged_by: "UOWNER" })? == "none" && links_for(LinkCase { logged_in: "C3" })? == "none"
-        // Slack says someone else or an app wrote it, or that it was edited since.
-        assert links_for(LinkCase { author: "UOWNER" })? == "none" && links_for(LinkCase { extra: "\"bot_id\":\"B1\"," })? == "none"
-        assert links_for(LinkCase { said: "edited" })? == "none" && links_for(LinkCase { said: "blue posters !link" })? == "none"
-        // Not an id, and one from after the question.
-        assert links_for(LinkCase { logged_ts: "12" })? == "none" && links_for(LinkCase { logged_ts: "99.000000" })? == "none"
-    }
+    assert links_for(.LoggedByOther)? == "none" && links_for(.LoggedElsewhere)? == "none"
+    // Slack says someone else or an app wrote it, or that it was edited since.
+    assert links_for(.OtherAuthor)? == "none" && links_for(.Bot)? == "none"
+    assert links_for(.Edited)? == "none" && links_for(.LinkCommand)? == "none"
+    // Not an id, and one from after the question.
+    assert links_for(.Malformed)? == "none" && links_for(.Later)? == "none"
 }
 
 test "an answer holding a link is held once the rule or any Slack setting changed" {
-    provide { nako_sqlite.C, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        assert links_for(LinkCase { later: link_config(LINK_RULE) })? == "sent"
-        assert links_for(LinkCase { later: link_config("") })? == "held"
-        assert links_for(LinkCase { later: link_config(LINK_RULE).replace("\"read\"", "\"write\"") })? == "held"
-        assert links_for(LinkCase { later: link_config(LINK_RULE), here: "\"UMATE\",\"UNEW\"" })? == "held"
-    }
+    assert links_for(.Same)? == "sent"
+    assert links_for(.NoRule)? == "held"
+    assert links_for(.Changed)? == "held"
+    assert links_for(.NewReader)? == "held"
 }

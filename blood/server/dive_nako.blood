@@ -44,8 +44,12 @@ pub fn no_dive_seat() -> DiveSeat { DiveSeat { owner: false, guidance: NO_DIVE.c
 /// The seat for a message sent to a Dive chat from anywhere but the call itself. None for any other chat.
 pub fn dive_seat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, chat: str, sender: nako_agent.db.Sender) -> Option<DiveSeat> {
     if !is_dive_chat(chat) { return .None }
-    let live: Option<(str, bool)> = realm.with_mutex { mut r => for s in r.dives.sessions { if s.chat == chat && s.is_live() { return .Some((s.guidance(), s.may_be_silent())) } }; .None }
-    match live { .Some((words, silent)) => .Some(DiveSeat { owner: is_owner_sender(sender), guidance: words, silent }), .None => .Some(no_dive_seat()) }
+    .Some(realm.with_mutex { mut r => seat_on_call(r.dives, chat, sender) })
+}
+
+priv fn seat_on_call(d: DiveDesk, chat: str, sender: nako_agent.db.Sender) -> DiveSeat {
+    for s in d.sessions { if s.chat == chat && s.is_live() { return DiveSeat { owner: is_owner_sender(sender), guidance: s.guidance(), silent: s.may_be_silent() } } }
+    no_dive_seat()
 }
 
 /// Her chat went on in a new thread. A desktop she drives goes with it. Answers what her next turn there may do, asked of the call as it
@@ -54,22 +58,28 @@ pub fn move_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, chat: str, from:
     let seat = dive_seat(realm, chat, sender) ?? return .None
     if !dive_allowed(chat, to) { return .Some(no_dive_seat()) }
     let last = last_owner_words(to)?
-    realm.with_mutex { mut r =>
-        for s in mut r.dives.sessions {
-            if s.chat != chat || !s.is_live() || !s.move_driver(from, to) { continue }
-            if s.takeover is .Some(k) && sender.kind == "agent" && sender.id == .Some(k.id.clone()) && k.goal == last { seat.owner = true }
-        }
-    }
+    realm.with_mutex { mut r => transfer_call(mut r.dives, mut seat, chat, from, to, sender, last) }
     .Some(seat)
+}
+
+priv fn transfer_call(mut d: DiveDesk, mut seat: DiveSeat, chat: str, from: str, to: str, sender: nako_agent.db.Sender, last: str) {
+    for s in mut d.sessions {
+        if s.chat != chat || !s.is_live() || !s.move_driver(from, to) { continue }
+        if s.takeover is .Some(k) && sender.kind == "agent" && sender.id == .Some(k.id.clone()) && k.goal == last { seat.owner = true }
+    }
 }
 
 /// Whether Dive handed this very desktop to the session, and hasn't got it back. Asked again by every tool that uses it.
 pub fn has_dive_desktop(realm: std.sync.Shared<std.sync.Mutex<Realm>>, root: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.ToolContext) -> bool {
+    realm.with_mutex { mut r => r.dives.can_drive(root, d, ctx) }
+}
+
+pub fn DiveDesk.can_drive(dives: DiveDesk, root: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.ToolContext) -> bool {
     if ctx.coworker || ctx.platform != "portal" || ctx.session == "" { return false }
-    realm.with_mutex { mut r => r.dives.sessions.any { s =>
+    dives.sessions.any { s =>
         let held = s.takeover is .Some(k) && k.session == ctx.session
         held && s.is_live() && s.chat == ctx.chat_id && s.lease.desk is .Some(at) && at.root.root == root.root && at.desk.name == d.name && at.desk.instance == d.instance
-    } }
+    }
 }
 
 priv fn is_owner_sender(s: nako_agent.db.Sender) -> bool { s.kind == "user" && (s.id ?? "") == "owner" }
@@ -129,21 +139,29 @@ priv fn sent_ok() -> std.json.Value { js_object([("sent", std.json.Value.Bool { 
 
 priv fn dive_status(text: str) -> std.json.Value { js_object([("status", js_text(text))]) }
 
+priv fn request_on_call(d: DiveDesk, ask: DiveToolAsk, number: u64) -> (str, u64, bool, str) {
+    let i = d.sessions.find_index({ s => s.chat == ask.chat && s.is_live() }) ?? return ("", 0u64, false, "No Dive connection for this chat.")
+    let s = d.sessions[i].clone()
+    if s.takeover is .Some(k) { return if k.id == ask.id { (s.lease.id.clone(), 0u64, true, "") } else { ("", 0u64, false, "Dive stopped.") } }
+    if s.held { return ("", 0u64, false, "Dive stopped.") }
+    let want = if s.relay && number != 0 { number } else { s.request }
+    if s.find_request(want).is_none() { return ("", 0u64, false, "No such request on this call.") }
+    (s.lease.id.clone(), want, s.led, "")
+}
+
+priv fn lead_call(mut d: DiveDesk, led: bool, ask: DiveToolAsk, lease: str, task: str) fails { DiveTrouble } {
+    if !led || ask.limited { fail DiveTrouble { why: "Wait for Dive to hand off the desktop." } }
+    let i = d.at(lease) ?? fail DiveTrouble { why: "Dive stopped." }
+    d.sessions[i].lead_over(ask.id, task)?
+}
+
 /// Answers `skydive_control`. `look` is set instead when she asked for the screen, and `wait` while Dive's program still closes.
 priv fn control_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DiveToolAsk, now: u64, mut look: Option<str>, mut wait: bool) -> std.json.Value
     needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random } fails { DiveTrouble, sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let number = nako_gateway.json_get(ask.args, "request").as_u64() ?? 0
     // The call's lease, the request meant, and why it can't be used.
-    let (lease, meant, led, why) = realm.with_mutex { mut r =>
-        let i = r.dives.sessions.find_index({ s => s.chat == ask.chat && s.is_live() }) ?? return ("", 0u64, false, "No Dive connection for this chat.")
-        let s = r.dives.sessions[i].clone()
-        if s.takeover is .Some(k) { return if k.id == ask.id { (s.lease.id.clone(), 0u64, true, "") } else { ("", 0u64, false, "Dive stopped.") } }
-        if s.held { return ("", 0u64, false, "Dive stopped.") }
-        let want = if s.relay && number != 0 { number } else { s.request }
-        if s.find_request(want).is_none() { return ("", 0u64, false, "No such request on this call.") }
-        (s.lease.id.clone(), want, s.led, "")
-    }
+    let (lease, meant, led, why) = realm.with_mutex { mut r => request_on_call(r.dives, ask, number) }
     if why != "" { fail DiveTrouble { why } }
     if !dive_allowed(ask.chat, ask.session) { fail DiveTrouble { why: "Dive stopped." } }
     if meant == 0 {
@@ -164,11 +182,7 @@ priv fn control_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DiveToo
         let task = nako_agent.text.trim(nako_gateway.json_text(ask.args, "task") ?? "")
         if mode == "work" { return delegate_dive(realm, lease, meant, task, now)? }
         // Only a turn the owner's words started may take the desktop.
-        if !led || ask.limited { fail DiveTrouble { why: "Wait for Dive to hand off the desktop." } }
-        realm.with_mutex { mut r =>
-            let i = r.dives.at(lease) ?? fail DiveTrouble { why: "Dive stopped." }
-            r.dives.sessions[i].lead_over(ask.id, task)?
-        }
+        realm.with_mutex { mut r => lead_call(mut r.dives, led, ask, lease, task)? }
         wait = true
         return std.json.Value.Null
     }
@@ -238,18 +252,30 @@ priv fn delegate_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str,
     dive_status(queued)
 }
 
+priv enum WorkerDelivery { Known, Delivered, Queue }
+
+/// Only a refusal means it surely didn't go. After any other error it isn't saved, as it may have gone.
+priv fn worker_delivery(id: str, text: str, known: bool, send: |str| -> bool fails E) -> WorkerDelivery fails E {
+    if known { return .Known }
+    if send(marked_text(DIVE_CHANNEL, id, text))? { .Delivered } else { .Queue }
+}
+
 /// Sends a message to a thread. One that can't go now is saved and tried again later, so only a failed save fails.
 /// Where another server does the retries it is saved only after it couldn't go, or that server could send it at the same moment.
 priv fn send_to_worker(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, key: str, text: str) needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !realm.with_mutex({ mut r => r.dives.flushes }) {
         let id = message_id(DIVE_CHANNEL, key)
-        if nako_agent.db.get_kv("$SENT$id")?.is_some() || nako_agent.db.get_kv("$OUTBOX$id")?.is_some() { return }
-        // Only a refusal means it surely didn't go. After any other error it isn't saved, as it may have gone.
-        let sent = try { let _ = send_to_chat(realm, session, marked_text(DIVE_CHANNEL, id, text), [], .None, .None)?; true } catch { Refused { .. } => false, err => fail err }
-        if sent { end_message(id)?; return }
+        let known = nako_agent.db.get_kv("$SENT$id")?.is_some() || nako_agent.db.get_kv("$OUTBOX$id")?.is_some()
+        match worker_delivery(id, text, known, { marked =>
+            try { let _ = send_to_chat(realm, session, marked, [], .None, .None)?; true } catch { Refused { .. } => false, err => fail err }
+        })? {
+            .Known => return,
+            .Delivered => { end_message(id)?; return }
+            .Queue => {}
+        }
     }
-    let id = queue_message(DIVE_CHANNEL, session, DriveMessage { key: key.clone(), text: text.clone(), notice: false })?
-    if realm.with_mutex({ mut r => r.dives.flushes }) { let _: Option<()> = try deliver_dive(realm, id) }
+    let queued = queue_message(DIVE_CHANNEL, session, DriveMessage { key: key.clone(), text: text.clone(), notice: false })?
+    if realm.with_mutex({ mut r => r.dives.flushes }) { let _: Option<()> = try deliver_dive(realm, queued) }
 }
 
 /// Sends one waiting message, unless its chat has it already. After an hour of trying, the owner's inbox gets it.
@@ -303,6 +329,19 @@ priv fn report_driving(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DiveT
     .Some(if asks { js_object([("sent", std.json.Value.Bool { value: true }), ("waiting_for_owner", std.json.Value.Bool { value: true })]) } else { sent_ok() })
 }
 
+priv fn relay_report(mut d: DiveDesk, lease: str, number: u64, chat: str, update: str, asks: bool, final: bool, now: u64) -> bool needs { std.sys.Random } {
+    let i = d.at(lease) ?? return false
+    let at = d.sessions[i].find_request(number) ?? return false
+    if !d.sessions[i].requests[at].reports.contains(update) {
+        if !d.sessions[i].tell_dive("[Nako] Task $number update, not a new instruction: $update", now) { return false }
+        d.sessions[i].requests[at].reports.push(update.clone())
+        if d.sessions[i].request == number { d.sessions[i].say("Nako: $update") }
+    }
+    if asks && d.sessions[i].relay { d.sessions[i].thread_asks(chat, update) }
+    if final { d.sessions[i].thread_over(chat, "reported", now) }
+    true
+}
+
 /// Answers `skydive_report`, for her turn while she drives or a thread that a live call started.
 priv fn report_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DiveToolAsk, now: u64) -> std.json.Value needs { sql.Db, std.sys.Random } fails { DiveTrouble, sql.Error } {
     if report_driving(realm, ask, now)? is .Some(said) { return said }
@@ -316,18 +355,7 @@ priv fn report_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DiveTool
     let update = dive_advice(nako_agent.text.trim(nako_gateway.json_text(ask.args, "message") ?? ""), false, false)?
     let asks = nako_gateway.json_flag(ask.args, "need_input")
     let final = !asks && !nako_gateway.json_flag(ask.args, "progress")
-    let told = realm.with_mutex { mut r =>
-        let i = r.dives.at(lease) ?? return false
-        let at = r.dives.sessions[i].find_request(number) ?? return false
-        if !r.dives.sessions[i].requests[at].reports.contains(update) {
-            if !r.dives.sessions[i].tell_dive("[Nako] Task $number update, not a new instruction: $update", now) { return false }
-            r.dives.sessions[i].requests[at].reports.push(update.clone())
-            if r.dives.sessions[i].request == number { r.dives.sessions[i].say("Nako: $update") }
-        }
-        if asks && r.dives.sessions[i].relay { r.dives.sessions[i].thread_asks(ask.chat, update) }
-        if final { r.dives.sessions[i].thread_over(ask.chat, "reported", now) }
-        true
-    }
+    let told = realm.with_mutex { mut r => relay_report(mut r.dives, lease, number, ask.chat, update, asks, final, now) }
     if !told { fail DiveTrouble { why: "Cannot send to Dive" } }
     if asks { js_object([("sent", std.json.Value.Bool { value: true }), ("waiting_for_owner", std.json.Value.Bool { value: true })]) } else { sent_ok() }
 }
@@ -429,6 +457,17 @@ priv fn next_dive_sends(d: DiveDesk) -> Vec<DiveDue> {
         for s in d.sessions if s.is_live() && s.sends.len() > 0 && !(s.sends[0].kind == .Takeover && s.carrying)]
 }
 
+/// Words join a running turn and get its tools, so Dive's never join one the owner started.
+priv fn may_join(due: DiveDue, running: bool) -> bool {
+    if due.send.kind == .Record { return true }
+    match due.turn { .Some(t) => running && t.driver == (due.send.kind == .Driver), .None => !running }
+}
+
+priv fn guide_seat(due: DiveDue) -> DiveSeat {
+    let driver = due.send.kind == .Driver
+    DiveSeat { owner: !driver, guidance: due.guidance.clone(), silent: due.silent, literal: true, hidden: driver || due.send.kind == .Takeover }
+}
+
 /// Says one thing in her chat. False when it has to wait for a turn of the other kind.
 priv fn send_to_guide(realm: std.sync.Shared<std.sync.Mutex<Realm>>, due: DiveDue) -> bool
     needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession, DiveTrouble }
@@ -437,11 +476,7 @@ priv fn send_to_guide(realm: std.sync.Shared<std.sync.Mutex<Realm>>, due: DiveDu
     let running = match old { .Some(id) => Gateway.is_running(id), .None => false }
     let driver = due.send.kind == .Driver
     let handed = due.send.kind == .Takeover
-    if due.send.kind != .Record {
-        // Words join a running turn and get its tools, so Dive's never join one the owner started. One this call didn't start counts as theirs.
-        let joins = match due.turn { .Some(t) => running && t.driver == driver, .None => false }
-        if (running || due.turn.is_some()) && !joins { return false }
-    }
+    if !may_join(due, running) { return false }
     if !dive_allowed(due.chat, "") { fail DiveTrouble { why: "Dive stopped." } }
     // A turn of its own gets the owner's tools only to go on with what they said last.
     if handed && !running && (old.is_none() || due.takeover.is_none() || last_owner_words(old ?? "")? != (due.takeover ?? fail DiveTrouble { why: "Dive stopped." }).goal) { fail DiveTrouble { why: "Dive stopped." } }
@@ -457,7 +492,7 @@ priv fn send_to_guide(realm: std.sync.Shared<std.sync.Mutex<Realm>>, due: DiveDu
             content: .Some(nako_gateway.prompt_settings().prompt("dive.new_call", [("started", due.started_at.clone())])) })? }
         realm.with_mutex { mut r => if r.dives.at(due.lease) is .Some(i) { r.dives.sessions[i].marked = true } }
     }
-    let seat = DiveSeat { owner: !driver, guidance: due.guidance.clone(), silent: due.silent, literal: true, hidden: driver || handed }
+    let seat = guide_seat(due)
     let sender = if handed { nako_agent.db.Sender { kind: "agent", id: match due.takeover { .Some(k) => .Some(k.id.clone()), .None => .None } } } else if driver { by_dive } else { typed_by("default") }
     let ack = Gateway.inbound(Inbound { session: session.clone(), chat: due.chat.clone(), text: due.send.text.clone(), files: [], id: .None, sender, dive: .Some(seat) })?
     if ack is .Queued { id, timestamp, .. } && !driver && !handed { let _ = Gateway.send_now(session, id, timestamp) }

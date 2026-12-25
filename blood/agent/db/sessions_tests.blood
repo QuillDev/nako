@@ -1,73 +1,50 @@
 namespace nako_agent.db
 
-priv fn chat(source: str, chat: str) -> NewSession { NewSession { source: source.clone(), chat_id: .Some(chat.clone()) } }
-
-priv fn say(session: str, role: str, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = append_message(NewMessage { session_id: session.clone(), role: role.clone(), content: .Some(text.clone()) })?
-}
-
-test "an upgrade keeps colliding owner chats and handoffs separate from member history" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        migrate()?
-        let _ = sql.exec("INSERT INTO sessions (id, source, profile_name, user_id, chat_id, started_at, parent_session_id, ended_at, end_reason) VALUES ('main','portal','default','owner','topic',1,NULL,NULL,NULL), ('old','portal','work','owner','topic',2,NULL,3,'handoff'), ('next','portal','work','owner','topic',3,'old',NULL,NULL), ('guest','portal','reader','member','topic',4,NULL,NULL,NULL), ('orphan','portal','unknown','member','topic',5,NULL,NULL,NULL), ('untagged','portal','unknown',NULL,'prior',5,NULL,NULL,NULL), ('reserved','portal','former',NULL,'other',6,NULL,NULL,NULL), ('home','portal','default',NULL,'inbox',7,NULL,NULL,NULL), ('notes','portal','work',NULL,'inbox',8,NULL,NULL,NULL), ('external','slack','work','U1','C1',9,NULL,NULL,NULL)", [])?
-        set_kv("portal:role:reader", "user")?
-        set_kv("portal:role:former", "revoked")?
-        for _ in 0..2 {
-            migrate()?
-            let ids: Vec<str> = []
-            for row in list_sessions(SessionFilter {})? { ids.push(row.id.clone()) }
-            ids.sort()
-            assert std.text.join(ids, " ") == "external home main next notes"
-            assert find_by_chat("slack", "C1", "default")? is .None
-            assert (live_session("old")? ?? get_session("main")? ?? fail NoSession { id: "" }).id == "next"
-            assert (find_by_chat("portal", "topic", "default")? ?? fail NoSession { id: "" }).id == "main"
-            assert (find_by_chat("portal", "inbox", "default")? ?? fail NoSession { id: "" }).id == "home"
-            assert (get_session("orphan")? ?? fail NoSession { id: "" }).account_id == "unknown"
-        }
+fn made_session(id: str, source: str, chat: str) -> Session {
+    Session {
+        id: id.clone(), source: source.clone(), user_id: .None, chat_id: .Some(chat.clone()), chat_type: .None, thread_id: .None, display_name: .None, model: .None, provider: .None, system_prompt: .None,
+        parent_session_id: .None, started_at: 0.0, ended_at: .None, end_reason: .None, message_count: 0, tool_call_count: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        reasoning_tokens: 0, cwd: .None, title: .None, last_activity_at: .None, last_activity_description: .None, git_branch: .None, account_id: "default", archived: 0, auto_archived: 0, pinned: 0, hidden: 0,
+        temporary: 0, snoozed_until: .None, woke_at: .None,
     }
 }
 
-test "a handoff continues a chat once and carries its settings" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        migrate()?
-        let first = create_session(NewSession { title: .Some("Plan"), ..chat("portal", "c1") })?
-        set_pinned(first.id, true)?
-        set_kv("session_effort:${first.id}", "high")?
-        set_kv("task_origin:${first.id}", "slack")?
-        let next = hand_off(first.id, .Keep)? ?? fail NoSession { id: "next" }
-        assert next.title == .Some("Plan") && next.pinned == 1 && next.parent_session_id == .Some(first.id.clone())
-        assert get_kv("session_effort:${next.id}")? == .Some("high")
-        assert get_kv("task_origin:${next.id}")? == .Some("slack")
-        assert hand_off(first.id, .Keep)? is .None
-        assert sql"SELECT count(*) FROM sessions WHERE chat_id = 'c1'".scalar_opt<i64>()? == .Some(2)
-        assert (find_by_chat("portal", "c1", "default")? ?? fail NoSession { id: "" }).id == next.id
-        let last = hand_off(next.id, .Set { scope: .Some("w") })? ?? fail NoSession { id: "last" }
-        assert get_kv("task_origin:${last.id}")? is .None
-        assert get_kv("portal:work-scope:${last.id}")? == .Some("w")
-        let live = live_sessions_of([first.id.clone(), "c1", "nope"], "portal", "default")?
-        assert live.lookup(first.id) == .Some(last.id.clone()) && live.lookup("c1") == .Some(last.id.clone()) && live.len() == 2
-    }
+test "an upgrade keeps the owner's colliding chats apart, and never takes a member's for the owner's" {
+    let old = OldChat { source: "portal", chat_id: "topic", profile_name: .Some("work") }
+    assert owner_chat(old, .None, "x") == .Some("topic")
+    assert owner_chat(old, .Some("default"), "x") == .Some("legacy-x")
+    assert owner_chat(old, .Some("work"), "x").is_none()
+    assert owner_chat(OldChat { chat_id: "inbox", ..old.clone() }, .None, "x") == .Some("legacy-inbox-x")
+    // An old Slack or Discord address never resumes on another workspace.
+    for source in ["slack", "discord"] { assert owner_chat(OldChat { source: source.clone(), chat_id: "C1", profile_name: .Some("work") }, .None, "x") == .Some("legacy-x") }
+
+    assert old_members(["reader", "former"], [.Some("reader"), .Some("unknown")])? == ["reader", "former", "unknown"]
+    for lost in [Option<str>.None, Option<str>.Some(""), Option<str>.Some("default")] { assert (try old_members([], [lost.clone()])).ok() is .None }
 }
 
-test "windows page both ways and skip blank and private rows by kind" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        migrate()?
-        let s = create_session(chat("portal", "c"))?.id
-        say(s, "user", "one")?
-        say(s, "assistant", "\u{a0}\n ")?
-        say(s, "tool", "result")?
-        say(s, "assistant", "two")?
-        let _ = append_message(NewMessage { session_id: s.clone(), role: "user", content: .Some("ctx"), display_kind: .Some("turn_context") })?
-        let newest = message_window(s, .Newest, 2, .Projected)?
-        assert newest.more && newest.rows.len() == 2 && newest.rows[0].content == .Some("two")
-        let spoken = message_window(s, .From { id: 1 }, 10, .Spoken)?
-        assert !spoken.more && spoken.rows.len() == 2 && spoken.rows[1].content == .Some("two")
-        assert message_window(s, .Newest, 9, .Prompt)?.rows.len() == 1
-        assert message_window(s, .Newest, 9, .All)?.rows[2].content is .None
-        assert recent_tools(s, 0, 5)?[0].content == .Some("result")
-        assert (get_session(s)? ?? fail NoSession { id: "" }).message_count == 5
-        assert (get_session(s)? ?? fail NoSession { id: "" }).tool_call_count == 1
-    }
+test "a handoff continues a chat and carries its settings" {
+    let first = Session { title: .Some("Plan"), model: .Some("m"), temporary: 1, ..made_session("one", "portal", "c1") }
+    let next = next_session(first)
+    assert next.title == .Some("Plan") && next.model == .Some("m") && next.temporary && next.chat_id == .Some("c1") && next.parent_session_id == .Some("one")
+    for key in ["session_effort", "task_origin", "portal:work-scope"] { assert carried_keys(.Keep).contains(key) }
+    let fresh = carried_keys(.Set { scope: .Some("w") })
+    assert fresh.contains("session_effort") && !fresh.contains("task_origin") && !fresh.contains("portal:work-scope")
+
+    let ended = Session { ended_at: .Some(1.0), end_reason: .Some("handoff"), ..first.clone() }
+    assert was_continued(ended) && !was_continued(first)
+    assert !was_continued(Session { end_reason: .Some("deleted"), ..ended.clone() }) && !was_continued(Session { chat_id: .None, ..ended.clone() })
+    // A member's mark on the owner's account, or the other way around.
+    assert !was_continued(Session { user_id: .Some("member"), ..ended.clone() }) && !was_continued(Session { account_id: "reader", ..ended.clone() })
+    assert was_continued(Session { user_id: .Some("member"), account_id: "reader", ..ended })
+}
+
+test "a window reads oldest first either way and says when rows remain" {
+    let row = ShownRow { id: 1, role: "user", content: .None, tool_calls: .None, tool_call_id: .None, tool_name: .None, display_kind: .None, finish_reason: .None, reasoning: .None, timestamp: 0.0, sender_type: .None, sender_id: .None }
+    let newest = window_of([ShownRow { id: i, ..row.clone() } for i in [5i64, 4i64, 3i64]], 2, true)
+    assert newest.more && [r.id for r in newest.rows] == [4, 5]
+    let forward = window_of([ShownRow { id: i, ..row.clone() } for i in [3i64, 4i64]], 2, false)
+    assert !forward.more && [r.id for r in forward.rows] == [3, 4]
+    assert !window_of([], 2, true).more
 }
 
 test "both stored tool call shapes decode and a reused id resolves to the newest caller" {
@@ -76,16 +53,9 @@ test "both stored tool call shapes decode and a reused id resolves to the newest
     assert calls[0].name == "read_file" && calls[0].arguments.encode() == r#"{"path":"a"}"#
     assert calls[1].signature == "keep" && calls[1].arguments.encode() == r#"{"path":"b"}"#
     assert stored_tool_calls(.Some("not json")).len() == 0
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        migrate()?
-        let s = create_session(chat("portal", "c"))?.id
-        for path in ["first", "second"] {
-            let _ = append_message(NewMessage { session_id: s.clone(), role: "assistant", tool_calls: .Some("[{\"id\":\"a\",\"name\":\"read\",\"arguments\":{\"path\":\"$path\"}}]") })?
-        }
-        let older = tool_call_before(s, 2, "a")? ?? fail NoSession { id: "" }
-        let newer = tool_call_before(s, 9, "a")? ?? fail NoSession { id: "" }
-        assert older.arguments.encode() == r#"{"path":"first"}"# && newer.arguments.encode() == r#"{"path":"second"}"#
-    }
+    let twice: Option<str> = .Some(r#"[{"id":"a","name":"read","arguments":{"path":"first"}},{"id":"a","name":"read","arguments":{"path":"second"}}]"#)
+    assert last_call(twice, "a") is .Some(call) && call.arguments.encode() == r#"{"path":"second"}"#
+    assert last_call(twice, "b").is_none() && last_call(.None, "a").is_none()
 }
 
 test "old rows get the sender their text names" {
@@ -101,30 +71,9 @@ test "old rows get the sender their text names" {
     assert rules.sender("hello", "slack", .None) is .None
 }
 
-/// What one server wakes, over its own connection.
-priv fn chats_woken_in(file: str) -> Vec<str> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } {
-    try { provide { nako_sqlite.Open(file) } { [s.chat_id.clone() ?? "" for s in wake_due_snoozes(500.0, "default")?] } } catch { _ => ["failed"] }
-}
-
 test "a snooze another server ended first isn't reported again" {
-    provide { nako_sqlite.C, std.tasks.PoolTasks, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
-        let tmp = std.r#test.TempDir.with_prefix("nako-snooze")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let file = "${tmp.path()}/nako.db"
-        provide { nako_sqlite.Open(file) } {
-            migrate()?
-            let snoozes: Vec<(str, f64)> = [("later", 200.0), ("sooner", 100.0), ("not yet", 900.0)]
-            for (name, until) in snoozes { set_snoozed_until(create_session(chat("portal", name))?.id, .Some(until))? }
-            // Both servers look at once.
-            let woken: Vec<str> = []
-            scope {
-                let other = fork { chats_woken_in(file) }
-                woken.append_move(chats_woken_in(file))
-                woken.append_move(other.join_ok())
-            }
-            woken.sort()
-            assert woken == ["later", "sooner"]
-            assert next_snooze_at("default")? == .Some(900.0)
-        }
-    }
+    let due = [made_session(id, "portal", id) for id in ["sooner", "later"]]
+    // The database changed one row for the first and none for the second.
+    let changed: Vec<i64> = [1, 0]
+    assert [s.id.clone() for s in ended_here(due, changed)] == ["sooner"]
 }

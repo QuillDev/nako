@@ -17,9 +17,13 @@ priv fn is_member_chat(row: nako_agent.db.Session, account: str) -> bool {
 /// Whether a window opened by `by` may hear about a chat. A member's role is read again each time, so a change made by
 /// another server counts at once.
 pub fn may_see(by: SocketLogin, id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if by.role == "owner" { return match owner_session(id)? { .Some(row) => row.source == "portal", .None => false } }
-    if nako_agent.db.get_kv("portal:role:${by.account}")? != .Some(by.role.clone()) { return false }
-    member_chat(id, by.account)?.is_some()
+    let role = if by.role == "owner" { Option<str>.None } else { nako_agent.db.get_kv("portal:role:${by.account}")? }
+    window_access(by, role, nako_agent.db.get_session(id)? ?? return false)
+}
+
+priv fn window_access(by: SocketLogin, role: Option<str>, row: nako_agent.db.Session) -> bool {
+    if by.role == "owner" { return is_owner_session(row) && row.source == "portal" }
+    role == .Some(by.role.clone()) && is_member_chat(row, by.account)
 }
 
 /// The open thread an edit applies to.
@@ -29,17 +33,9 @@ priv fn live_member(row: nako_agent.db.Session, account: str) -> nako_agent.db.S
     live
 }
 
-priv fn member_rows(account: str, archived: bool) -> Vec<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<nako_agent.db.Session> = []
-    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", account_id: account.clone(), archived, limit: 300 })? {
-        if is_member_chat(row, account) { out.push(row.clone()) }
-    }
-    out
-}
-
 priv fn list_member_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, account: str) -> Vec<SessionRow> needs { sql.Db } fails { sql.Error } {
     let out: Vec<SessionRow> = []
-    for row in member_rows(account, false)? {
+    for row in portal_chat_rows(.Some(account.clone()))? {
         let first = nako_agent.db.first_message(row)?
         let title = listed(row, first.preview)
         let (status, finished) = realm.with_mutex { mut r =>
@@ -169,7 +165,7 @@ pub fn answer_member(route: Route, req: http.Request, account: str, realm: std.s
         if !Gateway.online() { fail offline() }
         if query_value(req, "archived") != .Some("only") { return json_reply(list_member_chats(realm, account)?) }
         let archived: Vec<ArchivedSession> = []
-        for row in member_rows(account, true)? { archived.push(ArchivedSession { id: row.id.clone(), title: listed(row, nako_agent.db.first_message(row)?.preview), started_at: listed_start(row) }) }
+        for row in portal_chat_rows(.Some(account.clone()), true)? { archived.push(ArchivedSession { id: row.id.clone(), title: listed(row, nako_agent.db.first_message(row)?.preview), started_at: listed_start(row) }) }
         return json_reply(archived)
     }
     let row = member_chat(path_param(req), account)? ?? fail Refused { status: 404, message: "" }

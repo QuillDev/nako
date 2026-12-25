@@ -57,8 +57,13 @@ pub fn start_reply(reach: nako_agent.model.Reach, id: str, event: Option<ChatEve
 {
     let d = claim_reply(reach.home, id, event)? ?? return .None
     let model = try { reply_model(reach, d)? } catch { Refused { .. } => nako_agent.model.TurnModel { routes: [] }, e => fail e }
-    if model.routes.len() == 0 { block_draft(d.id, d.attempt)?; return .None }
-    .Some(ReplyWork { draft: d, model })
+    let work = writing_with(d, model)
+    if work is .None { block_draft(d.id, d.attempt)? }
+    work
+}
+
+priv fn writing_with(d: ReplyDraft, model: nako_agent.model.TurnModel) -> Option<ReplyWork> {
+    if model.routes.len() == 0 { .None } else { .Some(ReplyWork { draft: d.clone(), model: model.clone() }) }
 }
 
 priv fn reply_model(reach: nako_agent.model.Reach, d: ReplyDraft) -> nako_agent.model.TurnModel
@@ -84,9 +89,12 @@ pub fn write_reply(w: ReplyWork, over: str, limit: u64, allowed: () -> bool from
 }
 
 priv fn try_models(w: ReplyWork, cancel: std.tasks.CancelToken, allowed: () -> bool from { allowed }) -> Option<str> needs { ReplyModel, std.tasks.Tasks } {
+    ask_models(w.model.routes, reply_call(w), cancel, allowed).text
+}
+
+priv fn reply_call(w: ReplyWork) -> nako_agent.model.Request {
     let said = nako_agent.model.ChatMessage { role: "user", content: .Text { text: w.draft.prompt.clone() } }
-    let request = nako_agent.model.Request { session: w.draft.session.clone(), system: w.draft.instructions.clone(), messages: [said], max_tokens: .Some(2048), effort: w.model.effort.clone() }
-    ask_models(w.model.routes, request, cancel, allowed).text
+    nako_agent.model.Request { session: w.draft.session.clone(), system: w.draft.instructions.clone(), messages: [said], max_tokens: .Some(2048), effort: w.model.effort.clone() }
 }
 
 /// Tokens one model used.
@@ -97,20 +105,30 @@ pub struct ModelSaid { pub text: Option<str> = .None, pub used: Vec<ModelUse> = 
 
 /// The same retries as a turn: a dropped connection twice more, then the next route, and a server error twice more on the last one. `allowed` is asked before every call.
 priv fn ask_models(routes: Vec<nako_agent.model.Route>, request: nako_agent.model.Request, cancel: std.tasks.CancelToken, allowed: () -> bool from { allowed }) -> ModelSaid needs { ReplyModel, std.tasks.Tasks } {
+    model_attempts(routes, { _ => allowed() },
+        { route, _ => ReplyModel.call(route, request, cancel) }, { _ => cancel.is_cancelled() }, { nanos => cancel.wait_timeout(nanos) })
+}
+
+/// Recheck permission before every attempt and discard even a successful answer if cancelled during that call.
+priv fn model_attempts(routes: Vec<nako_agent.model.Route>, allowed: u64 -> bool from { allowed },
+    call: (nako_agent.model.Route, u64) -> ReplyAttempt from { call }, stopped: u64 -> bool from { stopped }, wait: u64 -> bool from { wait }) -> ModelSaid
+{
     let out = ModelSaid {}
+    let index: u64 = 0
     let waits: [u64; 2] = [1_000_000_000, 3_000_000_000]
     for i in 0..routes.len() {
         let route = routes[i].clone()
         for attempt in 0..3 {
-            if cancel.is_cancelled() || !allowed() { return out }
-            let got = ReplyModel.call(route, request, cancel)
+            if stopped(index) || !allowed(index) { return out }
+            let got = call(route, index)
             for tokens in got.used { out.used.push(ModelUse { provider: route.provider.clone(), model: route.model.clone(), tokens: tokens.clone() }) }
-            if got.used_tool || cancel.is_cancelled() { return out }
+            index += 1
+            if got.used_tool || stopped(index) { return out }
             let .Some(error) = got.error else { out.text = .Some(got.text.clone()); return out }
             if got.started || !error.retryable() { return out }
             let again = error.kind == .Connection || (error.server_failed() && i + 1 == routes.len())
             if !again || attempt == 2 { break }
-            if cancel.wait_timeout(waits[attempt]) { return out }
+            if wait(waits[attempt]) { return out }
         }
     }
     out

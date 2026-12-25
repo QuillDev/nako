@@ -69,8 +69,20 @@ pub fn slack_channel_name(channel: str, people: Map<str, str>) -> Option<Channel
 
 /// Waits out Discord's rate limits, unless `over` says to stop.
 pub fn discord_channel_name(channel: str, over: () -> bool from { over }) -> Option<ChannelName> needs { DiscordWeb, std.sys.Clock } fails { Refused } {
-    for _ in 0..5 {
-        let r = DiscordWeb.send("GET", "/channels/$channel", "")?
+    provide { NameLookup.Live } { lookup_name(channel, over)? }
+}
+
+service NameLookup {
+    fn read(channel: str, attempt: u64) -> DiscordReply fails { Refused };
+}
+
+layer NameLookup.Live: NameLookup needs { DiscordWeb } {
+    fn read(channel: str, _attempt: u64) -> DiscordReply fails { Refused } { DiscordWeb.send("GET", "/channels/$channel", "")? }
+}
+
+priv fn lookup_name(channel: str, over: () -> bool from { over }) -> Option<ChannelName> needs { NameLookup, std.sys.Clock } fails { Refused } {
+    for attempt in 0..5 {
+        let r = NameLookup.read(channel, attempt)?
         if r.status == 429 {
             let until = std.sys.Clock.now() + r.retry_after * 1_000_000
             while std.sys.Clock.now() < until {

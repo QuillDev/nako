@@ -32,8 +32,7 @@ priv fn short_detail(v: std.json.Value) -> str {
 }
 
 priv fn trace_match(pattern: str, text: str) -> bool {
-    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? return false
-    m.find_bytes_at(std.bytes.of_str(text), 0) is .Some(_)
+    (regex.compile_pcre(pattern) ?? return false).is_match(text)
 }
 
 /// The argument that says what a call did. Google calls say nothing, since theirs name private mail and files.
@@ -62,7 +61,7 @@ pub fn call_detail(name: str, args: std.json.Value) -> Option<str> {
 
 priv fn shell_wait(command: str) -> str {
     let words = nako_agent.text.trim(command)
-    let alone = trace_match(r"^[\w ./=:@-]+$", words) && (trace_match(r"^gh +run +watch(?: |$)", words) || (trace_match(r"^gh +pr +checks(?: |$)", words) && trace_match(r"(?:^| )--watch(?: |$)", words)))
+    let alone = trace_match(r"^[\w ./=:@-]+\z", words) && (trace_match(r"^gh +run +watch(?: |\z)", words) || (trace_match(r"^gh +pr +checks(?: |\z)", words) && trace_match(r"(?:^| )--watch(?: |\z)", words)))
     if alone || trace_match(r"gh pr checks[^|;&]*--watch", command) { return "ci watch" }
     if trace_match(r"\b(while|until|for)\b[\s\S]*\bsleep \d", command) {
         if trace_match(r"\bgh (pr|run|api)\b", command) { return "poll: ci or review" }
@@ -151,9 +150,9 @@ priv fn count_write(mut tr: TurnTrace, began: u64) needs { std.sys.Clock } {
     tr.spans.push(TraceSpan { name: "db write", round, start: (began - tr.origin).to_f64() / 1_000_000.0, ms, longest: .Some(ms) })
 }
 
-priv fn save_row(mut t: Turn, m: nako_agent.db.NewMessage) -> nako_agent.db.Message needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn save_row(mut t: Turn, m: nako_agent.db.NewMessage) -> nako_agent.db.Message needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let began = std.sys.Clock.now()
-    let row = nako_agent.db.append_message(m)?
+    let row = TurnStore.append(mut t.saved, m)?
     count_write(mut t.trace, began)
     row
 }

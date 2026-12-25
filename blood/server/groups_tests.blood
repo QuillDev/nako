@@ -1,11 +1,7 @@
 namespace nako_server
 
-priv fn chat(id: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
-    nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(id.clone()), title: .Some(id.clone()) })?.id
-}
-
 test "a saved working state only counts while a turn is live, and other states stick" {
-    let rules = OverviewRules.compile()?
+    let rules = waiting_rules()?
     let idle = Standing { hub_status: "", asked: false, explicit: .Some("working"), archived: false }
     assert classify(rules, idle, Tail { last_role: "assistant", last_at: 100.0, last_text: "Finished." }, 200.0).0 == "idle"
     assert classify(rules, idle, Tail { last_role: "assistant", last_at: 100.0, last_text: "Should I merge it?" }, 200.0) == ("needs_you", "Asked you")
@@ -15,26 +11,24 @@ test "a saved working state only counts while a turn is live, and other states s
 }
 
 test "a group's lead follows its chat through a handoff" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let first = chat("lead")?
-        let group = adopt_lead(create_group(CreateGroup { name: "WMS", color: .None, goal: .None, lead_session: .Some(first.clone()) })?)?
-        assert group.lead_session == .Some(first.clone())
-        let next = nako_agent.db.hand_off(first, .Keep)? ?? fail nako_agent.db.NoSession { id: "" }
-        let stored = find_group("wms")?
-        assert stored.lead_session == .Some("lead") && with_live_lead(stored)?.lead_session == .Some(next.id.clone())
-        assert group_members(group.id)?.contains("lead")
-    }
+    let stored = ChatGroup { id: "g", name: "WMS", color: "blue", goal: "", lead_session: .Some("lead") }
+    let live: Map<str, str> = Map.new()
+    live.insert("lead", "first")
+    assert lead_in(stored, live).lead_session == .Some("first")
+    live.insert("lead", "next")
+    assert stored.lead_session == .Some("lead") && lead_in(stored, live).lead_session == .Some("next")
+}
+
+priv layer OriginCheck.OwnerOnly: OriginCheck {
+    fn trusted(id: str) fails { nako_gateway.Refused, sql.Error } { if id != "target" { fail nako_gateway.Refused { why: "Unknown thread" } } }
+    fn private_reply(_message: Inbound) -> bool fails { Refused, nako_gateway.Refused, sql.Error } { false }
 }
 
 test "work from a thread that can't be traced to the owner is refused" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let target = chat("target")?
-        let other = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("m"), user_id: .Some("member"), account_id: "reader" })?.id
-        let message = Inbound { session: target, chat: "target", text: "go", files: [], id: .None, sender: nako_agent.db.Sender { kind: "thread", id: .Some(other) } }
-        assert (try { check_origin(message)?; "" } catch { Refused { message: why, .. } => why.clone(), _ => "failed" }) == "Unknown thread"
+    provide { OriginCheck.OwnerOnly } {
+        let message = Inbound { session: "target", chat: "target", text: "go", files: [], id: .None, sender: nako_agent.db.Sender { kind: "thread", id: .Some("member") } }
+        assert (try { allow_origin(message)?; "" } catch { Refused { message: why, .. } => why.clone(), _ => "failed" }) == "Unknown thread"
         message.sender = nako_agent.db.Sender { kind: "user", id: .Some("owner") }
-        check_origin(message)?
+        allow_origin(message)?
     }
 }

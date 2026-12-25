@@ -21,32 +21,34 @@ priv fn hand_tool(name: str, about: str, max: u64) -> nako_agent.tools.ToolSpec 
 }
 
 /// The request a chat was opened for, from the server's own record. A note or a quote can never set this.
-priv fn chat_request(session: str, kind: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
-    let o = read_task_origin(session)? ?? return ""
+priv fn request_target(o: TaskOrigin, returning: bool) -> str {
+    let kind: str = if returning { "request:" } else { "instruction:" }
     if o.reply_to.starts_with(kind) { o.reply_to[kind.len()..o.reply_to.len()].clone() } else { "" }
 }
 
-/// An accepted request that nobody has answered yet.
-priv fn open_request(id: str) -> Option<OwnerRequestRow> needs { sql.Db } fails { sql.Error } {
-    let row = request_row(id)? ?? return .None
+priv fn accepts_findings(row: OwnerRequestRow) -> bool {
     let state: str = (row.delivery ?? "").clone()
     let waiting = state == "private" || state == "notice" || state == "notifying"
-    if row.decision == Option<str>.Some("accept") && waiting && row.response is .None && row.handback is .None && row.expires is .None { .Some(row) } else { .None }
+    row.decision == Option<str>.Some("accept") && waiting && row.response is .None && row.handback is .None && row.expires is .None
 }
 
 /// The rules for a chat opened by an accept or a private instruction. None for every other chat.
 pub fn request_turn(row: nako_agent.db.Session) -> Option<RequestTurn> needs { sql.Db } fails { sql.Error, Refused } {
     if row.source != "portal" { return .None }
-    let c = get_config()?
-    let accepted = chat_request(row.id, "request:")?
-    if accepted.len() > 0 {
-        if open_request(accepted)? is .None { return .Some(RequestTurn { talk_only: true, instructions: c.prompt("request.closed") }) }
+    let origin = read_task_origin(row.id)? ?? return .None
+    let accepted = origin.reply_to.starts_with("request:")
+    let id = request_target(origin, accepted)
+    if id.len() == 0 { return .None }
+    request_rules(get_config()?, accepted, request_row(id)?)?
+}
+
+priv fn request_rules(c: Config, accepted: bool, row: Option<OwnerRequestRow>) -> Option<RequestTurn> fails { Refused } {
+    if accepted {
+        if !(row is .Some(r) && accepts_findings(r)) { return .Some(RequestTurn { talk_only: true, instructions: c.prompt("request.closed") }) }
         return .Some(RequestTurn { talk_only: false, instructions: c.prompt("request.accepted"), tools: [hand_tool("return_result", RETURN_ABOUT, 12_000)], disabled: REQUEST_DISABLED.split(" ") })
     }
-    let told = chat_request(row.id, "instruction:")?
-    if told.len() == 0 { return .None }
     let closed = RequestTurn { talk_only: true, instructions: "Request unavailable. Do not take action." }
-    let r = request_row(told)? ?? return .Some(closed)
+    let r = row ?? return .Some(closed)
     if r.decision != Option<str>.Some("reply") || r.expires is .Some(_) || r.answered is .None || r.response is .None { return .Some(closed) }
     let o = read_request_origin(r.origin)?
     let place = if o.source == "portal" || o.chat.contains(":dm:") { "private chat" } else { "shared channel" }
@@ -59,11 +61,10 @@ pub fn request_turn(row: nako_agent.db.Session) -> Option<RequestTurn> needs { s
 }
 
 /// Text that is safe to leave this machine: no secrets, attachment tags or local paths.
-priv fn is_public_text(home: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn is_public_text(home: str, text: str, secrets: Option<Vec<nako_agent.vault.Secret>>) -> bool {
     if text.len() == 0 || slack_silence(text) is .Some(_) || is_private_content(text) || text.contains("\0") || text.contains(home) { return false }
     if says(r"(?:^|[\s(`])(?:file://|~/|/(?:home|Users|root|tmp|var|etc|work|inputs|team-exports)/)", text) { return false }
-    let hidden = hide_secrets(home, text) ?? return false
-    hidden == text
+    secrets is .Some(values) && nako_agent.vault.redact(text, values) == text
 }
 
 priv fn tool_error(why: str) -> std.json.Value { json_object(["error"], [json_str(why)]) }
@@ -73,32 +74,64 @@ priv fn tool_error(why: str) -> std.json.Value { json_object(["error"], [json_st
 pub fn call_request_tool(home: str, session: str, name: str, args: std.json.Value) -> Option<std.json.Value>
     needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
 {
-    if name != "return_result" && name != "send_to_requester" { return .None }
-    let returning = name == "return_result"
-    let gone = tool_error("Request unavailable.")
-    let row = nako_agent.db.get_session(session)? ?? return .Some(gone)
-    if row.account_id != "default" || row.source != "portal" || row.user_id == Option<str>.Some("member") || row.ended_at is .Some(_) { return .Some(gone) }
-    let id = try { chat_request(session, if returning { "request:" } else { "instruction:" })? } catch { Refused { .. } => "", e => fail e }
-    if id.len() == 0 { return .Some(gone) }
+    if !request_tool(name) { return .None }
+    let row = nako_agent.db.get_session(session)? ?? return .Some(tool_error("Request unavailable."))
+    let origin = try { read_task_origin(session)? } catch { Refused { .. } => .None, e => fail e }
+    let id = tool_request_id(row, origin, name) ?? return .Some(tool_error("Request unavailable."))
+    let secrets = (try nako_agent.vault.read_secrets(home)).ok()
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { save_submission(home, id, name == "return_result", args, secrets)? } }?
+}
+
+priv fn save_submission(home: str, id: str, returning: bool, args: std.json.Value, secrets: Option<Vec<nako_agent.vault.Secret>>) -> Option<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let before = request_row(id)?
+    let submission = try { request_submission(home, before, returning, args, secrets)? } catch { Refused { why } => return .Some(tool_error(why)) }
+    let _ = sql"UPDATE owner_requests SET handback = ${submission.handback}, delivery = ${submission.delivery} WHERE id = $id".exec()?
+    .Some(submitted(returning))
+}
+
+priv fn request_tool(name: str) -> bool { name == "return_result" || name == "send_to_requester" }
+
+priv fn tool_request_id(row: nako_agent.db.Session, origin: Option<TaskOrigin>, name: str) -> Option<str> {
+    if row.account_id != "default" || row.source != "portal" || row.user_id == Option<str>.Some("member") || row.ended_at is .Some(_) { return .None }
+    let id = request_target(origin ?? return .None, name == "return_result")
+    if id.len() == 0 { .None } else { .Some(id) }
+}
+
+priv fn closed_submission(returning: bool) -> str {
+    if returning { "No open request. Do not return again." } else { "Already submitted. Do not send again." }
+}
+
+priv fn submitted(returning: bool) -> std.json.Value {
+    if returning { return json_object(["status"], [json_str("Returned to the original chat for a reply. Do not send again. Delivery status is in Requests.")]) }
+    json_object(["delivery", "retry"], [json_str("queued"), .Bool { value: false }])
+}
+
+priv fn request_submission(home: str, before: Option<OwnerRequestRow>, returning: bool, args: std.json.Value, secrets: Option<Vec<nako_agent.vault.Secret>>) -> OwnerRequestRow fails { Refused } {
     let message = nako_agent.text.trim(json_text(args, "message") ?? "")
-    if nako_agent.text.count_chars(message) > (if returning { 12_000 } else { 1800 }) || !is_public_text(home, message) { return .Some(tool_error("Only public plain text is allowed.")) }
-    // Sending files isn't ported, so nothing goes out without them.
+    if nako_agent.text.count_chars(message) > (if returning { 12_000 } else { 1800 }) || !is_public_text(home, message, secrets) { fail Refused { why: "Only public plain text is allowed." } }
     let files = json_get(args, "files")
-    if !files.is_null() && files.len() > 0 { return .Some(tool_error(if returning { "Use shareable links instead of files here." } else { "File unavailable or unverified. Ask the owner privately. Nothing sent." })) }
+    if !files.is_null() && files.len() > 0 { fail Refused { why: if returning { "Use shareable links instead of files here." } else { "File unavailable or unverified. Ask the owner privately. Nothing sent." } } }
+    let closed = Refused { why: closed_submission(returning) }
+    let row = before ?? fail closed
     if returning {
+        if !accepts_findings(row) { fail closed }
         let raw = json_object(["message"], [json_str(message)]).encode()
-        let n = sql"UPDATE owner_requests SET handback = $raw, delivery = CASE WHEN delivery = 'private' THEN 'compose' ELSE delivery END WHERE id = $id AND decision = 'accept' AND expires IS NULL AND delivery IN ('private', 'notice', 'notifying') AND response IS NULL AND handback IS NULL".exec()?
-        if n != 1 { return .Some(tool_error("No open request. Do not return again.")) }
-        return .Some(json_object(["status"], [json_str("Returned to the original chat for a reply. Do not send again. Delivery status is in Requests.")]))
+        let next = if row.delivery == Option<str>.Some("private") { "compose" } else { (row.delivery ?? "").clone() }
+        return OwnerRequestRow { handback: .Some(raw), delivery: .Some(next), ..row.clone() }
     }
+    if row.decision != Option<str>.Some("reply") || row.expires is .Some(_) || row.answered is .None || row.response is .None || row.delivery != Option<str>.Some("private") { fail closed }
     let raw = json_object(["message", "files"], [json_str(message), json_list([])]).encode()
-    let n = sql"UPDATE owner_requests SET handback = $raw, delivery = 'direct' WHERE id = $id AND decision = 'reply' AND expires IS NULL AND answered IS NOT NULL AND response IS NOT NULL AND delivery = 'private'".exec()?
-    if n != 1 { return .Some(tool_error("Already submitted. Do not send again.")) }
-    .Some(json_object(["delivery", "retry"], [json_str("queued"), .Bool { value: false }]))
+    OwnerRequestRow { handback: .Some(raw), delivery: .Some("direct"), ..row.clone() }
 }
 
 /// Asked once when an accepted request's turn ends without a result. Empty when nothing is owed.
 pub fn request_check(session: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
-    let id = chat_request(session, "request:")?
-    if id.len() > 0 && open_request(id)? is .Some(_) { get_config()?.prompt("request.waiting") } else { "" }
+    let id = request_target(read_task_origin(session)? ?? return "", true)
+    if id.len() == 0 { return "" }
+    let row = request_row(id)? ?? return ""
+    request_reminder(get_config()?, row)
+}
+
+priv fn request_reminder(c: Config, row: OwnerRequestRow) -> str {
+    if accepts_findings(row) { c.prompt("request.waiting") } else { "" }
 }

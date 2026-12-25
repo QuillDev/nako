@@ -160,14 +160,18 @@ priv fn identity_text(i: SlackIdentity) -> str {
 
 /// The configured owner can never fall through to a member link, even after losing admin.
 pub fn slack_identity(c: Config, me: SlackSelf, sender: str, channel: str) -> SlackIdentity needs { sql.Db } fails { sql.Error, Refused } {
-    if sender == me.bot_user || !is_slack_user(sender) || access_list("slack-blocked")?.contains(sender) || !c.module_enabled("slack") { return .Nobody }
+    provide { AccessRows.Db } { identity_from(AccessData {}, c, me, sender, channel)? }
+}
+
+priv fn identity_from(data: AccessData, c: Config, me: SlackSelf, sender: str, channel: str) -> SlackIdentity needs { AccessRows } fails { sql.Error, Refused } {
+    if sender == me.bot_user || !is_slack_user(sender) || list_from(data, "slack-blocked")?.contains(sender) || !c.module_enabled("slack") { return .Nobody }
     let owner = c.my_account("slack") ?? ""
     if sender == owner || sender == me.my_account {
-        return if sender == owner && sender == me.my_account && access_list("slack-admins")?.contains(sender) { .Owner } else { .Nobody }
+        return if sender == owner && sender == me.my_account && list_from(data, "slack-admins")?.contains(sender) { .Owner } else { .Nobody }
     }
-    if work_identity(c, "slack", sender)?.token is .Some(token) { return .Member { token } }
+    if work_identity_from(data, c, "slack", sender)?.token is .Some(token) { return .Member { token } }
     let target = json_get(json_get(c.slack(), "draft_channels"), channel)
-    let listed = access_list("slack-users")?.contains(sender)
+    let listed = list_from(data, "slack-users")?.contains(sender)
     if channel.len() > 0 && json_text(c.slack(), "team_preset") is .Some(_) && target.is_object() && (json_text(target, "team") ?? "") == me.team &&
         draft_requester(target, sender, true) && person_for(c, "slack", sender) is .None && !(listed && workspace_enabled(c)) { return .Draft }
     if workspace_enabled(c) { .Guest } else { .Nobody }
@@ -175,7 +179,11 @@ pub fn slack_identity(c: Config, me: SlackSelf, sender: str, channel: str) -> Sl
 
 /// Whether the access list lets this identity chat.
 pub fn slack_allowed(c: Config, sender: str, who: SlackIdentity) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    let users = access_list("slack-users")?
+    provide { AccessRows.Db } { allowed_from(AccessData {}, c, sender, who)? }
+}
+
+priv fn allowed_from(data: AccessData, c: Config, sender: str, who: SlackIdentity) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    let users = list_from(data, "slack-users")?
     match who {
         .Nobody => false,
         .Draft => !users.contains(sender),
@@ -186,22 +194,26 @@ pub fn slack_allowed(c: Config, sender: str, who: SlackIdentity) -> bool needs {
 
 /// Whether a teammate may work in this channel, by Slack's answers and the settings as they are now.
 pub fn slack_in_workspace(c: Config, me: SlackSelf, who: SlackIdentity, f: SlackFacts) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { workspace_from(AccessData {}, c, me, who, f)? }
+}
+
+priv fn workspace_from(data: AccessData, c: Config, me: SlackSelf, who: SlackIdentity, f: SlackFacts) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     if !(who is .Member { .. }) && !(who is .Guest) { return false }
     let internal = match f.person { .Some(p) => p.internal, .None => false }
     if !internal || !f.member || (!f.channel.starts_with("D") && f.channel_type != "channel") { return false }
     if (default_team(c) ?? "") != me.team || me.team.len() == 0 { return false }
-    if !access_list("slack-users")?.contains(f.user) || access_list("slack-blocked")?.contains(f.user) { return false }
-    identity_text(who) == (work_identity(c, "slack", f.user)?.token ?? "guest") && slack_workspace(c, f.user, f.channel)
+    if !list_from(data, "slack-users")?.contains(f.user) || list_from(data, "slack-blocked")?.contains(f.user) { return false }
+    identity_text(who) == (work_identity_from(data, c, "slack", f.user)?.token ?? "guest") && slack_workspace(c, f.user, f.channel)
 }
 
 /// The end of a chat key: who is speaking and under which policy. None when they can't chat here.
-pub fn slack_suffix(c: Config, me: SlackSelf, who: SlackIdentity, f: SlackFacts, workspace: Option<Workspace>) -> Option<str>
-    needs { sql.Db } fails { sql.Error, Refused }
+priv fn suffix_from(data: AccessData, c: Config, me: SlackSelf, who: SlackIdentity, f: SlackFacts, workspace: Option<Workspace>) -> Option<str>
+    needs { AccessRows } fails { sql.Error, Refused }
 {
     let dm = f.channel.starts_with("D")
     if who is .Nobody { return .None }
     if who is .Owner { return .Some(":${if dm { "owner" } else { "owner-channel" }}:${f.user}") }
-    let listed = access_list("slack-users")?.contains(f.user)
+    let listed = list_from(data, "slack-users")?.contains(f.user)
     let internal = match f.person { .Some(p) => p.internal, .None => false }
     let known = workspace is .Some(_) || (dm && listed && internal && (default_team(c) ?? "") == me.team)
     let profile = slack_profile(c, f.user, known)
@@ -242,16 +254,20 @@ pub fn slack_notice_allowed(me: SlackSelf, chat: str, f: SlackFacts) -> bool nee
 
 /// Whether this chat key is still exactly the one its sender would get now. Checked before every reply.
 pub fn slack_chat_current(me: SlackSelf, chat: str, f: SlackFacts, linked_turn: Option<str>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { chat_current_from(AccessData {}, me, chat, f, linked_turn)? }
+}
+
+priv fn chat_current_from(data: AccessData, me: SlackSelf, chat: str, f: SlackFacts, linked_turn: Option<str>) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let .Some(at) = parse_slack_chat(chat) else { return false }
     let shared = at.suffix == SHARED
     if f.user.len() == 0 || (!shared && at.user != f.user) || chat_channel(at.base) != f.channel { return false }
-    let c = get_config()?
-    let who = slack_identity(c, me, f.user, f.channel)?
-    if who is .Nobody || !slack_allowed(c, f.user, who)? { return false }
-    if shared { return shared_thread_current(c, chat, f) && (who is .Owner || slack_in_workspace(c, me, who, f)?) }
+    let c = config_from(data)?
+    let who = identity_from(data, c, me, f.user, f.channel)?
+    if who is .Nobody || !allowed_from(data, c, f.user, who)? { return false }
+    if shared { return shared_thread_current(c, chat, f) && (who is .Owner || workspace_from(data, c, me, who, f)?) }
     let workspace: Option<Workspace> = .None
-    if at.suffix.contains(":p") && slack_in_workspace(c, me, who, f)? { workspace = .Some(Workspace { channel: .Some(f.channel.clone()), linked_turn: linked_turn.clone() }) }
+    if at.suffix.contains(":p") && workspace_from(data, c, me, who, f)? { workspace = .Some(Workspace { channel: .Some(f.channel.clone()), linked_turn: linked_turn.clone() }) }
     // Only the owner and draft-only senders can pass without a verified workspace.
     if workspace is .None && !(who is .Owner) && !(who is .Draft && is_inside(f)) { return false }
-    match slack_suffix(c, me, who, f, workspace)? { .Some(now) => now == at.suffix, .None => false }
+    match suffix_from(data, c, me, who, f, workspace)? { .Some(now) => now == at.suffix, .None => false }
 }

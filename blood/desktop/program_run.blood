@@ -1,13 +1,6 @@
 /// Installs the programs of modules on this computer and runs them. See "On your computers" in docs/modules.md.
 namespace nako_desktop
 
-pub enum ProgramNews {
-    Clicked,
-    Moved(Corner),
-    /// It couldn't start, or closed by itself.
-    Ended(str),
-}
-
 priv linear struct RunningProgram { name: str, turn: u64, child: std.sys.IoChild, heard: std.bytes.Bytes, owed: std.bytes.Bytes }
 
 priv const MOST_PROGRAM_FILE: u64 = 1_073_741_824
@@ -16,26 +9,10 @@ priv const MOST_OWED: u64 = 4_194_304
 priv const PROGRAM_TURN_NS: u64 = 20_000_000
 priv const LEAVE_NS: u64 = 3_000_000_000
 
-/// A plain name, so nothing the server sends leads out of the module's folder.
-priv fn is_plain_name(name: str) -> bool {
-    if name.len() == 0 || name.len() > 128 || name.starts_with(".") || name.ends_with(".") { return false }
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
-    }
-    true
-}
-
-/// Programs run as the owner, so they come only over https or from this machine.
-priv fn may_install_from(url: str) -> bool {
-    let at = (try std.url.parse(url)).ok() ?? return false
-    at.scheme == "https" || (at.scheme == "http" && (at.host == "localhost" || at.host == "127.0.0.1" || at.host == "[::1]"))
-}
-
 priv fn install_program(server: Server, home: str, p: ProgramStart) -> str
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako_windows.C } fails { Refused }
 {
-    if !may_install_from(server.url) { fail Refused { message: "Programs are only installed over https." } }
+    if !may_install_from((try std.url.parse(server.url)).ok()) { fail Refused { message: "Programs are only installed over https." } }
     let files = p.files.clone()
     files.push(p.file.clone())
     if !is_plain_name(p.name) || files.any({ f => !is_plain_name(f) }) { fail Refused { message: "The server named a file that can't be used." } }
@@ -114,29 +91,6 @@ priv fn take_program_line(mut r: RunningProgram) -> Option<str> {
     let line = std.text.from_utf8_lossy(r.heard.view_of()[..end]).trim()
     r.heard.consume(end + 1)
     .Some(line)
-}
-
-/// What a line says. `.None` for one this app doesn't know.
-pub fn read_program_line(line: str) -> Option<ProgramNews> {
-    if line == "click" { return .Some(.Clicked) }
-    let words = line.split(" ")
-    if words.len() != 3 || words[0] != "at" { return .None }
-    let x = std.num.parse_i64(words[1]) ?? return .None
-    let y = std.num.parse_i64(words[2]) ?? return .None
-    .Some(.Moved(Corner { x, y }))
-}
-
-test "a program's lines are read, and ones from a newer program are skipped" {
-    assert read_program_line("click") is .Some(.Clicked)
-    assert read_program_line("at -12 340") is .Some(.Moved(at)) && at == Corner { x: -12, y: 340 }
-    for line in ["", "at 1", "at a b", "at 1 2 3", "dance"] { assert read_program_line(line) is .None }
-}
-
-test "only plain names are installed, over https or from this machine" {
-    for name in ["nako.exe", "model.vrm", "a-b_c.1"] { assert is_plain_name(name) }
-    for name in ["", ".", "..", "../x", "a/b", "a\\b", "c:x", "x.", "a b"] { assert !is_plain_name(name) }
-    for url in ["https://portal.example.test", "http://127.0.0.1:8080", "http://localhost:1"] { assert may_install_from(url) }
-    for url in ["http://portal.example.test", "http://127.0.0.1.example.test", "http://localhost.example.test", "ftp://localhost", ""] { assert !may_install_from(url) }
 }
 
 /// Runs every program until `asks` closes. A login's programs end with it.

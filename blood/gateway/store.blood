@@ -1,6 +1,21 @@
 /// Settings and access lists in the shared kv table.
 namespace nako_gateway
 
+/// Settings, roles and account links for a decision. Live reads use the current transaction.
+pub struct AccessData {
+    pub values: Map<str, str> = Map.new(),
+    pub sessions: Vec<nako_agent.db.Session> = [],
+    pub senders: Map<str, Vec<SenderRow>> = Map.new(),
+}
+
+pub service AccessRows {
+    fn get(data: AccessData, key: str) -> Option<str> fails { sql.Error };
+}
+
+layer AccessRows.Db: AccessRows needs { sql.Db } {
+    fn get(_data: AccessData, key: str) -> Option<str> fails { sql.Error } { nako_agent.db.get_kv(key)? }
+}
+
 /// Writes `value` only while the row still holds `previous`. False means someone else got there first.
 pub fn swap_kv(key: str, previous: Option<str>, value: str) -> bool needs { sql.Db } fails { sql.Error } {
     let n = match previous {
@@ -11,7 +26,11 @@ pub fn swap_kv(key: str, previous: Option<str>, value: str) -> bool needs { sql.
 }
 
 pub fn get_config() -> Config needs { sql.Db } fails { sql.Error, Refused } {
-    match nako_agent.db.get_kv("config:default")? {
+    provide { AccessRows.Db } { config_from(AccessData {})? }
+}
+
+priv fn config_from(data: AccessData) -> Config needs { AccessRows } fails { sql.Error, Refused } {
+    match AccessRows.get(data, "config:default")? {
         .Some(raw) => read_config(raw)?,
         .None => read_config("{}")?,
     }
@@ -23,7 +42,11 @@ pub fn put_config(root: std.json.Value) needs { sql.Db } fails { sql.Error, Refu
 }
 
 pub fn access_list(name: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
-    match nako_agent.db.get_kv("access:default:$name")? {
+    provide { AccessRows.Db } { list_from(AccessData {}, name)? }
+}
+
+priv fn list_from(data: AccessData, name: str) -> Vec<str> needs { AccessRows } fails { sql.Error, Refused } {
+    match AccessRows.get(data, "access:default:$name")? {
         .Some(raw) if raw.len() > 0 => string_list(parse_json(raw)?)?,
         _ => [],
     }

@@ -78,15 +78,15 @@ priv fn ask_cron_desk(calls: std.sync.Channel<CronCall>, ask: CronAsk) -> CronAn
 }
 
 /// Asks the database thread. Slow work is asked about again until it ends.
-pub layer CronHost.Remote(calls: std.sync.Channel<CronCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, home: str): CronHost needs { std.sys.Fs, std.sys.Clock } {
-    fn run(job: std.json.Value, prompt: str) -> CronResult fails { Refused } {
+priv layer CronHost.Remote(calls: std.sync.Channel<CronCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, home: str): CronHost needs { std.sys.Fs, std.sys.Clock } {
+    fn run(mut _data: CronData, job: std.json.Value, prompt: str) -> CronResult fails { Refused } {
         let next = ask_cron_desk(calls, .Run { job: job.clone(), prompt: prompt.clone() })
         while next is .Wait { id, .. } { std.sys.Clock.sleep(std.time.millis(25)); next = ask_cron_desk(calls, .Ran { id: id.clone() }) }
         match next { .Ran { result } => result.clone(), .Failed { why } => fail Refused { why }, _ => fail Refused { why: CRON_STOPPED.clone() } }
     }
     fn platforms() -> Vec<str> { match ask_cron_desk(calls, .Platforms) { .Names { names } => names.clone(), _ => [] } }
     fn silence_rule() -> str { match ask_cron_desk(calls, .SilenceRule) { .Rule { text } => text.clone(), _ => "" } }
-    fn deliver(target: Target, text: str, _job: std.json.Value) fails { Refused } {
+    fn deliver(mut _data: CronData, target: Target, text: str, _job: std.json.Value) fails { Refused } {
         let next = ask_cron_desk(calls, .Deliver { target: target.clone(), text: text.clone() })
         while next is .Wait { platform, id } { std.sys.Clock.sleep(std.time.millis(25)); next = ask_cron_desk(calls, .Delivered { platform: platform.clone(), id: id.clone() }) }
         if next is .Failed { why } { fail Refused { why } }
@@ -97,21 +97,35 @@ pub layer CronHost.Remote(calls: std.sync.Channel<CronCall>, news: std.sync.Shar
             std.sys.IoError { kind, path } => fail Refused { why: "$kind: $path" }
         }
     }
-    fn attach(target: Target, text: str) { let _ = ask_cron_desk(calls, .Attach { target: target.clone(), text: text.clone() }) }
+    fn attach(mut _data: CronData, target: Target, text: str) { let _ = ask_cron_desk(calls, .Attach { target: target.clone(), text: text.clone() }) }
     fn stopping() -> bool { news.with_mutex { mut n => n.cron.stopping } }
-    fn claim(id: str, due: bool) -> bool { news.with_mutex { mut n => if n.cron.running.contains(id) || (due && (n.cron.draining || n.cron.stopping)) { false } else { n.cron.running.push(id.clone()); true } } }
-    fn release(id: str) { news.with_mutex { mut n => n.cron.running.retain { r => r != id } } }
+    fn claim(mut _data: CronData, id: str, due: bool) -> bool { news.with_mutex { mut n => n.cron.claim(id, due) } }
+    fn release(mut _data: CronData, id: str) { news.with_mutex { mut n => n.cron.release(id) } }
 }
+
+fn CronRoom.claim(mut room: CronRoom, id: str, due: bool) -> bool {
+    if room.running.contains(id) || (due && (room.draining || room.stopping)) { return false }
+    room.running.push(id.clone())
+    true
+}
+
+fn CronRoom.release(mut room: CronRoom, id: str) { room.running.retain { r => r != id } }
+
+fn CronRoom.idle(room: CronRoom) -> bool { room.running.len() == 0 && !room.asked.any({ r => r.result is .None }) }
 
 /// The two Nako files that say who runs a home's jobs: the TypeScript holds this lock while it does, and each of its processes
 /// keeps a `gateway-<pid>.sock` until it exits.
 priv const SUPERVISOR_LOCK: str = "gateway-supervisor.lock"
 
+priv fn gateway_pid(name: str) -> Option<u64> {
+    if !name.starts_with("gateway-") || !name.ends_with(".sock") { return .None }
+    (try std.num.parse_u64(name[8..name.len() - 5])).ok()
+}
+
 /// Another Nako process of this home that is still alive. One that handed over may still be running a job.
 priv fn other_gateway(home: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(home)? {
-        if !e.name.starts_with("gateway-") || !e.name.ends_with(".sock") { continue }
-        let pid = std.num.parse_u64(e.name[8..e.name.len() - 5]) ?? continue
+        let pid = gateway_pid(e.name) ?? continue
         // Not being allowed to signal it also means it is alive.
         let gone = try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
         if !gone { return .Some(pid) }
@@ -138,24 +152,32 @@ pub fn HomeLease.release(move l: HomeLease) needs { std.sys.Fs } {
     match move lock { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
 }
 
+priv fn check_lock(kind: std.sys.IoKind) fails { HomeTaken } {
+    if kind is .WouldBlock { fail HomeTaken { why: "another Nako already does it for this home" } }
+}
+
 /// SQLite's lock bytes, which `BEGIN EXCLUSIVE` in the TypeScript locks.
 priv fn take_lock(home: str) -> std.os.Fd needs { std.sys.Fs } fails { HomeTaken, std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(home, SUPERVISOR_LOCK)), .ReadWriteCreate, 384)?
     errdefer std.sys.Fs.close_quiet(move fd)
     try { std.sys.Fs.lock(fd, .RangeExclusive { start: 0x40000000u64, len: 512u64 })? } catch {
-        std.sys.IoError { kind, path } => { if kind is .WouldBlock { fail HomeTaken { why: "another Nako already does it for this home" } }; fail std.sys.IoError { kind, path: path.clone() } }
+        std.sys.IoError { kind, path } => { check_lock(kind)?; fail std.sys.IoError { kind, path: path.clone() } }
     }
     fd
+}
+
+priv fn check_home(other: Option<u64>) fails { HomeTaken } {
+    if other is .Some(pid) { fail HomeTaken { why: "another Nako of this home is running (process $pid)" } }
 }
 
 /// Takes over the home's background work, or touches nothing when `on` is false. Call it before connecting, renewing or saving anything.
 pub fn hold_home(home: str, on: bool) -> HomeLease needs { std.sys.Fs, std.sys.Process } fails { HomeTaken, std.sys.IoError } {
     if !on { return HomeLease { lock: .None } }
     // Checked before the lock too. An update frees the lock for a moment, and holding it then would make the update fail.
-    if other_gateway(home)? is .Some(pid) { fail HomeTaken { why: "another Nako of this home is running (process $pid)" } }
+    check_home(other_gateway(home)?)?
     let fd = take_lock(home)?
     errdefer std.sys.Fs.close_quiet(move fd)
-    if other_gateway(home)? is .Some(pid) { fail HomeTaken { why: "another Nako of this home is running (process $pid)" } }
+    check_home(other_gateway(home)?)?
     HomeLease { lock: .Some(move fd) }
 }
 
@@ -172,8 +194,11 @@ pub fn first_lease(home: str, on: bool, waits: bool) -> i32 needs { std.sys.Fs, 
 pub fn open_cron(home: str, on: bool, read_only: bool, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
 {
-    if !on { return false }
-    let why: str = try { start_jobs(home, read_only)?; "" } catch {
+    let data = CronData {}
+    let why: str = try {
+        provide { CronStart.Db, JobStore.Disk(home), CronZones.System } { if !start_jobs(mut data, on, read_only)? { return false } }
+        ""
+    } catch {
         Refused { why } => why.clone()
         std.sys.IoError { kind, path } => "$kind $path"
         _ => "the database can't be written"
@@ -186,26 +211,38 @@ pub fn open_cron(home: str, on: bool, read_only: bool, news: std.sync.Shared<std
 
 priv const CRON_STARTED: str = "blood:cron-started"
 
-priv fn start_jobs(home: str, read_only: bool)
-    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, std.sys.Stdio } fails { sql.Error, Refused, std.sys.IoError }
+priv service CronStart {
+    fn first(data: CronData) -> bool fails { sql.Error };
+    fn mark(mut data: CronData, key: str) fails { sql.Error };
+}
+
+priv layer CronStart.Db: CronStart needs { sql.Db, std.sys.Clock } {
+    fn first(_data: CronData) -> bool fails { sql.Error } { nako_agent.db.get_kv(CRON_STARTED)? is .None }
+    fn mark(mut _data: CronData, key: str) fails { sql.Error } { nako_agent.db.set_kv(key, "${nako_agent.db.now()}")? }
+}
+
+priv fn start_jobs(mut data: CronData, on: bool, read_only: bool) -> bool
+    needs { CronStart, JobStore, CronZones } fails { sql.Error, Refused, std.sys.IoError }
 {
+    if !on { return false }
     if read_only { fail Refused { why: "this server is read-only" } }
-    let first = nako_agent.db.get_kv(CRON_STARTED)? is .None
-    nako_agent.db.set_kv("$CRON_STARTED:check", "${nako_agent.db.now()}")?
-    if first { hold_overdue(home, now_ms().to_i64())? }
-    nako_agent.db.set_kv(CRON_STARTED, "${nako_agent.db.now()}")?
+    let first = CronStart.first(data)?
+    CronStart.mark(mut data, "$CRON_STARTED:check")?
+    if first { let now = JobStore.now(data); hold_overdue(mut data, now)? }
+    CronStart.mark(mut data, CRON_STARTED)?
+    true
 }
 
 /// The first time a server runs a home's jobs, none that is already due fires. Repeating jobs wait for their next time, and one-off
 /// jobs are paused. After that an overdue job runs once at the next start, as in the TypeScript.
-priv fn hold_overdue(home: str, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError } {
-    for job in list_jobs(home)? {
+priv fn hold_overdue(mut data: CronData, now: i64) needs { JobStore, CronZones } fails { Refused, std.sys.IoError } {
+    for job in scheduled_jobs(JobStore.read(data)?) {
         if !(is_due(job, now) ?? false) { continue }
-        match next_run_after(job, now)? {
-            .Some(at) => { update_job(home, job_id(job), ["next_run_at"], [json_str(iso_time(at))])?; std.sys.Stdio.eprintln("cron: ${job_id(job)} was overdue and waits for its next time") }
+        match next_job_time(job, now)? {
+            .Some(at) => { JobStore.update(mut data, job_id(job), ["next_run_at"], [json_str(iso_time(at))])?; JobStore.log("cron: ${job_id(job)} was overdue and waits for its next time") }
             .None => {
-                update_job(home, job_id(job), ["enabled", "state", "paused_at", "paused_reason"], [.Bool { value: false }, json_str("paused"), json_str(iso_time(now)), json_str("Its time passed before this server began running jobs. Resume it to run it now.")])?
-                std.sys.Stdio.eprintln("cron: ${job_id(job)} was overdue and is paused")
+                JobStore.update(mut data, job_id(job), ["enabled", "state", "paused_at", "paused_reason"], [.Bool { value: false }, json_str("paused"), json_str(iso_time(now)), json_str("Its time passed before this server began running jobs. Resume it to run it now.")])?
+                JobStore.log("cron: ${job_id(job)} was overdue and is paused")
             }
         }
     }
@@ -215,7 +252,8 @@ priv const CRON_TICK_NS: u64 = 30_000_000_000
 
 priv fn keep_clock(home: str, stop: std.tasks.CancelSource) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState, CronHost } {
     while !stop.token().is_cancelled() {
-        let _ = cron_tick(home)
+        let data = CronData {}
+        provide { JobStore.Disk(home), CronFiles.Disk(home), CronZones.System } { let _ = cron_tick(mut data) }
         if stop.token().wait_timeout(CRON_TICK_NS) { break }
     }
 }
@@ -236,10 +274,13 @@ priv fn ran_value(job: std.json.Value, r: CronResult) -> std.json.Value {
     json_object(["ran", "output"], [json_str(job_id(job)), json_object(names, values)])
 }
 
-priv fn keep_running(home: str, news: std.sync.Shared<std.sync.Mutex<HostNews>>, stop: std.tasks.CancelSource) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, CronHost } {
+priv fn keep_running(home: str, news: std.sync.Shared<std.sync.Mutex<HostNews>>, stop: std.tasks.CancelSource) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState, CronHost } {
     while !stop.token().wait_timeout(50_000_000) {
         let run = next_asked(news) ?? continue
-        let value = try { ran_value(run.job, run_job(home, run.job, now_ms().to_i64())?) } catch {
+        let data = CronData {}
+        let value = try {
+            provide { JobStore.Disk(home), CronFiles.Disk(home), CronZones.System } { ran_value(run.job, run_job(mut data, run.job, now_ms().to_i64())?) }
+        } catch {
             Refused { why } => tool_error(why)
             std.sys.IoError { kind, path } => tool_error("$kind: $path")
         }
@@ -273,7 +314,7 @@ pub fn drain_cron(news: std.sync.Shared<std.sync.Mutex<HostNews>>) { news.with_m
 /// Lets jobs that are due start again.
 pub fn undrain_cron(news: std.sync.Shared<std.sync.Mutex<HostNews>>) { news.with_mutex { mut n => n.cron.draining = false } }
 
-pub fn cron_idle(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool { news.with_mutex { mut n => n.cron.running.len() == 0 && !n.cron.asked.any({ r => r.result is .None }) } }
+pub fn cron_idle(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool { news.with_mutex { mut n => n.cron.idle() } }
 
 /// Stops running jobs, from the database thread. A job still running is recorded as failed instead of running again later.
 pub fn close_cron(calls: std.sync.Channel<CronCall>, jobs: std.sync.Channel<nako_agent.turn.Job>, turns: std.sync.Shared<std.sync.Mutex<CronTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, stop: std.tasks.CancelSource)

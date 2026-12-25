@@ -117,7 +117,7 @@ pub fn owner_agy_env() -> Vec<str> needs { nako_agent.tools.ToolState } {
 /// The environment of a sign-in into `folder`. A key set for this server could sign in as someone else, so none is passed on.
 pub fn signin_env(provider: str, folder: str, member: bool) -> Vec<str> needs { nako_agent.tools.ToolState } {
     let agy = provider == "antigravity"
-    let env = if agy && member { member_agy_env(folder) } else if agy { owner_agy_env() } else if member { member_env(ClaudeLogin { source: "$folder/.credentials.json", member: true }) } else { nako_agent.tools.ToolState.env() }
+    let env = if agy && member { member_agy_env(folder) } else if agy { owner_agy_env() } else if member { member_env(ClaudeLogin { source: "$folder/.credentials.json", member: true }, nako_agent.tools.ToolState.env()) } else { nako_agent.tools.ToolState.env() }
     let place = if provider == "claude-subscription" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" }
     let dropped: Vec<str> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "BROWSER"]
     if !agy { dropped.push(place.clone()) }

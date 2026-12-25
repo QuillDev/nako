@@ -326,19 +326,23 @@ priv fn is_okta(host: str) -> bool {
 
 /// Whether a login saved for `uris` may be used on `page`.
 priv fn is_for_page(page: std.url.Url, uris: Vec<str>) -> bool {
-    let loopback = page.scheme == "http" && (page.host == "127.0.0.1" || page.host == "localhost" || page.host == "[::1]")
-    if page.scheme != "https" && !loopback { return false }
     for raw in uris {
         let u = std.url.parse(if raw.contains("://") { raw.clone() } else { "https://$raw" }) ?? continue
-        if loopback { if u.scheme == "http" && u.origin() == page.origin() { return true }; continue }
-        if u.scheme != "https" || u.port != page.port { continue }
-        if u.host == page.host { return true }
-        // Each Okta tenant is its own site.
-        if is_okta(page.host) || is_okta(u.host) { continue }
-        if page.host == "accounts.google.com" && is_google(u.host) { return true }
-        if page.host == "www.${u.host}" || u.host == "www.${page.host}" { return true }
+        if login_matches(page, u) { return true }
     }
     false
+}
+
+priv fn login_matches(page: std.url.Url, u: std.url.Url) -> bool {
+    if page.scheme == "http" && (page.host == "127.0.0.1" || page.host == "localhost" || page.host == "[::1]") {
+        return u.scheme == "http" && u.host == page.host && u.port == page.port
+    }
+    if page.scheme != "https" || u.scheme != "https" || u.port != page.port { return false }
+    if u.host == page.host { return true }
+    // Each Okta tenant is its own site.
+    if is_okta(page.host) || is_okta(u.host) { return false }
+    if page.host == "accounts.google.com" && is_google(u.host) { return true }
+    page.host == "www.${u.host}" || u.host == "www.${page.host}"
 }
 
 priv fn is_passkey_for(page: std.url.Url, p: PasskeyInfo) -> bool {

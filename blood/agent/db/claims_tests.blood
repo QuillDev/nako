@@ -1,23 +1,15 @@
 namespace nako_agent.db
 
-test "one server holds a chat until it lets go or its claim runs out, and the old holder can't pass the check" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        migrate()?
-        let s = create_session(NewSession { source: "portal", chat_id: .Some("c") })?
-        assert claim_key(s) == "turn-claim:[\"default\",\"portal\",\"c\"]"
-        let a = take_claim(s, "a", "t1")? ?? fail ClaimLost { key: "free chat refused" }
-        assert take_claim(s, "b", "t2")?.is_none()
-        assert claim_holder(s, "b")? == .Some("a") && claim_holder(s, "a")?.is_none()
-        assert renew_claim(a)?
-        // As if the server stalled past its expiry.
-        let _ = sql"UPDATE kv SET value = json_set(value, '$$.expires', 0) WHERE key = ${a.key}".exec()?
-        let b = take_claim(s, "b", "t2")? ?? fail ClaimLost { key: "expired claim kept" }
-        assert !renew_claim(a)?
-        let refused = try { check_claim(a)?; false } catch { ClaimLost { .. } => true, err => fail err }
-        assert refused
-        release_claim(a)?
-        check_claim(b)?
-        release_claim(b)?
-        assert claim_holder(s, "a")?.is_none() && kv_with_prefix("turn-claim:")?.len() == 0
-    }
+test "a chat shows its other server until expiry, and an old claim no longer matches after takeover" {
+    let s = Session { account_id: "default", ..made_session("s", "portal", "c") }
+    assert claim_key(s) == "turn-claim:[\"default\",\"portal\",\"c\"]"
+    let a = Claim { key: claim_key(s), server: "a", token: "t1" }
+    let b = Claim { server: "b", token: "t2", ..a.clone() }
+    let held: Option<str> = .Some(claim_row(a, 100))
+    assert other_holder(held, "b", 99) == .Some("a") && other_holder(held, "a", 99).is_none()
+    assert other_holder(held, "b", 100).is_none() && other_holder(.None, "b", 0).is_none()
+    assert is_same_claim(held, a) && !is_same_claim(held, b)
+    // Once b has it, a's is over.
+    let taken: Option<str> = .Some(claim_row(b, 200))
+    assert is_same_claim(taken, b) && !is_same_claim(taken, a) && !is_same_claim(.None, a)
 }

@@ -67,13 +67,13 @@ priv fn draft_target(c: Config, chat: str, event: Option<ChatEvent>) -> Option<s
     if json_text(target, "team") == Option<str>.Some(e.team.clone()) && target.encode() == draft.target { .Some(target) } else { .None }
 }
 
-priv fn draft_audience(c: Config, source: str, scope: str, sender: str, chat: str, allowed: Vec<str>, event: Option<ChatEvent>) -> Audience
-    needs { sql.Db } fails { sql.Error, Refused }
+priv fn draft_audience_from(data: AccessData, c: Config, source: str, scope: str, sender: str, chat: str, allowed: Vec<str>, event: Option<ChatEvent>) -> Audience
+    needs { AccessRows } fails { sql.Error, Refused }
 {
     if source != "slack" || scope != "team" || allowed.contains(sender) || json_text(c.slack(), "team_preset") is .None ||
         person_for(c, "slack", sender) is .Some(_) || c.my_account("slack") == Option<str>.Some(sender.clone()) { return .Nobody }
     let .Some(target) = draft_target(c, chat, event) else { return .Nobody }
-    if !draft_requester(target, sender, true) || work_identity(c, source, sender)?.token is .Some(_) { return .Nobody }
+    if !draft_requester(target, sender, true) || work_identity_from(data, c, source, sender)?.token is .Some(_) { return .Nobody }
     .Team(Teammate { scope: scope.clone(), account_id: .None, accounts: .None, draft_only: true, team_workspace: false, profile: .None })
 }
 
@@ -84,14 +84,20 @@ priv fn event_profile(c: Config, sender: str, scope: str, channel: str, event: C
     slack_profile(c, sender, true)
 }
 
-priv fn owner_audience(c: Config, source: str, kind: str, sender: str, chat: str, allowed: Vec<str>) -> Audience needs { sql.Db } fails { sql.Error, Refused } {
+priv fn owner_audience_from(data: AccessData, c: Config, source: str, kind: str, sender: str, chat: str, allowed: Vec<str>) -> Audience needs { AccessRows } fails { sql.Error, Refused } {
     if allowed.len() > 0 && !allowed.contains(sender) { return .Nobody }
-    if !access_list(if source == "slack" { "slack-admins" } else { "discord-owners" })?.contains(sender) { return .Nobody }
+    if !list_from(data, if source == "slack" { "slack-admins" } else { "discord-owners" })?.contains(sender) { return .Nobody }
     if matches_chat(c, source, kind, sender, chat, if kind == "dm" { "owner" } else { "owner-channel" }) { .Owner } else { .Nobody }
 }
 
 pub fn audience(c: Config, source: str, chat: Option<str>, kind: Option<str>, sender: Option<str>, event: Option<ChatEvent>) -> Audience
     needs { sql.Db } fails { sql.Error, Refused }
+{
+    provide { AccessRows.Db } { audience_from(AccessData {}, c, source, chat, kind, sender, event)? }
+}
+
+priv fn audience_from(data: AccessData, c: Config, source: str, chat: Option<str>, kind: Option<str>, sender: Option<str>, event: Option<ChatEvent>) -> Audience
+    needs { AccessRows } fails { sql.Error, Refused }
 {
     if source != "slack" && source != "discord" { return .Nobody }
     let user: str = (sender ?? "").clone()
@@ -100,13 +106,13 @@ pub fn audience(c: Config, source: str, chat: Option<str>, kind: Option<str>, se
     if user.len() == 0 || key.len() == 0 || !c.module_enabled(source) { return .Nobody }
     if !(if source == "slack" { is_slack_user(user) } else { is_digits(user, 1, 20) }) { return .Nobody }
     if type_name != "dm" && type_name != "channel" && type_name != "thread" { return .Nobody }
-    let allowed = access_list("$source-users")?
-    if source == "slack" && access_list("slack-blocked")?.contains(user) { return .Nobody }
+    let allowed = list_from(data, "$source-users")?
+    if source == "slack" && list_from(data, "slack-blocked")?.contains(user) { return .Nobody }
     let scope: str = if type_name == "dm" { "dm" } else { "team" }
-    if matches_chat(c, source, type_name, user, key, "draft:team") { return draft_audience(c, source, scope, user, key, allowed, event)? }
-    if c.my_account(source) == Option<str>.Some(user.clone()) { return owner_audience(c, source, type_name, user, key, allowed)? }
+    if matches_chat(c, source, type_name, user, key, "draft:team") { return draft_audience_from(data, c, source, scope, user, key, allowed, event)? }
+    if c.my_account(source) == Option<str>.Some(user.clone()) { return owner_audience_from(data, c, source, type_name, user, key, allowed)? }
     if !allowed.contains(user) || !workspace_enabled(c) { return .Nobody }
-    let who = work_identity(c, source, user)?
+    let who = work_identity_from(data, c, source, user)?
     if source == "discord" {
         if event is .Some(_) { return .Nobody }
         let profile = person_profile(c, "discord", user)

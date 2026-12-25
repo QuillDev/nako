@@ -19,22 +19,22 @@ priv const SENDER_RULES: [(str, str, str); 10] = [
     (r#"^\[Discord: from <@(\d+)>"#, "user", "$1"),
 ]
 
-pub struct SenderRules { priv patterns: Vec<regex.Matcher> }
+pub struct SenderRules { priv patterns: Vec<regex.PcreMatcher> }
 
 pub fn SenderRules.compile() -> SenderRules fails { regex.Refused } {
-    let patterns: Vec<regex.Matcher> = []
-    for rule in SENDER_RULES { patterns.push(regex.Matcher.compile(rule.0, regex.CompileOptions { budget: .Runtime })?) }
+    let patterns: Vec<regex.PcreMatcher> = []
+    for rule in SENDER_RULES { patterns.push(regex.compile_pcre(rule.0)?) }
     SenderRules { patterns: move patterns }
 }
 
 /// Who sent a saved user row, or none when its text and chat can't tell.
 pub fn SenderRules.sender(rules: SenderRules, text: str, source: str, chat: Option<str>) -> Option<Sender> {
     for i in 0..rules.patterns.len() {
-        if rules.patterns[i].captures(text) is .Some(found) {
+        if rules.patterns[i].captures_at(text, 0) is .Some(found) {
             let rule = SENDER_RULES[i]
             let id: Option<str> = .None
             if rule.2 == "$$1" {
-                let group = found.text(text, 1) ?? ""
+                let group: str = if found.len() > 1 && found[1] is .Some(at) { text[at.lo..at.hi].clone() } else { "" }
                 id = .Some(nako_agent.text.trim(group))
             } else if rule.2 != "" { id = .Some(rule.2.clone()) }
             return .Some(Sender { kind: rule.1.clone(), id })

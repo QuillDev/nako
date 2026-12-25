@@ -172,8 +172,12 @@ priv fn finish_batch(file: str) needs { sql.Db, std.sys.Clock } fails { sql.Erro
 }
 
 priv fn comment_url(file: CommentFile, comment: str) -> str {
+    comment_link(file, url_part(comment))
+}
+
+priv fn comment_link(file: CommentFile, encoded: str) -> str {
     let url = drive_url(file.id, file.mime)
-    "${if url.ends_with("/view") { "${url[..url.len() - 5]}/edit" } else { url }}?disco=${url_part(comment)}"
+    "${if url.ends_with("/view") { "${url[..url.len() - 5]}/edit" } else { url }}?disco=$encoded"
 }
 
 /// The key of the chat a file gets when it has no chosen one.
@@ -219,6 +223,22 @@ priv fn keep_comments_read(file: CommentFile, items: Vec<KeptComment>, messages:
 priv fn tell_replies(file: CommentFile, name: str, comments: Vec<std.json.Value>, mut posted: Vec<nako_gateway.PortalPost>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
     let raw = drive_kv("posted:${file.id}")?
     let before = std.json.Value.parse(raw ?? "") ?? std.json.Value.Null
+    let (now, notices) = reply_notices(file, name, comments, before, { id => url_part(id) })
+    for n in notices {
+        nako_agent.db.set_kv(channel_name_key("drive", file.id), file.name)?
+        log_once(nako_gateway.LogEvent {
+            platform: "drive", kind: if n.edited { "edited" } else { "sent" }, channel: file.id.clone(), message_id: .Some(n.id.clone()), thread_id: .Some(n.thread.clone()), text: .Some(n.text.clone()),
+            session_id: chat_for(file)?, raw: link_json(n.url),
+        })?
+        posted.push(nako_gateway.post_portal("inbox", n.notice)?)
+    }
+    if raw.is_some() || now.len() > 0 { nako_agent.db.set_kv("${COMMENTS}posted:${file.id}", js_object(now).encode())? }
+}
+
+priv struct ReplyNotice { id: str, thread: str, text: str, url: str, edited: bool, notice: str }
+
+priv fn reply_notices(file: CommentFile, name: str, comments: Vec<std.json.Value>, before: std.json.Value, encode: |str| -> str) -> (Vec<(str, std.json.Value)>, Vec<ReplyNotice>) {
+    let notices: Vec<ReplyNotice> = []
     let now: Vec<(str, std.json.Value)> = []
     for c in comments {
         let thread = nako_gateway.json_text(c, "id") ?? ""
@@ -229,16 +249,12 @@ priv fn tell_replies(file: CommentFile, name: str, comments: Vec<std.json.Value>
             let told = nako_gateway.json_text(before, id)
             now.push((id.clone(), js_text(text)))
             if told == .Some(text.clone()) || !(is_since(file, reply) || (file.home != "" && told.is_some())) { continue }
-            let url = comment_url(file, thread)
-            nako_agent.db.set_kv(channel_name_key("drive", file.id), file.name)?
-            log_once(nako_gateway.LogEvent {
-                platform: "drive", kind: if told.is_some() { "edited" } else { "sent" }, channel: file.id.clone(), message_id: .Some(id.clone()), thread_id: .Some(thread.clone()), text: .Some(text.clone()),
-                session_id: chat_for(file)?, raw: link_json(url),
-            })?
-            posted.push(nako_gateway.post_portal("inbox", "$name ${if told.is_some() { "edited a reply" } else { "replied" }} on ${file.name}:\n\n$text\n\n$url")?)
+            let url = comment_link(file, encode(thread))
+            let notice = "$name ${if told.is_some() { "edited a reply" } else { "replied" }} on ${file.name}:\n\n$text\n\n$url"
+            notices.push(ReplyNotice { id: id.clone(), thread: thread.clone(), text: text.clone(), url, edited: told.is_some(), notice })
         }
     }
-    if raw.is_some() || now.len() > 0 { nako_agent.db.set_kv("${COMMENTS}posted:${file.id}", js_object(now).encode())? }
+    (now, notices)
 }
 
 // Messages for chats
@@ -258,14 +274,18 @@ priv fn mark_name(channel: str) -> str { if channel == REVIEW_MODULE { REVIEW_MA
 priv fn queue_message(channel: str, session: str, m: DriveMessage) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = message_id(channel, m.key)
     if nako_agent.db.get_kv("$SENT$id")?.is_some() || nako_agent.db.get_kv("$OUTBOX$id")?.is_some() { return id }
+    nako_agent.db.set_kv("$OUTBOX$id", queued_entry(channel, id, session, m, work_now()).encode())?
+    id
+}
+
+priv fn queued_entry(channel: str, id: str, session: str, m: DriveMessage, now: i64) -> std.json.Value {
     let marker = "${mark_name(channel)}:$id"
     let entry: Vec<(str, std.json.Value)> = [
         ("module", js_text(channel)), ("session", js_text(session)), ("text", js_text(marked_text(channel, id, m.text))), ("marker", js_text(marker)),
-        ("since", std.json.Value.from_i64(work_now())), ("giveUpAfterMs", std.json.Value.from_i64(m.give_up_ms)),
+        ("since", std.json.Value.from_i64(now)), ("giveUpAfterMs", std.json.Value.from_i64(m.give_up_ms)),
     ]
     if m.notice { entry.push(("notifyOnly", .Bool { value: true })) }
-    nako_agent.db.set_kv("$OUTBOX$id", js_object(entry).encode())?
-    id
+    js_object(entry)
 }
 
 /// One channel's queued messages. Other modules' stay for the server that runs them.
@@ -295,28 +315,31 @@ priv fn chat_has(s: nako_agent.db.Session, marker: str) -> bool needs { sql.Db }
 priv fn send_waiting(id: str, mut posted: Vec<nako_gateway.PortalPost>) -> DriveAnswer needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
     let entry = nako_gateway.parse_json(nako_agent.db.get_kv("$OUTBOX$id")? ?? return .Done)?
     let session = nako_gateway.json_text(entry, "session") ?? ""
-    let text = nako_gateway.json_text(entry, "text") ?? ""
     let notice = nako_gateway.json_flag(entry, "notifyOnly")
     let review = nako_gateway.json_text(entry, "module") == .Some(REVIEW_MODULE.clone())
     // Older review messages could hold a teammate's words and start a turn as the owner.
-    if review && nako_gateway.json_text(entry, "marker") != .Some("$REVIEW_MARK:$id") {
+    if unverified_review(entry, id) {
         nako_agent.db.delete_kv("$OUTBOX$id")?
         posted.push(nako_gateway.post_portal("inbox", "Skipped an unverified review update. Check the review in GitHub.")?)
         return .Done
     }
     let .Some(live) = nako_agent.db.live_session(session)? else { give_up(id, "that thread doesn't exist", mut posted)?; return .Done }
-    if live.account_id != "default" || live.user_id == .Some("member") || live.source != "portal" { return .Done }
+    if !owner_destination(live) { return .Done }
     try { nako_gateway.assert_trusted_origin(live.id, if review && notice { .ReviewNotice } else { .Work })? } catch {
         nako_gateway.Refused { why } => { give_up(id, why, mut posted)?; return .Done }
         err => fail err
     }
-    if !chat_has(live, nako_gateway.json_text(entry, "marker") ?? "")? {
-        if !notice { return .Turn { session: live.id.clone(), text } }
-        let post = try { nako_gateway.post_portal(live.id, text, review)? } catch {
-            nako_gateway.Refused { why } => { give_up(id, why, mut posted)?; return .Done }
-            err => fail err
+    let received = chat_has(live, nako_gateway.json_text(entry, "marker") ?? "")?
+    match waiting_delivery(entry, live, received) {
+        .Turn { session, text } => return .Turn { session: session.clone(), text: text.clone() },
+        .Notice { text } => {
+            let post = try { nako_gateway.post_portal(live.id, text, review)? } catch {
+                nako_gateway.Refused { why } => { give_up(id, why, mut posted)?; return .Done }
+                err => fail err
+            }
+            posted.push(post)
         }
-        posted.push(post)
+        .Received => {}
     }
     end_message(id)?
     .Done
@@ -325,9 +348,31 @@ priv fn send_waiting(id: str, mut posted: Vec<nako_gateway.PortalPost>) -> Drive
 /// After an hour of trying, the owner's inbox gets the message instead.
 priv fn give_up(id: str, why: str, mut posted: Vec<nako_gateway.PortalPost>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
     let entry = nako_gateway.parse_json(nako_agent.db.get_kv("$OUTBOX$id")? ?? return)?
-    // A named profile's queue never goes to the owner's inbox.
-    if (nako_gateway.json_text(entry, "profile") ?? "default") != "default" { return }
-    if work_now().to_f64() - (nako_gateway.json_get(entry, "since").as_f64() ?? 0.0) < (nako_gateway.json_get(entry, "giveUpAfterMs").as_f64() ?? 0.0) { return }
-    posted.push(nako_gateway.post_portal("inbox", "Thread ${nako_gateway.json_text(entry, "session") ?? ""} can't take messages ($why), so here is its message:\n\n${nako_gateway.json_text(entry, "text") ?? ""}")?)
+    let message = fallback_message(entry, why, work_now()) ?? return
+    posted.push(nako_gateway.post_portal("inbox", message)?)
     end_message(id)?
+}
+
+priv fn unverified_review(entry: std.json.Value, id: str) -> bool {
+    nako_gateway.json_text(entry, "module") == .Some(REVIEW_MODULE.clone()) && nako_gateway.json_text(entry, "marker") != .Some("$REVIEW_MARK:$id")
+}
+
+priv fn owner_destination(live: nako_agent.db.Session) -> bool {
+    live.account_id == "default" && live.user_id != .Some("member") && live.source == "portal"
+}
+
+priv enum WaitingDelivery { Turn { session: str, text: str }, Notice { text: str }, Received }
+
+priv fn waiting_delivery(entry: std.json.Value, live: nako_agent.db.Session, received: bool) -> WaitingDelivery {
+    if received { return .Received }
+    let text = nako_gateway.json_text(entry, "text") ?? ""
+    if nako_gateway.json_flag(entry, "notifyOnly") { return .Notice { text } }
+    .Turn { session: live.id.clone(), text }
+}
+
+priv fn fallback_message(entry: std.json.Value, why: str, now: i64) -> Option<str> {
+    // A named profile's queue never goes to the owner's inbox.
+    if (nako_gateway.json_text(entry, "profile") ?? "default") != "default" { return .None }
+    if now.to_f64() - (nako_gateway.json_get(entry, "since").as_f64() ?? 0.0) < (nako_gateway.json_get(entry, "giveUpAfterMs").as_f64() ?? 0.0) { return .None }
+    .Some("Thread ${nako_gateway.json_text(entry, "session") ?? ""} can't take messages ($why), so here is its message:\n\n${nako_gateway.json_text(entry, "text") ?? ""}")
 }

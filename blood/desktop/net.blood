@@ -34,8 +34,7 @@ pub enum Ask {
     List,
     Snoozed,
     Archived,
-    /// `heard` comes back with the page, to tell whether something happened while it was being read.
-    Open { session: str, since: Option<i64>, heard: u64 },
+    Open { read: PageRead },
     /// The thread open in the message box.
     OpenMini { session: str, since: Option<i64> },
     Older { session: str, before: i64 },
@@ -79,7 +78,7 @@ pub enum News {
     Chats { chats: Vec<Chat> },
     Snoozed { chats: Vec<Chat> },
     Archived { chats: Vec<Chat> },
-    Opened { page: Page, since: Option<i64>, heard: u64 },
+    Opened { page: Page, read: PageRead },
     MiniOpened { page: Page, since: Option<i64> },
     MiniNotOpened { session: str, error: str },
     Older { page: Page, before: i64 },
@@ -370,9 +369,9 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
             .List => .Some(News.Chats { chats: read<Vec<Chat>>(server, "/api/sessions")? }),
             .Snoozed => .Some(News.Snoozed { chats: read<Vec<Chat>>(server, "/api/sessions?snoozed=only")? }),
             .Archived => .Some(News.Archived { chats: read<Vec<Chat>>(server, "/api/sessions?archived=only")? }),
-            .Open { session, since, heard } => {
-                let query = if since is .Some(row) { "?paging=1&since=$row" } else { "?paging=1" }
-                .Some(News.Opened { page: read<Page>(server, "/api/sessions/${segment(session)}$query")?, since, heard })
+            .Open { read: page } => {
+                let query = if page.since is .Some(row) { "?paging=1&since=$row" } else { "?paging=1" }
+                .Some(News.Opened { page: read<Page>(server, "/api/sessions/${segment(page.session)}$query")?, read: page.clone() })
             },
             .OpenMini { session, since } => {
                 let query = if since is .Some(row) { "?paging=1&since=$row" } else { "?paging=1" }

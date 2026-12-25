@@ -692,11 +692,13 @@ pub fn hear(realm: std.sync.Shared<std.sync.Mutex<Realm>>, m: Received) needs { 
     if body.get_view("looking").is_some() && !(looking is .Bool { .. }) { return }
     if has_watch {
         let by = login_of(realm, m.client) ?? return
-        let shown: Option<str> = if is_session_id(id) && may_see(by, id)? { .Some(id.clone()) } else { .None }
+        let shown = watched_chat(id, is_session_id(id) && may_see(by, id)?)
         realm.with_mutex { mut r => r.hub.watch(m.client, shown) }
     }
     if looking is .Bool { value } { realm.with_mutex { mut r => r.hub.look(m.client, value) } }
 }
+
+priv fn watched_chat(id: str, visible: bool) -> Option<str> { if visible { .Some(id.clone()) } else { .None } }
 
 priv fn login_of(realm: std.sync.Shared<std.sync.Mutex<Realm>>, client: u64) -> Option<SocketLogin> {
     realm.with_mutex { mut r =>
@@ -732,6 +734,10 @@ priv fn flush_sockets(mut r: Realm, frames: Vec<Owed>) needs { std.sys.Net } {
     r.sockets = kept
 }
 
+priv fn may_deliver(known: Map<(str, str), bool>, by: SocketLogin, o: Owed) -> bool {
+    o.about.all({ id => known.lookup((by.account.clone(), id.clone())) == .Some(true) })
+}
+
 /// The frames owed now, without those the person at each window may not see.
 pub fn take_owed(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<Owed> needs { sql.Db } fails { sql.Error } {
     let owed = realm.with_mutex { mut r => std.mem.replace(mut r.hub.owed, []) }
@@ -740,14 +746,13 @@ pub fn take_owed(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<Owed> nee
     let out: Vec<Owed> = []
     for o in owed {
         let by = login_of(realm, o.client) ?? continue
-        let visible = by.role == "owner" || o.members
+        if by.role != "owner" && !o.members { continue }
         for id in o.about {
-            if !visible { break }
             let key = (by.account.clone(), id.clone())
             if !known.contains(key) { known.insert(key.clone(), may_see(by, id)?) }
-            visible = known.lookup(key) == .Some(true)
+            if known.lookup(key) != .Some(true) { break }
         }
-        if visible { out.push(o.clone()) }
+        if may_deliver(known, by, o) { out.push(o.clone()) }
     }
     out
 }

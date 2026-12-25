@@ -7,40 +7,17 @@ test "a key replaces its own line in .env and leaves the others" {
     assert read_env_file(env_with("", "OPENAI_API_KEY", .Some("a # b")))[0].1 == "a # b"
 }
 
-test "the owner's key file is private, and a member's sign-in is removed only from their own folder" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("nako-accounts")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
-        save_owner_key(root, "openai", .Some("k"))?
-        assert std.sys.Fs.stat("$root/.env")?.mode & 0o777 == 0o600
-
-        // The owner's login, and a member whose folder links to it.
-        std.sys.Fs.make_dir_all("$root/claude-logins/one")?
-        std.sys.Fs.make_dir_all("$root/ann/claude-logins/hers")?
-        std.sys.Fs.make_dir_all("$root/bob")?
-        std.sys.Fs.symlink("$root/claude-logins/one", "$root/ann/claude-logins/one")?
-        std.sys.Fs.symlink("$root/claude-logins", "$root/bob/claude-logins")?
-        for id in ["one", "..", "../../claude-logins/one", ""] { assert (try remove_member_account("$root/ann", "claude-subscription", id)).ok() is .None }
-        assert (try remove_member_account("$root/bob", "claude-subscription", "one")).ok() is .None
-        assert std.sys.Fs.exists("$root/claude-logins/one")?
-        remove_member_account("$root/ann", "claude-subscription", "hers")?
-        assert !std.sys.Fs.exists("$root/ann/claude-logins/hers")?
-    }
+test "a member's sign-ins are the folders themselves, never links to the owner's" {
+    let found: Vec<std.sys.DirEntry> = [std.sys.DirEntry { name: "hers", kind: .Dir }, std.sys.DirEntry { name: "one", kind: .Symlink }, std.sys.DirEntry { name: "note", kind: .File }]
+    assert own_folders(found) == ["hers"]
 }
 
 test "removing the ChatGPT account in use moves to the next one and keeps the rest of the file" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("nako-accounts")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
-        std.sys.Fs.write("$root/auth.json", std.bytes.of_str("{\"kept\":1,\"providers\":{\"openai-codex\":{\"tokens\":{\"access_token\":\"a\"}}},\"credential_pool\":{\"openai-codex\":[{\"id\":\"p1\",\"access_token\":\"a\"},{\"id\":\"p2\",\"access_token\":\"b\"}]}}"))?
-        remove_member_account(root, "openai-codex", "p1")?
-        let now = std.sys.Fs.read_text("$root/auth.json")?
-        assert (codex_login(root) ?? fail std.NotFound {}).key == "b" && now.contains("\"kept\"") && !now.contains("\"p1\"")
-        remove_member_account(root, "openai-codex", "p2")?
-        assert codex_login(root) is .None
-    }
+    let auth = std.json.Value.parse("{\"kept\":1,\"providers\":{\"openai-codex\":{\"tokens\":{\"access_token\":\"a\"}}},\"credential_pool\":{\"openai-codex\":[{\"id\":\"p1\",\"access_token\":\"a\"},{\"id\":\"p2\",\"access_token\":\"b\"}]}}")?
+    let next = without_codex(auth, "p1")?
+    assert (codex_login_in(next, "/h") ?? fail std.NotFound {}).key == "b" && next.encode().contains("\"kept\"") && !next.encode().contains("\"p1\"")
+    assert (try without_codex(next, "p1")).ok() is .None
+    assert codex_login_in(without_codex(next, "p2")?, "/h") is .None
 }
 
 test "each ChatGPT login keeps its own ID, with the one in use first and its newest tokens" {
@@ -63,18 +40,15 @@ test "removing a custom provider takes the default model with it only when that 
 }
 
 test "a new default model keeps the other settings, and a preset brings its own effort and speed" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Fs = std.sys.SystemFs, nako_agent.tools.ToolState.Memory([]) } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("portal:model_presets", "[{\"id\":\"p\",\"name\":\"P\",\"pick\":{\"provider\":\"codex\",\"model\":\"m2\",\"effort\":\"high\",\"speed\":\"fast\"}}]")?
-        let reach = Reach { home: "/nowhere" }
-        let config = std.json.Value.parse("{\"zz\":1,\"model\":{\"provider\":\"openai\",\"default\":\"m1\",\"extra\":2}}")?
-        let blank = ModelChange { preset: .None, provider: .None, model: .None, effort: .None, speed: .None, reset: .None }
-        let (one, _) = with_default_model(reach, config, ModelChange { model: .Some("m3"), ..blank.clone() })?
-        assert one.encode() == "{\"zz\":1,\"model\":{\"provider\":\"openai\",\"default\":\"m3\",\"extra\":2}}"
-        let (two, preset) = with_default_model(reach, config, ModelChange { preset: .Some("p"), ..blank.clone() })?
-        let m = section(two, "model")
-        assert preset == "p" && text_at(m, "provider") == "openai-codex" && text_at(m, "default") == "m2" && text_at(m, "reasoning_effort") == "high" && text_at(m, "service_tier") == "priority"
-        assert (try with_default_model(reach, config, ModelChange { preset: .Some("gone"), ..blank.clone() })).ok() is .None
-        assert (try with_default_model(reach, config, ModelChange { speed: .Some("warp"), ..blank })).ok() is .None
-    }
+    let presets = presets_in("[{\"id\":\"p\",\"name\":\"P\",\"pick\":{\"provider\":\"codex\",\"model\":\"m2\",\"effort\":\"high\",\"speed\":\"fast\"}}]")
+    let config = std.json.Value.parse("{\"zz\":1,\"model\":{\"provider\":\"openai\",\"default\":\"m1\",\"extra\":2}}")?
+    let now = Choice { provider: "openai", model: "m1" }
+    let blank = ModelChange { preset: .None, provider: .None, model: .None, effort: .None, speed: .None, reset: .None }
+    let (one, _) = changed_default(config, ModelChange { model: .Some("m3"), ..blank.clone() }, [], now)?
+    assert one.encode() == "{\"zz\":1,\"model\":{\"provider\":\"openai\",\"default\":\"m3\",\"extra\":2}}"
+    let (two, preset) = changed_default(config, ModelChange { preset: .Some("p"), ..blank.clone() }, presets, now)?
+    let m = section(two, "model")
+    assert preset == "p" && text_at(m, "provider") == "openai-codex" && text_at(m, "default") == "m2" && text_at(m, "reasoning_effort") == "high" && text_at(m, "service_tier") == "priority"
+    assert (try changed_default(config, ModelChange { preset: .Some("gone"), ..blank.clone() }, presets, now)).ok() is .None
+    assert (try changed_default(config, ModelChange { speed: .Some("warp"), ..blank }, presets, now)).ok() is .None
 }

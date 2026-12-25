@@ -80,18 +80,20 @@ priv fn codex_logins(auth: std.json.Value) -> Vec<SavedLogin> fails { BadSignIns
     all
 }
 
+/// The folders themselves, without links, which could lead to someone else's.
+priv fn own_folders(found: Vec<std.sys.DirEntry>) -> Vec<str> { [e.name.clone() for e in found if e.kind is .Dir] }
+
 /// The Claude logins kept in folders of `home`. Only real folders count, never links.
 priv fn claude_saved(home: str) -> Vec<ProviderAccount> needs { std.sys.Fs } fails { BadSignIns } {
     let root = "$home/claude-logins"
     if !(std.sys.Fs.exists(root) ?? true) { return [] }
     let out: Vec<ProviderAccount> = []
     let folders = std.sys.Fs.list(root) ?? fail BadSignIns {}
-    for e in folders {
-        if !(e.kind is .Dir) { continue }
-        let who = section(read_own("$root/${e.name}/.claude.json")?, "oauthAccount")
-        let login = section(read_own("$root/${e.name}/.credentials.json")?, "claudeAiOauth")
+    for name in own_folders(folders) {
+        let who = section(read_own("$root/$name/.claude.json")?, "oauthAccount")
+        let login = section(read_own("$root/$name/.credentials.json")?, "claudeAiOauth")
         let email = text_at(who, "emailAddress")
-        out.push(ProviderAccount { id: e.name.clone(), label: first_of([email.clone(), "Claude"]), email, plan: first_of([text_at(who, "planDisplayName"), text_at(login, "subscriptionType")]), signed_in: text_at(login, "accessToken") != "" })
+        out.push(ProviderAccount { id: name.clone(), label: first_of([email.clone(), "Claude"]), email, plan: first_of([text_at(who, "planDisplayName"), text_at(login, "subscriptionType")]), signed_in: text_at(login, "accessToken") != "" })
     }
     out
 }
@@ -302,7 +304,12 @@ pub fn remove_member_account(home: str, provider: str, id: str, shared: bool = f
 }
 
 priv fn remove_codex(home: str, id: str) needs { std.sys.Fs, std.sys.Random } fails { BadSignIns, std.sys.IoError } {
-    let auth = read_own("$home/auth.json")?
+    save_json("$home/auth.json", without_codex(read_own("$home/auth.json")?, id)?)?
+}
+
+/// auth.json without one ChatGPT login. When it was the one in use, the next one takes its place.
+priv fn without_codex(saved: std.json.Value, id: str) -> std.json.Value fails { BadSignIns } {
+    let auth = saved.clone()
     let logins = codex_logins(auth)?
     let gone = logins.find({ l => l.account.id == id }) ?? fail BadSignIns {}
     let at: u64 = 0
@@ -316,5 +323,5 @@ priv fn remove_codex(home: str, id: str) needs { std.sys.Fs, std.sys.Random } fa
         if left.find({ r => text_at(r, "access_token") != "" }) is .Some(r) { let o = std.json.object(); o.push("tokens", r.clone()); next = .Some(o.finish()) }
         auth = nako_agent.mcp.put(auth, "providers", .Some(nako_agent.mcp.put(providers, "openai-codex", next)))
     }
-    save_json("$home/auth.json", nako_agent.mcp.put(auth, "credential_pool", .Some(nako_agent.mcp.put(section(auth, "credential_pool"), "openai-codex", .Some(json_list(left))))))?
+    nako_agent.mcp.put(auth, "credential_pool", .Some(nako_agent.mcp.put(section(auth, "credential_pool"), "openai-codex", .Some(json_list(left)))))
 }

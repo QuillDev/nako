@@ -17,10 +17,10 @@ priv const PROFILE_FIELDS: str = "slack_id discord_id portal_account permissions
 pub struct ActiveMember { pub account: str, pub name: str, pub role: str }
 
 /// The tools this owner chat gets. `team_permissions` needs a team workspace.
-pub fn access_specs(s: nako_agent.db.Session) -> Vec<nako_agent.tools.ToolSpec> needs { sql.Db } fails { sql.Error, Refused } {
+pub fn access_specs(s: nako_agent.db.Session, config: Config) -> Vec<nako_agent.tools.ToolSpec> {
     if !is_access_chat(s) { return [] }
     let out = [nako_agent.tools.ToolSpec { name: "access_manage", description: MANAGE_ABOUT.clone(), schema: MANAGE_SCHEMA.clone(), deferred: true }]
-    if default_profile(get_config()?) is .Some(_) { out.push(nako_agent.tools.ToolSpec { name: "team_permissions", description: TEAM_ABOUT.clone(), schema: TEAM_SCHEMA.clone(), deferred: true }) }
+    if default_profile(config) is .Some(_) { out.push(nako_agent.tools.ToolSpec { name: "team_permissions", description: TEAM_ABOUT.clone(), schema: TEAM_SCHEMA.clone(), deferred: true }) }
     out
 }
 
@@ -62,6 +62,15 @@ priv fn grant_access(c: Config, platform: str, users: Vec<str>) -> Vec<str> need
     now
 }
 
+pub fn access_change(args: std.json.Value, said: str) -> (str, Vec<str>) fails { Refused } {
+    let action = json_text(args, "action") ?? ""
+    let list = json_text(args, "list") ?? ""
+    let ids = if json_has(args, "ids") { string_list(json_get(args, "ids"))? } else { [] }
+    let words = id_words(said)
+    if (action != "add" && action != "remove") || !LISTS.split(" ").contains(list) || ids.len() == 0 || ids.any({ id => id == "" || !words.contains(id) }) { fail Refused { why: "Ask the owner for exact IDs and list." } }
+    (list, ids)
+}
+
 priv fn manage_lists(args: std.json.Value, said: str) -> std.json.Value needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
     let action = json_text(args, "action") ?? ""
     let names = LISTS.split(" ")
@@ -71,10 +80,7 @@ priv fn manage_lists(args: std.json.Value, said: str) -> std.json.Value needs { 
         for n in names { all.push(json_strings(access_list(n)?)) }
         return json_object(names, all)
     }
-    let list = json_text(args, "list") ?? ""
-    let ids = if json_has(args, "ids") { string_list(json_get(args, "ids"))? } else { [] }
-    let words = id_words(said)
-    if (action != "add" && action != "remove") || !names.contains(list) || ids.len() == 0 || ids.any({ id => id == "" || !words.contains(id) }) { fail Refused { why: "Ask the owner for exact IDs and list." } }
+    let (list, ids) = access_change(args, said)?
     let c = get_config()?
     let now = if action == "remove" { access_remove(list, ids)? } else if default_profile(c) is .Some(_) && (list == "slack-users" || list == "discord-users") {
         grant_access(c, if list == "slack-users" { "slack" } else { "discord" }, ids)?
@@ -156,6 +162,12 @@ priv fn save_slack(c: Config, slack: std.json.Value) needs { sql.Db } fails { sq
 priv fn count_up(v: std.json.Value, key: str) -> std.json.Value { std.json.Value.from_i64((json_get(v, key).as_i64() ?? 0) + 1) }
 
 priv fn team_defaults(c: Config, a: TeamAsk) -> std.json.Value needs { sql.Db } fails { sql.Error, Refused } {
+    let slack = changed_defaults(c, a)
+    if a.action == "set_defaults" { save_slack(c, slack)? }
+    json_object(["permissions", "instructions"], [json_get(json_get(slack, "default_profile"), "permissions"), json_opt(json_text(slack, "profile_instructions"))])
+}
+
+priv fn changed_defaults(c: Config, a: TeamAsk) -> std.json.Value {
     let slack = c.slack()
     if a.action == "set_defaults" {
         let profile = json_get(slack, "default_profile")
@@ -167,9 +179,8 @@ priv fn team_defaults(c: Config, a: TeamAsk) -> std.json.Value needs { sql.Db } 
             slack = json_with(slack, "profile_instructions", json_str(i))
             slack = json_with(slack, "instructions_version", count_up(slack, "instructions_version"))
         }
-        save_slack(c, slack)?
     }
-    json_object(["permissions", "instructions"], [json_get(json_get(slack, "default_profile"), "permissions"), json_opt(json_text(slack, "profile_instructions"))])
+    slack
 }
 
 /// Who has access now, by the kind of ID.
@@ -345,14 +356,10 @@ priv fn edit_team(c: Config, a: TeamAsk, r: Roster, defaults: Profile, said: str
     if json_text(person, "portal_account") is .Some(id) && !r.active("portal_account", id) { fail Refused { why: "Choose an active Portal member." } }
     if admit && slack_id is .Some(id) && r.blocked.contains(id) { fail Refused { why: "Unblock this Slack ID first." } }
     if !admit && !r.active(a.ids[0], json_text(a.given, a.ids[0]) ?? "") { fail Refused { why: "Choose an active team member from list." } }
-    let original = json_text(person, "permissions") ?? defaults.permissions.clone()
+    let original = person.clone()
     let shown = if admit { person.clone() } else { shown_person(r, person) }
     if a.action != "show" {
-        // Full permissions replace the defaults and extras add to them, so setting one drops the other.
-        if a.action == "clear" || json_has(a.given, "extras") { person = json_without(person, ["permissions"]) }
-        if a.action == "clear" || json_has(a.given, "permissions") { person = json_without(person, ["extras"]) }
-        for k in ["permissions", "extras", "context", "name"] { if json_has(a.given, k) { person = json_with(person, k, json_get(a.given, k)) } }
-        if a.email is .Some(mail) { person = match mail { .Some(m) => json_with(person, "google_email", json_str(m)), .None => json_without(person, ["google_email"]) } }
+        person = changed_person(person, a)
         check_connections(person)?
         let (slack, saved) = with_person(c.slack(), person)
         save_slack(c, slack)?
@@ -360,9 +367,24 @@ priv fn edit_team(c: Config, a: TeamAsk, r: Roster, defaults: Profile, said: str
         // Only the IDs in this message are let in. Editing a linked person never restores one that was removed.
         if admit { for p in ["slack", "discord"] { if json_text(a.given, "${p}_id") is .Some(id) { let _ = grant_access(c, p, [id.clone()])? } } }
     }
+    permission_details(shown, person, original, defaults)
+}
+
+priv fn changed_person(person: std.json.Value, a: TeamAsk) -> std.json.Value {
+    let updated = person.clone()
+    // Full permissions replace the defaults and extras add to them, so setting one drops the other.
+    if a.action == "clear" || json_has(a.given, "extras") { updated = json_without(updated, ["permissions"]) }
+    if a.action == "clear" || json_has(a.given, "permissions") { updated = json_without(updated, ["extras"]) }
+    for k in ["permissions", "extras", "context", "name"] { if json_has(a.given, k) { updated = json_with(updated, k, json_get(a.given, k)) } }
+    if a.email is .Some(mail) { updated = match mail { .Some(m) => json_with(updated, "google_email", json_str(m)), .None => json_without(updated, ["google_email"]) } }
+    updated
+}
+
+priv fn permission_details(before: std.json.Value, person: std.json.Value, original: std.json.Value, defaults: Profile) -> std.json.Value {
+    let shown = before.clone()
     if person is .Object { keys, values } { for i in 0..keys.len() { shown = json_with(shown, keys.get(i), values.get(i).clone()) } }
     let own = json_text(person, "permissions")
-    shown = json_with(shown, "original", json_str(original))
+    shown = json_with(shown, "original", json_str(json_text(original, "permissions") ?? defaults.permissions.clone()))
     shown = json_with(shown, "default_permissions", json_str(defaults.permissions))
     shown = json_with(shown, "effective", json_str(join_filled([own.clone() ?? defaults.permissions.clone(), json_text(person, "extras") ?? ""], "\n\n")))
     json_with(shown, "inherits_default", .Bool { value: own is .None })

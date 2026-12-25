@@ -31,14 +31,19 @@ pub fn saved_token(home: str, name: str) -> str needs { std.sys.Fs } { nako_agen
 priv fn can_renew(home: str, name: str) -> bool needs { std.sys.Fs } { nako_agent.tools.arg_text(read_saved(token_file(home, name, "")), "refresh_token") != "" }
 
 /// When the login should be renewed, a minute before it ends. None when it can't be or needn't.
-pub fn renew_at(home: str, name: str) -> Option<f64> needs { std.sys.Fs } {
-    let t = read_saved(token_file(home, name, ""))
+pub fn renew_at(home: str, name: str) -> Option<f64> needs { std.sys.Fs } { renewal_time(read_saved(token_file(home, name, ""))) }
+
+priv fn renewal_time(t: std.json.Value) -> Option<f64> {
     if nako_agent.tools.arg_text(t, "access_token") == "" || nako_agent.tools.arg_text(t, "refresh_token") == "" { return .None }
     match part(t, "expires_at").as_f64() { .Some(end) => .Some(end - 60.0), .None => .None }
 }
 
 /// Saves what the sign-in server sent. A renewal often leaves out the refresh token, so the old one is kept. `both` uses the given one in any case.
 priv fn save_tokens(home: str, name: str, said: std.json.Value, old_refresh: str, both: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    save_private(token_file(home, name, ""), kept_tokens(said, old_refresh, both, wall_seconds()))?
+}
+
+priv fn kept_tokens(said: std.json.Value, old_refresh: str, both: bool, at: f64) -> std.json.Value {
     let o = std.json.object()
     for key in ["access_token", "id_token", "token_type"] { if nako_agent.tools.arg_opt(said, key) is .Some(v) { o.push(key, nako_agent.tools.text(v)) } }
     let raw = part(said, "expires_in")
@@ -48,8 +53,16 @@ priv fn save_tokens(home: str, name: str, said: std.json.Value, old_refresh: str
     let refresh = nako_agent.tools.arg_text(said, "refresh_token")
     if refresh == "" || both { refresh = old_refresh.clone() }
     if refresh != "" { o.push("refresh_token", nako_agent.tools.text(refresh)) }
-    if lasts > 0.0 { o.push("expires_at", std.json.Value.from_f64(wall_seconds() + lasts)) }
-    save_private(token_file(home, name, ""), o.finish())?
+    if lasts > 0.0 { o.push("expires_at", std.json.Value.from_f64(at + lasts)) }
+    o.finish()
+}
+
+/// The login as it is saved once its server replaced `was` in an ordinary answer. None when a newer login is there already.
+priv fn rotated_tokens(saved: std.json.Value, was: str, now: str, lasts: Option<f64>, at: f64) -> Option<std.json.Value> {
+    if was == "" || now == "" || now == was || nako_agent.tools.arg_text(saved, "access_token") != was { return .None }
+    let next = put(saved, "access_token", .Some(nako_agent.tools.text(now)))
+    if lasts is .Some(s) { next = put(next, "expires_in", .Some(std.json.Value.from_f64(s))) }
+    .Some(kept_tokens(next, now, true, at))
 }
 
 /// Encodes a form the way browsers do.
@@ -128,14 +141,17 @@ priv fn ask_tokens(secure: nako_agent.model.Secure, meta: std.json.Value, client
     }
 }
 
+priv fn needs_renewal(t: std.json.Value, refused: bool, at: f64) -> bool {
+    if nako_agent.tools.arg_text(t, "refresh_token") == "" { return false }
+    refused || (renewal_time(t) ?? return false) <= at
+}
+
 /// Renews a login that is over or nearly so, or any renewable one when `refused` says the server turned it down.
 /// Callers must take turns: a refresh token often works only once.
 pub fn renew_login(secure: nako_agent.model.Secure, home: str, name: str, refused: bool)
     needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
 {
-    if !can_renew(home, name) { return }
-    let due = renew_at(home, name) ?? if refused { 0.0 } else { return }
-    if !refused && due > wall_seconds() { return }
+    if !needs_renewal(read_saved(token_file(home, name, "")), refused, wall_seconds()) { return }
     let meta = read_saved(token_file(home, name, ".meta"))
     let client = read_saved(token_file(home, name, ".client"))
     if !meta.is_object() || !client.is_object() { fail SignInFailed { why: "Cannot refresh $name: missing ${if meta.is_object() { "client" } else { "metadata" }} file" } }

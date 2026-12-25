@@ -34,11 +34,23 @@ pub fn take_claim(s: Session, server: str, token: str) -> Option<Claim> needs { 
     if n == 1 { .Some(c) } else { .None }
 }
 
+priv struct SavedClaim { server: str, token: str, expires: i64 }
+
+priv fn saved_claim(row: Option<str>) -> Option<SavedClaim> {
+    let v = std.json.Value.parse(row ?? return .None) ?? return .None
+    .Some(SavedClaim { server: nako_agent.tools.arg_text(v, "server"), token: nako_agent.tools.arg_text(v, "token"), expires: (v.get_view("expires") ?? return .None).as_i64() ?? return .None })
+}
+
+/// Who besides `server` holds the chat now.
+priv fn other_holder(row: Option<str>, server: str, at: i64) -> Option<str> {
+    match saved_claim(row) { .Some(c) if c.expires > at && c.server != server => .Some(c.server.clone()), _ => .None }
+}
+
+priv fn is_same_claim(row: Option<str>, c: Claim) -> bool { match saved_claim(row) { .Some(held) => held.token == c.token, .None => false } }
+
 /// The other server working in this chat, if one is.
 pub fn claim_holder(s: Session, server: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = claim_key(s)
-    let at = wall_ms()
-    sql"SELECT json_extract(value, '$$.server') FROM kv WHERE key = $key AND json_extract(value, '$$.expires') > $at AND json_extract(value, '$$.server') <> $server".scalar_opt<str>()?
+    other_holder(get_kv(claim_key(s))?, server, wall_ms())
 }
 
 /// The owner's Portal chats that other servers hold: each claim's key, with the server as its value.
@@ -62,6 +74,5 @@ pub fn release_claim(c: Claim) needs { sql.Db } fails { sql.Error } {
 
 /// Call first in a write transaction: its lock keeps the answer true until the commit.
 pub fn check_claim(c: Claim) needs { sql.Db } fails { sql.Error, ClaimLost } {
-    let held = sql"SELECT json_extract(value, '$$.token') FROM kv WHERE key = ${c.key}".scalar_opt<str>()?
-    if held != .Some(c.token.clone()) { fail ClaimLost { key: c.key.clone() } }
+    if !is_same_claim(get_kv(c.key)?, c) { fail ClaimLost { key: c.key.clone() } }
 }

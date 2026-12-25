@@ -6,14 +6,14 @@ test "a multipart message keeps its text, id and file bytes" {
     body.push_str("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a/pic.png\"\r\nContent-Type: image/png\r\n\r\n")
     body.push_bytes(b"\x00\r\n--\xff")
     body.push_str("\r\n--b--\r\n")
-    let form = read_form("multipart/form-data; boundary=b", body)?
+    let form = read_multipart(body, "b")?
     assert form.text == "line one\nline two" && form.id == .Some("m1") && form.files.len() == 1
     assert form.files[0].filename == "pic.png" && form.files[0].content_type == "image/png"
     assert std.enc.hex_str(form.files[0].data) == "000d0a2d2dff"
 }
 
 test "a cut-off multipart body is refused" {
-    assert (try read_form("multipart/form-data; boundary=b", std.bytes.of_str("--b\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nhi"))) is .Err(_)
+    assert (try read_multipart(std.bytes.of_str("--b\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nhi"), "b")) is .Err(_)
 }
 
 test "chat tags and pull request links are found in message text" {

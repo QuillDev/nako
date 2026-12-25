@@ -1,16 +1,17 @@
 /// Saved logins: their codes, and the sites they may be used on.
 namespace nako_server
 
-priv fn code_at(secret: str, seconds: i64) -> str { match totp_at(secret, seconds * 1000) { .Some(c) => c.code.clone(), .None => "none" } }
-
-priv fn allowed(page: str, saved: str) -> bool { is_for_page(std.url.parse(page) ?? return false, [saved.clone()]) }
+priv fn login_site(host: str, scheme: str = "https", port: Option<u16> = .None) -> std.url.Url {
+    example_url("$scheme://$host/", scheme, host, port, "/", "", .None)
+}
 
 test "one-time codes match the examples in RFC 6238" {
-    let sha1 = "otpauth://totp/x?digits=8&secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    let sha256 = "otpauth://totp/x?digits=8&algorithm=SHA256&secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA"
-    assert code_at(sha1, 59) == "94287082" && code_at(sha1, 1_111_111_109) == "07081804"
-    assert code_at(sha256, 59) == "46119246"
-    assert code_at("steam://ABC", 59) == "none"
+    let key = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    let sha1 = otp_rule("otpauth", "totp", key, "sha1", "8", "30") ?? fail refuse("bad sha1 rule")
+    let sha256 = otp_rule("otpauth", "totp", "${key}GEZDGNBVGY3TQOJQGEZA", "SHA256", "8", "30") ?? fail refuse("bad sha256 rule")
+    assert totp_code(sha1, 59000).code == "94287082" && totp_code(sha1, 1_111_111_109_000).code == "07081804"
+    assert totp_code(sha256, 59000).code == "46119246"
+    assert otp_rule("steam", "ABC", key, "sha1", "8", "30").is_none()
 }
 
 test "a new passkey may cover a parent domain, but never one that other people's sites share" {
@@ -19,12 +20,12 @@ test "a new passkey may cover a parent domain, but never one that other people's
 }
 
 test "a login is only offered on the site it was saved for" {
-    assert allowed("https://app.acme.test/login", "app.acme.test")
-    assert allowed("https://www.acme.test", "https://acme.test")
-    assert allowed("https://accounts.google.com", "https://mail.google.com")
-    assert !allowed("https://evil.test", "https://acme.test")
-    assert !allowed("https://acme.test.evil.test", "https://acme.test")
-    assert !allowed("http://acme.test", "https://acme.test")
-    assert !allowed("https://acme.test:444", "https://acme.test")
-    assert !allowed("https://one.okta.com", "https://two.okta.com")
+    assert login_matches(login_site("app.acme.test"), login_site("app.acme.test"))
+    assert login_matches(login_site("www.acme.test"), login_site("acme.test"))
+    assert login_matches(login_site("accounts.google.com"), login_site("mail.google.com"))
+    assert !login_matches(login_site("evil.test"), login_site("acme.test"))
+    assert !login_matches(login_site("acme.test.evil.test"), login_site("acme.test"))
+    assert !login_matches(login_site("acme.test", "http"), login_site("acme.test"))
+    assert !login_matches(login_site("acme.test", "https", .Some(444)), login_site("acme.test"))
+    assert !login_matches(login_site("one.okta.com"), login_site("two.okta.com"))
 }

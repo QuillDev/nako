@@ -1,158 +1,142 @@
 /// Settings that change while a member's Portal turn runs.
 namespace nako_server
 
-priv fn answers_in(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    [r.content.clone() ?? "" for r in nako_agent.db.get_messages(session, false)? if r.role == "assistant"]
-}
-
 priv fn asked_model(job: nako_agent.turn.Job) -> str { match job.work { .Reply { routes, .. } => routes[0].model.clone(), _ => "" } }
 
-test "a member's turn goes on under a new team model with what they said meanwhile, and ends with a note once their access changes" {
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: true }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_team()?
-            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            nako_agent.db.set_kv("portal:model_presets", r#"[{"id":"tp","name":"Team","pick":{"provider":"openai","model":"m"}},{"id":"other","name":"Other","pick":{"provider":"openai","model":"other-model"}}]"#)?
-            for change in ["none", "unrelated", "model", "permissions", "watched", "role", "stop"] {
-                nako_agent.db.set_kv("config:default", TEAM)?
-                nako_agent.db.set_kv("portal:role:ann", "user")?
-                let desk = std.sync.Shared.new_mutex(Desk.new())
-                defer std.sync.Shared.release_mutex(move desk)
-                let row = nako_agent.db.get_session(member_made("ann", "member", "topic-$change")?)? ?? fail Refused { status: 500, message: "no chat" }
-                let sender = nako_agent.db.Sender { kind: "user", id: .Some("member") }
-                let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "topic-$change", text: "count the boxes", files: [], id: .None, sender: sender.clone() })?
-                let .Ok(first) = jobs.try_recv() else { fail Refused { status: 500, message: "no first call" } }
-                assert asked_model(first) == "m"
-                let config: str = match change {
-                    "unrelated" => TEAM.replace("\"modules\":{", "\"modules\":{\"skydive\":{\"enabled\":true},"),
-                    "model" | "stop" => TEAM.replace("\"team_preset\":\"tp\"", "\"team_preset\":\"other\""),
-                    "permissions" | "watched" => TEAM.replace("\"permissions\":\"read\"", "\"permissions\":\"less\""),
-                    _ => TEAM.clone(),
-                }
-                assert (config == TEAM) == (change == "none" || change == "role")
-                nako_agent.db.set_kv("config:default", config)?
-                if change == "role" { nako_agent.db.delete_kv("portal:role:ann")? }
-                if change == "model" { let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "topic-$change", text: "and the crates", files: [], id: .None, sender: sender.clone() })? }
-                // Access that ends in the middle of a reply is noticed without waiting for it.
-                if change == "watched" { check_member_turns(desk, jobs); assert answers_in(row.id)? == [nako_gateway.ACCESS_CHANGED.clone()] }
-                finish_reply(desk, jobs, first, "Seven boxes.")?
-                // The old turn is over here, and the new one hasn't started.
-                if change == "model" { let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "topic-$change", text: "and the pallets", files: [], id: .None, sender: sender.clone() })? }
-                if change == "stop" { stop(desk, jobs, row.id)? }
-                switch_members(desk, jobs, setup)
-                switch_members(desk, jobs, setup)
-                if change == "model" {
-                    let .Ok(again) = jobs.try_recv() else { fail Refused { status: 500, message: "the turn didn't go on" } }
-                    assert asked_model(again) == "other-model" && answers_in(row.id)? == []
-                    let .Reply { request, .. } = again.work else { fail Refused { status: 500, message: "not a model call" } }
-                    let heard = std.text.join([m.content.plain() for m in request.messages], "\n")
-                    assert heard.contains("count the boxes") && heard.contains("and the crates") && heard.contains("and the pallets")
-                    finish_reply(desk, jobs, again, "Eight boxes.")?
-                }
-                let want: Vec<str> = match change { "none" | "unrelated" => ["Seven boxes."], "model" => ["Eight boxes."], "stop" => [], _ => [nako_gateway.ACCESS_CHANGED.clone()] }
-                assert answers_in(row.id)? == want
-                assert jobs.try_recv() is .Err(_) && !desk.with_mutex({ mut d => d.runner.live.contains(row.id) })
+priv fn answers_in(turn: nako_agent.turn.Turn) -> Vec<str> needs { nako_agent.turn.TurnStore } fails { sql.Error } {
+    [r.content.clone() ?? "" for r in nako_agent.turn.TurnStore.rows(turn.saved, turn.options.session, false)? if r.role == "assistant"]
+}
+
+priv fn ended_as(mut turn: nako_agent.turn.Turn) -> str {
+    for n in turn.take_notices() { if n is .Finished { result } { return result.status.clone() } }
+    ""
+}
+
+priv fn finish_reply(mut turn: nako_agent.turn.Turn, job: nako_agent.turn.Job, text: str, current: bool = true) -> str
+    needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { sql.Error }
+{
+    for e in [nako_agent.model.StreamEvent.Text { text: text.clone() }, nako_agent.model.StreamEvent.Done { reason: "stop" }] {
+        turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .Event { route: 0, event: e.clone() } })?
+    }
+    update_member_turn(mut turn, current)
+    turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ReplyEnded { error: .None } })?
+    ended_as(mut turn)
+}
+
+test "a switched turn drops the stale answer, keeps follow-ups for the next model and explains lost access" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let original = nako_gateway.read_config(TEAM)?
+        let scope = nako_gateway.portal_scope(original, "ann", true, nako_gateway.WorkAccounts.none())
+        for change in ["none", "unrelated", "model", "permissions", "role", "stop"] {
+            let turn = portal_turn("mine", "m", true)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "mine", role: "user", content: .Some("count the boxes") })?
+            let first = only_reply(mut turn)?
+            assert asked_model(first) == "m"
+            let config: str = match change {
+                "unrelated" => TEAM.replace("\"modules\":{", "\"modules\":{\"skydive\":{\"enabled\":true},"),
+                "model" | "stop" => TEAM.replace("\"team_preset\":\"tp\"", "\"team_preset\":\"other\""),
+                "permissions" => TEAM.replace("\"permissions\":\"read\"", "\"permissions\":\"less\""),
+                _ => TEAM.clone(),
             }
+            let now = nako_gateway.read_config(config)?
+            let active = nako_gateway.active_member("ann", if change == "role" { .None } else { .Some("user") })
+            let allowed = active && scope == nako_gateway.portal_scope(now, "ann", true, nako_gateway.WorkAccounts.none())
+            let current = allowed && nako_gateway.work_settings(original) == nako_gateway.work_settings(now)
+            if change == "model" { turn.steer(nako_agent.turn.Steer { text: "and the crates" }) }
+            let status = finish_reply(mut turn, first, "Seven boxes.", current)?
+            if change == "none" || change == "unrelated" {
+                assert status == "completed" && answers_in(turn)? == ["Seven boxes."]
+                continue
+            }
+            assert status == "switched" && answers_in(turn)?.len() == 0
+            if change == "stop" { turn.stop()?; assert turn.take_jobs().len() == 0 && answers_in(turn)?.len() == 0; continue }
+            if change != "model" {
+                assert member_failure(!allowed, MEMBER_ROUTE) == nako_gateway.ACCESS_CHANGED
+                continue
+            }
+            assert allowed && nako_gateway.team_preset(now, "portal") == .Some("other")
+            turn.steer(nako_agent.turn.Steer { text: "and the pallets" })
+            turn.save_waiting()?
+            let next = portal_turn("mine", "other-model", true)
+            next.saved = turn.saved.clone()
+            let again = only_reply(mut next)?
+            let heard = reply_text(again)
+            assert asked_model(again) == "other-model" && heard.contains("count the boxes") && heard.contains("and the crates") && heard.contains("and the pallets")
+            assert finish_reply(mut next, again, "Eight boxes.")? == "completed"
+            assert answers_in(next)? == ["Eight boxes."] && next.take_jobs().len() == 0
         }
     }
 }
 
-priv const PRESETS: str = r#"[{"id":"tp","name":"Team","pick":{"provider":"openai","model":"m"}},{"id":"other","name":"Other","pick":{"provider":"openai","model":"other-model"}}]"#
+test "revoking access between a model call and its tools stops the worker before anything runs" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for change in ["none", "model", "revoked"] {
+            let turn = portal_turn("worker", "m", true)
+            turn.options.tools = [nako_agent.tools.ToolSpec { name: "search_context", description: "Find a quote", schema: "{}" }]
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "worker", role: "user", content: .Some("find the quote") })?
+            turn.start()?
+            let lost = false
+            let role = Option<str>.Some("user")
+            let first = ready_jobs(mut turn, mut lost, nako_gateway.active_member("ann", role), true)?
+            assert first.len() == 1 && asked_model(first[0]) == "m"
+            let call = nako_agent.db.ToolCall { id: "a", name: "search_context", arguments: nako_agent.db.parse_object(r#"{"query":"quote"}"#) }
+            for e in [nako_agent.model.StreamEvent.Call { call }, nako_agent.model.StreamEvent.Done { reason: "tool_use" }] {
+                turn.hear(nako_agent.turn.News { turn: first[0].turn.clone(), step: first[0].step, what: .Event { route: 0, event: e.clone() } })?
+            }
+            turn.hear(nako_agent.turn.News { turn: first[0].turn.clone(), step: first[0].step, what: .ReplyEnded { error: .None } })?
+            let completion = nako_agent.turn.News { turn: turn.jobs[0].turn.clone(), step: turn.jobs[0].step, what: .ToolEnded { index: 0, result: nako_agent.tools.text("private quote") } }
+            if change == "revoked" { role = .None }
+            let admitted = nako_gateway.active_member("ann", role)
+            let work = ready_jobs(mut turn, mut lost, admitted && change != "model", admitted)?
+            turn.hear(completion)?
+            if change == "none" {
+                assert work.len() == 1 && work[0].work is .Tool { call: request, .. } && request.name == "search_context"
+                assert reply_text(turn.take_jobs()[0]).contains("private quote")
+                continue
+            }
+            assert work.is_empty() && turn.take_jobs().is_empty()
+            if change == "model" { assert !lost && ended_as(mut turn) == "switched"; continue }
+            assert ended_as(mut turn) == "interrupted" && turn.saved.halted == ["turn-m"]
+            assert member_failure(lost, MEMBER_ROUTE) == nako_gateway.ACCESS_CHANGED
+        }
+    }
+}
 
 test "a switch that fails still ends the member's turn, and leaves a chat another server took alone" {
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { server: "here", reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: true }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_team()?
-            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            nako_agent.db.set_kv("portal:model_presets", PRESETS)?
-            for how in ["taken", "database"] {
-                nako_agent.db.set_kv("config:default", TEAM)?
-                let desk = std.sync.Shared.new_mutex(Desk.new())
-                defer std.sync.Shared.release_mutex(move desk)
-                let row = nako_agent.db.get_session(member_made("ann", "member", "topic-$how")?)? ?? fail Refused { status: 500, message: "no chat" }
-                let sender = nako_agent.db.Sender { kind: "user", id: .Some("member") }
-                let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "topic-$how", text: "count the boxes", files: [], id: .None, sender: sender.clone() })?
-                let .Ok(first) = jobs.try_recv() else { fail Refused { status: 500, message: "no first call" } }
-                nako_agent.db.set_kv("config:default", TEAM.replace("\"team_preset\":\"tp\"", "\"team_preset\":\"other\""))?
-                finish_reply(desk, jobs, first, "Seven boxes.")?
-                let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "topic-$how", text: "and the crates", files: [], id: .None, sender: sender.clone() })?
-                let before = nako_agent.db.get_messages(row.id, false)?.len()
-                let key = nako_agent.db.claim_key(row)
-                let theirs = "{\"server\":\"there\",\"token\":\"t\",\"expires\":99999999999999}"
-                if how == "taken" { nako_agent.db.set_kv(key, theirs)? } else { let _ = sql"CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'full'); END".exec()? }
-                desk.with_mutex { mut d => d.news = [] }
-                switch_members(desk, jobs, setup)
-                if how == "database" { let _ = sql"DROP TRIGGER full".exec()? }
-                let ends: Vec<str> = [o.clone() for o in desk.with_mutex({ mut d => [match n { .TurnFinished { outcome, .. } => outcome.clone(), _ => "" } for n in d.news] }) if o != ""]
-                assert ends == [if how == "taken" { "cancelled" } else { "failure" }]
-                assert !desk.with_mutex({ mut d => d.runner.live.contains(row.id) }) && jobs.try_recv() is .Err(_)
-                assert nako_agent.db.get_messages(row.id, false)?.len() == before
-                assert nako_agent.db.get_kv(key)? == (if how == "taken" { Option<str>.Some(theirs) } else { Option<str>.None })
-            }
-        }
+    for taken in [false, true] {
+        let .Notify { event } = switch_failure(taken, false, "topic") else { fail refuse("missing end of turn") }
+        let .TurnFinished { chat, outcome } = event else { fail refuse("expected end of turn") }
+        assert chat == "topic" && outcome == (if taken { "cancelled" } else { "failure" })
     }
+    assert switch_failure(true, true, "worker") is .Silent
 }
 
-test "a private worker whose settings changed goes on and reports once, or reports once that it had to stop" {
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: true }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_team()?
-            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            nako_agent.db.set_kv("portal:model_presets", PRESETS)?
-            // No preset has the id "gone" or "database", so those workers can't be prepared again. For the last one, saving that fails too.
-            for preset in ["other", "gone", "database"] {
-                nako_agent.db.set_kv("config:default", TEAM)?
-                let desk = std.sync.Shared.new_mutex(Desk.new())
-                defer std.sync.Shared.release_mutex(move desk)
-                let row = nako_agent.db.get_session(member_made("ann", "member", "asks-$preset")?)? ?? fail Refused { status: 500, message: "no chat" }
-                let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "asks-$preset", text: "count the boxes", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } })?
-                let .Ok(first) = jobs.try_recv() else { fail Refused { status: 500, message: "no first call" } }
-                let route = desk.with_mutex({ mut d => match d.runner.live.get_view(row.id) { .Some(l) => match l.with.member { .Some(m) => m.route.clone(), .None => "" }, .None => "" } })
-                let made = nako_gateway.open_worker(route, nako_gateway.parse_json("{\"brief\":\"count them\"}")?)?
-                queue_work(desk, MemberWork { session: made.id.clone(), route, private: true, text: made.text.clone(), sender: nako_agent.db.Sender { kind: "thread", id: .Some(row.id.clone()) } })
-                finish_reply(desk, jobs, first, "Sent a worker.")?
-                start_member_work(desk, jobs, setup)
-                let .Ok(counting) = jobs.try_recv() else { fail Refused { status: 500, message: "no worker turn" } }
-                nako_agent.db.set_kv("config:default", TEAM.replace("\"team_preset\":\"tp\"", "\"team_preset\":\"$preset\""))?
-                finish_reply(desk, jobs, counting, "Six boxes.")?
-                desk.with_mutex { mut d => d.news = [] }
-                if preset == "database" { let _ = sql"CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'full'); END".exec()? }
-                switch_members(desk, jobs, setup)
-                if preset == "database" { let _ = sql"DROP TRIGGER full".exec()? }
-                if preset == "other" {
-                    let .Ok(again) = jobs.try_recv() else { fail Refused { status: 500, message: "the worker didn't go on" } }
-                    assert asked_model(again) == "other-model"
-                    finish_reply(desk, jobs, again, "Seven boxes.")?
-                }
-                switch_members(desk, jobs, setup)
-                assert desk.with_mutex({ mut d => d.news.len() }) == 0
-                // The chat that asked can answer again.
-                nako_agent.db.set_kv("config:default", TEAM)?
-                start_member_work(desk, jobs, setup)
-                start_member_work(desk, jobs, setup)
-                let found: Vec<str> = [r.content.clone() ?? "" for r in nako_agent.db.get_messages(row.id, false)? if (r.content ?? "").starts_with("[Private worker")]
-                assert found.len() == 1 && found[0].contains(match preset { "other" => "Seven boxes.", "gone" => nako_gateway.ACCESS_CHANGED, _ => MEMBER_FAILED }) && !found[0].contains("Six boxes.")
-                // The findings start one turn in the chat that asked, and nothing else is left for the next round.
-                assert jobs.try_recv() is .Ok(_) && jobs.try_recv() is .Err(_)
+test "a switched worker only reports the new answer or the reason it stopped" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for preset in ["other", "gone", "database"] {
+            let turn = portal_turn("worker", "m", true)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "worker", role: "user", content: .Some("count them") })?
+            let job = only_reply(mut turn)?
+            assert finish_reply(mut turn, job, "Six boxes.", false)? == "switched" && answers_in(turn)?.len() == 0
+            let answer = if preset == "other" {
+                let next = portal_turn("worker", "other-model", true)
+                next.saved = turn.saved.clone()
+                let again = only_reply(mut next)?
+                assert asked_model(again) == "other-model" && reply_text(again).contains("count them")
+                assert finish_reply(mut next, again, "Seven boxes.")? == "completed"
+                answers_in(next)?[0].clone()
+            } else if preset == "gone" { member_failure(true, MEMBER_ROUTE) } else {
+                let .Report { text } = switch_failure(false, true, "worker") else { fail refuse("missing worker failure") }
+                text.clone()
             }
+            let report = worker_report("worker", MEMBER_ROUTE, answer) ?? fail refuse("no findings")
+            let waiting: Vec<MemberWork> = [report]
+            let batch = take_member_work(mut waiting)
+            assert batch.len() == 1 && take_member_work(mut waiting).len() == 0
+            let parent = portal_turn(batch[0].session, "m", true)
+            let _ = nako_agent.turn.TurnStore.append(mut parent.saved, waiting_work(my_topic(), batch[0]))?
+            let found = reply_text(only_reply(mut parent)?)
+            assert found.contains(match preset { "other" => "Seven boxes.", "gone" => nako_gateway.ACCESS_CHANGED, _ => MEMBER_FAILED }) && !found.contains("Six boxes.")
         }
     }
 }

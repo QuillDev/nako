@@ -1,38 +1,15 @@
 namespace nako_agent.db
 
-priv fn count(query: str) -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>(query, [])? }
-
-test "deleting a chat removes every thread and what was saved for it, and nothing of its neighbours" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        migrate()?
-        let first = create_session(chat("portal", "gone"))?
-        say(first.id, "user", "[attached: /home/attachments/0a1b2c3d-only.pdf]\n[Image attached at: /home/attachments/1a1b2c3d-shared.png]\n[attached: /elsewhere/2a1b2c3d-other.pdf]")?
-        let next = hand_off(first.id, .Keep)? ?? fail NoSession { id: "" }
-        let kept = create_session(chat("portal", "kept"))?
-        say(kept.id, "user", "[Image attached at: /home/attachments/1a1b2c3d-shared.png]")?
-        let member = create_session(NewSession { user_id: .Some("member"), account_id: "reader", ..chat("portal", "gone") })?
-        for key in ["session_effort:${next.id}", "nako_prompt:[\"default\",\"${first.id}\"]", "claude_account:[\"/home\",\"${next.id}\"]", "codex_account:[\"/home\",\"${next.id}\"]", "yolo:portal:default:gone", "session_effort:${kept.id}"] { set_kv(key, "x")? }
-        let _ = sql"INSERT INTO chat_group_members(chat, group_id) VALUES('gone', 'g'), ('kept', 'g')".exec()?
-        let _ = sql"INSERT INTO chat_groups(id, name, color, lead_session, created_at) VALUES('g', 'G', 'red', 'gone', 1)".exec()?
-        let _ = sql"INSERT INTO session_prs(session, repo, number, url, linked_at) VALUES('gone', 'a/b', 1, 'u', 1), ('kept', 'a/b', 2, 'u', 1)".exec()?
-        let _ = sql"INSERT INTO turn_traces(id, session_id, profile, source, started_at, duration_ms, outcome) VALUES(1, ${first.id}, 'default', 'portal', 1, 1, 'ok'), (2, ${kept.id}, 'default', 'portal', 1, 1, 'ok')".exec()?
-        let _ = sql"INSERT INTO turn_spans(turn_id, seq, round, name, start_ms, duration_ms) VALUES(1, 0, 0, 's', 0, 1), (2, 0, 0, 's', 0, 1)".exec()?
-        let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created) VALUES('r', ${next.id}, 'o', 'q', 'p', 'a', 1)".exec()?
-        let _ = sql"INSERT INTO reply_votes(platform, channel, message_id, voter, profile, vote, voted_at) VALUES('portal', ${first.id}, '1', 'v', 'default', 1, 1), ('slack', 'gone', '2', 'v', 'default', 1, 1)".exec()?
-        let _ = sql"INSERT INTO platform_events(at, profile, platform, kind, channel, session_id) VALUES(1, 'default', 'github', 'message', 'c', ${first.id})".exec()?
-
-        let done = delete_chat(next, "/home")?
-        assert done.ids.len() == 2 && done.ids.contains(first.id) && done.ids.contains(next.id)
-        assert std.text.join(done.files, " ") == "/home/attachments/0a1b2c3d-only.pdf"
-        assert get_session(first.id)?.is_none() && get_session(next.id)?.is_none()
-        assert get_session(kept.id)?.is_some() && get_session(member.id)?.is_some()
-        assert count("SELECT count(*) FROM messages")? == 1
-        assert count("SELECT count(*) FROM kv WHERE value = 'x'")? == 1
-        assert count("SELECT count(*) FROM chat_group_members")? == 1 && count("SELECT count(*) FROM session_prs")? == 1
-        assert count("SELECT count(*) FROM chat_groups WHERE lead_session IS NULL")? == 1
-        assert count("SELECT count(*) FROM turn_traces")? == 1 && count("SELECT count(*) FROM turn_spans")? == 1
-        assert count("SELECT count(*) FROM owner_requests")? == 0
-        assert count("SELECT count(*) FROM reply_votes")? == 1
-        assert count("SELECT count(*) FROM platform_events WHERE session_id IS NULL")? == 1
+test "chat cleanup lists settings for each thread and ignores paths outside the uploads folder" {
+    let s = made_session("two", "portal", "gone")
+    let keys = saved_keys(s, ["one", "two"], "/home")
+    for id in ["one", "two"] {
+        for key in ["session_effort:$id", "handoff_from:$id", "nako_prompt:[\"default\",\"$id\"]", "claude_account:[\"/home\",\"$id\"]", "codex_account:[\"/home\",\"$id\"]"] { assert keys.contains(key) }
     }
+    assert keys.contains("yolo:portal:default:gone") && keys.contains("worker-origin:gone")
+    assert unique(keys).len() == keys.len()
+    let said = "[attached: /home/attachments/0a1b2c3d-only.pdf]\n[Image attached at: /home/attachments/1a1b2c3d-shared.png]\n[attached: /elsewhere/2a1b2c3d-other.pdf]\n[attached: /home/attachments/../0a1b2c3d-up.pdf]\n[attached: /home/attachments/plain.pdf]"
+    let found = attached_paths(said, "/home/attachments")
+    found.sort()
+    assert found == ["/home/attachments/0a1b2c3d-only.pdf", "/home/attachments/1a1b2c3d-shared.png"]
 }

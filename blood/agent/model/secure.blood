@@ -9,8 +9,12 @@ priv fn is_this_machine(host: str) -> bool { host == "localhost" || host == "127
 /// Whether this address may be dialed. Plain http is decided where the address comes from.
 pub fn may_dial(s: Secure, url: str) -> bool {
     let u = std.url.parse(url) ?? return false
-    if s.test_ca != "" && !is_this_machine(u.host) { return false }
-    u.scheme == "http" || (u.scheme == "https" && s.on)
+    may_dial_host(s, u.scheme, u.host)
+}
+
+priv fn may_dial_host(s: Secure, scheme: str, host: str) -> bool {
+    if s.test_ca != "" && !is_this_machine(host) { return false }
+    scheme == "http" || (scheme == "https" && s.on)
 }
 
 /// The provider's own https address, or "" for one that has none.

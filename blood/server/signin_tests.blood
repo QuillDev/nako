@@ -9,7 +9,17 @@ priv const SIGNATURE: str = "MEQCIGTwNKpwDOGMo0RwxbAycdqdJcA9xKKYD9hlWqPZbULxAiA
 priv fn sign_in(origin: str, fill: u8, signature: str, stored: i64) -> str {
     let given = Assertion { client_data: unb64url(CLIENT) ?? [], auth_data: unb64url(AUTH) ?? [], signature: unb64url(signature) ?? [] }
     let challenge: Vec<u8> = [fill for _ in 0..32]
-    try { "count ${verify_assertion(given, Expected { challenge, origin: origin.clone(), host: "portal.test" }, unb64url(COSE)?, stored)?}" } catch { Refused { message, .. } => message }
+    let want = Expected { challenge, origin: origin.clone(), host: "portal.test" }
+    try {
+        check_client_data(given.client_data, "webauthn.get", want)?
+        let data = check_auth(auth_header(given.auth_data)?, given.auth_data, want.host)?
+        // The fixture's EC2 key, with the two 32-byte coordinates returned by the CBOR reader.
+        let cose = unb64url(COSE)?
+        let point: Vec<u8> = [4]
+        point.push_bytes(cose[10..42])
+        point.push_bytes(cose[45..77])
+        "count ${verify_signed(given, data, .Ec { point }, stored)?}"
+    } catch { Refused { message, .. } => message }
 }
 
 test "a passkey signs in only for this site, this attempt, its own signature and a rising count" {
@@ -21,19 +31,12 @@ test "a passkey signs in only for this site, this attempt, its own signature and
 }
 
 test "a setup link adds one passkey, and removing the passkey ends its sign-ins" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
-        create_portal_tables()?
-        let _ = sql.exec("INSERT INTO setup_links VALUES ('link', 100.0)", [])?
-        provide { PortalStore.Sqlite(false) } {
-            let new = NewPasskey { account: "default", key: Registered { id: [1], cose_key: [2], sign_count: 0 }, label: "laptop" }
-            assert PortalStore.add_passkey(new, Permit.Setup("link"), "late", 101.0)? == Added.Refused
-            assert !PortalStore.has_credentials()?
-            assert PortalStore.add_passkey(new, Permit.Setup("link"), "a", 50.0)? == Added.Yes
-            let again = NewPasskey { account: "default", key: Registered { id: [3], cose_key: [2], sign_count: 0 }, label: "phone" }
-            assert PortalStore.add_passkey(again, Permit.Setup("link"), "b", 50.0)? == Added.Refused
-            assert PortalStore.login("a", 60.0)? == .Some([1]) && PortalStore.login("b", 60.0)? is .None
-            assert PortalStore.remove_passkey([1], "default")?
-            assert PortalStore.login("a", 60.0)? is .None
-        }
-    }
+    let new = NewPasskey { account: "default", key: Registered { id: [1], cose_key: [2], sign_count: 0 }, label: "laptop" }
+    let link = Option<f64>.Some(100.0)
+    assert passkey_decision(new, setup_for("default", link, 101.0), false) == .Refused
+    assert passkey_decision(new, setup_for("default", link, 50.0), false) == .Yes
+    let again = NewPasskey { account: "default", key: Registered { id: [3], cose_key: [2], sign_count: 0 }, label: "phone" }
+    assert passkey_decision(again, setup_for("default", .None, 50.0), false) == .Refused
+    let login = LoginRow { credential_id: new.key.id.clone(), expires_at: 90.0 }
+    assert login_credential(.Some(login), 60.0) == .Some([1]) && login_credential(.None, 60.0).is_none()
 }

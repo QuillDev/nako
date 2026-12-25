@@ -146,7 +146,7 @@ priv fn save_watch(file: WatchedFile) -> CommentWatch needs { sql.Db } fails { s
 
 priv fn is_owner_thread(id: str) -> bool needs { sql.Db } fails { sql.Error } {
     let row = nako_agent.db.get_session(id)? ?? return false
-    if row.source != "portal" || row.account_id != "default" || (row.user_id ?? "") == "member" || (row.chat_id ?? "") == "" { return false }
+    if !owner_destination(row) || (row.chat_id ?? "") == "" { return false }
     try { nako_gateway.assert_trusted_origin(id, .Work)?; true } catch { nako_gateway.Refused { .. } => false, err => fail err }
 }
 

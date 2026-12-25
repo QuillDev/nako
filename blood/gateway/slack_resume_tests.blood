@@ -1,151 +1,133 @@
 namespace nako_gateway
 
-/// What a saved record leads to after a restart, with Slack confirming whoever is asked about: the model call, or none.
-priv fn resume_record(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, jobs: std.sync.Channel<nako_agent.turn.Job>, key: str, record: std.json.Value) -> Option<nako_agent.turn.Job>
-    needs { sql.Db, SlackAgent, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error }
+priv fn resume_record(c: Config, live: Run<SlackLive>, record: std.json.Value) -> Option<Run<SlackLive>>
+    needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error }
 {
-    nako_agent.db.set_kv(key, record.encode())?
-    turns.with_mutex({ mut t => t.looked = 0; resume_saved(mut t, "slack", "TEAM", "UBOT")? })
-    for _ in 0..2 {
-        let _ = SlackAgent.next_done()
-        while SlackAgent.next_check() is .Some(check) { SlackAgent.end_check(check.id, true) }
+    let row = live.with.plan.ask.session.clone()
+    if live.with.plan.shared.is_some() { row.user_id = .None }
+    let next = saved_work(1, row, record, "TEAM", "UBOT")? ?? return .None
+    let owner = next.route == ""
+    let ask = if owner { TurnAsk { session: for_person(row, next.user), requester: next.user.clone(), text: "", row: 0, event: .None } } else {
+        let origin = read_request_origin(next.route)?
+        let parent = for_person(row, next.user)
+        parent.id = json_text(origin.json, "session") ?? return .None
+        findings_ask(next, parent, row.id)?
     }
-    next_job(jobs)
+    let plan = sample_plan(sample_access(c), c, ask, speakers_of(live))?
+    if plan.owner != owner { return .None }
+    let state = live.turn.saved.clone()
+    let rows = nako_agent.turn.TurnStore.rows(state, row.id, true)?
+    if restart_message(row.id, rows, !owner) is .Some(m) { let _ = nako_agent.turn.TurnStore.append(mut state, m)? }
+    let launch = Launch { task: next.id.clone(), row, plan, sent: live.with.sent.clone(), route: next.route.clone(), worker: next.worker, offer: .None, started_by: "resume" }
+    .Some(sample_start(c, launch, state)?)
+}
+
+priv fn record_of_turn(live: Run<SlackLive>) -> std.json.Value fails { Refused } {
+    let p = live.with.plan.clone()
+    parse_json(restart_record(p.ask.session, p.ask.requester, live.with.sent.thread, live.with.sent.channel_type, restart_route(live)))?
 }
 
 test "work saved before a restart runs only as the person, chat and bot it was saved for, and never as the owner" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            for shared in [false, true] {
-                let task = if shared { shared_task("UMATE", "t1", "pull november")? } else { agent_task("UMATE", "t1", "pull november")? }
-                assert SlackAgent.accept(task)? is .Started
-                let _ = must_job(jobs)?
-                stop_slack_turns(turns, "/home", true)
-                let key = "resume_turn:${task.session}"
-                let good = parse_json(nako_agent.db.get_kv(key)? ?? "")?
-                let route = parse_json(json_text(good, "continuation") ?? "")?
-                let other = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some("C1:99.1:shared"), chat_type: "thread" })?.id
-                let bad: Vec<std.json.Value> = [json_without(good, ["continuation"]), json_with(json_without(good, ["continuation"]), "userId", json_str("UOWNER"))]
-                bad.truncate(if shared { 1 } else { 2 })
-                bad.push(json_with(good, "userId", json_str("UTWO")))
-                bad.push(json_with(good, "userId", json_str("UOWNER")))
-                bad.push(json_with(good, "chatId", json_str("C1:99.1:shared")))
-                for r in [
-                    json_with(route, "user", json_str("UTWO")), json_with(route, "user", json_str("UOWNER")),
-                    json_with(json_with(route, "session", json_str(other)), "chat", json_str("C1:99.1:shared")),
-                    json_with(route, "external", json_object(["id", "bot", "workspace"], [json_str("18.1"), json_str("UELSE"), json_str("TEAM")])),
-                    json_with(route, "external", json_object(["id", "bot", "workspace"], [json_str("18.1"), json_str("UBOT"), json_str("TELSE")])),
-                ] { bad.push(json_with(good, "continuation", json_str(r.encode()))) }
-                for record in bad { assert resume_record(turns, jobs, key, record)? is .None && nako_agent.db.get_kv(key)? is .None }
-                // Nobody changed this one.
-                let job = resume_record(turns, jobs, key, good)? ?? fail Refused { why: "the work didn't go on" }
-                assert call_text(job)?.1.contains("earlier blocks for UMATE only") == shared && call_text(job)?.1.contains("ALEX-GRANT") && job.context.coworker
-                model_says(news, job, .Text { text: "done" }, "stop")
-                assert SlackAgent.next_done() is .Some(d) && d.text == "done"
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        for shared in [false, true] {
+            let live = sample_run(c, "UMATE", "pull november", shared)?
+            let _ = sample_job(mut live)?
+            live.turn.stop_for_restart()?
+            let good = record_of_turn(live)?
+            let route = parse_json(json_text(good, "continuation") ?? "")?
+            let other = "other"
+            let bad: Vec<std.json.Value> = [json_without(good, ["continuation"]), json_with(json_without(good, ["continuation"]), "userId", json_str("UOWNER"))]
+            bad.truncate(if shared { 1 } else { 2 })
+            bad.push(json_with(good, "userId", json_str("UTWO")))
+            bad.push(json_with(good, "userId", json_str("UOWNER")))
+            bad.push(json_with(good, "chatId", json_str("C1:99.1:shared")))
+            for r in [
+                json_with(route, "user", json_str("UTWO")), json_with(route, "user", json_str("UOWNER")),
+                json_with(json_with(route, "session", json_str(other)), "chat", json_str("C1:99.1:shared")),
+                json_with(route, "external", json_object(["id", "bot", "workspace"], [json_str("18.1"), json_str("UELSE"), json_str("TEAM")])),
+                json_with(route, "external", json_object(["id", "bot", "workspace"], [json_str("18.1"), json_str("UBOT"), json_str("TELSE")])),
+            ] { bad.push(json_with(good, "continuation", json_str(r.encode()))) }
+            for record in bad {
+                let resumed = try { resume_record(c, live, record)? } catch { Refused { .. } => .None, e => fail e }
+                assert resumed.is_none()
             }
+            let more = resume_record(c, live, good)? ?? fail Refused { why: "work lost" }
+            let job = sample_job(mut more)?
+            assert call_text(job)?.1.contains("earlier blocks for UMATE only") == shared && call_text(job)?.1.contains("ALEX-GRANT") && job.context.coworker
+            sample_answer(mut more, job, .Text { text: "done" }, "stop")?
+            assert sample_done(mut more)?.text == "done"
         }
     }
-}
-
-/// How many messages in a chat hold this text.
-priv fn times_said(session: str, text: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM messages WHERE session_id = $session AND instr(content, $text) > 0".scalar_opt<i64>()? ?? 0
 }
 
 test "work waiting at a restart is kept once, hidden, and one turn goes on with it and the turn that was cut off" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            let task = agent_task("UMATE", "t1", "pull november")?
-            assert SlackAgent.accept(task)? is .Started
-            let _ = must_job(jobs)?
-            turns.with_mutex { mut t =>
-                let live = t.runner.live.remove(task.session) ?? fail Refused { why: "no turn" }
-                live.with.route = worker_route(live.with.plan, live.with.sent)
-                return_findings(mut t, live, "success", "Seven boxes.")
-                t.runner.live.insert(task.session.clone(), move live)
-            }
-            stop_slack_turns(turns, "/home", true)
-            stop_slack_turns(turns, "/home", true)
-            assert times_said(task.session, "Seven boxes.")? == 1
-            assert sql"SELECT display_kind FROM messages WHERE session_id = ${task.session} AND instr(content, 'Seven boxes.') > 0".scalar_opt<str>()? == .Some(nako_agent.turn.HANDOFF_HIDDEN.clone())
-            let key = "resume_turn:${task.session}"
-            let job = resume_record(turns, jobs, key, parse_json(nako_agent.db.get_kv(key)? ?? "")?)? ?? fail Refused { why: "the work didn't go on" }
-            assert in_order(call_text(job)?.1, ["pull november", "Seven boxes."]) && next_job(jobs) is .None && times_said(task.session, "Seven boxes.")? == 1
-        }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let live = sample_run(c, "UMATE", "pull november", false)?
+        let _ = sample_job(mut live)?
+        let route = restart_route(live)
+        let row = live.with.plan.ask.session.clone()
+        let waiting = SlackNext { id: "work-2", session: row.id.clone(), user: "UMATE", route: route.clone(), chat: row.chat_id.clone() ?? "", from: "worker", text: "Seven boxes." }
+        live.turn.stop_for_restart()?
+        let held = record_of_turn(live)?
+        let msg = waiting_message(row, waiting) ?? fail Refused { why: "no findings" }
+        let kept = nako_agent.turn.TurnStore.append(mut live.turn.saved, msg)?
+        assert kept.display_kind == .Some(nako_agent.turn.HANDOFF_HIDDEN.clone()) && !takes_record(.Some(held.encode()), "UMATE", route)
+        let resumed = saved_work(3, row, held, "TEAM", "UBOT")? ?? fail Refused { why: "work lost" }
+        assert waiting_message(row, resumed).is_none()
+        let more = resume_record(c, live, held)? ?? fail Refused { why: "work lost" }
+        let text = call_text(sample_job(mut more)?)?.1
+        assert in_order(text, ["pull november", "Seven boxes."]) && text.split("Seven boxes.").len() == 2
     }
 }
 
-/// Saves waiting work of `user` in the shared thread. The owner's has no route.
-priv fn keep_shared(task: SlackTask, user: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
-    let row = nako_agent.db.get_session(task.session)? ?? fail Refused { why: "no chat" }
-    let route: str = if user == "UOWNER" { "" } else { message_route(for_person(row, user), 1, .Some(work_event(user, "C1")), task.sent) }
-    save_waiting(row, .None, user, .Some("17.1"), .None, route)?
+priv fn keep_shared(held: Option<str>, row: nako_agent.db.Session, user: str, sent: SentMessage) -> str {
+    let route: str = if user == "UOWNER" { "" } else { message_route(for_person(row, user), 1, .Some(work_event(user, "C1")), sent) }
+    if takes_record(held, user, route) { restart_record(row, user, .Some("17.1"), .None, route) } else { held.clone() ?? "" }
 }
 
-/// Who the saved record is for, and whose access its route carries, or "" without one.
-priv fn kept_for(session: str) -> (str, str) needs { sql.Db } fails { sql.Error, Refused } {
-    let saved = parse_json(nako_agent.db.get_kv("resume_turn:$session")? ?? "")?
+priv fn kept_for(record: str) -> (str, str) fails { Refused } {
+    let saved = parse_json(record)?
     let from: str = match json_text(saved, "continuation") { .Some(route) => read_request_origin(route)?.user.clone(), .None => "" }
     (json_text(saved, "userId") ?? "", from)
 }
 
 test "waiting work in a shared thread never runs with an earlier person's access, and the owner's never replaces a teammate's" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_shared()?
-        let task = shared_task("UMATE", "t1", "pull november")?
-        keep_shared(task, "UMATE")?
-        keep_shared(task, "UOWNER")?
-        assert kept_for(task.session)? == ("UMATE", "UMATE")
-        keep_shared(task, "UTWO")?
-        assert kept_for(task.session)? == ("UTWO", "UTWO")
-        nako_agent.db.delete_kv("resume_turn:${task.session}")?
-        keep_shared(task, "UOWNER")?
-        assert kept_for(task.session)? == ("UOWNER", "")
-        keep_shared(task, "UMATE")?
-        assert kept_for(task.session)? == ("UMATE", "UMATE")
-    }
+    let row = sample_row("UMATE", "C1:17.1:shared", "thread")
+    let sent = SentMessage { id: "18.1", workspace: .Some("TEAM"), bot: .Some("UBOT"), thread: .Some("17.1"), channel_type: .Some("channel"), text: "hi" }
+    let mate = keep_shared(.None, row, "UMATE", sent)
+    let later = keep_shared(.Some(mate), row, "UOWNER", sent)
+    assert kept_for(later)? == ("UMATE", "UMATE")
+    assert kept_for(keep_shared(.Some(later), row, "UTWO", sent))? == ("UTWO", "UTWO")
+    let owner = keep_shared(.None, row, "UOWNER", sent)
+    assert kept_for(owner)? == ("UOWNER", "")
+    assert kept_for(keep_shared(.Some(owner), row, "UMATE", sent))? == ("UMATE", "UMATE")
 }
 
 test "a command that ended right before a stop is told once after the restart, with the access of whoever started it" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            for user in ["UMATE", "UOWNER"] {
-                let task = agent_task(user, "t1", "start the job")?
-                assert SlackAgent.accept(task)? is .Started
-                let first = must_job(jobs)?
-                model_says(news, first, .Text { text: "Started it." }, "stop")
-                assert SlackAgent.next_done() is .Some(d) && d.text == "Started it."
-                turns.with_mutex { mut t => t.ended.push(nako_agent.tools.JobNotice { session: task.session.clone(), job: "proc_1", platform: "slack", chat_id: task.chat.clone(), turn: first.turn.clone(), text: "The crate ended." }) }
-                stop_slack_turns(turns, "/home", true)
-                let key = "resume_turn:${task.session}"
-                let saved = parse_json(nako_agent.db.get_kv(key)? ?? "")?
-                assert json_text(saved, "userId") == .Some(user.clone()) && (json_text(saved, "continuation") is .Some(_)) == (user == "UMATE")
-                let job = resume_record(turns, jobs, key, saved)? ?? fail Refused { why: "the news didn't go on" }
-                assert job.context.coworker == (user == "UMATE") && call_text(job)?.1.contains("The crate ended.") && times_said(task.session, "The crate ended.")? == 1 && next_job(jobs) is .None
-                model_says(news, job, .Text { text: "Told." }, "stop")
-                assert SlackAgent.next_done() is .Some(d) && d.text == "Told."
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        for user in ["UMATE", "UOWNER"] {
+            let live = sample_run(c, user, "start the job", false)?
+            sample_text(mut live, "Started it.")?
+            assert sample_done(mut live)?.text == "Started it."
+            let row = live.with.plan.ask.session.clone()
+            let note = nako_agent.tools.JobNotice { session: row.id.clone(), job: "proc_1", platform: "slack", chat_id: row.chat_id.clone() ?? "", turn: live.turn.options.key.clone(), text: "The crate ended." }
+            let route = restart_route(live)
+            let message = if route == "" { owner_job_message(row, note) } else {
+                let all = SlackTurns {}
+                queue_job_end(mut all, note, JobPlace { route: route.clone(), event: live.with.plan.ask.event.clone() })?
+                waiting_message(row, all.queue[0]) ?? fail Refused { why: "no job notice" }
             }
+            let _ = nako_agent.turn.TurnStore.append(mut live.turn.saved, message)?
+            let saved = record_of_turn(live)?
+            assert json_text(saved, "userId") == .Some(user.clone()) && json_text(saved, "continuation").is_some() == (user == "UMATE")
+            let more = resume_record(c, live, saved)? ?? fail Refused { why: "no restart" }
+            let job = sample_job(mut more)?
+            assert job.context.coworker == (user == "UMATE") && call_text(job)?.1.split("The crate ended.").len() == 2
+            sample_answer(mut more, job, .Text { text: "Told." }, "stop")?
+            assert sample_done(mut more)?.text == "Told."
         }
     }
 }

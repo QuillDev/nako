@@ -146,13 +146,19 @@ pub fn DiscordLine.release(move l: DiscordLine) {
     std.sync.Shared.release_mutex(move seat)
 }
 
+priv fn take_seat(mut k: Seat, draining: bool, handed_over: bool) -> Option<str> {
+    if draining || handed_over { return .None }
+    k.on = k.want.clone()
+    k.on.clone()
+}
+
 /// Waits for the module to be on and takes its account. None when the server stops. One that is stopping connects nothing new.
 priv fn sit_down(seat: std.sync.Shared<std.sync.Mutex<Seat>>, stop: std.tasks.CancelSource) -> Option<str> needs { std.tasks.Tasks, nako_agent.tools.ToolState } {
     while !stop.token().is_cancelled() {
-        if !nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) {
-            let mine = seat.with_mutex { mut k => k.on = k.want.clone(); k.on.clone() }
-            if mine is .Some(_) { return mine }
-        }
+        let draining = nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING)
+        let handed = nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER)
+        let mine = seat.with_mutex { mut k => take_seat(mut k, draining, handed) }
+        if mine is .Some(_) { return mine }
         if stop.token().wait_timeout(100_000_000) { break }
     }
     .None
@@ -170,24 +176,41 @@ priv const PLACE: str = "blood:connector_place"
 pub fn save_place(state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, discord: std.sync.Shared<std.sync.Mutex<Seat>>) needs { sql.Db } fails { sql.Error } {
     let keys: Vec<str> = state.with_mutex { mut h => match h { .Some(s) => s.recent_keys.clone(), .None => [] } }
     let left = discord.with_mutex({ mut k => k.session.clone() }) ?? DiscordSession {}
-    nako_agent.db.set_kv(PLACE, json_object(["slack", "id", "url", "seq", "bot"], [json_strings(keys), json_str(left.id), json_str(left.url), seq_value(left), json_str(left.bot)]).encode())?
+    nako_agent.db.set_kv(PLACE, saved_place(keys, left))?
+}
+
+priv fn saved_place(keys: Vec<str>, left: DiscordSession) -> str {
+    json_object(["slack", "id", "url", "seq", "bot"], [json_strings(keys), json_str(left.id), json_str(left.url), seq_value(left), json_str(left.bot)]).encode()
 }
 
 /// Goes on from there, once. A session Discord no longer knows is replaced by a new one.
 pub fn load_place(slack: std.sync.Shared<std.sync.Mutex<Seat>>, discord: std.sync.Shared<std.sync.Mutex<Seat>>) needs { sql.Db } fails { sql.Error } {
-    let v = std.json.Value.parse(nako_agent.db.get_kv(PLACE)? ?? return) ?? return
-    nako_agent.db.delete_kv(PLACE)?
-    let keys: Vec<str> = string_list(json_get(v, "slack")) ?? []
+    let saved = nako_agent.db.get_kv(PLACE)?
+    let (keys, session) = take_place(mut saved) ?? return
+    if saved.is_none() { nako_agent.db.delete_kv(PLACE)? }
     slack.with_mutex { mut k => k.keys = keys.clone() }
+    if session.is_some() { discord.with_mutex { mut k => k.session = session.clone() } }
+}
+
+priv fn take_place(mut saved: Option<str>) -> Option<(Vec<str>, Option<DiscordSession>)> {
+    let v = std.json.Value.parse(saved.clone() ?? return .None) ?? return .None
+    saved = .None
+    let keys: Vec<str> = string_list(json_get(v, "slack")) ?? []
     let left = DiscordSession { id: json_text(v, "id") ?? "", url: json_text(v, "url") ?? "", seq: json_get(v, "seq").as_i64(), bot: json_text(v, "bot") ?? "" }
-    if left.id != "" && left.bot != "" { discord.with_mutex { mut k => k.session = .Some(left.clone()) } }
+    .Some((keys, if left.id != "" && left.bot != "" { .Some(left) } else { .None }))
 }
 
 /// Called once every task of the connection is over, so the next one can begin.
 priv fn stand_up(seat: std.sync.Shared<std.sync.Mutex<Seat>>, link: str, replies: str) needs { nako_agent.tools.ToolState } {
     nako_agent.tools.ToolState.go_on(link)
     nako_agent.tools.ToolState.go_on(replies)
-    seat.with_mutex { mut k => k.on = .None; k.ending = false; k.begun = false }
+    seat.with_mutex { mut k => leave_seat(mut k) }
+}
+
+priv fn leave_seat(mut k: Seat) {
+    k.on = .None
+    k.ending = false
+    k.begun = false
 }
 
 /// Leaves a connection without its tokens off until its settings change, as a failed start does in the TypeScript.
@@ -220,9 +243,12 @@ priv fn may_listen(over: std.tasks.CancelSource) -> bool needs { std.tasks.Tasks
 pub fn heard_everything(slack: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, slack_seat: std.sync.Shared<std.sync.Mutex<Seat>>, discord_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<Seat>>) -> bool {
     let sits = slack_seat.with_mutex { mut k => k.on.is_some() && k.begun }
     let theirs = discord_seat.with_mutex { mut k => k.on.is_some() && k.begun }
-    (!sits || slack.with_mutex({ mut h => match h { .Some(s) => s.heard_all && s.handling == 0, .None => false } }))
-        && (!theirs || (discord_turns.with_mutex({ mut t => t.heard_all }) && discord.with_mutex({ mut h => match h { .Some(s) => s.handling == 0, .None => true } })))
+    (!sits || slack.with_mutex({ mut h => slack_heard_all(h) }))
+        && (!theirs || (discord_turns.with_mutex({ mut t => t.heard_all }) && discord.with_mutex({ mut h => discord_handled_all(h) })))
 }
+
+priv fn slack_heard_all(held: Option<SlackState>) -> bool { held is .Some(s) && s.heard_all && s.handling == 0 }
+priv fn discord_handled_all(held: Option<DiscordState>) -> bool { match held { .Some(s) => s.handling == 0, .None => true } }
 
 /// Listens to Slack whenever this server is the one that should.
 priv fn hear_slack(news: std.sync.Channel<SlackNews>, over: std.tasks.CancelSource, secure: nako_agent.model.Secure, front: FrontDoor)
@@ -322,17 +348,25 @@ priv fn keep_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<Sl
 /// the next connection, unless the module is off.
 priv fn hand_on(news: std.sync.Channel<SlackNews>, seat: std.sync.Shared<std.sync.Mutex<Seat>>) {
     let left: Vec<SlackNews> = []
-    while news.try_recv() is .Ok(item) { if item is .Event { .. } { left.push(item.clone()) } }
-    if seat.with_mutex({ mut k => k.want.is_none() }) { return }
-    for item in left { let _ = news.send(item.clone()) }
+    while news.try_recv() is .Ok(item) { left.push(move item) }
+    keep_slack_news(mut left, seat.with_mutex({ mut k => k.want.is_some() }))
+    for item in move left { let _ = news.send(move item) }
+}
+
+priv fn keep_slack_news(mut left: Vec<SlackNews>, enabled: bool) {
+    left.retain { item => enabled && item is .Event { .. } }
 }
 
 /// The same for Discord, which doesn't send a message again to a new session.
 priv fn hand_on_discord(news: std.sync.Channel<DiscordNews>, seat: std.sync.Shared<std.sync.Mutex<Seat>>) {
     let left: Vec<DiscordNews> = []
-    while news.try_recv() is .Ok(item) { if item is .Event { .. } | .Change { .. } { left.push(item.clone()) } }
-    if seat.with_mutex({ mut k => k.want.is_none() }) { return }
-    for item in left { let _ = news.send(item.clone()) }
+    while news.try_recv() is .Ok(item) { left.push(move item) }
+    keep_discord_news(mut left, seat.with_mutex({ mut k => k.want.is_some() }))
+    for item in move left { let _ = news.send(move item) }
+}
+
+priv fn keep_discord_news(mut left: Vec<DiscordNews>, enabled: bool) {
+    left.retain { item => enabled && item is .Event { .. } | .Change { .. } }
 }
 
 /// Ends the front's connection too when the module was turned off. After any other end it keeps listening.
@@ -344,23 +378,41 @@ priv fn tell_front(front: FrontDoor, platform: str, seat: std.sync.Shared<std.sy
 /// Puts the messages no worker has begun back in front of the news, for the next connection.
 priv fn put_back_slack(work: std.sync.Channel<SlackWork>, news: std.sync.Channel<SlackNews>) {
     let later: Vec<SlackNews> = []
-    while news.try_recv() is .Ok(item) { later.push(item.clone()) }
-    while work.try_recv() is .Ok(item) { if item is .Event { team, event } { let _ = news.send(SlackNews.Event { team: team.clone(), event: event.clone() }) } }
-    for item in later { let _ = news.send(item.clone()) }
+    while news.try_recv() is .Ok(item) { later.push(move item) }
+    let left: Vec<SlackWork> = []
+    while work.try_recv() is .Ok(item) { left.push(move item) }
+    for item in move return_slack_work(move left, move later) { let _ = news.send(move item) }
+}
+
+priv fn return_slack_work(move left: Vec<SlackWork>, move later: Vec<SlackNews>) -> Vec<SlackNews> {
+    let first: Vec<SlackNews> = []
+    for item in move left {
+        if item is .Event { team, event } { first.push(.Event { team: team.clone(), event: event.clone() }) }
+    }
+    first.append_move(move later)
+    first
 }
 
 /// The same for Discord.
 priv fn put_back(work: std.sync.Channel<DiscordWork>, news: std.sync.Channel<DiscordNews>) {
     let later: Vec<DiscordNews> = []
-    while news.try_recv() is .Ok(item) { later.push(item.clone()) }
-    while work.try_recv() is .Ok(item) {
+    while news.try_recv() is .Ok(item) { later.push(move item) }
+    let left: Vec<DiscordWork> = []
+    while work.try_recv() is .Ok(item) { left.push(move item) }
+    for item in move return_discord_work(move left, move later) { let _ = news.send(move item) }
+}
+
+priv fn return_discord_work(move left: Vec<DiscordWork>, move later: Vec<DiscordNews>) -> Vec<DiscordNews> {
+    let first: Vec<DiscordNews> = []
+    for item in move left {
         match item {
-            .Event { event, edit } => { let _ = news.send(DiscordNews.Event { event: event.clone(), edit }) }
-            .Change { kind, event } => { let _ = news.send(DiscordNews.Change { kind: kind.clone(), event: event.clone() }) }
+            .Event { event, edit } => first.push(.Event { event: event.clone(), edit }),
+            .Change { kind, event } => first.push(.Change { kind: kind.clone(), event: event.clone() }),
             _ => {}
         }
     }
-    for item in later { let _ = news.send(item.clone()) }
+    first.append_move(move later)
+    first
 }
 
 /// Runs Slack until `close_slack`, with a new connection after each change of its settings. It blocks, so give it its own task.
@@ -449,14 +501,20 @@ priv fn look_again(looked: std.sync.Shared<std.sync.Mutex<Looked>>, platform: st
 priv enum SeatNow { Empty, Open { account: str }, Changed, Ending }
 
 /// Answers `Changed` once, when the connection's account isn't the wanted one any more.
-priv fn seat_now(seat: std.sync.Shared<std.sync.Mutex<Seat>>) -> SeatNow {
-    seat.with_mutex { mut k =>
-        let on = k.on.clone() ?? return SeatNow.Empty
-        if k.ending { return SeatNow.Ending }
-        if k.want == k.on { return SeatNow.Open { account: on } }
-        k.ending = true
-        SeatNow.Changed
-    }
+priv fn seat_now(mut k: Seat) -> SeatNow {
+    let on = k.on.clone() ?? return .Empty
+    if k.ending { return .Ending }
+    if k.want == k.on { return .Open { account: on } }
+    k.ending = true
+    .Changed
+}
+
+/// Keep Slack's unread events queued until sign-in, and leave the ones already taken for the next connection to skip.
+priv fn slack_seat_now(mut k: Seat, held: Option<SlackState>) -> SeatNow {
+    let next = seat_now(mut k)
+    if next is .Open { .. } && held.is_none() { return .Empty }
+    if next is .Changed && held is .Some(s) { k.keys = s.recent_keys.clone() }
+    next
 }
 
 /// Ends what the old connection's turns were doing. Work that asks about its person again before it starts waits for the next connection.
@@ -483,10 +541,9 @@ pub fn tick_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<Sla
     // Copied out of the lock, because answering reads the database. The old copy stays, so an answer given in this tick still sees Slack as connected.
     let due = look_again(looked, "slack", seat) ?? false
     let held = state.with_mutex({ mut h => h.clone() })
-    match seat_now(seat) {
+    match seat.with_mutex({ mut k => slack_seat_now(mut k, held) }) {
         .Changed => {
             std.sys.Stdio.eprintln("slack: disconnecting because its settings changed")
-            if held is .Some(s) { seat.with_mutex { mut k => k.keys = s.recent_keys.clone() } }
             state.with_mutex { mut h => h = .None }
             nako_agent.tools.ToolState.stop(SLACK_REPLIES)
             clear_turns(turns)
@@ -509,8 +566,40 @@ pub fn tick_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<Sla
     state.with_mutex { mut held => held = .Some(s.clone()) }
 }
 
-/// Events are only passed on once Discord has said which bot this is, so there is a state to count them in.
-priv fn count_event(mut held: Option<DiscordState>) { if held is .Some(s) { held = .Some(DiscordState { handling: s.handling + 1, ..s.clone() }) } }
+priv fn discord_ended(item: DiscordNews) -> Option<bool> {
+    match item { .Ready { .. } => .Some(false), .Ended => .Some(true), _ => .None }
+}
+
+/// Messages wait for the bot's identity. Count each one only when handing it to a worker.
+priv fn discord_news(mut held: Option<DiscordState>, account: str, mut early: Vec<DiscordNews>, item: DiscordNews) -> Vec<DiscordWork> {
+    let out: Vec<DiscordWork> = []
+    match item {
+        .Ready { bot } => {
+            let s = std.mem.take(mut held) ?? DiscordState.new(bot, account)
+            s.accepted = true
+            held = .Some(s)
+        }
+        .Event { .. } | .Change { .. } => early.push(item.clone()),
+        .Refused { .. } => {
+            if held is .Some(s) { held = .Some(DiscordState { accepted: false, ..s.clone() }) }
+            return out
+        }
+        .Down { .. } | .Ended => return out,
+    }
+    if early.len() > 0 {
+        let s = std.mem.take(mut held) ?? return out
+        s.handling += early.len()
+        held = .Some(s)
+        for e in std.mem.take(mut early) {
+            match e {
+                .Event { event, edit } => out.push(.Event { event: event.clone(), edit }),
+                .Change { kind, event } => out.push(.Change { kind: kind.clone(), event: event.clone() }),
+                _ => {}
+            }
+        }
+    }
+    out
+}
 
 /// Does Discord's ready work on the database thread. Never blocks.
 pub fn tick_discord(news: std.sync.Channel<DiscordNews>, calls: std.sync.Channel<DiscordCall>, work: std.sync.Channel<DiscordWork>, jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, looked: std.sync.Shared<std.sync.Mutex<Looked>>, stop: std.tasks.CancelSource, seat: std.sync.Shared<std.sync.Mutex<Seat>>, chat: u64, setup: SlackSetup)
@@ -519,7 +608,7 @@ pub fn tick_discord(news: std.sync.Channel<DiscordNews>, calls: std.sync.Channel
     if stop.token().is_cancelled() { return }
     let due = look_again(looked, "discord", seat) ?? false
     let account: str = ""
-    match seat_now(seat) {
+    match seat.with_mutex({ mut k => seat_now(mut k) }) {
         .Changed => {
             std.sys.Stdio.eprintln("discord: disconnecting because its settings changed")
             state.with_mutex { mut h => h = .None }
@@ -538,32 +627,14 @@ pub fn tick_discord(news: std.sync.Channel<DiscordNews>, calls: std.sync.Channel
     // What the last connection left waits until Discord accepts this one.
     let early: Vec<DiscordNews> = []
     while news.try_recv() is .Ok(item) {
-        if held is .None && item is .Event { .. } | .Change { .. } { early.push(item.clone()); continue }
+        if discord_ended(item) is .Some(ended) { turns.with_mutex { mut t => t.heard_all = ended } }
         match item {
-            .Ready { bot } => {
-                turns.with_mutex { mut t => t.heard_all = false }
-                std.sys.Stdio.eprintln("discord: connected")
-                let s = held ?? DiscordState.new(bot, account)
-                s.accepted = true
-                held = .Some(s)
-                for e in std.mem.take(mut early) {
-                    count_event(mut held)
-                    match e {
-                        .Event { event, edit } => { let _ = work.send(DiscordWork.Event { event: event.clone(), edit }) }
-                        .Change { kind, event } => { let _ = work.send(DiscordWork.Change { kind: kind.clone(), event: event.clone() }) }
-                        _ => {}
-                    }
-                }
-            }
-            .Event { event, edit } => { count_event(mut held); let _ = work.send(DiscordWork.Event { event: event.clone(), edit }) }
-            .Change { kind, event } => { count_event(mut held); let _ = work.send(DiscordWork.Change { kind: kind.clone(), event: event.clone() }) }
-            .Ended => turns.with_mutex { mut t => t.heard_all = true },
+            .Ready { .. } => std.sys.Stdio.eprintln("discord: connected"),
             .Down { why } => std.sys.Stdio.eprintln("discord: $why"),
-            .Refused { code } => {
-                if held is .Some(s) { held = .Some(DiscordState { accepted: false, ..s.clone() }) }
-                std.sys.Stdio.eprintln("discord: Discord refused this bot ($code). Check its token and permissions.")
-            }
+            .Refused { code } => std.sys.Stdio.eprintln("discord: Discord refused this bot ($code). Check its token and permissions."),
+            _ => {}
         }
+        for job in move discord_news(mut held, account, mut early, item) { let _ = work.send(move job) }
     }
     for e in early { let _ = news.send(e.clone()) }
     let s = held ?? return
@@ -629,6 +700,20 @@ priv fn other_delivers(home: str, platform: str) -> bool needs { sql.Db, std.sys
     try { get_config()?.module_enabled(platform) } catch { Refused { .. } => false, e => fail e }
 }
 
+priv fn slack_connection(held: Option<SlackState>, background: bool) -> Option<PlatformLink> {
+    if background && held is .Some(s) { .Some(PlatformLink { bot: s.me.bot_user.clone(), people: s.names.clone() }) } else { .None }
+}
+
+priv fn discord_connection(held: Option<DiscordState>, background: bool) -> Option<PlatformLink> {
+    if background && held is .Some(s) { .Some(PlatformLink { bot: s.bot.clone(), people: Map.new() }) } else { .None }
+}
+
+priv fn accepted_account(platform: str, slack: Option<SlackState>, discord: Option<DiscordState>) -> Option<str> {
+    if platform == "slack" && slack is .Some(s) && s.accepted { return .Some(s.me.my_account.clone()) }
+    if platform == "discord" && discord is .Some(s) && s.accepted { return .Some(s.my_account.clone()) }
+    .None
+}
+
 /// True once the platform accepted this bot, until it refuses the bot or the settings stop it. Answers go out as web requests,
 /// so a dropped live connection doesn't count.
 pub layer ConnectorReach.Local(slack: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, discord: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, slack_seat: std.sync.Shared<std.sync.Mutex<Seat>>, discord_seat: std.sync.Shared<std.sync.Mutex<Seat>>, background: bool, home: str): ConnectorReach needs { sql.Db, std.sys.Fs, nako_agent.tools.ToolState } {
@@ -641,18 +726,17 @@ pub layer ConnectorReach.Local(slack: std.sync.Shared<std.sync.Mutex<Option<Slac
         }
     }
     fn connection(platform: str) -> Option<PlatformLink> {
-        if !background { return .None }
         match platform {
-            "slack" => slack.with_mutex { mut h => match h { .Some(s) => Option<PlatformLink>.Some(PlatformLink { bot: s.me.bot_user.clone(), people: s.names.clone() }), .None => Option<PlatformLink>.None } },
-            "discord" => discord.with_mutex { mut h => match h { .Some(s) => Option<PlatformLink>.Some(PlatformLink { bot: s.bot.clone(), people: Map.new() }), .None => Option<PlatformLink>.None } },
+            "slack" => slack.with_mutex { mut h => slack_connection(h, background) },
+            "discord" => discord.with_mutex { mut h => discord_connection(h, background) },
             _ => .None,
         }
     }
     fn delivers(platform: str) -> bool fails { sql.Error } {
         if !background || nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) { return other_delivers(home, platform)? }
         let account: Option<str> = match platform {
-            "slack" => slack.with_mutex { mut h => match h { .Some(s) if s.accepted => Option<str>.Some(s.me.my_account.clone()), _ => Option<str>.None } },
-            "discord" => discord.with_mutex { mut h => match h { .Some(s) if s.accepted => Option<str>.Some(s.my_account.clone()), _ => Option<str>.None } },
+            "slack" => slack.with_mutex { mut h => accepted_account(platform, h, .None) },
+            "discord" => discord.with_mutex { mut h => accepted_account(platform, .None, h) },
             _ => .None,
         }
         let was = account ?? return false
@@ -668,17 +752,24 @@ pub fn unreachable_answer(id: str, decision: str, instruction: bool) -> Option<s
     let raw = sql"SELECT origin FROM owner_requests WHERE id = $id AND decision IS NULL AND expires IS NULL".scalar_opt<str>()? ?? return .None
     let origin = parse_json(raw) ?? std.json.Value.Null
     let source = json_text(origin, "source") ?? ""
+    let here = ConnectorReach.here()
+    let delivers = (!here || source != "portal") && ConnectorReach.delivers(source)?
+    let team = here && source == "portal" && decision == "accept" && portal_team_workspace(get_config()?, json_text(origin, "account") ?? "")
+    answer_problem(source, decision, here, delivers, team)
+}
+
+priv fn answer_problem(source: str, decision: str, here: bool, delivers: bool, team_workspace: bool) -> Option<str> {
     let name = match source { "portal" => "members", "slack" => "Slack", "discord" => "Discord", _ => "the app this came from" }
-    if !ConnectorReach.here() {
+    if !here {
         // Your main Nako sends what is saved here, within a minute. It writes the final reply too, so its rules apply.
-        if ConnectorReach.delivers(source)? { return .None }
+        if delivers { return .None }
         return .Some("Your main Nako sends the answers, and it isn't running or isn't set up for $name. This request is still open")
     }
     if source != "portal" {
-        if ConnectorReach.delivers(source)? { return .None }
+        if delivers { return .None }
         return .Some("This server isn't connected to $name, so it can only decline this request or note it privately")
     }
-    if decision != "accept" || portal_team_workspace(get_config()?, json_text(origin, "account") ?? "") { return .None }
+    if decision != "accept" || team_workspace { return .None }
     .Some("This server can only send results to members in the team workspace")
 }
 

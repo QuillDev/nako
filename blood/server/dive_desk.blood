@@ -126,14 +126,7 @@ pub fn desk_display(r: DesktopRoot, d: HostedDesktop) -> Vec<str> needs { std.sy
     let socket = nako_agent.text.trim(std.sys.Fs.read_text("$base/${r.prefix}-${d.name}.wl") ?? "")
     if !nako_gateway.text_matches("[a-zA-Z0-9_-]+", socket) { fail wrong }
     let path = std.sys.Fs.resolve("$base/$socket")?
-    if !is_socket(path) { fail DiveTrouble { why: NO_DISPLAY.clone() } }
-    let folder = std.path.parent(path) ?? ""
-    let shown = path[folder.len() + 1..].clone()
-    let dir = base.clone()
-    if d.kind == "hypr" { if path != "$base/$socket" { fail DiveTrouble { why: NO_DISPLAY.clone() } } } else {
-        dir = "$base/w${d.stream_port}"
-        if d.stream_port == 0 || folder != "$base/nako-waydesk-${d.name}" || std.sys.Fs.resolve(dir)? != folder { fail DiveTrouble { why: NO_DISPLAY.clone() } }
-    }
+    let (dir, shown) = display_path(r, d, socket, path, is_socket(path), { dir => std.sys.Fs.resolve(dir)? })?
     let found: Vec<str> = []
     for e in std.sys.Fs.list("$dir/hypr")? {
         let lock = (std.sys.Fs.read_text("$dir/hypr/${e.name}/hyprland.lock") ?? "").split("\n")
@@ -332,4 +325,17 @@ priv fn end_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, ru
         if why != "" && r.dives.sessions[i].run == run { r.dives.sessions[i].call.end(why) }
         r.dives.hear_one(i, now)
     }
+}
+
+priv fn display_path(r: DesktopRoot, d: HostedDesktop, socket: str, path: str, valid: bool, resolve: |str| -> str fails E) -> (str, str) fails { DiveTrouble, E } {
+    if !valid { fail DiveTrouble { why: NO_DISPLAY.clone() } }
+    let base = r.runtime_dir.clone()
+    let folder = std.path.parent(path) ?? ""
+    let shown = path[folder.len() + 1..].clone()
+    let dir = base.clone()
+    if d.kind == "hypr" { if path != "$base/$socket" { fail DiveTrouble { why: NO_DISPLAY.clone() } } } else {
+        dir = "$base/w${d.stream_port}"
+        if d.stream_port == 0 || folder != "$base/nako-waydesk-${d.name}" || resolve(dir)? != folder { fail DiveTrouble { why: NO_DISPLAY.clone() } }
+    }
+    (dir, shown)
 }

@@ -234,7 +234,7 @@ priv fn ModuleBoard.beat(mut b: ModuleBoard, mut t: OwnTalk, now: u64) -> Vec<st
 }
 
 /// What to write next. A call goes out only under the setup it came with, and is marked as sent before it is written.
-priv fn ModuleBoard.step(mut b: ModuleBoard, t: OwnTalk, now: u64) -> OwnStep {
+pub fn ModuleBoard.step(mut b: ModuleBoard, t: OwnTalk, now: u64) -> OwnStep {
     let out = OwnStep {}
     let i = b.row(t.name) ?? { out.leave = true; return out }
     let stopping = b.rows[i].stop > 0
@@ -307,12 +307,15 @@ priv fn hear_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut t: OwnTalk, 
         realm.with_mutex { mut r => if r.own.row(t.name) is .Some(i) { r.own.rows[i].choices.insert(key, all.clone()) } }
         return
     }
-    realm.with_mutex { mut r =>
-        for c in mut r.own.calls {
-            if c.id != id || c.module != t.name || !c.sent || c.done { continue }
-            c.done = true
-            if bad { c.error = rpc_error(v); c.code = nako_gateway.json_get(nako_gateway.json_get(v, "error"), "code").as_i64() ?? 0 } else { c.result = nako_gateway.json_get(v, "result").encode() }
-        }
+    realm.with_mutex { mut r => r.own.complete(t.name, id, v) }
+}
+
+pub fn ModuleBoard.complete(mut b: ModuleBoard, module: str, id: u64, v: std.json.Value) {
+    let bad = nako_gateway.json_has(v, "error")
+    for c in mut b.calls {
+        if c.id != id || c.module != module || !c.sent || c.done { continue }
+        c.done = true
+        if bad { c.error = rpc_error(v); c.code = nako_gateway.json_get(nako_gateway.json_get(v, "error"), "code").as_i64() ?? 0 } else { c.result = nako_gateway.json_get(v, "result").encode() }
     }
 }
 
@@ -402,7 +405,7 @@ pub fn ModuleBoard.hide(mut b: ModuleBoard, name: str, logins: Vec<str>) {
 priv fn start_again_ns(crashes: u64) -> u64 { if crashes <= 1 { 1_000_000_000 } else if crashes == 2 { 5_000_000_000 } else { 30_000_000_000 } }
 
 /// A program is over. Whoever still waits for it is told, and a crash decides when it runs again.
-priv fn ModuleBoard.ended(mut b: ModuleBoard, name: str, why: str, now: u64) {
+pub fn ModuleBoard.ended(mut b: ModuleBoard, name: str, why: str, now: u64) {
     for c in mut b.calls {
         if c.module != name || c.done { continue }
         c.done = true
@@ -529,7 +532,7 @@ pub fn ModuleBoard.ask(mut b: ModuleBoard, w: OwnWant, params: str, method: str 
 }
 
 /// Takes a finished call off the board. `give_up` takes it as it is.
-priv fn ModuleBoard.take_call(mut b: ModuleBoard, id: u64, give_up: bool) -> Option<OwnCall> {
+pub fn ModuleBoard.take_call(mut b: ModuleBoard, id: u64, give_up: bool) -> Option<OwnCall> {
     for i in 0..b.calls.len() {
         if b.calls[i].id != id { continue }
         if !b.calls[i].done && !give_up { return .None }

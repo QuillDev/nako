@@ -61,11 +61,13 @@ priv struct GroupArchiveIdleResult { dry_run: bool, read_only: bool, group: Chat
 
 /// A group whose lead names the session that continues that chat now.
 pub fn with_live_lead(group: ChatGroup) -> ChatGroup needs { sql.Db } fails { sql.Error } {
+    let .Some(lead) = group.lead_session else { return group.clone() }
+    lead_in(group, nako_agent.db.live_sessions_of([lead.clone()], "portal", "default")?)
+}
+
+priv fn lead_in(group: ChatGroup, live: Map<str, str>) -> ChatGroup {
     let out = group.clone()
-    if group.lead_session is .Some(lead) {
-        let live = nako_agent.db.live_sessions_of([lead.clone()], "portal", "default")?
-        if live.lookup(lead) is .Some(id) { out.lead_session = .Some(id.clone()) }
-    }
+    if group.lead_session is .Some(lead) && live.lookup(lead) is .Some(id) { out.lead_session = .Some(id.clone()) }
     out
 }
 

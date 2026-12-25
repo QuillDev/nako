@@ -2,22 +2,11 @@
 namespace nako_gateway
 
 test "the next start skips Slack messages already taken and goes on with Discord's events, once" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        nako_agent.db.migrate()?
-        let l = SlackLine.new()
-        defer SlackLine.release(move l)
-        let d = DiscordLine.new()
-        defer DiscordLine.release(move d)
-        l.state.with_mutex { mut h => h = .Some(SlackState { recent_keys: ["C1:1.1", "C1:2.1"], ..SlackState.new(test_self(), "BSELF") }) }
-        d.seat.with_mutex { mut k => k.session = .Some(DiscordSession { id: "s1", url: "wss://made-up.discord.gg", seq: .Some(41), bot: "900" }) }
-        save_place(l.state, d.seat)?
-        d.seat.with_mutex { mut k => k.session = .None }
-        load_place(l.seat, d.seat)?
-        assert l.seat.with_mutex({ mut k => k.keys.clone() }) == ["C1:1.1", "C1:2.1"]
-        let left = d.seat.with_mutex({ mut k => std.mem.take(mut k.session) }) ?? DiscordSession {}
-        assert left.id == "s1" && left.url == "wss://made-up.discord.gg" && left.seq == .Some(41) && left.bot == "900"
-        // A crash after this start must not go back to it.
-        load_place(l.seat, d.seat)?
-        assert d.seat.with_mutex({ mut k => k.session.is_none() })
-    }
+    let saved = Option<str>.Some(saved_place(["C1:1.1", "C1:2.1"], DiscordSession { id: "s1", url: "wss://made-up.discord.gg", seq: .Some(41), bot: "900" }))
+    let (keys, session) = take_place(mut saved) ?? fail Refused { why: "missing place" }
+    assert keys == ["C1:1.1", "C1:2.1"]
+    let left = session ?? DiscordSession {}
+    assert left.id == "s1" && left.url == "wss://made-up.discord.gg" && left.seq == .Some(41) && left.bot == "900"
+    // A crash after this start must not go back to it.
+    assert take_place(mut saved) is .None
 }

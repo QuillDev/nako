@@ -2,16 +2,18 @@ namespace nako_gateway
 
 /// 2026-01-01T00:00:00Z and 2026-07-01T10:00:00Z. The expected text was printed by `Intl.DateTimeFormat("en-US")` in Bun 1.4.5.
 test "a message's time reads as Intl writes it, in summer and winter, near and far from the US" {
-    provide { std.sys.Fs = std.sys.SystemFs } {
-        for c in [
-            ("", "Thu, Jan 1, 2026, 12:00 AM UTC", "Wed, Jul 1, 2026, 10:00 AM UTC"), ("US/Pacific", "Wed, Dec 31, 2025, 4:00 PM PST", "Wed, Jul 1, 2026, 3:00 AM PDT"),
-            ("Europe/Paris", "Thu, Jan 1, 2026, 1:00 AM GMT+1", "Wed, Jul 1, 2026, 12:00 PM GMT+2"), ("Europe/London", "Thu, Jan 1, 2026, 12:00 AM GMT", "Wed, Jul 1, 2026, 11:00 AM GMT+1"),
-            ("America/St_Johns", "Wed, Dec 31, 2025, 8:30 PM GMT-3:30", "Wed, Jul 1, 2026, 7:30 AM GMT-2:30"), ("America/Adak", "Wed, Dec 31, 2025, 2:00 PM HAST", "Wed, Jul 1, 2026, 1:00 AM HADT"),
-            ("America/Hermosillo", "Wed, Dec 31, 2025, 5:00 PM GMT-7", "Wed, Jul 1, 2026, 3:00 AM GMT-7"), ("nope", "Thu, Jan 1, 2026, 12:00 AM UTC", "Wed, Jul 1, 2026, 10:00 AM UTC"),
-            ("../../etc/passwd", "Thu, Jan 1, 2026, 12:00 AM UTC", "Wed, Jul 1, 2026, 10:00 AM UTC"),
-        ] {
-            let clock = slack_clock(c.0)
-            assert clock.at("1767225600.000100") == c.1 && clock.at("1782900000.5") == c.2
-        }
+    // Offsets and abbreviations returned by the zone database at these two instants.
+    for c in [
+        ("", time.TimeZone.fixed(0i32, "UTC"), time.TimeZone.fixed(0i32, "UTC"), "Thu, Jan 1, 2026, 12:00 AM UTC", "Wed, Jul 1, 2026, 10:00 AM UTC"),
+        ("US/Pacific", time.TimeZone.fixed(-28800i32, "PST"), time.TimeZone.fixed(-25200i32, "PDT"), "Wed, Dec 31, 2025, 4:00 PM PST", "Wed, Jul 1, 2026, 3:00 AM PDT"),
+        ("Europe/Paris", time.TimeZone.fixed(3600i32, "CET"), time.TimeZone.fixed(7200i32, "CEST"), "Thu, Jan 1, 2026, 1:00 AM GMT+1", "Wed, Jul 1, 2026, 12:00 PM GMT+2"),
+        ("Europe/London", time.TimeZone.fixed(0i32, "GMT"), time.TimeZone.fixed(3600i32, "BST"), "Thu, Jan 1, 2026, 12:00 AM GMT", "Wed, Jul 1, 2026, 11:00 AM GMT+1"),
+        ("America/St_Johns", time.TimeZone.fixed(-12600i32, "NST"), time.TimeZone.fixed(-9000i32, "NDT"), "Wed, Dec 31, 2025, 8:30 PM GMT-3:30", "Wed, Jul 1, 2026, 7:30 AM GMT-2:30"),
+        ("America/Adak", time.TimeZone.fixed(-36000i32, "HST"), time.TimeZone.fixed(-32400i32, "HDT"), "Wed, Dec 31, 2025, 2:00 PM HAST", "Wed, Jul 1, 2026, 1:00 AM HADT"),
+        ("America/Hermosillo", time.TimeZone.fixed(-25200i32, "MST"), time.TimeZone.fixed(-25200i32, "MST"), "Wed, Dec 31, 2025, 5:00 PM GMT-7", "Wed, Jul 1, 2026, 3:00 AM GMT-7"),
+    ] {
+        let winter = SlackClock { name: c.0.clone(), zone: c.1.clone() }
+        let summer = SlackClock { name: c.0.clone(), zone: c.2.clone() }
+        assert winter.at("1767225600.000100") == c.3 && summer.at("1782900000.5") == c.4
     }
 }

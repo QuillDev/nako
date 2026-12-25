@@ -4,52 +4,46 @@ namespace nako_agent.model
 priv fn limit(percent: f64) -> Vec<UsageWindow> { [UsageWindow { percent }] }
 
 test "an answer that was asked for before a login was reset never lands in the next look" {
-    provide { ClaudePool.Memory } {
-        assert ClaudePool.newest_usage("a", 1000) is .Unknown
-        let old = ClaudePool.look_of("a")
-        ClaudePool.forget("a")
-        ClaudePool.learned("a", old, limit(100.0), 1000)
-        assert ClaudePool.newest_usage("a", 1000) is .Unknown
-        let next = ClaudePool.look_of("a")
-        ClaudePool.learned("a", old, limit(100.0), 1000)
-        assert ClaudePool.newest_usage("a", 1000) is .Looking
-        ClaudePool.learned("a", next, limit(0.0), 1000)
-        let now = ClaudePool.newest_usage("a", 1000)
-        assert now is .Known { windows } && windows[0].percent == 0.0
-    }
+    let m = PoolMemory {}
+    assert look_newest(mut m, "a", 1000) is .Unknown
+    forget_login(mut m, "a")
+    keep_usage(mut m, "a", 1, limit(100.0), 1000)
+    assert look_newest(mut m, "a", 1000) is .Unknown
+    keep_usage(mut m, "a", 1, limit(100.0), 1000)
+    assert look_newest(mut m, "a", 1000) is .Looking
+    keep_usage(mut m, "a", 2, limit(0.0), 1000)
+    let now = look_newest(mut m, "a", 1000)
+    assert now is .Known { windows } && windows[0].percent == 0.0
 }
 
 test "a refused ChatGPT login rests for everyone, and a missing model rules out one login only" {
-    provide { ClaudePool.Memory, std.sys.Clock.Fixed } {
-        let logins: Vec<ClaudeLogin> = [ClaudeLogin { source: codex_source("/h", "a") }, ClaudeLogin { source: codex_source("/h", "b") }]
-        let usage: Vec<Vec<UsageWindow>> = [limit(10.0), limit(80.0)]
-        assert rank_logins(logins, usage, "gpt")[0].source == "/h/auth.json#a"
-        rest_login(logins[0], "gpt", 429)
-        assert rank_logins(logins, usage, "gpt").len() == 1 && rank_logins(logins, usage, "other").len() == 2
-        rest_login(logins[1], "gpt", 401)
-        assert rank_logins(logins, usage, "gpt").len() == 0
-        assert is_login_error(http_error("c", 400, "model_not_found", .None)) && !is_login_error(http_error("c", 400, "bad request", .None)) && !is_login_error(http_error("c", 500, "", .None))
-    }
+    let m = PoolMemory {}
+    let logins: Vec<ClaudeLogin> = [ClaudeLogin { source: codex_source("/h", "a") }, ClaudeLogin { source: codex_source("/h", "b") }]
+    let usage: Vec<Vec<UsageWindow>> = [limit(10.0), limit(80.0)]
+    assert rank_in(mut m, logins, usage, "gpt", 0)[0].source == "/h/auth.json#a"
+    fail_login(mut m, logins[0].source, rest_key(logins[0], "gpt", 429), 0)
+    assert rank_in(mut m, logins, usage, "gpt", 0).len() == 1 && rank_in(mut m, logins, usage, "other", 0).len() == 2
+    fail_login(mut m, logins[1].source, rest_key(logins[1], "gpt", 401), 0)
+    assert rank_in(mut m, logins, usage, "gpt", 0).len() == 0
+    assert is_login_error(http_error("c", 400, "model_not_found", .None)) && !is_login_error(http_error("c", 400, "bad request", .None)) && !is_login_error(http_error("c", 500, "", .None))
 }
 
 test "a member's Claude program gets nothing of the owner's but the search path" {
-    provide { nako_agent.tools.ToolState.Memory(["PATH=/bin", "HOME=/owner", "ANTHROPIC_API_KEY=owner", "AWS_SECRET=owner", "HTTPS_PROXY=owner", "CLAUDE_CONFIG_DIR=/owner"]) } {
-        let env = login_env(ClaudeLogin { source: "/m/claude-logins/x/.credentials.json", member: true }, .None)
-        assert !env.any({ e => e.contains("owner") })
-        for e in ["PATH=/bin", "HOME=/m/claude-logins/x", "TMPDIR=/m/claude-logins/x", "CLAUDE_CONFIG_DIR=/m/claude-logins/x", "CLAUDE_CODE_SAFE_MODE=1"] { assert env.contains(e) }
-    }
+    let all: Vec<str> = ["PATH=/bin", "HOME=/owner", "ANTHROPIC_API_KEY=owner", "AWS_SECRET=owner", "HTTPS_PROXY=owner", "CLAUDE_CONFIG_DIR=/owner"]
+    let env = login_env(ClaudeLogin { source: "/m/claude-logins/x/.credentials.json", member: true }, all, .None)
+    assert !env.any({ e => e.contains("owner") })
+    for e in ["PATH=/bin", "HOME=/m/claude-logins/x", "TMPDIR=/m/claude-logins/x", "CLAUDE_CONFIG_DIR=/m/claude-logins/x", "CLAUDE_CODE_SAFE_MODE=1"] { assert env.contains(e) }
 }
 
 test "a login folder can't be removed while a program uses it, or used while it is removed" {
-    provide { ClaudePool.Memory } {
-        assert ClaudePool.hold("a") && ClaudePool.hold("a") && !ClaudePool.hold_alone("a")
-        ClaudePool.let_go("a")
-        assert !ClaudePool.hold_alone("a")
-        ClaudePool.let_go("a")
-        assert ClaudePool.hold_alone("a") && !ClaudePool.hold("a")
-        ClaudePool.let_go("a")
-        assert ClaudePool.hold("a")
-    }
+    let m = PoolMemory {}
+    assert hold_folder(mut m, "a", false) && hold_folder(mut m, "a", false) && !hold_folder(mut m, "a", true)
+    release_folder(mut m, "a")
+    assert !hold_folder(mut m, "a", true)
+    release_folder(mut m, "a")
+    assert hold_folder(mut m, "a", true) && !hold_folder(mut m, "a", false)
+    release_folder(mut m, "a")
+    assert hold_folder(mut m, "a", false)
 }
 
 test "dollars round as the TypeScript rounds them" {

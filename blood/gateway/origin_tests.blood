@@ -1,64 +1,86 @@
 namespace nako_gateway
 
-priv fn owner_chat(chat: str) -> nako_agent.db.NewSession { nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()) } }
+layer OriginRows.Memory: OriginRows {
+    fn session(data: AccessData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error } {
+        for s in data.sessions { if s.id == id { return .Some(s.clone()) } }
+        .None
+    }
+    fn first(data: AccessData, id: str) -> Option<FirstSender> fails { sql.Error } {
+        let rows = data.senders.lookup(id) ?? return .None
+        if rows.len() == 0 { return .None }
+        .Some(FirstSender { sender_type: rows[0].sender_type.clone(), sender_id: rows[0].sender_id.clone() })
+    }
+    fn senders(data: AccessData, session: str, _user: str) -> Vec<SenderRow> fails { sql.Error } { data.senders.lookup(session) ?? [] }
+}
 
-priv fn say_as(session: str, kind: str, id: str, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage {
-        session_id: session.clone(), role: "user", content: .Some(text.clone()), sender: .Some(nako_agent.db.Sender { kind: kind.clone(), id: .Some(id.clone()) }),
-    })?
+priv fn chat_row(id: str, source: str, chat: str) -> nako_agent.db.Session {
+    nako_agent.db.Session {
+        id: id.clone(), source: source.clone(), user_id: .None, chat_id: .Some(chat.clone()), chat_type: .None, thread_id: .None, display_name: .None, model: .None, provider: .None, system_prompt: .None,
+        parent_session_id: .None, started_at: 0.0, ended_at: .None, end_reason: .None, message_count: 0, tool_call_count: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        reasoning_tokens: 0, cwd: .None, title: .None, last_activity_at: .None, last_activity_description: .None, git_branch: .None, account_id: "default", archived: 0, auto_archived: 0, pinned: 0, hidden: 0,
+        temporary: 0, snoozed_until: .None, woke_at: .None,
+    }
+}
+
+priv fn sent_by(kind: str, id: str, text: str) -> SenderRow {
+    SenderRow { sender_type: .Some(kind.clone()), sender_id: .Some(id.clone()), text: .Some(text.clone()) }
 }
 
 /// Why the origin was refused, or "" when it is trusted.
-priv fn origin_refusal(session: str, purpose: Purpose) -> str needs { sql.Db } fails { sql.Error } {
-    try { assert_trusted_origin(session, purpose)?; "" } catch { Refused { why } => why, e => fail e }
+priv fn origin_refusal(data: AccessData, session: str, purpose: Purpose) -> str needs { AccessRows, OriginRows } fails { sql.Error } {
+    try { trusted_from(data, session, purpose)?; "" } catch { Refused { why } => why, e => fail e }
 }
 
-priv fn member_refused(account: str, source: str, user: Option<str>, chat: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
-    try { let _ = member_chat(account, source, user, chat)?; false } catch { Refused { .. } => true, e => fail e }
+priv fn member_refused(data: AccessData, account: str, source: str, user: Option<str>, chat: Option<str>) -> bool needs { AccessRows } fails { sql.Error } {
+    try { let _ = member_chat_from(data, account, source, user, chat)?; false } catch { Refused { .. } => true, e => fail e }
 }
 
 test "work stays trusted through a handoff and a relay only while everyone behind it is the owner" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let first = nako_agent.db.create_session(owner_chat("start"))?
-        say_as(first.id, "user", "owner", "build it")?
-        let next = nako_agent.db.hand_off(first.id, .Keep)? ?? fail Refused { why: "no handoff" }
-        let worker = nako_agent.db.create_session(owner_chat("worker"))?
-        say_as(worker.id, "thread", next.id, "do this part")?
-        assert_trusted_origin(worker.id, .Work)?
-        say_as(first.id, "user", "UMATE", "also this")?
-        assert origin_refusal(worker.id, .Work)? == "Unverified thread origin"
+    provide { AccessRows.Memory, OriginRows.Memory } {
+        let data = AccessData {}
+        let first = chat_row("first", "portal", "start")
+        let next = nako_agent.db.Session { parent_session_id: .Some(first.id.clone()), ..chat_row("next", "portal", "start") }
+        let worker = chat_row("worker", "portal", "work")
+        data.sessions = [first.clone(), next.clone(), worker.clone()]
+        data.senders.insert(worker.id.clone(), [sent_by("thread", next.id, "do this part")])
+        data.senders.insert(first.id.clone(), [sent_by("user", "owner", "build it")])
+        trusted_from(data, worker.id, .Work)?
+        data.senders.insert(first.id.clone(), [sent_by("user", "owner", "build it"), sent_by("user", "UMATE", "also this")])
+        assert origin_refusal(data, worker.id, .Work)? == "Unverified thread origin"
     }
 }
 
 test "a member's thread, a loose reply address and an old review can't start owner work" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let member = nako_agent.db.create_session(nako_agent.db.NewSession { user_id: .Some("member"), account_id: "ann", ..owner_chat("a") })?
-        assert origin_refusal(member.id, .Work)? == "Unknown thread"
-        let loose = nako_agent.db.create_session(owner_chat("b"))?
-        nako_agent.db.set_kv("task_origin:${loose.id}", "{\"replyTo\":\"slack:C1:1.1\"}")?
-        assert origin_refusal(loose.id, .Work)? == "Unverified thread origin"
+    provide { AccessRows.Memory, OriginRows.Memory } {
+        let data = AccessData {}
+        let member = nako_agent.db.Session { user_id: .Some("member"), account_id: "ann", ..chat_row("a", "portal", "a") }
+        data.sessions.push(member.clone())
+        assert origin_refusal(data, member.id, .Work)? == "Unknown thread"
+        let loose = chat_row("b", "portal", "b")
+        data.sessions.push(loose.clone())
+        data.values.insert("task_origin:${loose.id}", "{\"replyTo\":\"slack:C1:1.1\"}")
+        assert origin_refusal(data, loose.id, .Work)? == "Unverified thread origin"
         let me = nako_agent.db.Sender { kind: "user", id: .Some("owner") }
-        assert private_slack_reply(loose, .Some("owner"), .Some(me))?
-        assert !private_slack_reply(loose, .Some("owner"), .None)?
-        let review = nako_agent.db.create_session(owner_chat("c"))?
-        say_as(review.id, "process", "module", "new comment\n\n(review:0123456789abcdef01234567)")?
-        assert origin_refusal(review.id, .Work)? == "Unverified thread origin"
-        assert_trusted_origin(review.id, .ReviewNotice)?
+        assert private_reply_from(data, loose, .Some("owner"), .Some(me))?
+        assert !private_reply_from(data, loose, .Some("owner"), .None)?
+        let review = chat_row("c", "portal", "c")
+        data.sessions.push(review.clone())
+        data.senders.insert(review.id.clone(), [sent_by("process", "module", "new comment\n\n(review:0123456789abcdef01234567)")])
+        assert origin_refusal(data, review.id, .Work)? == "Unverified thread origin"
+        trusted_from(data, review.id, .ReviewNotice)?
     }
 }
 
 test "a member chat needs both the stored role and the member marker" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        assert member_chat("ann", "portal", .Some("member"), .Some("x"))?
-        assert member_refused("ann", "portal", .Some("owner"), .Some("x"))?
-        assert member_refused("ann", "portal", .Some("member"), .Some("inbox"))?
-        assert member_refused("bob", "portal", .Some("member"), .Some("x"))?
-        assert !member_chat("default", "portal", .Some("owner"), .Some("x"))?
-        nako_agent.db.set_kv("portal:role:default", "user")?
-        assert member_refused("default", "portal", .Some("owner"), .Some("x"))?
+    provide { AccessRows.Memory, OriginRows.Memory } {
+        let data = AccessData {}
+        data.values.insert("portal:role:ann", "user")
+        assert member_chat_from(data, "ann", "portal", .Some("member"), .Some("x"))?
+        assert member_refused(data, "ann", "portal", .Some("owner"), .Some("x"))?
+        assert member_refused(data, "ann", "portal", .Some("member"), .Some("inbox"))?
+        assert member_refused(data, "bob", "portal", .Some("member"), .Some("x"))?
+        assert !member_chat_from(data, "default", "portal", .Some("owner"), .Some("x"))?
+        data.values.insert("portal:role:default", "user")
+        assert member_refused(data, "default", "portal", .Some("owner"), .Some("x"))?
     }
 }

@@ -9,7 +9,7 @@ priv struct BadList {}
 priv struct ListPage { rows: Vec<Found>, next: str }
 
 priv const LIST_MS: u64 = 8_000
-priv const NOT_CHAT: str = r"(?i)(?:^|[-/_.:])(?:embed(?:ding)?s?|rerank(?:er)?|whisper|transcribe|tts|audio|realtime|live|image|imagen|video|moderation|sora|dall-e|gpt-3\.5-turbo-instruct|nano-banana|veo|lyria|music)(?:[-/_.:]|$)"
+priv const NOT_CHAT: str = r"(?i)(?:^|[-/_.:])(?:embed(?:ding)?s?|rerank(?:er)?|whisper|transcribe|tts|audio|realtime|live|image|imagen|video|moderation|sora|dall-e|gpt-3\.5-turbo-instruct|nano-banana|veo|lyria|music)(?:[-/_.:]|\z)"
 
 /// Trimmed texts, or none when one is empty or isn't text. With `named`, an object's `effort` counts as its text.
 priv fn text_items(v: std.json.Value, named: bool) -> Option<Vec<str>> {

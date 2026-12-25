@@ -121,19 +121,25 @@ priv fn clean_names(saved: Vec<str>) -> Vec<str> fails { Refused } {
 }
 
 /// Tagged, or called by one of its names.
-pub fn is_named(m: SlackMessage, me: SlackSelf) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    m.mentions(me) || says_name(m.text, slack_names()?)
+pub fn is_named(m: SlackMessage, me: SlackSelf, names: Vec<str>) -> bool { m.mentions(me) || says_name(m.text, names) }
+
+/// What is saved about where a message sits. `answered` is the chat its thread's first post answered, or "".
+pub struct SlackSaved { pub names: Vec<str> = ["nako"], pub answered: str = "", pub joined: bool = false }
+
+pub fn slack_saved(m: SlackMessage, suffix: str) -> SlackSaved needs { sql.Db } fails { sql.Error, Refused } {
+    let names = slack_names()?
+    let thread = m.thread ?? return SlackSaved { names }
+    SlackSaved { names, answered: nako_agent.db.get_kv(reply_key(m.channel, thread))? ?? "", joined: nako_agent.db.find_by_chat("slack", "${m.home()}$suffix", "default")? is .Some(_) }
 }
 
 /// Remembers which chat a top-level post answered, so replies under it continue that chat.
 pub fn reply_key(channel: str, ts: str) -> str { "slack-reply:default:$channel:$ts" }
 
-priv fn chat_under(m: SlackMessage, me: SlackSelf, suffix: str, turns: Map<str, SlackTurn>, thread: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+priv fn chat_under(m: SlackMessage, me: SlackSelf, suffix: str, turns: Map<str, SlackTurn>, thread: str, original: str) -> Option<str> {
     let home = m.home()
     // A free-response request started in the channel, not in its new thread.
     if turns.lookup("${m.channel}$suffix") is .Some(t) && t.root == thread { return .Some(m.channel.clone()) }
     if turns.contains("$home$suffix") { return .Some(home) }
-    let original = nako_agent.db.get_kv(reply_key(m.channel, thread))? ?? ""
     if original == m.channel || original.starts_with("${m.channel}:") {
         let busy = match turns.lookup("$original$suffix") { .Some(t) => t.root != thread, .None => false }
         return .Some(if suffix.starts_with(":owner-channel:") || suffix == SHARED || busy { home } else { original })
@@ -143,18 +149,18 @@ priv fn chat_under(m: SlackMessage, me: SlackSelf, suffix: str, turns: Map<str, 
 }
 
 /// Applies the channel's addressing rules. `posted` is whether the bot already has a message in this thread.
-pub fn slack_route(c: Config, me: SlackSelf, m: SlackMessage, suffix: str, turns: Map<str, SlackTurn>, posted: bool) -> SlackRoute needs { sql.Db } fails { sql.Error, Refused } {
+pub fn slack_route(c: Config, me: SlackSelf, m: SlackMessage, suffix: str, turns: Map<str, SlackTurn>, posted: bool, saved: SlackSaved) -> SlackRoute {
     let home = m.home()
     if m.channel_type == "im" { return .Chat { base: home } }
     let free = free_channels(c).contains(m.channel)
     if m.thread is .Some(thread) {
-        if chat_under(m, me, suffix, turns, thread)? is .Some(base) { return .Chat { base } }
+        if chat_under(m, me, suffix, turns, thread, saved.answered) is .Some(base) { return .Chat { base } }
     } else if free {
         let threaded = match turns.lookup("${m.channel}$suffix") { .Some(t) => t.threaded, .None => false }
         return .Chat { base: if threaded && m.mentions(me) { home } else { m.channel.clone() } }
     }
-    if free || is_named(m, me)? { return .Chat { base: home } }
-    if m.thread is .Some(_) && (posted || nako_agent.db.find_by_chat("slack", "$home$suffix", "default")? is .Some(_)) { return .Chat { base: home } }
+    if free || is_named(m, me, saved.names) { return .Chat { base: home } }
+    if m.thread is .Some(_) && (posted || saved.joined) { return .Chat { base: home } }
     .Skip { why: "not addressed" }
 }
 

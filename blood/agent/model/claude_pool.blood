@@ -21,7 +21,7 @@ pub enum UsageState {
 /// `look` tells one look from the next, so a late answer can't land in a newer one.
 priv struct Snapshot { until: i64, look: u64, looking: bool, seen: bool, windows: Vec<UsageWindow>, usable_until: i64 }
 
-priv struct PoolMemory { usage: Map<str, Snapshot>, rests: Map<str, i64>, used: Map<str, u64>, count: u64, looks: Vec<ClaudeLogin>, holds: Map<str, i64>, shared: bool }
+priv struct PoolMemory { usage: Map<str, Snapshot> = Map.new(), rests: Map<str, i64> = Map.new(), used: Map<str, u64> = Map.new(), count: u64 = 0, looks: Vec<ClaudeLogin> = [], holds: Map<str, i64> = Map.new(), shared: bool = false }
 
 /// What every turn remembers about the Claude and ChatGPT logins. Times are wall-clock milliseconds.
 pub shareable service ClaudePool {
@@ -42,9 +42,8 @@ pub shareable service ClaudePool {
     fn shared_logins() -> bool;
     /// Says so, once, before anything uses a login.
     fn share_logins();
-    fn resting(key: str, now: i64) -> bool;
-    fn last_used(source: str) -> u64;
-    fn use_next(source: str);
+    /// The logins that can take `model` now, best first. The first is marked as used, so equal logins take turns.
+    fn rank(logins: Vec<ClaudeLogin>, usage: Vec<Vec<UsageWindow>>, model: str, now: i64) -> Vec<ClaudeLogin>;
     /// Rests `key` for a minute and forgets the login's usage.
     fn failed(source: str, key: str, now: i64);
     /// Queues a login whose limits the lookers should ask for.
@@ -107,13 +106,18 @@ priv fn keep_usage(mut m: PoolMemory, source: str, look: u64, windows: Vec<Usage
     m.usage.insert(source.clone(), s)
 }
 
+priv fn fail_login(mut m: PoolMemory, source: str, key: str, now: i64) {
+    m.rests.insert(key.clone(), now + 60_000)
+    let _ = m.usage.remove(source)
+}
+
 priv fn pull_look(mut m: PoolMemory) -> Option<ClaudeLogin> {
     if m.looks.len() == 0 { return .None }
     (try m.looks.remove(0)).ok()
 }
 
 pub layer ClaudePool.Memory: ClaudePool {
-    let held: std.sync.Mutex<PoolMemory> = std.sync.Mutex.new(PoolMemory { usage: Map.new(), rests: Map.new(), used: Map.new(), count: 0, looks: [], holds: Map.new(), shared: false })
+    let held: std.sync.Mutex<PoolMemory> = std.sync.Mutex.new(PoolMemory {})
 
     fn usage(source: str, now: i64) -> UsageState { held.with { mut m => look_up(mut m, source, now) } }
     fn newest_usage(source: str, now: i64) -> UsageState { held.with { mut m => look_newest(mut m, source, now) } }
@@ -125,13 +129,11 @@ pub layer ClaudePool.Memory: ClaudePool {
     fn let_go(folder: str) { held.with { mut m => release_folder(mut m, folder) } }
     fn shared_logins() -> bool { held.with { mut m => m.shared } }
     fn share_logins() { held.with { mut m => m.shared = true } }
-    fn resting(key: str, now: i64) -> bool { held.with { mut m => (m.rests.lookup(key) ?? 0) > now } }
-    fn last_used(source: str) -> u64 { held.with { mut m => m.used.lookup(source) ?? 0 } }
-    fn use_next(source: str) { held.with { mut m => m.count += 1; m.used.insert(source.clone(), m.count) } }
+    fn rank(logins: Vec<ClaudeLogin>, usage: Vec<Vec<UsageWindow>>, model: str, now: i64) -> Vec<ClaudeLogin> { held.with { mut m => rank_in(mut m, logins, usage, model, now) } }
     fn want_look(login: ClaudeLogin) { held.with { mut m => m.looks.push(login.clone()) } }
     fn looks_waiting() -> u64 { held.with { mut m => m.looks.len() } }
     fn next_look() -> Option<ClaudeLogin> { held.with { mut m => pull_look(mut m) } }
-    fn failed(source: str, key: str, now: i64) { held.with { mut m => m.rests.insert(key.clone(), now + 60_000); let _ = m.usage.remove(source) } }
+    fn failed(source: str, key: str, now: i64) { held.with { mut m => fail_login(mut m, source, key, now) } }
 }
 
 /// The names the usage page shows, or "" for a limit that keeps its own.
@@ -190,18 +192,18 @@ priv fn covers(scope: str, target: str) -> bool {
 
 priv struct Ranked { login: ClaudeLogin, score: f64, used: u64 }
 
-/// The logins that can take `model` now, best first. The first is marked as used, so equal logins take turns.
-pub fn rank_logins(logins: Vec<ClaudeLogin>, usage: Vec<Vec<UsageWindow>>, model: str) -> Vec<ClaudeLogin> needs { std.sys.Clock, ClaudePool } {
+pub fn rank_logins(logins: Vec<ClaudeLogin>, usage: Vec<Vec<UsageWindow>>, model: str) -> Vec<ClaudeLogin> needs { std.sys.Clock, ClaudePool } { ClaudePool.rank(logins, usage, model, now_ms()) }
+
+priv fn rank_in(mut m: PoolMemory, logins: Vec<ClaudeLogin>, usage: Vec<Vec<UsageWindow>>, model: str, now: i64) -> Vec<ClaudeLogin> {
     let target = plain_model(model)
-    let now = now_ms()
     let rows: Vec<Ranked> = []
     for i in 0..logins.len() {
         let source = logins[i].source.clone()
         // A login whose usage is unknown still counts, after the known ones.
         let score: f64 = -1.0
         for w in usage[i] { if covers(w.scope, target) { score = std.num.max(score, w.percent) } }
-        if score >= 100.0 || ClaudePool.resting(source, now) || ClaudePool.resting("$source:$target", now) { continue }
-        rows.push(Ranked { login: logins[i].clone(), score: if score < 0.0 { 1e18 } else { score }, used: ClaudePool.last_used(source) })
+        if score >= 100.0 || (m.rests.lookup(source) ?? 0) > now || (m.rests.lookup("$source:$target") ?? 0) > now { continue }
+        rows.push(Ranked { login: logins[i].clone(), score: if score < 0.0 { 1e18 } else { score }, used: m.used.lookup(source) ?? 0 })
     }
     let out: Vec<ClaudeLogin> = []
     while rows.len() > 0 {
@@ -210,11 +212,13 @@ pub fn rank_logins(logins: Vec<ClaudeLogin>, usage: Vec<Vec<UsageWindow>>, model
         out.push(rows[best].login.clone())
         let _ = (try rows.remove(best)).ok()
     }
-    if out.len() > 0 { ClaudePool.use_next(out[0].source) }
+    if out.len() > 0 { m.count += 1; m.used.insert(out[0].source.clone(), m.count) }
     out
 }
 
 priv fn rest_login(login: ClaudeLogin, model: str, status: i64) needs { std.sys.Clock, ClaudePool } {
-    let key = if status == 401 { login.source.clone() } else { "${login.source}:${plain_model(model)}" }
-    ClaudePool.failed(login.source, key, now_ms())
+    ClaudePool.failed(login.source, rest_key(login, model, status), now_ms())
 }
+
+/// What rests after a failure: the whole login when it was refused, or only this model.
+priv fn rest_key(login: ClaudeLogin, model: str, status: i64) -> str { if status == 401 { login.source.clone() } else { "${login.source}:${plain_model(model)}" } }

@@ -38,6 +38,11 @@ priv fn first_line_preview(content: str) -> str {
     nako_agent.text.head(nako_agent.text.squash(std.text.join(kept, "\n")), 120)
 }
 
+/// Whether `row` goes on with the chat that `up` handed over.
+priv fn continues(row: Session, up: Session) -> bool {
+    (up.end_reason ?? "") == "handoff" && up.account_id == row.account_id && up.chat_id == row.chat_id && up.source == row.source && is_member(up.user_id) == is_member(row.user_id)
+}
+
 /// The thread a chat started in, before any handoffs.
 priv fn first_thread(row: Session) -> str needs { sql.Db } fails { sql.Error } {
     let id = row.id.clone()
@@ -45,12 +50,19 @@ priv fn first_thread(row: Session) -> str needs { sql.Db } fails { sql.Error } {
     for _ in 0..100 {
         if parent == "" { break }
         let .Some(up) = get_session(parent)? else { break }
-        if (up.end_reason ?? "") != "handoff" || up.account_id != row.account_id || up.chat_id != row.chat_id { break }
-        if up.source != row.source || is_member(up.user_id) != is_member(row.user_id) { break }
+        if !continues(row, up) { break }
         id = up.id.clone()
         parent = up.parent_session_id.clone() ?? ""
     }
     id
+}
+
+/// The thread whose message started this chat.
+priv fn spawner_of(first: FirstRow) -> Option<str> {
+    match first.sender_type {
+        .Some(kind) => if kind == "thread" { first.sender_id.clone() } else { .None },
+        .None => match nako_agent.transcript.parse_from_thread(first.content ?? "") { .Some(found) => .Some(found.0.session.clone()), .None => .None },
+    }
 }
 
 pub fn first_message(row: Session) -> FirstMessage needs { sql.Db } fails { sql.Error } {
@@ -58,22 +70,19 @@ pub fn first_message(row: Session) -> FirstMessage needs { sql.Db } fails { sql.
     let found = sql"SELECT content, sender_type, sender_id FROM messages WHERE session_id = $thread AND role = 'user' AND (display_kind IS NULL OR display_kind <> 'turn_context') ORDER BY id LIMIT 1".query_opt<FirstRow>()?
     let .Some(first) = found else { return FirstMessage { preview: "", spawned_from: .None } }
     let content = first.content.clone() ?? ""
-    let spawner: Option<str> = match first.sender_type {
-        .Some(kind) => if kind == "thread" { first.sender_id.clone() } else { .None },
-        .None => match nako_agent.transcript.parse_from_thread(content) { .Some(found) => .Some(found.0.session.clone()), .None => .None },
-    }
     let parent: Option<str> = .None
-    if spawner is .Some(id) && id != "" {
+    if spawner_of(first) is .Some(id) && id != "" {
         let live = live_sessions_of([id.clone()], "portal", row.account_id)?
         if live.lookup(id) is .Some(now_at) && now_at != row.id { parent = .Some(now_at.clone()) }
     }
     FirstMessage { preview: first_line_preview(content), spawned_from: parent }
 }
 
+priv fn title_from(preview: str) -> str { if preview == "" { UNTITLED } else { preview.clone() } }
+
 /// A chat's name, else its first message.
 pub fn display_title(row: Session) -> str needs { sql.Db } fails { sql.Error } {
     let title = row.title.clone() ?? ""
     if title != "" { return title }
-    let first = first_message(row)?.preview
-    if first == "" { UNTITLED } else { first }
+    title_from(first_message(row)?.preview)
 }

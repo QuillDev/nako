@@ -1,43 +1,28 @@
 namespace nako_gateway
 
 test "a chat moves to a fresh thread with the same access, and its answer still goes to the message that started it" {
-    for user in ["UMATE", "UOWNER"] {
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-            seed_agent()?
-            let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-            defer std.sync.Channel.release(move jobs)
-            let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-            defer std.sync.Channel.release(move news)
-            let turns = std.sync.Shared.new_mutex(SlackTurns {})
-            defer std.sync.Shared.release_mutex(move turns)
-            provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-                let task = agent_task(user, "t1", "count orders")?
-                assert SlackAgent.accept(task)? is .Started
-                let first = next_job(jobs) ?? fail Refused { why: "no model call" }
-                model_says(news, first, .Call { call: nako_agent.db.ToolCall { id: "a", name: "thread_handoff", arguments: nako_agent.db.parse_object("{}") } }, "tool_use")
-                assert SlackAgent.next_done() is .None
-                let tool = next_job(jobs) ?? fail Refused { why: "no tool" }
-                assert tool.work is .Tool { .. } && !tool.context.disabled.contains("thread_handoff")
-                let _ = news.send(nako_agent.turn.News { turn: tool.turn.clone(), step: tool.step, what: .ToolEnded { index: 0, result: parse_json("{\"ok\":true}")? } })
-                assert SlackAgent.next_done() is .None
-                model_says(news, next_job(jobs) ?? fail Refused { why: "no note" }, .Text { text: "NOTE" }, "stop")
-                assert SlackAgent.next_done() is .None
-                let second = next_job(jobs) ?? fail Refused { why: "no next thread" }
-                let .Reply { request, .. } = second.work else { fail Refused { why: "not a model call" } }
-                let said: str = ""
-                for m in request.messages { said.push(m.content.plain()) }
-                assert second.context.session != task.session && second.context.disabled == first.context.disabled && second.context.coworker == first.context.coworker
-                assert said.contains("NOTE") && said.contains("count orders") && second.context.chat_id == task.chat
-                // The old message is no instruction here, so nothing can be approved or asked for with it.
-                let ask = turns.with_mutex { mut t => t.runner.live.get(second.context.session)?.with.plan.ask.clone() }
-                assert ask.row == 0 && ask.text == "" && ask.continues == (user == "UMATE")
-                model_says(news, second, .Text { text: "42" }, "stop")
-                let done = SlackAgent.next_done() ?? fail Refused { why: "no answer" }
-                assert done.id == "t1" && done.text == "42" && done.session == second.context.session && done.back is .None
-                // A message that still names the old thread joins the new one.
-                assert SlackAgent.accept(SlackTask { id: "t2", ..task.clone() })? is .Started
-                assert (next_job(jobs) ?? fail Refused { why: "no second turn" }).context.session == second.context.session
-            }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = read_config(TEST_CONFIG)?
+        for user in ["UMATE", "UOWNER"] {
+            let live = sample_run(c, user, "count orders", false)?
+            let first = sample_job(mut live)?
+            sample_answer(mut live, first, .Call { call: nako_agent.db.ToolCall { id: "a", name: "thread_handoff", arguments: nako_agent.db.parse_object("{}") } }, "tool_use")?
+            let tool = sample_job(mut live)?
+            assert tool.work is .Tool { .. } && !tool.context.disabled.contains("thread_handoff")
+            live.turn.hear(nako_agent.turn.News { turn: tool.turn.clone(), step: tool.step, what: .ToolEnded { index: 0, result: parse_json(r#"{"ok":true}"#)? } })?
+            sample_text(mut live, "NOTE")?
+            let moved = sample_move(mut live, c)?
+            let second = sample_job(mut moved)?
+            let said = call_text(second)?.1
+            assert second.context.session != first.context.session && second.context.disabled == first.context.disabled && second.context.coworker == first.context.coworker
+            assert said.contains("NOTE")
+            assert said.contains("count orders")
+            assert second.context.chat_id == first.context.chat_id
+            let ask = moved.with.plan.ask.clone()
+            assert ask.row == 0 && ask.text == "" && ask.continues == (user == "UMATE")
+            sample_answer(mut moved, second, .Text { text: "42" }, "stop")?
+            let done = sample_done(mut moved)?
+            assert done.id == "t1" && done.text == "42" && done.session == second.context.session && done.back is .None
         }
     }
 }

@@ -49,10 +49,17 @@ priv fn keep_claims(mut all: SlackTurns, server: str) needs { sql.Db, std.sys.Cl
     if renew { all.renewed = now }
     for key in all.claims.keys() {
         let .Some(c) = all.claims.lookup(key) else { continue }
-        if !all.runner.live.contains(c.session) {
+        let action = claim_action(all, c, renew)
+        if action is .Release {
             if (try nako_agent.db.release_claim(c.claim)).is_ok() { let _ = all.claims.remove(key) }
-        } else if renew && (try nako_agent.db.renew_claim(c.claim)).ok() == .Some(false) {
+        } else if action is .Renew && (try nako_agent.db.renew_claim(c.claim)).ok() == .Some(false) {
             std.sys.Stdio.eprintln("chats: another server took over a chat while its turn ran here")
         }
     }
+}
+
+priv enum ClaimAction { Release, Renew, Keep }
+
+priv fn claim_action(all: SlackTurns, c: ChatClaim, renew: bool) -> ClaimAction {
+    if !all.runner.live.contains(c.session) { .Release } else if renew { .Renew } else { .Keep }
 }

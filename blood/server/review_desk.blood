@@ -154,12 +154,17 @@ priv fn take_review_ask(ask: ReviewAsk, mut posted: Vec<nako_gateway.PortalPost>
     .Done
 }
 
-/// Only the thread that was started for this pull request, or the one it goes on in, is asked to review it again.
-priv fn plan_request(w: ReviewWatch, sha: str, landed: bool, give_up_ms: i64) -> ReviewAnswer needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
+priv fn review_attempt(w: ReviewWatch, sha: str, landed: bool) -> Option<(bool, str)> {
     let first = "review:$sha"
     let retry = w.seen.contains(first)
     let attempt = if retry { "retry:$sha" } else { first }
-    if retry && (landed || w.seen.contains(attempt)) { return .Done }
+    if retry && (landed || w.seen.contains(attempt)) { return .None }
+    .Some((retry, attempt))
+}
+
+/// Only the thread that was started for this pull request, or the one it goes on in, is asked to review it again.
+priv fn plan_request(w: ReviewWatch, sha: str, landed: bool, give_up_ms: i64) -> ReviewAnswer needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
+    let (retry, attempt) = review_attempt(w, sha, landed) ?? return .Done
     let key = pr_key(w.repo, w.pr)
     let (head, started) = reviewed(key)?
     if started == "" { return .Done }
@@ -167,13 +172,17 @@ priv fn plan_request(w: ReviewWatch, sha: str, landed: bool, give_up_ms: i64) ->
     if current == "" || (started != w.session && current != current_thread(w.session)?) { return .Done }
     if !is_owner_thread(current)? {
         // A thread that once took unverified instructions isn't woken. A clean one takes over.
-        return if retry { .Done } else { .Fresh { previous: started, attempt } }
+        return replace_review(retry, started, attempt)
     }
     let delivery = "$key:${nako_gateway.js_number(w.added)}:review:$sha"
     if retry && !never_started(current, message_id(REVIEW_MODULE, delivery), head == sha)? { return .Done }
     let text = nako_gateway.prompt_settings().prompt("review.again", [("pr", key), ("head", sha.clone())])
     let id = queue_message(REVIEW_MODULE, current, DriveMessage { key: if retry { "$delivery:retry" } else { delivery }, text, notice: false, give_up_ms })?
     .Asked { session: current, attempt, id }
+}
+
+priv fn replace_review(retry: bool, started: str, attempt: str) -> ReviewAnswer {
+    if retry { .Done } else { .Fresh { previous: started.clone(), attempt: attempt.clone() } }
 }
 
 @derive(sql.Row)
@@ -189,11 +198,19 @@ priv fn never_started(session: str, id: str, first: bool) -> bool needs { sql.Db
     if Gateway.is_running(session) || nako_agent.db.is_claimed(row)? { return false }
     // A plain post, such as a review notice, has no finish reason and isn't a turn's end.
     let ends = sql"SELECT id, role, finish_reason, content, timestamp, sender_type, sender_id FROM messages WHERE session_id = $session AND (role != 'assistant' OR finish_reason IS NOT NULL) ORDER BY id DESC LIMIT 2".query_as<TurnEnd>()?
+    failed_request(ends, id, first, { result, timestamp =>
+        nako_agent.db.get_kv("never_started:$session")? == .Some("$result") || trace_never_started(session, timestamp)?
+    }, { mark =>
+        nako_gateway.json_text(std.json.Value.parse(nako_agent.db.get_kv("$THREADS$mark")? ?? "") ?? std.json.Value.Null, "session") == .Some(session.clone())
+    })?
+}
+
+priv fn failed_request(ends: Vec<TurnEnd>, id: str, first: bool, stopped: |i64, f64| -> bool fails E, started: |str| -> bool fails E) -> bool fails E {
     if ends.len() < 2 { return false }
     let result = ends[0].clone()
     let prompt = ends[1].clone()
     if result.role != "assistant" || result.finish_reason != .Some("failure") || prompt.role != "user" || prompt.sender_type != .Some("user") || prompt.sender_id != .Some("owner") { return false }
-    if nako_agent.db.get_kv("never_started:$session")? != .Some("${result.id}") && !trace_never_started(session, prompt.timestamp)? { return false }
+    if !stopped(result.id, prompt.timestamp)? { return false }
     let text = prompt.content ?? ""
     if text.ends_with("\n\n($REVIEW_MARK:$id)") { return true }
     if !first { return false }
@@ -201,12 +218,16 @@ priv fn never_started(session: str, id: str, first: bool) -> bool needs { sql.Db
     let at = text.rfind(mark) ?? return false
     let tail = text[at + mark.len()..].clone()
     if !nako_gateway.text_matches("[0-9a-f]{24}\\)", tail) { return false }
-    nako_gateway.json_text(std.json.Value.parse(nako_agent.db.get_kv("$THREADS${tail[..24]}")? ?? "") ?? std.json.Value.Null, "session") == .Some(session.clone())
+    started(tail[..24].clone())?
 }
 
 /// The same from the turn's saved timings, whichever server wrote them. The message must fall inside that turn.
 priv fn trace_never_started(session: str, said_at: f64) -> bool needs { sql.Db } fails { sql.Error } {
     let t = sql"SELECT started_by, outcome, status, rounds, provider, started_at, duration_ms FROM turn_traces WHERE session_id = $session AND profile = 'default' ORDER BY started_at DESC LIMIT 1".query_opt<LastTrace>()? ?? return false
+    failed_trace(t, said_at)
+}
+
+priv fn failed_trace(t: LastTrace, said_at: f64) -> bool {
     t.started_by == .Some("message") && t.outcome == "failure" && t.status == .Some("error") && t.rounds == 1 && t.provider.is_none() && said_at >= t.started_at && said_at <= t.started_at + t.duration_ms / 1000.0
 }
 

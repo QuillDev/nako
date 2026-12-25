@@ -9,7 +9,7 @@ priv const MOST_PNG: u64 = 33_554_432
 pub fn is_held(r: DesktopRoot, d: HostedDesktop, generation: str) -> bool needs { std.sys.Fs } {
     let now = read_desktop(r, d.name) ?? return false
     let state = (seat_privacy(r, now) ?? return false) ?? return false
-    now.instance == d.instance && !state.shared && state.blocked && state.generation == generation
+    held_desktop(state, now.instance, d.instance, generation)
 }
 
 /// Runs `work` while open viewers get their preview. Without a free thread there is none, and they are told what goes on instead.

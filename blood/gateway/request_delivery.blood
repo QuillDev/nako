@@ -13,8 +13,7 @@ pub enum RequestSent {
     Uncertain,
 }
 
-priv const REQUEST_FIELDS_ALL: str = "id, session_id, origin, requester, place, ask, expires, decision, response, answered, handback, delivery"
-priv const NOTICE_DONE: str = "CASE WHEN handback IS NOT NULL THEN 'compose' WHEN response IS NULL THEN 'private' ELSE 'result' END"
+priv const REQUEST_FIELDS_ALL: str = "id, session_id, origin, requester, place, ask, expires, decision, response, answered, handback, delivery, attempt"
 
 priv fn request_row(id: str) -> Option<OwnerRequestRow> needs { sql.Db } fails { sql.Error } {
     sql"SELECT ${sql.frag(REQUEST_FIELDS_ALL)} FROM owner_requests WHERE id = $id".query_opt<OwnerRequestRow>()?
@@ -27,8 +26,20 @@ priv fn move_request(id: str, from: str, to: str) -> bool needs { sql.Db, std.sy
 }
 
 /// A result can arrive while the acceptance notice is still going out. It is released only after the notice.
-priv fn finish_notice(id: str, from: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE owner_requests SET delivery = ${sql.frag(NOTICE_DONE)} WHERE id = $id AND delivery = $from".exec()? == 1
+priv fn after_notice(row: OwnerRequestRow) -> str {
+    if row.handback is .Some(_) { "compose" } else if row.response is .None { "private" } else { "result" }
+}
+
+priv fn sending_state(pending: str) -> str { if pending == "notice" { "notifying" } else { "sending" } }
+
+priv fn after_post(row: OwnerRequestRow, pending: str, how: RequestSent) -> str {
+    if how is .Queued { return pending.clone() }
+    if pending == "notice" { return after_notice(row) }
+    if how is .Uncertain { "uncertain" } else { "sent" }
+}
+
+priv fn after_restart(row: OwnerRequestRow) -> str {
+    match row.delivery ?? "" { "notifying" => after_notice(row), "composing" => "compose", _ => "uncertain" }
 }
 
 /// The message inside a handback, or "" when it can't be read.
@@ -46,42 +57,61 @@ priv fn request_text(row: OwnerRequestRow) -> str {
 }
 
 /// Keeps the shared findings in the original chat as untrusted data, next to the reply that went out.
-priv fn remember_result(session: str, row: OwnerRequestRow, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn result_messages(c: Config, session: str, row: OwnerRequestRow, text: str) -> Vec<nako_agent.db.NewMessage> {
+    let messages: Vec<nako_agent.db.NewMessage> = []
     if row.handback is .Some(raw) {
-        let body = prompt_settings().prompt("request.result", [("request", row.ask.clone()), ("findings", handback_message(raw))])
-        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(body), display_kind: .Some("handoff_hidden"), sender: .Some(nako_agent.db.Sender { kind: "agent", id: .Some("help-result") }) })?
+        let body = c.prompt("request.result", [("request", row.ask.clone()), ("findings", handback_message(raw))])
+        messages.push(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(body), display_kind: .Some("handoff_hidden"), sender: .Some(nako_agent.db.Sender { kind: "agent", id: .Some("help-result") }) })
     }
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "assistant", content: .Some(text.clone()), finish_reason: .Some("stop") })?
+    messages.push(nako_agent.db.NewMessage { session_id: session.clone(), role: "assistant", content: .Some(text.clone()), finish_reason: .Some("stop") })
+    messages
 }
 
 /// Whether a member's chat still has the permissions it had when they asked.
 priv fn same_profile(session: str, o: RequestOrigin) -> bool needs { sql.Db } fails { sql.Error, Refused } {
     let held = nako_agent.db.get_kv("portal:work-scope:$session")?
+    profile_matches(get_config()?, held, o, work_accounts(o.account)?)
+}
+
+priv fn profile_matches(c: Config, held: Option<str>, o: RequestOrigin, accounts: WorkAccounts) -> bool {
     if o.profile is .Some(was) && held != was { return false }
-    let c = get_config()?
     let team = portal_team_workspace(c, o.account)
-    if portal_scope(c, o.account, team, work_accounts(o.account)?) != held { return false }
+    if portal_scope(c, o.account, team, accounts) != held { return false }
     team || person_profile(c, "portal", o.account) is .None
+}
+
+priv fn waits_for_turn(row: OwnerRequestRow, busy: bool) -> bool { row.delivery == Option<str>.Some("result") && busy }
+
+priv fn needs_profile(row: OwnerRequestRow) -> bool {
+    row.delivery == Option<str>.Some("direct") || (row.delivery == Option<str>.Some("result") && row.handback is .Some(_))
+}
+
+priv fn member_messages(c: Config, row: OwnerRequestRow, live: Option<nako_agent.db.Session>, same: bool) -> Vec<nako_agent.db.NewMessage> {
+    let .Some(chat) = live else { return [] }
+    if needs_profile(row) && !same { return [] }
+    let text = request_text(row)
+    if row.delivery == Option<str>.Some("result") && row.handback is .Some(_) { return result_messages(c, chat.id, row, text) }
+    [nako_agent.db.NewMessage { session_id: chat.id.clone(), role: "assistant", content: .Some(text), active: false, display_kind: .Some("owner_response") }]
 }
 
 /// Writes one answer into a member's Portal chat. Runs inside one transaction.
 priv fn deliver_member(row: OwnerRequestRow, o: RequestOrigin) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let pending: str = (row.delivery ?? "").clone()
     // A finished result waits for the turn another server runs there. The write lock keeps this true until it is saved.
-    if pending == "result" && request_destination(row.session_id, o)? is .Some(s) && nako_agent.db.is_claimed(s)? { return false }
-    let claimed = if pending == "notice" { finish_notice(row.id, pending)? } else {
+    let live = request_destination(row.session_id, o)?
+    if waits_for_turn(row, live is .Some(s) && pending == "result" && nako_agent.db.is_claimed(s)?) { return false }
+    let claimed = if pending == "notice" {
+        // Reload under the write lock: a result can arrive after the notice was listed.
+        let latest = request_row(row.id)? ?? return false
+        sql"UPDATE owner_requests SET delivery = ${after_notice(latest)} WHERE id = ${row.id} AND delivery = $pending".exec()? == 1
+    } else {
         sql"UPDATE owner_requests SET delivery = 'sent', handback = NULL WHERE id = ${row.id} AND delivery = $pending".exec()? == 1
     }
     if !claimed { return false }
-    let live = request_destination(row.session_id, o)?
-    let result = pending == "result" && row.handback is .Some(_)
-    let allowed = match live { .Some(s) => (pending != "direct" && !result) || same_profile(s.id, o)?, .None => false }
-    let .Some(chat) = live else { let _ = sql"UPDATE owner_requests SET delivery = 'blocked' WHERE id = ${row.id}".exec()?; return false }
-    if !allowed { let _ = sql"UPDATE owner_requests SET delivery = 'blocked' WHERE id = ${row.id}".exec()?; return false }
-    let text = request_text(row)
-    if result { remember_result(chat.id, row, text)? } else {
-        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: chat.id.clone(), role: "assistant", content: .Some(text), active: false, display_kind: .Some("owner_response") })?
-    }
+    let same = !needs_profile(row) || (live is .Some(s) && same_profile(s.id, o)?)
+    let messages = member_messages(prompt_settings(), row, live, same)
+    if messages.len() == 0 { let _ = sql"UPDATE owner_requests SET delivery = 'blocked' WHERE id = ${row.id}".exec()?; return false }
+    for m in messages { let _ = nako_agent.db.append_message(m)? }
     true
 }
 
@@ -94,9 +124,10 @@ priv struct DueRequest { id: str, delivery: str }
 /// Settles sends that were cut off by a restart. Something that may have been posted is marked uncertain, never repeated.
 pub fn settle_requests() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let stale = now_seconds() - 120.0
-    let _ = sql"UPDATE owner_requests SET delivery = 'compose' WHERE delivery = 'composing' AND attempt < $stale".exec()?
-    let _ = sql"UPDATE owner_requests SET delivery = ${sql.frag(NOTICE_DONE)} WHERE delivery = 'notifying' AND attempt < $stale".exec()?
-    let _ = sql"UPDATE owner_requests SET delivery = 'uncertain' WHERE delivery = 'sending' AND attempt < $stale".exec()?
+    for row in sql"SELECT ${sql.frag(REQUEST_FIELDS_ALL)} FROM owner_requests WHERE delivery IN ('composing', 'notifying', 'sending') AND attempt < $stale".query_as<OwnerRequestRow>()? {
+        let next = after_restart(row)
+        let _ = sql"UPDATE owner_requests SET delivery = $next WHERE id = ${row.id} AND delivery = ${row.delivery} AND attempt < $stale AND handback IS NOT DISTINCT FROM ${row.handback} AND response IS NOT DISTINCT FROM ${row.response}".exec()?
+    }
     let _ = sql"DELETE FROM kv WHERE key >= 'help-offer:' AND key < ${"help-offer:${js_number(now_ms())}:"}".exec()?
     // Old accept receipts and private replies are never work results.
     let _ = sql"UPDATE owner_requests SET delivery = 'blocked' WHERE decision IN ('accept', 'reply') AND delivery = 'queued'".exec()?
@@ -115,30 +146,52 @@ pub fn due_requests(source: str, id: Option<str>, busy: Vec<str>) -> Vec<Request
 /// another server may have sent it since, and claiming from whatever the row says now would send it again.
 priv fn due_request(source: str, due: DueRequest, busy: Vec<str>) -> Option<RequestJob> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let row = request_row(due.id)? ?? return .None
-    let pending = due.delivery.clone()
-    if row.delivery != Option<str>.Some(pending.clone()) { return .None }
-    let o = read_request_origin(row.origin) ?? { let _ = move_request(row.id, pending, "blocked")?; return .None }
+    if !still_due(row, due.delivery) { return .None }
+    let o = read_request_origin(row.origin) ?? { let _ = move_request(row.id, due.delivery, "blocked")?; return .None }
     if o.source != source { return .None }
     let live = request_destination(row.session_id, o)?
-    if pending == "result" && live is .Some(s) && busy.contains(s.id) { return .None }
+    if waits_for_turn(row, live is .Some(s) && busy.contains(s.id)) { return .None }
     if o.source == "portal" {
         let _ = try { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { deliver_member(row, o)? } }? } catch { Refused { why } => { std.sys.Stdio.eprintln("requests: $why"); false }, e => fail e }
         return .None
     }
+    let job = request_post(row, o)
+    if live is .None || job is .None { let _ = move_request(row.id, due.delivery, "blocked")?; return .None }
+    job
+}
+
+priv fn still_due(row: OwnerRequestRow, pending: str) -> bool {
+    row.delivery == Option<str>.Some(pending.clone()) && (pending == "notice" || pending == "direct" || pending == "queued" || pending == "result")
+}
+
+priv fn request_post(row: OwnerRequestRow, o: RequestOrigin) -> Option<RequestJob> {
+    let pending = row.delivery ?? return .None
+    if !still_due(row, pending) { return .None }
     let post_id: str = if pending == "notice" { o.notice_id.clone() } else { row.id.clone() }
     let text = request_text(row)
-    if live is .None || post_id.len() == 0 || text.len() == 0 { let _ = move_request(row.id, pending, "blocked")?; return .None }
-    .Some(RequestJob { id: row.id.clone(), pending, origin: o, post_id, text })
+    if post_id.len() == 0 || text.len() == 0 { return .None }
+    .Some(RequestJob { id: row.id.clone(), pending: pending.clone(), origin: o.clone(), post_id, text })
+}
+
+priv fn request_claim(data: AccessData, me: SlackSelf, job: RequestJob, facts: SlackFacts, live: bool) -> str needs { AccessRows } fails { sql.Error, Refused } {
+    let turn: Option<str> = match job.origin.external { .Some(e) => e.linked_turn.clone(), .None => .None }
+    if !live || !chat_current_from(data, me, job.origin.chat, facts, turn)? { return "blocked" }
+    sending_state(job.pending)
 }
 
 /// Claims a Slack post right before it goes out, with Slack's fresh answer about the person and the channel.
 pub fn claim_request(me: SlackSelf, job: RequestJob, facts: SlackFacts) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let row = request_row(job.id)? ?? return false
-    if row.delivery != Option<str>.Some(job.pending.clone()) { return false }
-    let turn: Option<str> = match job.origin.external { .Some(e) => e.linked_turn.clone(), .None => .None }
-    let current = slack_chat_current(me, job.origin.chat, facts, turn)?
-    if !current || request_destination(row.session_id, job.origin)? is .None { let _ = move_request(job.id, job.pending, "blocked")?; return false }
-    move_request(job.id, job.pending, if job.pending == "notice" { "notifying" } else { "sending" })?
+    if !still_due(row, job.pending) { return false }
+    let live = request_destination(row.session_id, job.origin)? is .Some(_)
+    provide { AccessRows.Db } { claim_post(AccessData {}, me, job, facts, live, { id, from, to => try move_request(id, from, to) })? }
+}
+
+priv fn claim_post(data: AccessData, me: SlackSelf, job: RequestJob, facts: SlackFacts, live: bool,
+    save: (str, str, str) -> Result<bool, sql.Error> from { save },
+) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    let next = request_claim(data, me, job, facts, live)?
+    save(job.id, job.pending, next)? && next != "blocked"
 }
 
 /// Blocks a request whose chat isn't the one that asked.
@@ -146,18 +199,18 @@ pub fn block_request(job: RequestJob) needs { sql.Db, std.sys.Clock } fails { sq
 
 /// Records how a claimed post went.
 pub fn finish_request(job: RequestJob, how: RequestSent) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let sending = if job.pending == "notice" { "notifying" } else { "sending" }
-    if how is .Queued { let _ = move_request(job.id, sending, job.pending)?; return }
-    if job.pending == "notice" { let _ = finish_notice(job.id, sending)?; return }
-    if how is .Uncertain { let _ = move_request(job.id, sending, "uncertain")?; return }
-    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { finish_sent(job, sending)? } }?
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { finish_post(job, how)? } }?
 }
 
-priv fn finish_sent(job: RequestJob, sending: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn finish_post(job: RequestJob, how: RequestSent) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let row = request_row(job.id)? ?? return
-    if job.pending != "result" || row.handback is .None { let _ = move_request(job.id, sending, "sent")?; return }
+    let sending = sending_state(job.pending)
+    let next = after_post(row, job.pending, how)
+    if next != "sent" || job.pending != "result" || row.handback is .None { let _ = move_request(job.id, sending, next)?; return }
     if sql"UPDATE owner_requests SET delivery = 'sent', handback = NULL WHERE id = ${job.id} AND delivery = $sending".exec()? != 1 { return }
-    if request_destination(row.session_id, job.origin)? is .Some(live) { remember_result(live.id, row, job.text)? }
+    if request_destination(row.session_id, job.origin)? is .Some(live) {
+        for m in result_messages(prompt_settings(), live.id, row, job.text) { let _ = nako_agent.db.append_message(m)? }
+    }
 }
 
 /// Requests saved before we recorded the workspace. Slack must confirm the message and its sender.
@@ -182,14 +235,30 @@ priv fn request_facts(me: SlackSelf, o: RequestOrigin) -> Option<SlackFacts> nee
 
 /// Posts one answer to Slack: a single attempt, as plain text. Anything unclear after the claim counts as possibly sent.
 pub fn post_request(me: SlackSelf, job: RequestJob) needs { SlackWeb, SlackDesk } fails { Refused } {
+    post_request_with(me, job, { a => try SlackDesk.ask(a) }, { body => send_request_post(body) })?
+}
+
+priv fn post_request_with(me: SlackSelf, job: RequestJob,
+    ask: SlackAsk -> Result<SlackAnswer, Refused> from { ask },
+    send: std.json.Value -> RequestSent from { send },
+) needs { SlackWeb } fails { Refused } {
+    let o = job.origin.clone()
+    let facts = request_facts(me, o)? ?? { let _ = ask(.BlockRequest { job: job.clone() })?; return }
+    if !(ask(.ClaimRequest { job: job.clone(), facts })? is .Yes) { return }
+    let how = send(request_body(job))
+    let _ = ask(.FinishRequest { job: job.clone(), how })?
+}
+
+priv fn send_request_post(body: std.json.Value) -> RequestSent needs { SlackWeb } {
+    try { if slack_read("chat.postMessage", body)? is .Some(_) { .Sent } else { .Queued } } catch { Refused { .. } => .Uncertain }
+}
+
+priv fn request_body(job: RequestJob) -> std.json.Value {
     let o = job.origin.clone()
     let channel: str = chat_channel(o.chat).clone()
-    let facts = request_facts(me, o)? ?? { let _ = SlackDesk.ask(.BlockRequest { job: job.clone() })?; return }
-    if !(SlackDesk.ask(.ClaimRequest { job: job.clone(), facts })? is .Yes) { return }
     let block = json_object(["type", "text"], [json_str("section"), json_object(["type", "text", "emoji"], [json_str("plain_text"), json_str(job.text), .Bool { value: false }])])
     let keys: Vec<str> = ["channel", "client_msg_id", "text", "mrkdwn", "parse", "unfurl_links", "unfurl_media", "blocks"]
     let values: Vec<std.json.Value> = [json_str(channel), json_str(job.post_id), json_str(job.text), .Bool { value: false }, json_str("none"), .Bool { value: false }, .Bool { value: false }, json_list([block])]
     if o.thread is .Some(t) { keys.push("thread_ts"); values.push(json_str(t)) }
-    let how: RequestSent = try { if slack_read("chat.postMessage", json_object(keys, values))? is .Some(_) { .Sent } else { .Queued } } catch { Refused { .. } => .Uncertain }
-    let _ = SlackDesk.ask(.FinishRequest { job: job.clone(), how })?
+    json_object(keys, values)
 }

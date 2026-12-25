@@ -20,23 +20,84 @@ pub struct Target { pub platform: str, pub chat_id: Option<str> = .None, pub thr
 @derive(Eq, Show)
 pub struct CronResult { pub text: str, pub ok: bool, pub skipped: bool = false, pub no_change: bool = false }
 
+/// A scheduler's local state when no external host keeps it. Empty for the running server.
+priv struct CronData {
+    file: std.json.Value = .Null, reports: Map<str, Map<str, str>> = Map.new(),
+    scripts: Map<str, ScriptExit> = Map.new(), room: CronRoom = CronRoom {}, now: i64 = 0, marks: Vec<str> = [],
+    prompts: Vec<str> = [], sent: Vec<str> = [], attached: Vec<str> = [], reply: Option<CronResult> = .None,
+}
+
+priv service CronZones { fn zone(name: str) -> time.TimeZone fails { Refused }; }
+
+layer CronZones.System: CronZones needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    fn zone(name: str) -> time.TimeZone fails { Refused } { if name.len() == 0 { host_zone()? } else { load_zone(name)? } }
+}
+
 /// What the scheduler needs from the rest of the gateway.
-pub shareable service CronHost {
+priv shareable service CronHost {
     /// Runs a job's prompt through the agent.
-    fn run(job: std.json.Value, prompt: str) -> CronResult fails { Refused };
+    fn run(mut data: CronData, job: std.json.Value, prompt: str) -> CronResult fails { Refused };
     /// The platforms connected now.
     fn platforms() -> Vec<str>;
     /// Tells a run that posts to Slack how to post nothing.
     fn silence_rule() -> str;
-    fn deliver(target: Target, text: str, job: std.json.Value) fails { Refused };
+    fn deliver(mut data: CronData, target: Target, text: str, job: std.json.Value) fails { Refused };
     /// A skill's SKILL.md. A missing skill fails the run.
     fn load_skill(name: str) -> str fails { Refused };
     /// Adds a delivered result to its chat's own history.
-    fn attach(target: Target, text: str);
+    fn attach(mut data: CronData, target: Target, text: str);
     fn stopping() -> bool;
     /// Marks a job as running. False when it already is. `due` is for one the clock starts, which a stopping server leaves for the next start.
-    fn claim(id: str, due: bool) -> bool;
-    fn release(id: str);
+    fn claim(mut data: CronData, id: str, due: bool) -> bool;
+    fn release(mut data: CronData, id: str);
+}
+
+priv struct ScriptExit { code: u64 = 0, out: str = "", error: str = "" }
+
+priv service JobStore {
+    fn now(data: CronData) -> i64;
+    fn log(message: str);
+    fn unreadable();
+    fn read(data: CronData) -> std.json.Value fails { Refused, std.sys.IoError };
+    fn update(mut data: CronData, id: str, names: Vec<str>, values: Vec<std.json.Value>) fails { Refused, std.sys.IoError };
+}
+
+priv service CronFiles {
+    fn names(data: CronData, id: str) -> Vec<str> fails { std.sys.IoError };
+    fn read(data: CronData, id: str, name: str) -> str fails { std.sys.IoError };
+    fn snapshot(data: CronData, id: str) -> str fails { std.sys.IoError };
+    fn write(mut data: CronData, id: str, name: str, text: str) fails { std.sys.IoError };
+    fn script(data: CronData, script: str, workdir: str) -> ScriptExit fails { Refused, std.sys.IoError };
+}
+
+layer JobStore.Disk(home: str): JobStore needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    fn now(_data: CronData) -> i64 { now_ms().to_i64() }
+    fn log(message: str) { std.sys.Stdio.eprintln(message) }
+    fn unreadable() { std.sys.Stdio.eprintln("cron: can't read ${jobs_path(home)}") }
+    fn read(_data: CronData) -> std.json.Value fails { Refused, std.sys.IoError } { read_jobs_file(home)? }
+    fn update(mut _data: CronData, id: str, names: Vec<str>, values: Vec<std.json.Value>) fails { Refused, std.sys.IoError } { update_job(home, id, names, values)? }
+}
+
+layer CronFiles.Disk(home: str): CronFiles needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, CronHost } {
+    fn names(_data: CronData, id: str) -> Vec<str> fails { std.sys.IoError } {
+        let dir = output_dir(home, id)
+        let names: Vec<str> = []
+        if std.sys.Fs.exists(dir)? { for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) } }
+        names
+    }
+    fn read(_data: CronData, id: str, name: str) -> str fails { std.sys.IoError } {
+        std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(output_dir(home, id), name))?)
+    }
+    fn snapshot(_data: CronData, id: str) -> str fails { std.sys.IoError } {
+        let path = std.path.join(output_dir(home, id), SNAPSHOT)
+        if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
+    }
+    fn write(mut _data: CronData, id: str, name: str, text: str) fails { std.sys.IoError } {
+        let dir = output_dir(home, id)
+        make_private_dir(dir)?
+        write_private(std.path.join(dir, name), text)?
+    }
+    fn script(_data: CronData, script: str, workdir: str) -> ScriptExit fails { Refused, std.sys.IoError } { run_script(home, script, workdir)? }
 }
 
 priv fn is_text_or_null(v: std.json.Value) -> bool { v.is_null() || v.is_str() }
@@ -91,7 +152,11 @@ priv fn read_jobs_file(home: str) -> std.json.Value needs { std.sys.Fs } fails {
     let path = jobs_path(home)
     if !std.sys.Fs.exists(path)? { return json_object(["jobs"], [json_list([])]) }
     let raw = std.sys.Fs.read(path)?
-    let v = parse_json(std.bytes.to_str(raw) ?? fail Refused { why: "$path isn't text" })?
+    jobs_from_text(std.bytes.to_str(raw) ?? fail Refused { why: "$path isn't text" }, path)?
+}
+
+priv fn jobs_from_text(raw: str, path: str) -> std.json.Value fails { Refused } {
+    let v = parse_json(raw)?
     if v.is_array() { return json_object(["jobs"], [move v]) }
     if !v.is_object() { fail Refused { why: "$path isn't a job list" } }
     let jobs = if json_has(v, "jobs") { json_get(v, "jobs") } else { json_list([]) }
@@ -106,17 +171,23 @@ priv fn read_jobs_file(home: str) -> std.json.Value needs { std.sys.Fs } fails {
 
 /// The jobs that are well formed. A broken entry is left in the file and skipped.
 pub fn list_jobs(home: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
-    let jobs = json_get(read_jobs_file(home)?, "jobs")
+    scheduled_jobs(read_jobs_file(home)?)
+}
+
+priv fn scheduled_jobs(file: std.json.Value) -> Vec<std.json.Value> {
+    let jobs = json_get(file, "jobs")
     let out: Vec<std.json.Value> = []
     for i in 0..jobs.len() { if jobs.at_view(i) is .Some(job) && valid_job(job.to_owned()) { out.push(job.to_owned()) } }
     out
 }
 
 pub fn find_job(home: str, id_or_name: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
-    let jobs = list_jobs(home)?
-    for job in jobs { if job_id(job) == id_or_name { return .Some(job.clone()) } }
-    for job in jobs { if json_text(job, "name") == Option<str>.Some(id_or_name.clone()) { return .Some(job.clone()) } }
-    .None
+    named_job(list_jobs(home)?, id_or_name)
+}
+
+priv fn named_job(jobs: Vec<std.json.Value>, wanted: str) -> Option<std.json.Value> {
+    let at = find_named(jobs, wanted) ?? return .None
+    .Some(jobs[at].clone())
 }
 
 /// Writes a private file whole, so a reader never sees half of it.
@@ -150,7 +221,11 @@ priv fn lock_jobs(home: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.I
 priv fn update_job(home: str, id: str, names: Vec<str>, values: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused, std.sys.IoError } {
     let lock = lock_jobs(home)?
     defer std.sys.Fs.close_quiet(move lock)
-    let file = read_jobs_file(home)?
+    let next = updated_jobs(read_jobs_file(home)?, id, names, values, now_ms().to_i64()) ?? return
+    write_private(jobs_path(home), "${std.json.encode_pretty(next)}\n")?
+}
+
+priv fn updated_jobs(file: std.json.Value, id: str, names: Vec<str>, values: Vec<std.json.Value>, now: i64) -> Option<std.json.Value> {
     let jobs = json_get(file, "jobs")
     let out: Vec<std.json.Value> = []
     let found = false
@@ -163,29 +238,27 @@ priv fn update_job(home: str, id: str, names: Vec<str>, values: Vec<std.json.Val
         }
         out.push(move job)
     }
-    if !found { return }
-    let next = json_with(json_with(file, "jobs", json_list(out)), "updated_at", json_str(iso_time(now_ms().to_i64())))
-    write_private(jobs_path(home), "${std.json.encode_pretty(next)}\n")?
-}
-
-priv fn job_zone(job: std.json.Value) -> time.TimeZone needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
-    let name = field(job, "timezone")
-    if name.len() == 0 { host_zone()? } else { load_zone(name)? }
+    if !found { return .None }
+    .Some(json_with(json_with(file, "jobs", json_list(out)), "updated_at", json_str(iso_time(now))))
 }
 
 /// When a job runs next after `after`, or none when it won't run again.
 pub fn next_run_after(job: std.json.Value, after: i64) -> Option<i64> needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+    provide { CronZones.System } { next_job_time(job, after)? }
+}
+
+priv fn next_job_time(job: std.json.Value, after: i64) -> Option<i64> needs { CronZones } fails { Refused } {
     let schedule = json_get(job, "schedule")
     match field(schedule, "kind") {
-        "cron" => .Some(next_cron_time(parse_cron(field(schedule, "expr"))?, after, job_zone(job)?)?),
+        "cron" => .Some(next_cron_time(parse_cron(field(schedule, "expr"))?, after, CronZones.zone(field(job, "timezone"))?)?),
         "interval" => .Some(after + ((json_get(schedule, "minutes").as_f64() ?? 0.0) * 60_000.0).to_i64()),
         _ => .None,
     }
 }
 
-priv fn is_due(job: std.json.Value, now: i64) -> bool needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+priv fn is_due(job: std.json.Value, now: i64) -> bool needs { CronZones } fails { Refused } {
     if json_get(job, "enabled").as_bool() == Option<bool>.Some(false) || field(job, "state") == "paused" || field(job, "state") == "completed" { return false }
-    let zone = job_zone(job)?
+    let zone = CronZones.zone(field(job, "timezone"))?
     let schedule = json_get(job, "schedule")
     let next = json_text(job, "next_run_at")
     let last = field(job, "last_run_at")
@@ -200,7 +273,7 @@ priv fn is_due(job: std.json.Value, now: i64) -> bool needs { std.sys.Fs, nako_a
         if !cron_matches(parse_cron(field(schedule, "expr"))?, now, zone) { return false }
         return match ran { .Some(at) => std.i64.div_floor(at, 60_000) != std.i64.div_floor(now, 60_000), .None => true }
     }
-    match ran { .Some(at) => (next_run_after(job, at)? ?? now) <= now, .None => true }
+    match ran { .Some(at) => (next_job_time(job, at)? ?? now) <= now, .None => true }
 }
 
 /// Where output goes: `origin`, `local`, `all`, a platform, or `platform:chat`, comma-separated.
@@ -271,31 +344,26 @@ pub fn monitor_diff(old: str, new: str) -> str {
 
 priv fn output_dir(home: str, id: str) -> str { std.path.join(std.path.join(home, "cron/output"), id) }
 
-priv fn latest_output(home: str, id: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = output_dir(home, id)
-    if !std.sys.Fs.exists(dir)? { return .None }
-    let names: Vec<str> = []
-    for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".md") { names.push(e.name.clone()) } }
+priv fn latest_output(data: CronData, id: str) -> Option<str> needs { CronFiles } fails { std.sys.IoError } {
+    let names = CronFiles.names(data, id)?
+    names.retain { name => name.ends_with(".md") }
     names.sort()
     names.reverse()
     for name in names {
-        let text = std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(dir, name))?)
-        let mark = "## Response\n"
-        let from: u64 = match (try std.text.rfind(text, mark)).ok() { .Some(at) => at + mark.len(), .None => 0 }
-        let answer = nako_agent.text.trim(text[from..text.len()])
-        if !is_silent_output(answer) { return .Some(capped(answer, MAX_CONTEXT, "truncated")) }
+        let text = CronFiles.read(data, id, name)?
+        if report_answer(text) is .Some(answer) { return .Some(answer.clone()) }
     }
     .None
 }
 
-priv fn archive_run(home: str, job: std.json.Value, now: i64, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let dir = output_dir(home, job_id(job))
-    make_private_dir(dir)?
-    let at = iso_time(now)
-    write_private(std.path.join(dir, "${at.replace(":", "-")}.md"), "# Cron Job: ${job_name(job)}\n\n**Job ID:** ${job_id(job)}\n**Run Time:** $at\n\n## Response\n\n$text\n")?
+priv fn report_answer(text: str) -> Option<str> {
+    let mark = "## Response\n"
+    let from: u64 = match (try std.text.rfind(text, mark)).ok() { .Some(at) => at + mark.len(), .None => 0 }
+    let answer = nako_agent.text.trim(text[from..text.len()])
+    if is_silent_output(answer) { .None } else { .Some(capped(answer, MAX_CONTEXT, "truncated")) }
 }
 
-priv fn build_prompt(home: str, job: std.json.Value, monitor: str, script: str) -> str needs { std.sys.Fs, CronHost } fails { Refused, std.sys.IoError } {
+priv fn build_prompt(data: CronData, job: std.json.Value, monitor: str, script: str) -> str needs { JobStore, CronFiles, CronHost } fails { Refused, std.sys.IoError } {
     let parts: Vec<str> = []
     let skills = json_get(job, "skills")
     let names: Vec<str> = match skills {
@@ -311,8 +379,8 @@ priv fn build_prompt(home: str, job: std.json.Value, monitor: str, script: str) 
     if refs.is_array() && refs.len() > 0 {
         for from in string_list(refs)? {
             let id = job_id(job)
-            if from != "self" { id = match find_job(home, from)? { .Some(other) => job_id(other), .None => from.clone() } }
-            if latest_output(home, id)? is .Some(text) {
+            if from != "self" { id = match named_job(scheduled_jobs(JobStore.read(data)?), from) { .Some(other) => job_id(other), .None => from.clone() } }
+            if latest_output(data, id)? is .Some(text) {
                 let heading = if from == "self" { "Previous Run Output (self)" } else { "Upstream Job Output ($from)" }
                 parts.push("## $heading\n\n```\n$text\n```")
             }
@@ -352,7 +420,7 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     st.kind is .Dir
 }
 
-priv fn run_script(home: str, script: str, workdir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, CronHost } fails { Refused, std.sys.IoError } {
+priv fn run_script(home: str, script: str, workdir: str) -> ScriptExit needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, CronHost } fails { Refused, std.sys.IoError } {
     let path = if script.starts_with("/") { script.clone() } else { std.path.normalize(std.path.join(std.path.join(home, "scripts"), script)) }
     if !std.sys.Fs.exists(path)? { fail Refused { why: "The job's script $path doesn't exist" } }
     let cmd = std.sys.command(path)
@@ -390,87 +458,93 @@ priv fn run_script(home: str, script: str, workdir: str) -> str needs { std.sys.
     }
     if problem.len() > 0 { std.sys.IoChild.abort(move child); fail Refused { why: problem } }
     let code: u64 = match std.sys.IoChild.close_exit(move child)? { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 1 }
-    if code != 0 { fail Refused { why: "$script exited $code: ${nako_agent.text.tail(nako_agent.text.trim(std.text.from_utf8_lossy(errors)), 500)}" } }
-    nako_agent.text.trim(std.text.from_utf8_lossy(said))
+    ScriptExit { code, out: std.text.from_utf8_lossy(said), error: std.text.from_utf8_lossy(errors) }
+}
+
+priv fn script_output(data: CronData, script: str, workdir: str) -> str needs { CronFiles } fails { Refused, std.sys.IoError } {
+    let exit = CronFiles.script(data, script, workdir)?
+    if exit.code != 0 { fail Refused { why: "$script exited ${exit.code}: ${nako_agent.text.tail(nako_agent.text.trim(exit.error), 500)}" } }
+    nako_agent.text.trim(exit.out)
 }
 
 priv struct Monitor { skip: bool, block: str, hash: str, output: str }
 
-priv fn check_monitor(home: str, job: std.json.Value) -> Option<Monitor> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, CronHost } fails { Refused, std.sys.IoError } {
+priv fn check_monitor(data: CronData, job: std.json.Value) -> Option<Monitor> needs { CronFiles } fails { Refused, std.sys.IoError } {
     let script = field(job, "monitor_script")
     if script.len() == 0 { return .None }
-    let output = run_script(home, script, field(job, "workdir"))?
+    let output = script_output(data, script, field(job, "workdir"))?
     let hash = sha256_hex(output)
     let last = field(json_get(job, "monitor_state"), "hash")
     if last == hash { return .Some(Monitor { skip: true, block: "", hash, output }) }
     let shown = capped(output, MAX_CONTEXT, "output truncated")
     let block = "## MONITOR INITIAL SNAPSHOT\n\n```\n$shown\n```"
     if last.len() > 0 {
-        let path = std.path.join(output_dir(home, job_id(job)), SNAPSHOT)
-        let old: str = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
+        let old = CronFiles.snapshot(data, job_id(job))?
         block = "## MONITOR CHANGE DETECTED\n\n### Diff\n```diff\n${monitor_diff(old, output)}\n```\n\n### Current Output\n```\n$shown\n```"
     }
     .Some(Monitor { skip: false, block, hash, output })
 }
 
-priv fn deliver_result(home: str, job: std.json.Value, now: i64, r: CronResult) -> Vec<str> needs { std.sys.Fs, std.sys.Process, CronHost } fails { std.sys.IoError } {
+priv fn deliver_result(mut data: CronData, job: std.json.Value, now: i64, r: CronResult) -> Vec<str> needs { CronFiles, CronHost } fails { std.sys.IoError } {
     let errors: Vec<str> = []
     if nako_agent.text.is_blank(r.text) || (r.ok && is_silent_output(r.text)) { return errors }
-    archive_run(home, job, now, r.text)?
+    let at = iso_time(now)
+    CronFiles.write(mut data, job_id(job), "${at.replace(":", "-")}.md", "# Cron Job: ${job_name(job)}\n\n**Job ID:** ${job_id(job)}\n**Run Time:** $at\n\n## Response\n\n${r.text}\n")?
     let platforms = CronHost.platforms()
     for t in delivery_targets(job, platforms, if r.ok { "" } else { field(job, "failure_deliver") }) {
         if t.platform == "local" { continue }
         if !platforms.contains(t.platform) { errors.push("${t.platform}: ${t.platform} isn't connected"); continue }
         try {
-            CronHost.deliver(t, r.text, job)?
-            if json_flag(job, "attach_to_session") && r.ok { CronHost.attach(t, r.text) }
+            CronHost.deliver(mut data, t, r.text, job)?
+            if json_flag(job, "attach_to_session") && r.ok { CronHost.attach(mut data, t, r.text) }
         } catch { Refused { why } => errors.push("${t.platform}: $why") }
     }
     errors
 }
 
 /// Runs one job now, delivers its output and records how it went.
-pub fn run_job(home: str, job: std.json.Value, now: i64) -> CronResult
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, CronHost } fails { Refused, std.sys.IoError }
+priv fn run_job(mut data: CronData, job: std.json.Value, now: i64) -> CronResult
+    needs { JobStore, CronFiles, CronZones, CronHost } fails { Refused, std.sys.IoError }
 {
-    if !CronHost.claim(job_id(job), false) { fail Refused { why: "${job_name(job)} is already running" } }
-    defer CronHost.release(job_id(job))
-    run_claimed(home, job, now)?
+    if !CronHost.claim(mut data, job_id(job), false) { fail Refused { why: "${job_name(job)} is already running" } }
+    defer CronHost.release(mut data, job_id(job))
+    run_claimed(mut data, job, now)?
 }
 
-priv fn run_claimed(home: str, job: std.json.Value, now: i64) -> CronResult
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, CronHost } fails { Refused, std.sys.IoError }
+priv fn run_claimed(mut data: CronData, job: std.json.Value, now: i64) -> CronResult
+    needs { JobStore, CronFiles, CronZones, CronHost } fails { Refused, std.sys.IoError }
 {
     let monitor: Option<Monitor> = .None
     let result = try {
-        monitor = check_monitor(home, job)?
+        monitor = check_monitor(data, job)?
         if monitor is .Some(m) && m.skip { CronResult { text: "", ok: true, no_change: true } } else {
-            let script: str = if field(job, "script").len() > 0 { run_script(home, field(job, "script"), field(job, "workdir"))? } else { "" }
+            let script: str = if field(job, "script").len() > 0 { script_output(data, field(job, "script"), field(job, "workdir"))? } else { "" }
             if script.len() > 0 && !wants_agent(script) { CronResult { text: "", ok: true, skipped: true } }
             else if json_flag(job, "no_agent") { CronResult { text: script, ok: true } }
             else {
                 let block: str = match monitor { .Some(m) => m.block.clone(), .None => "" }
-                CronHost.run(job, build_prompt(home, job, block, script)?)?
+                let prompt = build_prompt(data, job, block, script)?
+                CronHost.run(mut data, job, prompt)?
             }
         }
     } catch {
         Refused { why } => CronResult { text: "Cron job \"${job_name(job)}\" failed: $why", ok: false },
         std.sys.IoError { kind, path } => CronResult { text: "Cron job \"${job_name(job)}\" failed: $kind $path", ok: false },
     }
-    let errors = deliver_result(home, job, now, result)?
-    record_outcome(home, job, now, result, errors, monitor)?
+    let errors = deliver_result(mut data, job, now, result)?
+    record_outcome(mut data, job, now, result, errors, monitor)?
     result
 }
 
 priv fn count_of(v: std.json.Value, key: str) -> i64 { json_get(v, key).as_i64() ?? 0 }
 
-priv fn record_outcome(home: str, job: std.json.Value, now: i64, r: CronResult, errors: Vec<str>, monitor: Option<Monitor>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
+priv fn record_outcome(mut data: CronData, job: std.json.Value, now: i64, r: CronResult, errors: Vec<str>, monitor: Option<Monitor>)
+    needs { JobStore, CronFiles, CronZones } fails { Refused, std.sys.IoError }
 {
-    let finished = now_ms().to_i64()
+    let finished = JobStore.now(data)
     // Read again: the job may have been edited while it ran.
     let saved = json_object([], [])
-    let jobs = json_get(read_jobs_file(home)?, "jobs")
+    let jobs = json_get(JobStore.read(data)?, "jobs")
     for i in 0..jobs.len() { if jobs.at_view(i) is .Some(j) && field(j.to_owned(), "id") == job_id(job) { saved = j.to_owned(); break } }
     let repeat = json_get(saved, "repeat")
     let done = count_of(repeat, "completed") + 1
@@ -482,14 +556,12 @@ priv fn record_outcome(home: str, job: std.json.Value, now: i64, r: CronResult, 
         if r.ok { .Null } else { json_str(r.text) }, if errors.len() > 0 { json_str(std.text.join(errors, "; ")) } else { .Null }, std.json.Value.from_i64(streak),
     ]
     if monitor is .Some(m) && !m.skip && r.ok {
-        let dir = output_dir(home, job_id(job))
-        make_private_dir(dir)?
-        write_private(std.path.join(dir, SNAPSHOT), m.output)?
+        CronFiles.write(mut data, job_id(job), SNAPSHOT, m.output)?
         names.push("monitor_state")
         values.push(json_object(["hash", "last_changed_at"], [json_str(m.hash), json_str(iso_time(now))]))
     }
     let interval = field(json_get(job, "schedule"), "kind") == "interval"
-    let next = next_run_after(job, if interval { finished } else { now })?
+    let next = next_job_time(job, if interval { finished } else { now })?
     let times = json_get(repeat, "times").as_f64()
     let spent = match times { .Some(n) => done.to_f64() >= n, .None => false }
     if spent { next = .None }
@@ -502,35 +574,35 @@ priv fn record_outcome(home: str, job: std.json.Value, now: i64, r: CronResult, 
             values.push(.Null)
         }
     }
-    update_job(home, job_id(job), names, values)?
+    JobStore.update(mut data, job_id(job), names, values)?
 }
 
 /// Runs a job the clock found due. A job before it may have run for a long time, and this one may have been run, edited or removed meanwhile.
-priv fn run_due(home: str, id: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, std.sys.Stdio, CronHost } {
-    if !CronHost.claim(id, true) { return false }
-    defer CronHost.release(id)
-    let latest = list_jobs(home) ?? return false
+priv fn run_due(mut data: CronData, id: str, now: i64) -> bool needs { JobStore, CronFiles, CronZones, CronHost } {
+    if !CronHost.claim(mut data, id, true) { return false }
+    defer CronHost.release(mut data, id)
+    let latest = scheduled_jobs(JobStore.read(data) ?? return false)
     let job = latest.find({ j => job_id(j) == id }) ?? return false
     if !(is_due(job, now) ?? false) { return false }
-    try { let _ = run_claimed(home, job, now)? } catch {
-        Refused { why } => std.sys.Stdio.eprintln("cron: couldn't record job $id: $why"),
-        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("cron: couldn't record job $id: $kind $path"),
+    try { let _ = run_claimed(mut data, job, now)? } catch {
+        Refused { why } => JobStore.log("cron: couldn't record job $id: $why"),
+        std.sys.IoError { kind, path } => JobStore.log("cron: couldn't record job $id: $kind $path"),
     }
     true
 }
 
 /// Runs every due job once and returns their ids.
-pub fn cron_tick(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState, std.sys.Stdio, CronHost } {
-    let now = now_ms().to_i64()
+priv fn cron_tick(mut data: CronData) -> Vec<str> needs { JobStore, CronFiles, CronZones, CronHost } {
+    let now = JobStore.now(data)
     let fired: Vec<str> = []
-    let jobs = list_jobs(home) ?? {
-        std.sys.Stdio.eprintln("cron: can't read ${jobs_path(home)}")
+    let file = JobStore.read(data) ?? {
+        JobStore.unreadable()
         return fired
     }
-    for job in jobs {
+    for job in scheduled_jobs(file) {
         let id = job_id(job)
-        let due = try { is_due(job, now)? } catch { Refused { why } => { std.sys.Stdio.eprintln("cron: job $id has a bad schedule: $why"); false } }
-        if due && run_due(home, id, now) { fired.push(id) }
+        let due = try { is_due(job, now)? } catch { Refused { why } => { JobStore.log("cron: job $id has a bad schedule: $why"); false } }
+        if due && run_due(mut data, id, now) { fired.push(id) }
     }
     fired
 }

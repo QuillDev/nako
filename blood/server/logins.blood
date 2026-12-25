@@ -130,12 +130,17 @@ priv fn read_totp(raw: str) -> Option<TotpRule> {
     let text = nako_agent.text.trim(raw)
     if !text.contains("://") { return .Some(TotpRule { secret: from_base32(text) ?? return .None, algorithm: "sha1", digits: 6, seconds: 30 }) }
     let url = std.url.parse(text) ?? return .None
-    if url.scheme != "otpauth" || std.text.ascii_lower_str(url.host) != "totp" { return .None }
     let query = url.query ?? ""
-    let secret = from_base32((try std.url.query_param(query, "secret")).ok() ?? "") ?? return .None
-    let algorithm = std.text.ascii_lower_str((try std.url.query_param(query, "algorithm")).ok() ?? "sha1")
-    let digits = std.num.parse_u64((try std.url.query_param(query, "digits")).ok() ?? "6") ?? return .None
-    let seconds = std.num.parse_u64((try std.url.query_param(query, "period")).ok() ?? "30") ?? return .None
+    otp_rule(url.scheme, url.host, (try std.url.query_param(query, "secret")).ok() ?? "", (try std.url.query_param(query, "algorithm")).ok() ?? "sha1",
+        (try std.url.query_param(query, "digits")).ok() ?? "6", (try std.url.query_param(query, "period")).ok() ?? "30")
+}
+
+priv fn otp_rule(scheme: str, host: str, key: str, hash: str, size: str, period: str) -> Option<TotpRule> {
+    if scheme != "otpauth" || std.text.ascii_lower_str(host) != "totp" { return .None }
+    let secret = from_base32(key) ?? return .None
+    let algorithm = std.text.ascii_lower_str(hash)
+    let digits = std.num.parse_u64(size) ?? return .None
+    let seconds = std.num.parse_u64(period) ?? return .None
     if algorithm != "sha1" && algorithm != "sha256" && algorithm != "sha512" { return .None }
     if digits < 4 || digits > 10 || seconds < 1 || seconds > 300 { return .None }
     .Some(TotpRule { secret, algorithm: algorithm.clone(), digits, seconds })
@@ -143,7 +148,10 @@ priv fn read_totp(raw: str) -> Option<TotpRule> {
 
 /// The RFC 6238 code at a time in milliseconds.
 priv fn totp_at(raw: str, at_ms: i64) -> Option<TotpCode> {
-    let rule = read_totp(raw) ?? return .None
+    .Some(totp_code(read_totp(raw) ?? return .None, at_ms))
+}
+
+priv fn totp_code(rule: TotpRule, at_ms: i64) -> TotpCode {
     let period = rule.seconds.to_i64() * 1000
     let counter: Vec<u8> = []
     counter.push_u64_be((at_ms / period).to_u64())
@@ -155,7 +163,7 @@ priv fn totp_at(raw: str, at_ms: i64) -> Option<TotpCode> {
     for _ in 0..rule.digits { limit *= 10 }
     let code = "${number % limit}"
     while code.len() < rule.digits { code = "0$code" }
-    .Some(TotpCode { code, remaining_ms: period - at_ms % period, period_ms: period })
+    TotpCode { code, remaining_ms: period - at_ms % period, period_ms: period }
 }
 
 priv fn totp_now(raw: str) -> Option<TotpCode> needs { std.sys.Clock } { totp_at(raw, std.sys.Clock.wall().ns / 1_000_000) }

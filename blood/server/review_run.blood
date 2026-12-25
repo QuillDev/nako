@@ -113,12 +113,17 @@ priv fn check_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSe
         let limited = false
         // One that can't be read must not stop the others.
         try { problem = check_watch(realm, s, watch, work_now())? } catch { ReviewFault { why, limited: too_many } => { problem = why; limited = too_many } }
-        let fails = if problem == "" { 0 } else { watch.fails + 1 }
+        let (fails, alert) = review_failures(watch, problem)
         if fails != watch.fails { let _ = ReviewDesk.ask(.Update { watch: watch.clone(), seen: [], checks: [], session: "", fails: .Some(fails) })? }
-        if fails == READ_FAILS { unread.push("$key: ${tail_of(problem, 160)}") }
+        if alert is .Some(line) { unread.push(line.clone()) }
         if limited { break }
     }
     if unread.len() > 0 { let _ = ReviewDesk.ask(.Notify { text: "Review follow-ups: couldn't read ${if unread.len() == 1 { "a PR" } else { "${unread.len()} PRs" }} $READ_FAILS times in a row, still retrying. ${unread[0]}" })? }
+}
+
+priv fn review_failures(w: ReviewWatch, problem: str) -> (i64, Option<str>) {
+    let fails = if problem == "" { 0 } else { w.fails + 1 }
+    (fails, if fails == READ_FAILS { .Some("${pr_key(w.repo, w.pr)}: ${tail_of(problem, 160)}") } else { .None })
 }
 
 priv fn tail_of(text: str, most: u64) -> str {
@@ -153,40 +158,59 @@ priv fn check_watch(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSett
     let key = pr_key(w.repo, w.pr)
     let p = github_pull(w.repo, w.pr)?
     let (news, landed, problem) = review_news(s, w, p)?
-    let unseen = [n.clone() for n in news if !w.seen.contains(n.key)]
+    let unseen = unseen_news(w, news)
     for n in unseen { if n.stranger != "" { std.sys.Stdio.eprintln("reviews: ignored ${n.key} on $key: ${n.stranger} isn't trusted on that repo") } }
-    let fresh = [n.clone() for n in unseen if n.stranger == "" && (!n.green || w.wait_ci)]
-    let closed = fresh.any({ n => n.key == "closed" })
-    let checks: Vec<str> = []
-    for n in news { if checks.len() == 0 { checks = n.checks.clone() } }
-    let expired = now_ms.to_f64() - w.added * 1000.0 > s.max_age_days * 86_400_000.0
-    if expired && fresh.len() == 0 { fresh.push(ReviewNews { key: "expired", line: "it's been watched for ${nako_gateway.js_number(s.max_age_days)} days, so it won't be any more. tell the owner." }) }
-    let seen = [n.key.clone() for n in unseen]
-    let to = w.session.clone()
-    if !expired {
-        if ask_again(realm, s, w, p, landed)? is .Some(asked) {
-            to = asked.0.clone()
-            seen.push(asked.1.clone())
-            // The request already tells of the new commit. Other news is only posted.
-            fresh.retain { n => !n.key.starts_with("head:") && n.key != "ready" }
-        }
-    }
-    if fresh.any({ n => n.key != "closed" || w.notify_close }) {
-        let keys = [n.key.clone() for n in fresh]
-        keys.sort()
-        let lines: Vec<str> = ["Review update for $key (notification only):"]
-        for n in fresh { lines.push(n.line.clone()) }
-        let message = DriveMessage { key: "$key:${nako_gateway.js_number(w.added)}:${std.text.join(keys, ",")}", text: std.text.join(lines, "\n"), notice: true, give_up_ms: s.give_up_ms }
-        if ReviewDesk.ask(.Queue { session: to, message })? is .Text { text: id } { send_review(id)? }
+    let expired = watch_expired(s, w, now_ms)
+    let request: Option<(str, str)> = if expired { .None } else { ask_again(realm, s, w, p, landed)? }
+    let (queue, seen, checks, closed) = watch_update(s, w, news, unseen, expired, request)
+    if queue is .Some((to, message)) {
+        if ReviewDesk.ask(.Queue { session: to.clone(), message: message.clone() })? is .Text { text: id } { send_review(id)? }
     }
     if expired || closed { let _ = ReviewDesk.ask(.End { watch: w.clone() })?; return problem }
     if seen.len() > 0 || checks.len() > 0 { let _ = ReviewDesk.ask(.Update { watch: w.clone(), seen, checks, session: "", fails: .None })? }
     problem
 }
 
+priv fn unseen_news(w: ReviewWatch, news: Vec<ReviewNews>) -> Vec<ReviewNews> { [n.clone() for n in news if !w.seen.contains(n.key)] }
+
+priv fn watch_expired(s: ReviewSettings, w: ReviewWatch, now_ms: i64) -> bool {
+    now_ms.to_f64() - w.added * 1000.0 > s.max_age_days * 86_400_000.0
+}
+
+priv fn watch_update(s: ReviewSettings, w: ReviewWatch, news: Vec<ReviewNews>, unseen: Vec<ReviewNews>, expired: bool, request: Option<(str, str)>) -> (Option<(str, DriveMessage)>, Vec<str>, Vec<str>, bool) {
+    let key = pr_key(w.repo, w.pr)
+    let fresh = [n.clone() for n in unseen if n.stranger == "" && (!n.green || w.wait_ci)]
+    let closed = fresh.any({ n => n.key == "closed" })
+    let checks: Vec<str> = []
+    for n in news { if checks.len() == 0 { checks = n.checks.clone() } }
+    if expired && fresh.len() == 0 { fresh.push(ReviewNews { key: "expired", line: "it's been watched for ${nako_gateway.js_number(s.max_age_days)} days, so it won't be any more. tell the owner." }) }
+    let seen = [n.key.clone() for n in unseen]
+    let to = w.session.clone()
+    if request is .Some(asked) {
+        to = asked.0.clone()
+        seen.push(asked.1.clone())
+        // The request already tells of the new commit. Other news is only posted.
+        fresh.retain { n => !n.key.starts_with("head:") && n.key != "ready" }
+    }
+    let queue: Option<(str, DriveMessage)> = .None
+    if fresh.any({ n => n.key != "closed" || w.notify_close }) {
+        let keys = [n.key.clone() for n in fresh]
+        keys.sort()
+        let lines: Vec<str> = ["Review update for $key (notification only):"]
+        for n in fresh { lines.push(n.line.clone()) }
+        let message = DriveMessage { key: "$key:${nako_gateway.js_number(w.added)}:${std.text.join(keys, ",")}", text: std.text.join(lines, "\n"), notice: true, give_up_ms: s.give_up_ms }
+        queue = .Some((to, message))
+    }
+    (queue, seen, checks, closed)
+}
+
+priv fn can_ask_again(s: ReviewSettings, w: ReviewWatch, p: ReviewPull) -> bool {
+    (w.head != p.sha || w.draft) && p.number == w.pr && is_eligible(s, w.repo, p)
+}
+
 /// Asks for a review of a commit that has none yet. Answers the thread that was asked and what to note as told.
 priv fn ask_again(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, w: ReviewWatch, p: ReviewPull, landed: bool) -> Option<(str, str)> needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
-    if (w.head == p.sha && !w.draft) || p.number != w.pr || !is_eligible(s, w.repo, p) { return .None }
+    if !can_ask_again(s, w, p) { return .None }
     match ReviewDesk.ask(.Request { watch: w.clone(), sha: p.sha.clone(), reviewed: landed, give_up_ms: s.give_up_ms })? {
         .Asked { session, attempt, id } => { send_review(id)?; .Some((session.clone(), attempt.clone())) }
         .Fresh { previous, attempt } => {
@@ -203,22 +227,28 @@ priv fn brief_value(values: Vec<(str, str)>, name: str) -> Option<str> {
     .None
 }
 
-/// Starts a thread for a review, once however often it is asked for. Nothing a stranger wrote goes into its first message.
-priv fn start_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, repo: str, p: ReviewPull, previous: str) -> str needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
+priv fn review_start(s: ReviewSettings, repo: str, p: ReviewPull, previous: str) -> (str, std.json.Value) {
     let key = pr_key(repo, p.number)
     let author = match p.user { .Some(u) => u.login.clone(), .None => "" }
     let values: Vec<(str, str)> = [("repo", repo.clone()), ("number", "${p.number}"), ("url", "https://github.com/$repo/pull/${p.number}"), ("head", p.sha.clone()), ("author", author.clone()), ("title", "(see GitHub)"), ("base", "(see GitHub)")]
     let brief = nako_gateway.replace_matches(s.brief, r"\{([A-Za-z0-9_]+)\}", regex.PcreOptions {}, { g => brief_value(values, g[1]) ?? g[0].clone() })
     let id = message_id(REVIEW_MODULE, if previous == "" { "first:$key" } else { "replace:$key:$previous" })
+    let body = js_object([
+        ("text", js_text("${nako_agent.prompts.prompt(std.json.Value.parse(s.prompts) ?? std.json.Value.Null, "review.start", [("brief", brief)])}\n\n($REVIEW_MARK:$id)")), ("title", js_text("auto review $key ($author)")), ("preset", js_text(s.preset)),
+        ("archived", .Bool { value: true }), ("yolo", .Bool { value: true }),
+    ])
+    (id, body)
+}
+
+/// Starts a thread for a review, once however often it is asked for. Nothing a stranger wrote goes into its first message.
+priv fn start_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, repo: str, p: ReviewPull, previous: str) -> str needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
+    let key = pr_key(repo, p.number)
+    let (id, body) = review_start(s, repo, p, previous)
     let claim = "review:$id"
     while !claim_drive(realm, claim) { if !ReviewWeb.rest(20) { fail ReviewFault { why: "Nako is stopping" } } }
     defer free_drive(realm, claim)
     let .Text { text: session } = ReviewDesk.ask(.Start { id: id.clone() })? else { fail unreadable("thread") }
     if session == "" {
-        let body = js_object([
-            ("text", js_text("${nako_agent.prompts.prompt(std.json.Value.parse(s.prompts) ?? std.json.Value.Null, "review.start", [("brief", brief)])}\n\n($REVIEW_MARK:$id)")), ("title", js_text("auto review $key ($author)")), ("preset", js_text(s.preset)),
-            ("archived", .Bool { value: true }), ("yolo", .Bool { value: true }),
-        ])
         let made = try { ReviewWeb.portal("/sessions", body)? } catch { nako_gateway.Refused { why } => fail ReviewFault { why } }
         session = nako_gateway.json_text(made, "session") ?? ""
         if session == "" { fail ReviewFault { why: "Portal returned no session id" } }
@@ -236,22 +266,28 @@ priv fn first_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSet
 
 /// A pull request is reviewed when its own author or the owner opens it or marks it ready, and the owner can tag for one.
 priv fn handle_delivery(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, event: str, d: GitHubEvent) -> Vec<Touched> needs { ReviewWeb, ReviewDesk } fails { ReviewFault } {
-    if d.repo == "" || (s.repos.len() > 0 && !s.repos.contains(d.repo)) { return [] }
+    let (touched, pull) = delivery_review(s, event, d)?
+    if pull is .Some(p) { first_review(realm, s, d.repo, p)? }
+    touched
+}
+
+priv fn delivery_review(s: ReviewSettings, event: str, d: GitHubEvent) -> (Vec<Touched>, Option<ReviewPull>) needs { ReviewWeb } fails { ReviewFault } {
+    if d.repo == "" || (s.repos.len() > 0 && !s.repos.contains(d.repo)) { return ([], .None) }
     let touched = touched_by(event, d)
-    if is_skipped_repo(s, d.repo) { return touched }
+    if is_skipped_repo(s, d.repo) { return (touched, .None) }
     if event == "pull_request" && (d.action == "opened" || d.action == "reopened" || d.action == "ready_for_review") {
         let p = read_review_pull(d.pull)?
-        let sender = d.sender ?? return touched
+        let sender = d.sender ?? return (touched, .None)
         let author: i64 = match p.user { .Some(u) => u.id, .None => 0 }
-        if sender.kind != "User" || sender.id <= 0 || (sender.id != author && !is_review_owner(s, d.sender)) { return touched }
+        if sender.kind != "User" || sender.id <= 0 || (sender.id != author && !is_review_owner(s, d.sender)) { return (touched, .None) }
         // The event can hide a private membership, so GitHub is asked about the same author.
         let live = if stranger(p.user, p.association) != "" && !is_review_owner(s, p.user) { github_pull(d.repo, p.number)? } else { p.clone() }
-        if live.number == p.number && match live.user { .Some(u) => u.id, .None => 0 } == author { first_review(realm, s, d.repo, live)? }
+        if live.number == p.number && match live.user { .Some(u) => u.id, .None => 0 } == author { return (touched, .Some(live)) }
     } else if is_review_owner(s, d.sender) && (event == "issue_comment" || event == "pull_request_review_comment") && touched.len() > 0 {
         let by = match d.comment { .Some(c) => c.user.clone(), .None => Option<GitHubUser>.None }
-        if touched[0].pr > 0 && is_review_owner(s, by) && is_mentioned(s, d.action, d.comment) { first_review(realm, s, d.repo, github_pull(d.repo, touched[0].pr)?)? }
+        if touched[0].pr > 0 && is_review_owner(s, by) && is_mentioned(s, d.action, d.comment) { return (touched, .Some(github_pull(d.repo, touched[0].pr)?)) }
     }
-    touched
+    (touched, .None)
 }
 
 /// Acts on one signed delivery and logs it. The row comes last, so it knows the review thread of a pull request that just opened.

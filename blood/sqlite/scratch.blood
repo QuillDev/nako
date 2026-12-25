@@ -23,13 +23,20 @@ pub fn Scratch.close(move s: Scratch) needs { C } {
 priv fn failed(db: i64) -> SqlFailed needs { C } {
     let b = Vec.zeroed_u8(C.message_size(db).to_u64())
     C.message(db, mut b)
-    SqlFailed { why: std.text.from_utf8_lossy(b), late: C.code(db) % 256 == 9 }
+    query_failure(C.code(db), b)
+}
+
+priv fn query_failure(code: i32, message: [u8]) -> SqlFailed {
+    SqlFailed { why: std.text.from_utf8_lossy(message), late: code % 256 == 9 }
+}
+
+priv fn read_uri(path: str) -> str {
+    "file:${path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")}?mode=ro"
 }
 
 /// Opens a file for reading only, under a name.
 pub fn Scratch.attach(s: Scratch, path: str, name: str) needs { C } fails { SqlFailed } {
-    let uri = "file:${path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")}?mode=ro"
-    let _ = s.ask("ATTACH DATABASE ? AS $name", [sql.text(uri)], 0)?
+    let _ = s.ask("ATTACH DATABASE ? AS $name", [sql.text(read_uri(path))], 0)?
 }
 
 /// From here on nothing can be changed, opened or looked up with PRAGMA.

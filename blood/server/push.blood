@@ -24,10 +24,17 @@ priv struct PushClaims { aud: str, exp: i64, sub: str }
 
 /// Queues an alert for every subscribed browser. Only the owner can subscribe, so the caller must have checked that the chat is the owner's.
 priv fn queue_push(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, session: str, title: str, body: str) needs { PortalStore, std.sys.Stdio } {
-    if site.read_only || !site.reach.secure.on { return }
+    if !web_push_on(site.read_only, site.reach.secure.on) { return }
     let rows = try { PortalStore.pushes()? } catch { _ => { std.sys.Stdio.eprintln("portal: subscribed browsers couldn't be read"); return } }
+    let due = browser_alerts(rows, session, title, body)
+    realm.with_mutex { mut r => r.alarm.web.due.append_move(due) }
+}
+
+priv fn web_push_on(read_only: bool, secure: bool) -> bool { !read_only && secure }
+
+priv fn browser_alerts(rows: Vec<PushRow>, session: str, title: str, body: str) -> Vec<WebPush> {
     let payload = std.json.encode(PushPayload { title: title.clone(), body: body.clone(), session: session.clone() })
-    realm.with_mutex { mut r => for row in rows { r.alarm.web.due.push(WebPush { to: row.clone(), payload: payload.clone() }) } }
+    [WebPush { to: row.clone(), payload: payload.clone() } for row in rows]
 }
 
 priv fn drop_gone_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PortalStore, std.sys.Stdio } {

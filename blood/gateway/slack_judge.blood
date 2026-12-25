@@ -9,19 +9,21 @@ priv const JUDGE_TIME: u64 = 20_000_000_000
 /// The preset picked for the judge, else what the chat itself runs on.
 priv fn judge_pick(c: Config, key: str, source: str, chat: str, session: str, pin: nako_agent.model.Pin) -> nako_agent.model.Pin needs { sql.Db } fails { sql.Error, Refused } {
     let row: Option<nako_agent.db.Session> = if session == "" { .None } else { nako_agent.db.get_session(session)? }
+    provide { AccessRows.Db } { judge_pick_from(AccessData {}, c, key, source, chat, session, row, pin)? }
+}
+
+priv fn judge_pick_from(data: AccessData, c: Config, key: str, source: str, chat: str, session: str, row: Option<nako_agent.db.Session>, pin: nako_agent.model.Pin) -> nako_agent.model.Pin needs { AccessRows } fails { sql.Error, Refused } {
     if session != "" {
         let ours = row is .Some(r) && r.account_id == "default" && (r.user_id ?? "") != "member" && r.source == source && (source == "portal" || (r.chat_id ?? "") == chat)
         if !ours { fail Refused { why: "Chat unavailable" } }
     }
-    let preset = nako_agent.db.get_kv(key)? ?? ""
+    let preset = AccessRows.get(data, key)? ?? ""
     if preset != "" {
-        for p in nako_agent.model.read_presets()? { if p.id == preset { return nako_agent.model.Pin { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone() } } }
+        for p in nako_agent.model.presets_in(AccessRows.get(data, "portal:model_presets")? ?? "[]") { if p.id == preset { return nako_agent.model.Pin { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone() } } }
     }
     let .Some(own) = row else { return pin.clone() }
-    let provider = own.provider.clone() ?? ""
-    let model = own.model.clone() ?? ""
-    let pinned = if provider == "" && model == "" { pin.clone() } else { nako_agent.model.Pin { provider, model } }
-    let effort = nako_agent.db.get_kv("session_effort:$session")? ?? ""
+    let pinned = nako_agent.model.session_pin(own, pin)
+    let effort = AccessRows.get(data, "session_effort:$session")? ?? ""
     if effort == "" { effort = pinned.effort.clone() }
     if effort == "" { effort = json_text(json_get(c.root, "model"), "reasoning_effort") ?? "" }
     nako_agent.model.Pin { provider: pinned.provider.clone(), model: pinned.model.clone(), effort }
@@ -51,6 +53,10 @@ priv fn judge_routes(reach: nako_agent.model.Reach, c: Config, pick: nako_agent.
         if known is .None { known = nako_agent.model.route_to(reach, c.root, provider, pick.model, "", "")? }
         if known is .Some(r) { routes.push(r.clone()) }
     }
+    eligible_judges(c, move routes, standard)
+}
+
+priv fn eligible_judges(c: Config, move routes: Vec<nako_agent.model.Route>, standard: Vec<nako_agent.model.Route>) -> Vec<nako_agent.model.Route> {
     for r in standard { if !routes.any({ o => o.provider == r.provider && o.model == r.model }) { routes.push(r.clone()) } }
     routes.retain { r => judge_may_use(c, r) }
     for r in mut routes { if r.claude is .Some(plan) { let locked = plan.clone(); locked.locked = true; r.claude = .Some(locked) } }
@@ -91,10 +97,7 @@ priv fn read_verdict(text: str) -> Option<SlackVerdict> {
 priv fn run_judge(model: nako_agent.model.TurnModel, session: str, source: str, system: str, prompt: str, over: str, allowed: () -> bool from { allowed }) -> ModelSaid
     needs { ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    let request = nako_agent.model.Request {
-        session: session.clone(), source: source.clone(), system: system.clone(), messages: [nako_agent.model.ChatMessage { role: "user", content: .Text { text: prompt.clone() } }],
-        max_tokens: .Some(2048), effort: model.effort.clone(),
-    }
+    let request = judge_request(model, session, source, system, prompt)
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch_until(over, call, std.sys.Clock.now() + JUDGE_TIME)
@@ -116,5 +119,12 @@ pub layer SlackJudge.Live: SlackJudge needs { SlackDesk, ReplyModel, std.sys.Clo
         let said = run_judge(setup.model, brief.session, "slack", brief.system, brief.prompt, SLACK_REPLIES, { => (SlackDesk.ask(.MayJudge { plan: brief.plan.clone() }) ?? SlackAnswer.No) is .Yes })
         if brief.session != "" && said.used.len() > 0 { let _ = try SlackDesk.ask(.JudgeUsed { session: brief.session.clone(), used: said.used.clone() }) }
         read_verdict(said.text ?? return .None)
+    }
+}
+
+priv fn judge_request(model: nako_agent.model.TurnModel, session: str, source: str, system: str, prompt: str) -> nako_agent.model.Request {
+    nako_agent.model.Request {
+        session: session.clone(), source: source.clone(), system: system.clone(), messages: [nako_agent.model.ChatMessage { role: "user", content: .Text { text: prompt.clone() } }],
+        max_tokens: .Some(2048), effort: model.effort.clone(),
     }
 }

@@ -148,10 +148,18 @@ priv fn way_to(mut h: Hub, name: str) -> Option<Way> {
 /// Claims a server for connecting. `seen` is the connection the caller found broken: when a newer one is up already, there is nothing to do.
 priv enum Claim { Yours { config: ServerConfig, round: u64 }, Wait, Done }
 
+/// Whether a login may be connected, renewed or changed now. Only one of those happens at a time.
+@derive(std.Eq)
+priv enum LoginTurn { Free, Taken, Over }
+
+/// `busy` says its server is connecting or renewing it, and `held` names the logins someone else is changing.
+priv fn login_turn(closing: bool, busy: bool, held: Vec<str>, name: str) -> LoginTurn {
+    if closing { .Over } else if busy || held.contains(name) { .Taken } else { .Free }
+}
+
 priv fn claim(mut h: Hub, name: str, seen: Option<u64>) -> Claim {
     let i = index_of(h, name) ?? return .Done
-    if h.closing { return .Done }
-    if h.entries[i].busy || h.held.contains(name) { return .Wait }
+    match login_turn(h.closing, h.entries[i].busy, h.held, name) { .Over => return .Done, .Taken => return .Wait, .Free => {} }
     if seen is .Some(r) && h.entries[i].round != r { return .Done }
     drop_line(std.mem.replace(mut h.entries[i].line, .None), true)
     h.rounds += 1
@@ -468,8 +476,7 @@ pub fn run_launches(launches: std.sync.Channel<Launch>) needs { std.sys.Process,
 
 priv fn claim_renewal(mut h: Hub, name: str) -> Claim {
     let i = index_of(h, name) ?? return .Done
-    if h.closing { return .Done }
-    if h.entries[i].busy || h.held.contains(name) { return .Wait }
+    match login_turn(h.closing, h.entries[i].busy, h.held, name) { .Over => return .Done, .Taken => return .Wait, .Free => {} }
     h.entries[i].busy = true
     .Yours { config: h.entries[i].config.clone(), round: h.entries[i].round }
 }
@@ -501,23 +508,27 @@ priv fn renew_alone(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: 
     ""
 }
 
+/// False when Nako is stopping, and none while someone else has the login.
+priv fn claim_login(mut h: Hub, name: str) -> Option<bool> {
+    let busy = match index_of(h, name) { .Some(i) => h.entries[i].busy, .None => false }
+    match login_turn(h.closing, busy, h.held, name) { .Over => return .Some(false), .Taken => return .None, .Free => {} }
+    h.held.push(name.clone())
+    .Some(true)
+}
+
+priv fn free_login(mut h: Hub, name: str) { h.held.retain { n => n != name } }
+
 /// Takes a login's turn by its name alone. False when Nako is stopping.
 priv fn hold_login(hub: std.sync.Shared<std.sync.Mutex<Hub>>, name: str) -> bool needs { std.sys.Clock } {
     while true {
-        let got: Option<bool> = hub.with_mutex { mut h =>
-            if h.closing { return .Some(false) }
-            let busy = match index_of(h, name) { .Some(i) => h.entries[i].busy, .None => false }
-            if busy || h.held.contains(name) { return .None }
-            h.held.push(name.clone())
-            .Some(true)
-        }
+        let got = hub.with_mutex({ mut h => claim_login(mut h, name) })
         if got is .Some(mine) { return mine }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     false
 }
 
-priv fn drop_login(hub: std.sync.Shared<std.sync.Mutex<Hub>>, name: str) { hub.with_mutex { mut h => h.held.retain { n => n != name } } }
+priv fn drop_login(hub: std.sync.Shared<std.sync.Mutex<Hub>>, name: str) { hub.with_mutex { mut h => free_login(mut h, name) } }
 
 /// Renews the saved login `name`, whose server may be off or not set up. `refused` is the token a server just turned down, or "" for a planned renewal.
 /// Answers "" or why it failed. It takes turns with everything else that changes the login. It blocks, so never call it from the database thread.
@@ -539,10 +550,9 @@ pub fn save_rotated(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: 
 {
     if was == "" || now == "" || now == was || !hub.with_mutex({ mut h => h.renews }) || !hold_login(hub, name) { return false }
     defer drop_login(hub, name)
-    if saved_token(home, name) != was { return false }
-    let next = put(read_saved(token_file(home, name, "")), "access_token", .Some(nako_agent.tools.text(now)))
-    if lasts is .Some(s) { next = put(next, "expires_in", .Some(std.json.Value.from_f64(s))) }
-    (try save_tokens(home, name, next, now, true)).is_ok()
+    let file = token_file(home, name, "")
+    let next = rotated_tokens(read_saved(file), was, now, lasts, wall_seconds()) ?? return false
+    (try save_private(file, next)).is_ok()
 }
 
 /// Servers to connect now, and those whose login may need renewing.

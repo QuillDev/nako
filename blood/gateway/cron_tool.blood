@@ -37,7 +37,7 @@ priv fn interval_minutes(text: str) -> Option<f64> {
 
 priv fn divides(n: f64, by: f64) -> bool { n / by == (n / by).floor() }
 
-priv fn read_schedule(input: str) -> std.json.Value needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+priv fn read_schedule(input: str) -> std.json.Value needs { CronZones } fails { Refused } {
     let text = nako_agent.text.trim(input)
     if interval_minutes(text) is .Some(n) {
         if n < 1.0 { fail Refused { why: "Interval must be at least 1 minute" } }
@@ -49,14 +49,14 @@ priv fn read_schedule(input: str) -> std.json.Value needs { std.sys.Fs, nako_age
         let _ = parse_cron(text)?
         return json_object(["kind", "expr", "display"], [json_str("cron"), json_str(text), json_str(text)])
     }
-    if parse_time(text, host_zone()?) is .Some(at) {
+    if parse_time(text, CronZones.zone("")?) is .Some(at) {
         return json_object(["kind", "run_at", "display"], [json_str("once"), json_str(iso_time(at)), json_str("once at ${iso_time(at)}")])
     }
     fail Refused { why: "Unrecognized schedule \"$input\". Use \"every 15m\", \"2h\", a 5-field cron expression, or an ISO timestamp." }
 }
 
 /// When a schedule runs next, as saved. A cron expression without a zone is in UTC here.
-priv fn next_run(schedule: std.json.Value, now: i64, zone: Option<str>) -> std.json.Value needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+priv fn next_run(schedule: std.json.Value, now: i64, zone: Option<str>) -> std.json.Value needs { CronZones } fails { Refused } {
     match json_text(schedule, "kind") ?? "" {
         "interval" => {
             let at = now.to_f64() + (json_get(schedule, "minutes").as_f64() ?? 0.0) * 60_000.0
@@ -65,25 +65,25 @@ priv fn next_run(schedule: std.json.Value, now: i64, zone: Option<str>) -> std.j
         }
         "cron" => {
             let name = zone ?? "UTC"
-            let at = if name.len() == 0 { host_zone()? } else { load_zone(name)? }
+            let at = CronZones.zone(name)?
             json_str(iso_time(next_cron_time(parse_cron(json_text(schedule, "expr") ?? "")?, now, at)?))
         }
         _ => {
             let run_at = json_text(schedule, "run_at") ?? ""
-            if (parse_time(run_at, host_zone()?) ?? now) > now { json_str(run_at) } else { .Null }
+            if (parse_time(run_at, CronZones.zone("")?) ?? now) > now { json_str(run_at) } else { .Null }
         }
     }
 }
 
-priv fn check_zone(args: std.json.Value) needs { std.sys.Fs } fails { Refused } {
+priv fn check_zone(args: std.json.Value) needs { CronZones } fails { Refused } {
     let name = json_text(args, "timezone") ?? ""
-    if name.len() > 0 { let _ = load_zone(name)? }
+    if name.len() > 0 { let _ = CronZones.zone(name)? }
 }
 
 /// The preset is matched as it will be when the job runs: by id, or by name in any case.
-priv fn check_preset(preset: str) needs { sql.Db } fails { sql.Error, Refused } {
+priv fn check_preset(preset: str) needs { CronSettings } fails { sql.Error, Refused } {
     if preset.len() == 0 { return }
-    let all = nako_agent.model.read_presets()?
+    let all = CronSettings.presets()?
     let names: Vec<str> = []
     let hits: u64 = 0
     for p in all {
@@ -106,7 +106,7 @@ priv fn job_summary(job: std.json.Value) -> std.json.Value {
     json_object(names, values)
 }
 
-priv fn new_job(args: std.json.Value, now: i64, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { Refused, std.os.Errno } {
+priv fn new_job(args: std.json.Value, now: i64, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { CronZones, std.sys.Random } fails { Refused, std.os.Errno } {
     let schedule = read_schedule(json_text(args, "schedule") ?? "")?
     let skills = if json_has(args, "skills") { json_get(args, "skills") } else { json_list([]) }
     let first: std.json.Value = match skills.at_view(0) { .Some(s) => s.to_owned(), .None => .Null }
@@ -136,7 +136,7 @@ priv fn new_job(args: std.json.Value, now: i64, ctx: nako_agent.tools.ToolContex
     job
 }
 
-priv fn edit_job(given: std.json.Value, args: std.json.Value, now: i64) -> std.json.Value needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+priv fn edit_job(given: std.json.Value, args: std.json.Value, now: i64) -> std.json.Value needs { CronZones } fails { Refused } {
     check_zone(args)?
     let job = given.clone()
     for key in EDITABLE.split(" ") { if json_has(args, key) { job = json_with(job, key, json_get(args, key)) } }
@@ -161,9 +161,25 @@ priv fn read_store(home: str) -> std.json.Value needs { std.sys.Fs } fails { Ref
     v
 }
 
-priv fn save_store(home: str, file: std.json.Value, jobs: Vec<std.json.Value>, now: i64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    make_private_dir(std.path.join(home, "cron"))?
-    write_private(jobs_path(home), "${std.json.encode_pretty(json_with(json_with(file, "jobs", json_list(jobs)), "updated_at", json_str(iso_time(now))))}\n")?
+priv service CronSettings {
+    fn presets() -> Vec<nako_agent.model.Preset> fails { sql.Error };
+    fn read(data: CronData, running: bool) -> std.json.Value fails { Refused, std.sys.IoError };
+    fn save(mut data: CronData, file: std.json.Value) fails { std.sys.IoError };
+}
+
+priv layer CronSettings.Home(home: str): CronSettings needs { sql.Db, std.sys.Fs, std.sys.Process } {
+    fn presets() -> Vec<nako_agent.model.Preset> fails { sql.Error } { nako_agent.model.read_presets()? }
+    fn read(_data: CronData, running: bool) -> std.json.Value fails { Refused, std.sys.IoError } {
+        if running { read_jobs_file(home)? } else { read_store(home)? }
+    }
+    fn save(mut _data: CronData, file: std.json.Value) fails { std.sys.IoError } {
+        make_private_dir(std.path.join(home, "cron"))?
+        write_private(jobs_path(home), "${std.json.encode_pretty(file)}\n")?
+    }
+}
+
+priv fn save_store(mut data: CronData, file: std.json.Value, jobs: Vec<std.json.Value>, now: i64) needs { CronSettings } fails { std.sys.IoError } {
+    CronSettings.save(mut data, json_with(json_with(file, "jobs", json_list(jobs)), "updated_at", json_str(iso_time(now))))?
 }
 
 /// What one `cronjob_manage` call answers, or the job it asks to run now.
@@ -174,11 +190,21 @@ pub enum CronSaid { Done { value: std.json.Value }, Run { job: std.json.Value } 
 pub fn manage_cron(home: str, given: std.json.Value, ctx: nako_agent.tools.ToolContext, now: i64, can_run: bool) -> CronSaid
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.sys.IoError, std.os.Errno }
 {
-    if json_text(given, "action") == Option<str>.Some("list") { return .Done { value: change_cron(home, given, ctx, now)? } }
-    if json_text(given, "action") == Option<str>.Some("run") { return run_cron_job(home, given, can_run)? }
-    let lock = lock_jobs(home)?
-    defer std.sys.Fs.close_quiet(move lock)
-    .Done { value: change_cron(home, given, ctx, now)? }
+    let data = CronData {}
+    provide { CronSettings.Home(home), CronZones.System } {
+        let action = field(given, "action")
+        if action == "list" || action == "run" { return cron_request(mut data, given, ctx, now, can_run)? }
+        let lock = lock_jobs(home)?
+        defer std.sys.Fs.close_quiet(move lock)
+        cron_request(mut data, given, ctx, now, can_run)?
+    }
+}
+
+priv fn cron_request(mut data: CronData, given: std.json.Value, ctx: nako_agent.tools.ToolContext, now: i64, can_run: bool) -> CronSaid
+    needs { CronSettings, CronZones, std.sys.Random } fails { sql.Error, Refused, std.sys.IoError, std.os.Errno }
+{
+    if field(given, "action") == "run" { return run_cron_job(data, given, can_run)? }
+    .Done { value: change_cron(mut data, given, ctx, now)? }
 }
 
 priv fn find_named(jobs: Vec<std.json.Value>, wanted: str) -> Option<u64> {
@@ -186,18 +212,18 @@ priv fn find_named(jobs: Vec<std.json.Value>, wanted: str) -> Option<u64> {
     jobs.find_index({ j => json_text(j, "name") == Option<str>.Some(wanted.clone()) })
 }
 
-priv fn run_cron_job(home: str, args: std.json.Value, can_run: bool) -> CronSaid needs { sql.Db, std.sys.Fs } fails { sql.Error, Refused, std.sys.IoError } {
+priv fn run_cron_job(data: CronData, args: std.json.Value, can_run: bool) -> CronSaid needs { CronSettings } fails { sql.Error, Refused, std.sys.IoError } {
     check_preset(nako_agent.text.trim(json_text(args, "preset") ?? ""))?
     let wanted = json_text(args, "job_id") ?? ""
     if wanted.len() == 0 { return .Done { value: tool_error("run needs job_id") } }
     if !can_run { fail Refused { why: "This server isn't running scheduled jobs. Nothing ran." } }
-    let jobs = list_jobs(home)?
+    let jobs = scheduled_jobs(CronSettings.read(data, true)?)
     let at = find_named(jobs, wanted) ?? return .Done { value: tool_error("No job $wanted") }
     .Run { job: jobs[at].clone() }
 }
 
-priv fn change_cron(home: str, given: std.json.Value, ctx: nako_agent.tools.ToolContext, now: i64) -> std.json.Value
-    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.sys.IoError, std.os.Errno }
+priv fn change_cron(mut data: CronData, given: std.json.Value, ctx: nako_agent.tools.ToolContext, now: i64) -> std.json.Value
+    needs { CronSettings, CronZones, std.sys.Random } fails { sql.Error, Refused, std.sys.IoError, std.os.Errno }
 {
     let args = given.clone()
     if json_text(args, "preset") is .Some(raw) {
@@ -206,7 +232,7 @@ priv fn change_cron(home: str, given: std.json.Value, ctx: nako_agent.tools.Tool
         args = json_with(args, "preset", json_str(preset))
     }
     let action = json_text(args, "action") ?? ""
-    let file = read_store(home)?
+    let file = CronSettings.read(data, false)?
     let saved = json_get(file, "jobs")
     let jobs: Vec<std.json.Value> = []
     for i in 0..saved.len() { if saved.at_view(i) is .Some(j) { jobs.push(j.to_owned()) } }
@@ -220,7 +246,7 @@ priv fn change_cron(home: str, given: std.json.Value, ctx: nako_agent.tools.Tool
         check_zone(args)?
         let job = new_job(args, now, ctx)?
         jobs.push(job.clone())
-        save_store(home, file, jobs, now)?
+        save_store(mut data, file, jobs, now)?
         return json_object(["created"], [job_summary(job)])
     }
     let wanted = json_text(args, "job_id") ?? ""
@@ -243,12 +269,12 @@ priv fn change_cron(home: str, given: std.json.Value, ctx: nako_agent.tools.Tool
         }
         "remove" => {
             let _ = (try jobs.remove(at)).ok()
-            save_store(home, file, jobs, now)?
+            save_store(mut data, file, jobs, now)?
             return json_object(["removed"], [json_get(job, "id")])
         }
         _ => fail Refused { why: "Unknown action \"$action\"" }
     }
     jobs[at] = job.clone()
-    save_store(home, file, jobs, now)?
+    save_store(mut data, file, jobs, now)?
     json_object(["job"], [job_summary(job)])
 }

@@ -1,37 +1,22 @@
 namespace nako_server
 
-/// A pretend ERP. `list` is its answer to the first page, and every document has the same words.
-priv layer ErpWeb.Made(list: str): ErpWeb {
-    fn read(path: str) -> std.json.Value fails { StoreFault } {
-        let said = if path.starts_with("/erp-context?") { list.clone() } else { "{\"data\":{\"id\":\"x\",\"title\":\"T\",\"body\":\"# Made Up!\\n\\nwords\",\"revision\":1,\"updatedAt\":\"t\"}}" }
-        std.json.Value.parse(said) ?? fail StoreFault { why: "bad test" }
-    }
-}
-
-priv fn stored_erp(root: str) -> Vec<str> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { nako_sqlite.OpenAs("$root/index.sqlite", false) } { sql.column<str>(sql"SELECT doc_id FROM docs WHERE trashed = 0 ORDER BY doc_id")? }
-}
-
 test "documents the ERP stops listing are removed, but an answer that isn't a list removes nothing" {
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    provide { std.sys.Host, nako_sqlite.C } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let s = DocStore { root: "${dir.path()}/store", env: ["PATH=/usr/bin:/bin"] }
-        s.prepare()?
-        let rules = ChunkRules.compile()?
-        let two = r#"{"data":[{"id":"a","title":"T","revision":1,"updatedAt":"t"},{"id":"b","title":"T","revision":1,"updatedAt":"t"}],"pageInfo":{"hasNextPage":false}}"#
-        provide { ErpWeb.Made(two) } {
-            assert sync_erp_docs(s, realm, rules, "https://erp.example.test")?.pulled == 2
-            assert sync_erp_docs(s, realm, rules, "https://erp.example.test")?.skipped == 2
-        }
-        for odd in ["{\"error\":\"made up\"}", "{\"data\":null}", "null"] {
-            provide { ErpWeb.Made(odd) } { let got: Option<ErpSync> = try sync_erp_docs(s, realm, rules, "https://erp.example.test"); assert got is .None }
-        }
-        assert stored_erp(s.root)? == ["erp:a", "erp:b"]
-        provide { ErpWeb.Made(r#"{"data":[{"id":"b","title":"T","revision":1,"updatedAt":"t"}],"pageInfo":{}}"#) } { assert sync_erp_docs(s, realm, rules, "https://erp.example.test")?.removed == 1 }
-        assert stored_erp(s.root)? == ["erp:b"]
+    let stored: Vec<ErpStored> = [ErpStored { doc_id: "erp:a", remote_id: "a" }, ErpStored { doc_id: "erp:b", remote_id: "b" }]
+    let doc = StoredDoc { doc_id: "erp:b", remote_id: "b", name: "T", folder_path: "", parents_json: "[]", modified_time: "t", version: "1", md5_checksum: "", local_path: "", meta_json: "{}", trashed: 0 }
+    for odd in [r#"{"error":"made up"}"#, r#"{"data":null}"#, "null"] {
+        let response = nako_gateway.parse_json(odd)?
+        assert (try erp_doc_page(response)).is_err()
+    }
+    {
+        let (rows, more) = erp_doc_page(nako_gateway.parse_json(r#"{"data":[{"id":"b","title":"T","revision":1,"updatedAt":"t"}],"pageInfo":{}}"#)?)?
+        assert !more
+        assert rows.len() == 1 && erp_unchanged(doc, rows[0], "T")
+        doc.version = "0"
+        assert !erp_unchanged(doc, rows[0], "T")
+        let seen: Set<str> = Set.new()
+        for row in rows { let _ = seen.insert(cell_text(nako_gateway.json_get(row, "id"))) }
+        let gone = missing_erp(stored, seen)
+        assert gone.len() == 1 && gone[0].doc_id == "erp:a"
     }
 }
 

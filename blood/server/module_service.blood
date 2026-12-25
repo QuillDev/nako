@@ -16,7 +16,11 @@ pub fn connected_services(site: Site, config: std.json.Value) -> Vec<ServiceInfo
 
 /// Whether a server's address is one of the service's hosts. Only the host counts, never text elsewhere in the address.
 pub fn ModuleService.reaches(s: ModuleService, url: str) -> bool {
-    let host = std.text.lower((std.url.parse(url) ?? return false).host)
+    provide { ModuleSyntax.Live } { matches_service(s, url) }
+}
+
+priv fn matches_service(s: ModuleService, url: str) -> bool needs { ModuleSyntax } {
+    let host = std.text.lower((ModuleSyntax.address(url) ?? return false).host)
     s.matches.any({ m => if m.starts_with(".") { host == m[1..] || host.ends_with(m) } else { host == m } })
 }
 
@@ -94,15 +98,15 @@ priv fn read_member_tools(service: ModuleService, v: std.json.Value) -> Option<S
     .Some(.Tools { specs, changes })
 }
 
-priv fn read_service_page(v: std.json.Value) -> Option<ServiceSaid> {
+priv fn read_service_page(v: std.json.Value) -> Option<ServiceSaid> needs { ModuleSyntax } {
     let (url, verifier) = (nako_gateway.json_text(v, "url") ?? "", nako_gateway.json_text(v, "verifier") ?? "")
     // Browsers are sent there, so nothing but https, or this machine in a test.
-    let origin = web_origin_of(url)
+    let origin = module_origin(url)
     if verifier == "" || !(origin.starts_with("https://") || (origin != "" && is_api_origin(origin))) { return .None }
     .Some(.Page { url, verifier })
 }
 
-priv fn read_service_answer(ask: ServiceAsk, service: ModuleService, v: std.json.Value) -> Option<ServiceSaid> {
+priv fn read_service_answer(ask: ServiceAsk, service: ModuleService, v: std.json.Value) -> Option<ServiceSaid> needs { ModuleSyntax } {
     match ask {
         .Register { .. } => { let id = nako_gateway.json_text(v, "client") ?? ""; if id == "" || id.len() > 4096 { .None } else { .Some(.Client { id }) } }
         .Page { .. } => read_service_page(v),
@@ -121,12 +125,21 @@ pub fn ask_service(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, se
     let .Some(w) = found else { return not_asked("This module is off, or its settings need fixing") }
     if w.block != "" { return not_asked(w.block) }
     let about = w.m.service.clone() ?? return not_asked("This module connects no service")
-    let offers = match ask { .Application { .. } => about.app_sign_in, .Tools { .. } | .Call { .. } => about.member_tools, _ => about.signs_in }
-    if !offers { return not_asked("This module doesn't offer that") }
+    if !offers_service(about, ask) { return not_asked("This module doesn't offer that") }
     let (method, params, hide) = service_request(ask, ctx)
     let id = realm.with_mutex({ mut r => r.own.hide(service, hide); r.own.ask(w, params.encode(), method) }) ?? return not_asked("The module isn't running right now")
     let c = wait_own(realm, id, until, ctx)
-    let secrets = w.secrets.clone()
+    let said = provide { ModuleSyntax.Live } { service_response(ask, about, c, w.secrets, hide) }
+    if said is .Login { login } {
+        let given: Vec<str> = [login.access.clone()]
+        if login.refresh is .Some(token) { given.push(token.clone()) }
+        realm.with_mutex { mut r => r.own.hide(service, given) }
+    }
+    said
+}
+
+priv fn service_response(ask: ServiceAsk, about: ModuleService, c: OwnCall, saved: Vec<nako_agent.vault.Secret>, hide: Vec<str>) -> ServiceSaid needs { ModuleSyntax } {
+    let secrets = saved.clone()
     for one in hide { if one != "" { secrets.push(nako_agent.vault.Secret { name: "login", value: one.clone() }) } }
     if !c.sent { return not_asked(nako_agent.vault.redact(c.error, secrets)) }
     if c.error != "" {
@@ -136,10 +149,9 @@ pub fn ask_service(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, se
     }
     if ask is .Call { .. } { return .Result { value: read_own(c, secrets) } }
     let said = read_service_answer(ask, about, std.json.Value.parse(c.result) ?? std.json.Value.Null) ?? return .Down { why: SERVICE_ODD.clone(), sent: true }
-    if said is .Login { login } {
-        let given: Vec<str> = [login.access.clone()]
-        if login.refresh is .Some(token) { given.push(token.clone()) }
-        realm.with_mutex { mut r => r.own.hide(service, given) }
-    }
     said
+}
+
+priv fn offers_service(about: ModuleService, ask: ServiceAsk) -> bool {
+    match ask { .Application { .. } => about.app_sign_in, .Tools { .. } | .Call { .. } => about.member_tools, _ => about.signs_in }
 }

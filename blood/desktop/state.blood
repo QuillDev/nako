@@ -405,10 +405,7 @@ pub struct State {
     pub loading: bool = false,
     /// The open chat. Its session is empty until the chat has loaded.
     pub page: Page = empty_page(),
-    /// Counts what the server said about the open chat, so a page read before the latest of it is read again.
-    pub heard: u64 = 0,
-    /// Requests answered here. A page read before the answer still has them.
-    pub answered: Set<str> = Set.new(),
+    pub pages: PageSync = PageSync.new(),
     pub loading_older: bool = false,
     pub outbox: Vec<Outgoing> = [],
     /// The queued message being put into each chat's running turn.
@@ -578,10 +575,6 @@ pub fn wake_label(until: f64) -> str needs { std.sys.Clock } {
     if ahead < 7 { return "${std.time.weekday_short(std.time.weekday(dt.date))}, $time" }
     let year = if dt.date.year == local(now_secs()).date.year { "" } else { ", ${dt.date.year.to_i64()}" }
     "${std.time.month_short(dt.date.month)} ${dt.date.day.to_u64()}$year, $time"
-}
-
-pub fn empty_page() -> Page {
-    Page { session: "", title: "", messages: [], running: false, start: 0, cursor: .None, refresh_from: .None, requests: [], live: .None }
 }
 
 /// The text between two byte offsets, as its own string.
@@ -928,18 +921,11 @@ priv fn reopen(s: State) -> Vec<Ask> {
 
 /// Asks for only the newest part of a chat that is already loaded.
 priv fn refresh(s: State) -> Ask {
-    let known = if s.page.refresh_from is .Some(_) { s.page.refresh_from } else { last_row(s.page.messages) }
-    let since: Option<i64> = if s.page.session == s.open { known } else { .None }
-    Ask.Open { session: s.open.clone(), since, heard: s.heard }
+    Ask.Open { read: s.pages.read(s.open, s.page) }
 }
 
-priv fn last_row(messages: Vec<Message>) -> Option<i64> {
-    let i = messages.len()
-    while i > 0 {
-        i -= 1
-        if messages[i].row_id is .Some(row) { return .Some(row) }
-    }
-    .None
+priv fn reread(read: Option<PageRead>) -> Vec<Ask> {
+    if read is .Some(r) { [Ask.Open { read: r.clone() }] } else { [] }
 }
 
 priv fn open_chat(mut s: State, move id: str) -> Vec<Ask> {
@@ -979,7 +965,7 @@ priv fn open_chat(mut s: State, move id: str) -> Vec<Ask> {
     s.answers = []
     s.secret = ""
     if s.open.len() == 0 { return [] }
-    [Ask.Open { session: s.open.clone(), since: .None, heard: s.heard }, Ask.ChatModel { session: s.open.clone() }, Ask.Jobs { session: s.open.clone() }]
+    [refresh(s), Ask.ChatModel { session: s.open.clone() }, Ask.Jobs { session: s.open.clone() }]
 }
 
 /// Drops sent messages the server has now saved or queued.
@@ -1016,23 +1002,7 @@ priv fn prune_for(mut s: State, page: Page) {
     }
 }
 
-/// A page just read, with the older messages of `had` kept when only the newest part was asked for.
-pub fn joined(had: Page, move page: Page, since: Option<i64>) -> Page {
-    if page.refresh_from is .None { page.refresh_from = last_row(page.messages) }
-    if since is .Some(from) && had.session == page.session {
-        let kept = had.messages.clone()
-        let keep: u64 = 0
-        while keep < kept.len() && (kept[keep].row_id ?? 0) < from { keep += 1 }
-        kept.truncate(keep)
-        kept.append_move(std.mem.replace(mut page.messages, []))
-        page.messages = move kept
-        page.start = had.start
-        page.cursor = had.cursor
-    }
-    page
-}
-
-priv fn take_page(mut s: State, move page: Page, since: Option<i64>, heard: u64) -> Vec<Ask> {
+priv fn take_page(mut s: State, move page: Page, read: PageRead) -> Vec<Ask> {
     // A chat that went on in a new thread opens there, with what was still being sent.
     if page.moved_to.len() > 0 && page.moved_to != page.session {
         for item in mut s.outbox { if item.session == page.session { item.session = page.moved_to.clone() } }
@@ -1042,18 +1012,10 @@ priv fn take_page(mut s: State, move page: Page, since: Option<i64>, heard: u64)
     }
     if page.session != s.open { return [] }
     s.loading = false
-    s.page = joined(s.page, move page, since)
-    let answered = s.answered.clone()
-    s.page.requests.retain { r => !answered.contains(r.id) }
+    let next = s.pages.opened(mut s.page, move page, read)
     prune_outbox(mut s)
     s.stale = true
-    if heard != s.heard { [refresh(s)] } else { [] }
-}
-
-/// Whether a page read before this frame would lack what it says. A running reply's text comes whole each time, so a loaded page catches up by itself.
-priv fn outdates_page(s: State, f: Frame) -> bool {
-    if s.open.len() == 0 || f.session != s.open { return false }
-    f.kind == "request" || f.kind == "request.closed" || (f.kind == "event" && (f.r#type != "gateway.message" || s.page.session != s.open))
+    reread(next)
 }
 
 /// Applies what a running turn just did to a page. Returns whether `kind` was such an event.
@@ -1117,7 +1079,7 @@ priv fn on_event(mut s: State, session: str, kind: str, move p: Payload) -> Vec<
 }
 
 priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock } {
-    if outdates_page(s, f) { s.heard += 1 }
+    s.pages.frame(s.open, mut s.page, f)
     match f.kind {
         "event" => {
             let session = f.session.clone()
@@ -1149,13 +1111,6 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         "secrets.changed" => if s.tab == "secrets" { load_tab(mut s) },
         "providers.changed" => if s.tab == "providers" { load_tab(mut s) },
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
-        "request" => {
-            if f.request is .Some(request) && s.page.session == f.session && !s.answered.contains(request.id) {
-                s.page.requests.retain { r => r.id != request.id }
-                s.page.requests.push(request.clone())
-            }
-        },
-        "request.closed" => drop_request(mut s, f.id),
         "alert" => if s.prefs.alerts && !s.focused && (s.panel.of.len() == 0 || f.session != panel_session(s)) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) },
         "session.moved" => {
             for item in mut s.outbox { if item.session == f.from { item.session = f.to.clone() } }
@@ -1181,10 +1136,6 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
     []
 }
 
-priv fn drop_request(mut s: State, id: str) {
-    s.page.requests.retain { r => r.id != id }
-}
-
 /// Applies one item from the server. Returns what to ask for next.
 pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } {
     s.names_stale = true
@@ -1206,13 +1157,9 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         },
         .Snoozed { chats } => s.snoozed = move chats,
         .Archived { chats } => { s.archived = move chats; if s.modal is .Search { find_rows(mut s) } },
-        .Opened { page, since, heard } => return take_page(mut s, move page, since, heard),
-        .Watched { session } => if session.len() > 0 && session == s.open { s.heard += 1; return [refresh(s)] },
-        .NotAnswered { request, error } => {
-            let _ = s.answered.remove(request)
-            s.error = move error
-            if s.open.len() > 0 { return [refresh(s)] }
-        },
+        .Opened { page, read } => return take_page(mut s, move page, read),
+        .Watched { session } => return reread(s.pages.watched(s.open, s.page, session)),
+        .NotAnswered { request, error } => return reread(s.pages.not_answered(s.open, s.page, request, mut s.error, move error)),
         .MiniOpened { page, since } => { take_mini(mut s, move page, since); prune_outbox(mut s); s.panel.stale = true },
         .MiniNotOpened { session, error } => { s.minis.insert(session, MiniThread { error }); s.stale = true; s.panel.stale = true },
         .Older { page, before } => {
@@ -1272,8 +1219,8 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         },
         .SentNow { session, error } => { let _ = s.hurried.remove(session); if error.len() > 0 { s.error = move error } },
         .Created { delivery } => {
-            if s.open.len() == 0 {
-                let asks = open_chat(mut s, delivery.session.clone())
+            if created_chat(s.open, delivery) is .Some(session) {
+                let asks = open_chat(mut s, session.clone())
                 asks.push(Ask.List)
                 return asks
             }
@@ -2006,9 +1953,8 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         },
         .CloseModal => if s.modal is .Access(_) { close_access(mut s) } else if s.modal is .Service(_) { close_service(mut s) } else if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { close_module(mut s) } else if s.modal is .Secret { .. } { close_secret(mut s) } else if is_provider_dialog(s.modal) { close_provider(mut s) } else if s.modal is .EditPreset || (s.modal is .Confirmed { .. } && s.set.preset.saved) { open_presets(mut s) } else { s.modal = .None },
         .Approve { request, choice } => {
-            let _ = s.answered.insert(request.clone())
-            drop_request(mut s, request)
-            return [Ask.Answer { request, result: "{\"choice\":${std.json.encode<str>(choice)}}" }]
+            let result = s.pages.approve(mut s.page, request, choice)
+            return [Ask.Answer { request, result }]
         },
         .Reply { request, qid, text } => {
             s.answers.retain { a => !(a.request == request && a.qid == qid) }
@@ -2022,15 +1968,13 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
                 said.push("${std.json.encode<str>(a.qid)}:${std.json.encode<str>(a.text.trim())}")
             }
             if said.len() == 0 { return [] }
-            let _ = s.answered.insert(request.clone())
-            drop_request(mut s, request)
+            s.pages.answer(mut s.page, request)
             s.answers.retain { a => a.request != request }
             return [Ask.Answer { request, result: "{\"answers\":{$said}}" }]
         },
         .Secret(text) => if !is_saving(s, "secret-value") { s.secret = move text },
         .SaveSecret { request, value } => {
-            let _ = s.answered.insert(request.clone())
-            drop_request(mut s, request)
+            s.pages.answer(mut s.page, request)
             std.text.zeroize(mut s.secret)
             s.secret = ""
             s.secret_shown = false

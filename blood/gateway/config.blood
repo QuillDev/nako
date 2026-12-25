@@ -52,8 +52,9 @@ priv fn record_of(key: str, move item: Rule, most: u64 = NO_LIMIT) -> Rule {
 }
 
 pub fn text_matches(source: str, text: str) -> bool {
-    let m = regex.Matcher.compile(source, regex.CompileOptions { unicode: true, budget: .Runtime }) ?? return false
-    m.matches(text)
+    // `regex.Matcher` would keep Blood from reusing the result of any test that gets here.
+    let m = regex.compile_pcre("\\A(?:$source)\\z") ?? return false
+    m.is_match(text)
 }
 
 priv const SLACK_USER: str = "[UW][A-Z0-9]+"

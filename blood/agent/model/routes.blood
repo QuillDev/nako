@@ -6,7 +6,7 @@ namespace nako_agent.model
 /// `renews` lets this server replace an expiring ChatGPT login. Off unless set, so nothing else ever spends one.
 pub struct Reach { pub home: str, pub proxy: str = "", pub secure: Secure = Secure {}, pub fixed: Option<Route> = .None, pub renews: bool = false }
 
-pub fn is_local_proxy(url: str) -> bool { like(r"^http://(127\.0\.0\.1|localhost):[0-9]{1,5}(/[A-Za-z0-9._/-]*)?$", url) }
+pub fn is_local_proxy(url: str) -> bool { like(r"^http://(127\.0\.0\.1|localhost):[0-9]{1,5}(/[A-Za-z0-9._/-]*)?\z", url) }
 
 pub struct Choice { pub provider: str = "", pub model: str = "" }
 

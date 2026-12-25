@@ -43,7 +43,7 @@ priv fn only_keys(v: std.json.Value, allowed: Vec<str>) -> bool {
 }
 
 /// The proposal with its fields in a fixed order, because its receipt is a hash of that text. None when any part is wrong.
-priv fn read_action(v: std.json.Value) -> Option<std.json.Value> {
+pub fn read_action(v: std.json.Value) -> Option<std.json.Value> {
     let kind = json_text(v, "kind") ?? ""
     let fields = action_fields(kind)
     if fields.len() == 0 { return .None }
@@ -68,7 +68,7 @@ priv fn read_action(v: std.json.Value) -> Option<std.json.Value> {
 priv fn part_text(a: std.json.Value, key: str) -> str { json_text(a, key) ?? json_get(a, key).encode() }
 
 /// The proposal as the owner reads it.
-priv fn proposal_words(a: std.json.Value) -> str {
+pub fn proposal_words(a: std.json.Value) -> str {
     match part_text(a, "kind") {
         "merge" => "Merge ${part_text(a, "repo")}#${part_text(a, "pr")} into ${part_text(a, "base")}\nCommit: ${part_text(a, "sha")}",
         "deploy" => "Deploy ${part_text(a, "repo")} to ${part_text(a, "target")}\nCommit: ${part_text(a, "sha")}",
@@ -91,35 +91,50 @@ priv fn one_line(text: str) -> str { nako_agent.text.head(nako_agent.text.squash
 
 pub struct Snapshot { pub origin: std.json.Value, pub requester: str, pub place: str, pub ask: str }
 
-/// The sender's name and the place, while `actor` is still exactly who this Slack or Discord chat belongs to.
-priv fn request_sender(s: nako_agent.db.Session, actor: str) -> Option<(str, str)> needs { sql.Db } fails { sql.Error, Refused } {
+/// Checks the verified actor and chat token against today's identity. Discord also needs a current grant.
+pub fn matches_sender(c: Config, s: nako_agent.db.Session, actor: str, who: WorkIdentity, allowed: bool) -> bool {
     let user: str = (s.user_id ?? "").clone()
     let chat: str = (s.chat_id ?? "").clone()
     let slack = s.source == "slack"
     let dm = (s.chat_type ?? "") == "dm"
     // A shared thread's key names no one, so there is no token in it to check.
     let shared = is_shared_key(s.source, chat)
-    if !shared && !text_matches(if slack { SLACK_REQUEST_CHAT } else { DISCORD_REQUEST_CHAT }, chat) { return .None }
+    if !shared && !text_matches(if slack { SLACK_REQUEST_CHAT } else { DISCORD_REQUEST_CHAT }, chat) { return false }
     let parts = chat.split(":")
     let channel: str = parts[0].clone()
-    if (!shared && (parts[parts.len() - 1] != user || parts[parts.len() - 2] != (if dm { "dm" } else { "team" }))) || (slack && dm != channel.starts_with("D")) { return .None }
-    let c = get_config()?
-    let who = work_identity(c, s.source, user)?
+    if (!shared && (parts[parts.len() - 1] != user || parts[parts.len() - 2] != (if dm { "dm" } else { "team" }))) || (slack && dm != channel.starts_with("D")) { return false }
     let expected: str = match who.account_id { .Some(id) => "portal:$id via ${s.source}:$user", .None => "${s.source}:$user" }
-    if actor != expected { return .None }
+    if actor != expected { return false }
     // Slack's chat key may carry a policy hash after the identity.
     let at = if shared { 0 } else { parts.len() - 3 }
     let token: str = if shared { who.token.clone() ?? "guest" } else if slack && parts[at].starts_with("p") { parts[at - 1].clone() } else { parts[at].clone() }
-    let current = if !slack && c.my_account("discord") != Option<str>.Some(user.clone()) {
-        workspace_enabled(c) && token == team_discord_token(c, user, who.token) && access_list("discord-users")?.contains(user)
+    if !slack && c.my_account("discord") != Option<str>.Some(user.clone()) {
+        workspace_enabled(c) && token == team_discord_token(c, user, who.token) && allowed
     } else { token == (who.token ?? "guest") }
-    if !current { return .None }
+}
+
+/// The sender's name and the place, while `actor` is still exactly who this Slack or Discord chat belongs to.
+priv fn request_sender(s: nako_agent.db.Session, actor: str) -> Option<(str, str)> needs { sql.Db } fails { sql.Error, Refused } {
+    let name = if is_shared_key(s.source, s.chat_id ?? "") { last_name(s.user_id ?? "")? } else { "" }
+    provide { AccessRows.Db } { request_sender_from(AccessData {}, s, actor, name)? }
+}
+
+priv fn request_sender_from(data: AccessData, s: nako_agent.db.Session, actor: str, shared_name: str = "") -> Option<(str, str)> needs { AccessRows } fails { sql.Error, Refused } {
+    let user = s.user_id ?? ""
+    let slack = s.source == "slack"
+    let chat = s.chat_id ?? ""
+    let shared = is_shared_key(s.source, chat)
+    let channel = chat_channel(chat)
+    let dm = (s.chat_type ?? "") == "dm"
+    let c = config_from(data)?
+    let who = work_identity_from(data, c, s.source, user)?
+    if !matches_sender(c, s, actor, who, slack || c.my_account("discord") == .Some(user.clone()) || list_from(data, "discord-users")?.contains(user)) { return .None }
     let platform: str = if slack { "Slack" } else { "Discord" }
-    let name: str = match who.account_id { .Some(id) => nako_agent.db.get_kv("portal:name:$id")? ?? "", .None => "" }
-    if name.len() == 0 { name = if shared { last_name(user)? } else { (s.display_name ?? "").clone() } }
+    let name: str = match who.account_id { .Some(id) => AccessRows.get(data, "portal:name:$id")? ?? "", .None => "" }
+    if name.len() == 0 { name = if shared { shared_name.clone() } else { (s.display_name ?? "").clone() } }
     let requester = one_line(name)
     if requester.len() == 0 { requester = "$platform member" }
-    let room: str = if dm { "" } else { one_line(nako_agent.db.get_kv("gateway-channel:default:${s.source}:$channel")? ?? "") }
+    let room: str = if dm { "" } else { one_line(AccessRows.get(data, "gateway-channel:default:${s.source}:$channel")? ?? "") }
     let place = "$platform ${if dm { "DM" } else if room.len() > 0 { "#$room" } else { "channel" }}"
     .Some((requester, place))
 }
@@ -135,8 +150,16 @@ pub fn request_snapshot(s: nako_agent.db.Session, actor: str, row: i64, proposal
     if user.len() == 0 || chat.len() == 0 || s.hidden != 0 || (s.ended_at is .Some(_) && (s.end_reason ?? "") != "handoff") || s.account_id != "default" { return .None }
     let last = sql"SELECT id FROM messages WHERE session_id = ${s.id} AND id <= $row AND tool_calls IS NULL AND (display_kind IS NULL OR display_kind IN ('', 'steer')) AND (finish_reason IS NULL OR finish_reason NOT IN ('error', 'failure', 'tool_calls')) AND role = 'user' AND sender_type = 'user' AND sender_id = $user ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
     if last != Option<i64>.Some(row) { return .None }
-    let dm = (s.chat_type ?? "") == "dm"
     let from = request_sender(s, actor)? ?? return .None
+    chat_snapshot(s, row, proposal, m, linked_turn, from)
+}
+
+/// Only the verified message and its platform address go to the owner's inbox.
+pub fn chat_snapshot(s: nako_agent.db.Session, row: i64, proposal: Option<str>, m: SentMessage, linked_turn: Option<str>, from: (str, str)) -> Option<Snapshot> {
+    let user = s.user_id ?? return .None
+    let chat = s.chat_id ?? return .None
+    let slack = s.source == "slack"
+    let dm = (s.chat_type ?? "") == "dm"
     let requester: str = from.0.clone()
     let place: str = from.1.clone()
     let thread = m.thread.clone()
@@ -169,44 +192,69 @@ priv fn offer_key(ask: TurnAsk, actor: str, m: SentMessage, row: SaidRow) -> str
 
 /// A Slack DM can hold several threads. An offer posted at the top level can start its own.
 priv fn same_slack_thread(session: str, o: RequestOrigin, thread: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
-    if o.thread == thread { return true }
+    if offer_thread(o, thread) is .Some(same) { return same }
+    let source = (o.external ?? return false).id.clone()
+    let to = thread ?? return false
+    sql"SELECT id FROM platform_events WHERE platform = 'slack' AND channel = ${chat_channel(o.chat)} AND session_id = $session AND kind = 'decision' AND detail = 'replied' AND target_id = $source AND message_id = $to AND thread_id IS NULL LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+/// None means Slack may have started a new thread by replying to the top-level message.
+priv fn offer_thread(o: RequestOrigin, thread: Option<str>) -> Option<bool> {
+    if o.thread == thread { return .Some(true) }
     let source: str = match o.external { .Some(e) => e.id.clone(), .None => "" }
     let from = o.thread ?? ""
-    if source.len() == 0 || (from.len() > 0 && from != source) { return false }
+    if source.len() == 0 || (from.len() > 0 && from != source) { return .Some(false) }
     let to = thread ?? ""
-    if to.len() == 0 || to == source { return true }
-    sql"SELECT id FROM platform_events WHERE platform = 'slack' AND channel = ${chat_channel(o.chat)} AND session_id = $session AND kind = 'decision' AND detail = 'replied' AND target_id = $source AND message_id = $to AND thread_id IS NULL LIMIT 1".scalar_opt<i64>()? is .Some(_)
+    if to.len() == 0 || to == source { return .Some(true) }
+    .None
+}
+
+priv fn previous_offer(p: TurnPlan, m: SentMessage, prior: SaidRow, now: f64) -> Option<str> {
+    if prior.sender_id != Option<str>.Some(p.ask.requester.clone()) || prior.timestamp * 1000.0 + DAY_MS <= now { return .None }
+    .Some(offer_key(p.ask, p.actor, m, prior))
 }
 
 /// Takes the offer made about this person's previous message, for this turn only.
 pub fn take_help_offer(p: TurnPlan, m: SentMessage) -> Option<HelpOffer> needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let s = p.ask.session.clone()
     let prior = sql"SELECT id, timestamp, content, sender_id FROM messages WHERE session_id = ${s.id} AND id < ${p.ask.row} AND active = 1 AND role = 'user' AND sender_type = 'user' ORDER BY id DESC LIMIT 1".query_opt<SaidRow>()? ?? return .None
-    if prior.sender_id != Option<str>.Some(p.ask.requester.clone()) || prior.timestamp * 1000.0 + DAY_MS <= now_ms() { return .None }
-    let key = offer_key(p.ask, p.actor, m, prior)
+    let key = previous_offer(p, m, prior, now_ms()) ?? return .None
     let raw = nako_agent.db.get_kv(key)? ?? return .None
     if sql"DELETE FROM kv WHERE key = $key AND value = $raw".exec()? != 1 { return .None }
-    let v = parse_json(raw)?
-    let offer = HelpOffer { ask: json_text(v, "ask") ?? fail bad_origin(), origin: json_text(v, "origin") ?? fail bad_origin(), inputs: json_text(v, "inputs"), message: prior.id }
-    if json_has(v, "inputs") && offer.inputs is .None { fail bad_origin() }
-    let o = read_request_origin(offer.origin)?
-    if o.message != prior.id || o.user != p.ask.requester { return .None }
+    let (offer, o) = read_offer(raw, prior, p.ask.requester)? ?? return .None
     if o.source == "portal" && !same_profile(s.id, o)? { return .None }
     if (o.source == "slack" && !same_slack_thread(s.id, o, m.thread)?) { return .None }
     .Some(offer)
 }
 
+priv fn read_offer(raw: str, prior: SaidRow, user: str) -> Option<(HelpOffer, RequestOrigin)> fails { Refused } {
+    let v = parse_json(raw)?
+    let offer = HelpOffer { ask: json_text(v, "ask") ?? fail bad_origin(), origin: json_text(v, "origin") ?? fail bad_origin(), inputs: json_text(v, "inputs"), message: prior.id }
+    if json_has(v, "inputs") && offer.inputs is .None { fail bad_origin() }
+    let o = read_request_origin(offer.origin)?
+    if o.message != prior.id || o.user != user { return .None }
+    .Some((offer, o))
+}
+
 priv const NO_FILES: str = "Some uploads couldn't be read, so they can't go to the owner. Ask the sender to restate the request without them. Nothing sent."
+
+priv fn saved_offer(row: Snapshot, sent: SentMessage) -> str {
+    let offer = json_object(["ask", "origin"], [json_str(row.ask), json_str(row.origin.encode())])
+    if sent.inputs is .Some(files) { offer = json_with(offer, "inputs", json_str(files)) }
+    offer.encode()
+}
+
+priv fn upload_problem(sent: SentMessage, offered: bool) -> Option<std.json.Value> {
+    if !offered && sent.missed > 0 { .Some(tool_error(NO_FILES)) } else { .None }
+}
 
 priv fn prepare_help(t: HelpTurn) -> std.json.Value needs { sql.Db } fails { sql.Error, Refused } {
     check_plan_access(t.plan)?
     let ask = t.plan.ask.clone()
     let said = said_by(ask.session.id, ask.requester, ask.row)? ?? return tool_error("No current request. Nothing sent.")
-    if t.sent.missed > 0 { return tool_error(NO_FILES) }
+    if upload_problem(t.sent, false) is .Some(problem) { return problem.clone() }
     let row = request_snapshot(ask.session, t.plan.actor, ask.row, .None, t.sent, event_turn(t))? ?? return tool_error("Request unavailable. Nothing sent.")
-    let offer = json_object(["ask", "origin"], [json_str(row.ask), json_str(row.origin.encode())])
-    if t.sent.inputs is .Some(files) { offer = json_with(offer, "inputs", json_str(files)) }
-    nako_agent.db.set_kv(offer_key(ask, t.plan.actor, t.sent, said), offer.encode())?
+    nako_agent.db.set_kv(offer_key(ask, t.plan.actor, t.sent, said), saved_offer(row, t.sent))?
     json_object(["status", "next"], [json_str("prepared"), json_str("Nothing sent. Ask whether to send this request and any uploads to the owner, then wait.")])
 }
 
@@ -224,6 +272,34 @@ priv fn requested(expires: Option<str>) -> std.json.Value {
     match expires { .Some(at) => json_object(["status", "expires"], [json_str("requested"), json_str(at)]), .None => json_object(["status"], [json_str("requested")]) }
 }
 
+pub fn approval_key(actor: str, action: std.json.Value) -> str {
+    "approval:${sha256_hex(json_list([json_str(actor), action.clone()]).encode())}"
+}
+
+/// Repeated proposals return the saved result until they expire. Ordinary help is per message and never repeats.
+pub fn prior_request(raw: str, exact: bool, now: f64) -> Option<std.json.Value> fails { Refused } {
+    let was = read_receipt(raw)?
+    if exact && (time_ms(was.expires) ?? 0).to_f64() <= now { return .None }
+    .Some(if !was.posted { unconfirmed() } else { requested(if exact { .Some(was.expires.clone()) } else { .None }) })
+}
+
+/// The expiry and receipt saved atomically with a new request. Times are in milliseconds.
+pub fn request_receipt(actor: str, action: std.json.Value, id: str, now: f64) -> (str, str) {
+    let until = now + DAY_MS
+    let expires = iso_time(until.to_i64()).replace("+00:00", "Z")
+    let value = json_object(["id", "expires", "requester", "action", "posted"], [json_str(id), json_str(expires), json_str(actor), action.clone(), .Bool { value: true }]).encode()
+    (expires, value)
+}
+
+priv fn help_payload(current: Snapshot, sent: SentMessage, exact: bool, question: str, offer: Option<HelpOffer>, context: str) -> (Snapshot, Option<str>) fails { Refused } {
+    let row = current.clone()
+    if offer is .Some(o) { row.origin = parse_json(o.origin)?; row.ask = o.ask.clone() }
+    if context != "" { row.ask = "${plain_words(context)}\n\n${row.ask}" }
+    if question.len() > 0 { row.origin = json_with(row.origin, "nakoAsk", json_str(question)) }
+    let inputs: Option<str> = if exact { .None } else { match offer { .Some(o) => o.inputs.clone(), .None => sent.inputs.clone() } }
+    (row, inputs)
+}
+
 /// Puts one request in the owner's inbox. The receipt and the request are saved together, so a repeat finds the first one.
 priv fn send_request(t: HelpTurn, action: std.json.Value, exact: bool, question: str, offer: Option<HelpOffer>, context: str = "") -> std.json.Value
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
@@ -233,23 +309,17 @@ priv fn send_request(t: HelpTurn, action: std.json.Value, exact: bool, question:
     let actor = t.plan.actor.clone()
     let _ = said_by(ask.session.id, ask.requester, ask.row)? ?? return unconfirmed()
     let words: Option<str> = if exact { .Some(proposal_words(action)) } else { .None }
-    let key = "approval:${sha256_hex(json_list([json_str(actor), action.clone()]).encode())}"
+    let key = approval_key(actor, action)
     let now = now_ms()
     let previous = nako_agent.db.get_kv(key)?
     if previous is .Some(raw) {
-        let was = read_receipt(raw)?
-        if !exact || (time_ms(was.expires) ?? 0).to_f64() > now { return if !was.posted { unconfirmed() } else { requested(if exact { .Some(was.expires.clone()) } else { .None }) } }
+        if prior_request(raw, exact, now)? is .Some(result) { return result.clone() }
     }
-    let row = request_snapshot(ask.session, actor, ask.row, words, t.sent, event_turn(t))? ?? return unconfirmed()
-    if offer is .Some(o) { row.origin = parse_json(o.origin)?; row.ask = o.ask.clone() }
-    if context != "" { row.ask = "${plain_words(context)}\n\n${row.ask}" }
-    if question.len() > 0 { row.origin = json_with(row.origin, "nakoAsk", json_str(question)) }
+    let current = request_snapshot(ask.session, actor, ask.row, words, t.sent, event_turn(t))? ?? return unconfirmed()
+    let (row, inputs) = help_payload(current, t.sent, exact, question, offer, context)?
     let id = new_uuid()?
-    let until = now + DAY_MS
-    let expires = iso_time(until.to_i64()).replace("+00:00", "Z")
-    let value = json_object(["id", "expires", "requester", "action", "posted"], [json_str(id), json_str(expires), json_str(actor), action.clone(), .Bool { value: true }]).encode()
-    let ends: Option<f64> = if exact { .Some(until / 1000.0) } else { .None }
-    let inputs: Option<str> = if exact { .None } else { match offer { .Some(o) => o.inputs.clone(), .None => t.sent.inputs.clone() } }
+    let (expires, value) = request_receipt(actor, action, id, now)
+    let ends: Option<f64> = if exact { .Some((now + DAY_MS) / 1000.0) } else { .None }
     let saved = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
         let n = match previous {
             .None => sql"INSERT INTO kv(key, value) VALUES($key, $value) ON CONFLICT(key) DO NOTHING".exec()?,
@@ -278,6 +348,11 @@ priv fn ask_approval(t: HelpTurn, args: std.json.Value) -> std.json.Value needs 
     try { send_request(t, exact, true, "", .None)? } catch { _ => unconfirmed() }
 }
 
+priv fn review_action(ask: TurnAsk, offer: Option<HelpOffer>) -> std.json.Value {
+    let message: i64 = match offer { .Some(o) => o.message, .None => ask.row }
+    json_object(["kind", "session", "message"], [json_str("review_${ask.session.source}_request"), json_str(ask.session.id), std.json.Value.from_i64(message)])
+}
+
 priv fn ask_help(t: HelpTurn, args: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
     let offered = json_get(args, "offered").as_bool()
     let question = nako_agent.text.trim(json_text(args, "question") ?? "")
@@ -287,11 +362,9 @@ priv fn ask_help(t: HelpTurn, args: std.json.Value) -> std.json.Value needs { sq
     let ours = offered == Option<bool>.Some(true)
     if ours && t.offer is .None { return tool_error("No matching help offer. Ask the sender to restate the request with any relevant uploads. Do not forward the reply.") }
     if !check_question(t.home, question)? { return tool_error("Use one plain question without secrets or private markers. Nothing sent.") }
-    if !ours && t.sent.missed > 0 { return tool_error(NO_FILES) }
-    let ask = t.plan.ask.clone()
+    if upload_problem(t.sent, ours) is .Some(problem) { return problem.clone() }
     let offer: Option<HelpOffer> = if ours { t.offer.clone() } else { .None }
-    let message: i64 = match offer { .Some(o) => o.message, .None => ask.row }
-    let action = json_object(["kind", "session", "message"], [json_str("review_${ask.session.source}_request"), json_str(ask.session.id), std.json.Value.from_i64(message)])
+    let action = review_action(t.plan.ask, offer)
     try { send_request(t, action, false, question, offer)? } catch { _ => unconfirmed() }
 }
 

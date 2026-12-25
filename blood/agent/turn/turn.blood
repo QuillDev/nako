@@ -149,6 +149,7 @@ pub struct Turn {
     code_calls: u64 = 0,
     code_sent: u64 = 0,
     pub trace: TurnTrace = TurnTrace {},
+    pub saved: Saved = Saved {},
 }
 
 pub fn Turn.new(options: TurnOptions) -> Turn { Turn { routes: options.routes.clone(), options: options.clone(), note_reason: match options.handoff { .Some(h) => h.now.clone(), .None => .None } } }
@@ -184,12 +185,12 @@ pub fn Turn.send_now(mut t: Turn, id: str, timestamp: f64) -> Option<nako_agent.
 }
 
 /// Stops where it is, to go on under another policy.
-pub fn Turn.leave(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } { if !(t.phase is .Over) { t.jobs = []; switch_over(mut t)? } }
+pub fn Turn.leave(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } { if !(t.phase is .Over) { t.jobs = []; switch_over(mut t)? } }
 
 /// Saves the messages that still wait, for the turn that goes on.
-pub fn Turn.save_waiting(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = add_waiting(mut t)? }
+pub fn Turn.save_waiting(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } { let _ = add_waiting(mut t)? }
 
-priv fn switch_over(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = add_waiting(mut t)?; finish(mut t, "switched") }
+priv fn switch_over(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } { let _ = add_waiting(mut t)?; finish(mut t, "switched") }
 
 /// Stops before the next model call, with the transcript ready to continue.
 pub fn Turn.pause(mut t: Turn) { t.pausing = true }
@@ -205,7 +206,7 @@ pub const HANDED_OVER: str = "server-handed-over"
 pub const EASING: str = "server-easing"
 
 /// Starts the turn, or leaves it for the next start while the server is stopping.
-pub fn Turn.begin(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+pub fn Turn.begin(mut t: Turn) needs { TurnStore, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
     if nako_agent.tools.ToolState.stopped(DRAINING) { t.pause() }
     t.start()?
 }
@@ -213,17 +214,17 @@ pub fn Turn.begin(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.T
 pub fn Turn.take_jobs(mut t: Turn) -> Vec<Job> { std.mem.take(mut t.jobs) }
 pub fn Turn.take_notices(mut t: Turn) -> Vec<Notice> { std.mem.take(mut t.notices) }
 
-pub fn Turn.start(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn Turn.start(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     if t.trace.origin == 0 { t.trace = TurnTrace.new(t.options.session, "message") }
     if t.options.command is .Some(command) { start_command(mut t, command.clone())?; return }
     save_context(mut t, true)?
     begin_round(mut t)?
 }
 
-priv fn save_context(mut t: Turn, with_note: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn save_context(mut t: Turn, with_note: bool) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let o = t.options.clone()
     let layers = [l.clone() for l in o.layers if nako_agent.text.trim(l.text) != ""]
-    let rows = if layers.len() > 0 { nako_agent.db.get_messages(o.session, true)? } else { [] }
+    let rows = if layers.len() > 0 { TurnStore.rows(t.saved, o.session, true)? } else { [] }
     for l in layers {
         let id = "$CONTEXT_SENDER:${l.key}"
         let wrapped = wrap_context(nako_agent.text.trim(l.text))
@@ -235,7 +236,7 @@ priv fn save_context(mut t: Turn, with_note: bool) needs { sql.Db, std.sys.Clock
     if with_note && note != "" { add_context(mut t, wrap_context(note), NOTE_SENDER)? }
 }
 
-priv fn add_context(mut t: Turn, body: str, id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn add_context(mut t: Turn, body: str, id: str) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let _ = save_row(mut t, nako_agent.db.NewMessage {
         session_id: t.options.session.clone(), role: "user", content: .Some(body.clone()), display_kind: .Some(CONTEXT_KIND.clone()),
         sender: .Some(nako_agent.db.Sender { kind: "agent", id: .Some(id.clone()) }),
@@ -244,7 +245,7 @@ priv fn add_context(mut t: Turn, body: str, id: str) needs { sql.Db, std.sys.Clo
 
 priv fn measured_key(session: str) -> str { "context_measured:$session" }
 
-priv fn begin_round(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn begin_round(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     if t.rounds >= t.options.max_rounds { finish(mut t, "max-turns"); return }
     if t.pausing { let _ = add_waiting(mut t)?; finish(mut t, "paused"); return }
     if t.next_speaker || t.changed { switch_over(mut t)?; return }
@@ -253,7 +254,7 @@ priv fn begin_round(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Err
 }
 
 /// Asks the model, after a summary when the chat is near its limit.
-priv fn go_on(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn go_on(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     t.recovered = false
     if start_compaction(mut t, .None)? { return }
     t.rounds += 1
@@ -261,11 +262,11 @@ priv fn go_on(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
 }
 
 /// Starts a summary when the chat is near its limit, or when a provider refused it as too long.
-priv fn start_compaction(mut t: Turn, forced_by: Option<nako_agent.model.ModelError>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn start_compaction(mut t: Turn, forced_by: Option<nako_agent.model.ModelError>) -> bool needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     if t.options.compaction.off || t.routes.len() == 0 { return false }
     t.trace.round = t.trace.earlier + t.rounds
     t.trace.compaction = open_span(t.trace, "check compaction")
-    let rows = nako_agent.db.get_messages(t.options.session, true)?
+    let rows = TurnStore.rows(t.saved, t.options.session, true)?
     let window = t.options.compaction.context_window ?? t.routes[0].context_window
     let options = t.options.compaction.clone()
     if forced_by is .Some(e) && e.limit_bytes > 0 { window = std.num.min(window, (e.limit_bytes / 4).to_i64()); options.keep = 0.0 }
@@ -273,7 +274,7 @@ priv fn start_compaction(mut t: Turn, forced_by: Option<nako_agent.model.ModelEr
     t.heard = Heard {}
     t.answered = .None
     t.step += 1
-    nako_agent.model.recall_claude(mut t.routes, t.options.session)?
+    TurnStore.recall(t.saved, mut t.routes, t.options.session)?
     t.asked = t.routes.clone()
     queue(mut t, .Reply { routes: t.routes.clone(), request: plan.request.clone(), preset: "" })
     t.phase = .Summarizing { plan, forced_by: forced_by.clone() }
@@ -294,15 +295,15 @@ priv fn queue(mut t: Turn, work: Work) {
     })
 }
 
-priv fn ask(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn ask(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let loading = open_span(t.trace, "load history")
-    let rows = nako_agent.db.get_messages(t.options.session, true)?
+    let rows = TurnStore.rows(t.saved, t.options.session, true)?
     t.sent_through = if rows.len() > 0 { rows[rows.len() - 1].id } else { 0 }
     t.heard = Heard {}
     t.answered = .None
     t.step += 1
     t.phase = .Replying
-    nako_agent.model.recall_claude(mut t.routes, t.options.session)?
+    TurnStore.recall(t.saved, mut t.routes, t.options.session)?
     let request = nako_agent.model.Request {
         session: t.options.session.clone(), source: t.options.platform.clone(), system: t.options.system.clone(), messages: conversation(rows, t.options.coworker, t.options.shared),
         tools: offered_tools(t.options), max_tokens: t.options.max_tokens, effort: t.options.effort.clone(), rules: t.options.rules.clone(),
@@ -324,7 +325,7 @@ priv fn add_use(mut total: nako_agent.model.TokenUse, u: nako_agent.model.TokenU
 }
 
 /// Takes one piece of news. News for another turn or an earlier step changes nothing.
-pub fn Turn.hear(mut t: Turn, news: News) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn Turn.hear(mut t: Turn, news: News) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     if news.turn != t.options.key || news.step != t.step || t.phase is .Over { return }
     match news.what {
         .Event { route, event } => hear_event(mut t, route, event)?,
@@ -352,8 +353,8 @@ pub fn Turn.hear(mut t: Turn, news: News) needs { sql.Db, std.sys.Clock } fails 
     }
 }
 
-priv fn hear_event(mut t: Turn, route: u64, event: nako_agent.model.StreamEvent) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if event is .Note { note } { nako_agent.model.save_claude_note(note)?; return }
+priv fn hear_event(mut t: Turn, route: u64, event: nako_agent.model.StreamEvent) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
+    if event is .Note { note } { TurnStore.note(mut t.saved, note)?; return }
     t.answered = .Some(route)
     let summary = t.phase is .Summarizing { .. }
     if !summary { time_event(mut t, event) }
@@ -369,7 +370,7 @@ priv fn hear_event(mut t: Turn, route: u64, event: nako_agent.model.StreamEvent)
             add_use(mut t.used, usage)
             let from = t.asked[route].clone()
             let began = std.sys.Clock.now()
-            nako_agent.db.record_usage(nako_agent.db.Usage {
+            TurnStore.count(mut t.saved, nako_agent.db.Usage {
                 session_id: t.options.session.clone(), model: from.model, provider: from.provider, input: usage.input, output: usage.output,
                 cache_read: usage.cache_read, cache_write: usage.cache_write ?? 0, reasoning: usage.reasoning ?? 0, cacheable: !summary,
             })?
@@ -377,7 +378,7 @@ priv fn hear_event(mut t: Turn, route: u64, event: nako_agent.model.StreamEvent)
             if !summary {
                 // Several calls added together say nothing about one prompt.
                 t.measured = if t.provider_ran { 0 } else { usage.input }
-                if t.measured > 0 && !private { nako_agent.db.set_kv(measured_key(t.options.session), "{\"tokens\":${usage.input},\"through\":${t.sent_through}}")? }
+                if t.measured > 0 && !private { TurnStore.set_key(mut t.saved, measured_key(t.options.session), "{\"tokens\":${usage.input},\"through\":${t.sent_through}}")? }
             }
         }
         .ToolStart { call } => {
@@ -403,7 +404,7 @@ priv fn hear_event(mut t: Turn, route: u64, event: nako_agent.model.StreamEvent)
 }
 
 /// A tool the provider ran is saved as a round of its own.
-priv fn save_provider_call(mut t: Turn, call: nako_agent.db.ToolCall, content: str, failed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn save_provider_call(mut t: Turn, call: nako_agent.db.ToolCall, content: str, failed: bool) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let before = ""
     for c in t.provider_calls { if c.0.id == call.id { before = c.1.clone() } }
     t.provider_calls.retain { c => c.0.id != call.id }
@@ -419,7 +420,7 @@ priv fn save_provider_call(mut t: Turn, call: nako_agent.db.ToolCall, content: s
 }
 
 /// A refused message stays queued. One that may have been read is never sent again.
-priv fn steer_sent(mut t: Turn, id: str, fate: nako_agent.model.SteerFate) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn steer_sent(mut t: Turn, id: str, fate: nako_agent.model.SteerFate) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     if t.sending != id { return }
     t.sending = ""
     t.notices.push(.SendSettled { id: id.clone(), accepted: fate == .Sent })
@@ -430,7 +431,7 @@ priv fn steer_sent(mut t: Turn, id: str, fate: nako_agent.model.SteerFate) needs
     save_steer(mut t, m, fate == .Sent)?
 }
 
-priv fn reply_ended(mut t: Turn, error: Option<nako_agent.model.ModelError>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn reply_ended(mut t: Turn, error: Option<nako_agent.model.ModelError>) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let was = std.mem.replace(mut t.phase, .Idle)
     if !(was is .Summarizing { .. }) { end_round(mut t, match error { .Some(e) => e.message.clone(), .None => "" }) }
     t.steerable = false
@@ -481,13 +482,13 @@ priv fn reply_ended(mut t: Turn, error: Option<nako_agent.model.ModelError>) nee
 
 priv fn unless_empty(s: str) -> Option<str> { if s == "" { .None } else { .Some(s.clone()) } }
 
-priv fn summary_ended(mut t: Turn, plan: Plan, forced_by: Option<nako_agent.model.ModelError>, failed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn summary_ended(mut t: Turn, plan: Plan, forced_by: Option<nako_agent.model.ModelError>, failed: bool) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     end_compaction(mut t.trace)
     let summary = nako_agent.text.trim(t.heard.text)
     if !failed && summary != "" {
-        nako_agent.db.mark_messages_compacted(t.options.session, plan.through, summary, plan.keep, plan.folded)?
+        TurnStore.compact(mut t.saved, t.options.session, plan, summary)?
         t.measured = 0
-        nako_agent.db.delete_kv(measured_key(t.options.session))?
+        TurnStore.drop_key(mut t.saved, measured_key(t.options.session))?
         t.trace.spans.push(TraceSpan { name: "compacted", round: t.trace.round, start: trace_ms(t.trace), ms: 0.0, attrs: .Some(attr_object([("tokensBefore", nako_agent.tools.int(plan.before)), ("forced", nako_agent.tools.yes_no(forced_by.is_some()))])) })
         t.notices.push(.Compacted { summary })
         save_context(mut t, false)?
@@ -500,7 +501,7 @@ priv fn summary_ended(mut t: Turn, plan: Plan, forced_by: Option<nako_agent.mode
     ask(mut t)?
 }
 
-priv fn run_tools(mut t: Turn, calls: Vec<nako_agent.db.ToolCall>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn run_tools(mut t: Turn, calls: Vec<nako_agent.db.ToolCall>) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     t.phase = .Working
     t.step += 1
     t.results = []
@@ -536,7 +537,7 @@ priv fn result_text(result: std.json.Value) -> str {
 priv fn failure_of(name: str, result: std.json.Value) -> bool { nako_agent.tools.tool_failure(name, result).is_some() }
 
 /// Saves results in call order, so each call has its result right after the assistant message.
-priv fn save_results(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn save_results(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     for i in 0..t.results.len() {
         let call = t.heard.calls[i].clone()
         let result = t.results[i].clone() ?? std.json.Value.Null
@@ -547,7 +548,7 @@ priv fn save_results(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Er
     }
 }
 
-priv fn tools_done(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn tools_done(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     save_results(mut t)?
     hear_handoff_ask(mut t)
     if same_errors(mut t) { finish(mut t, "repeated-errors"); return }
@@ -574,13 +575,13 @@ priv fn same_errors(mut t: Turn) -> bool {
 }
 
 /// Saves the messages that came in meanwhile. False when there were none.
-priv fn add_waiting(mut t: Turn) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn add_waiting(mut t: Turn) -> bool needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let all = std.mem.take(mut t.waiting)
     for m in all { save_steer(mut t, m, true)? }
     all.len() > 0
 }
 
-priv fn save_steer(mut t: Turn, m: Steer, confirmed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn save_steer(mut t: Turn, m: Steer, confirmed: bool) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let row = save_row(mut t, nako_agent.db.NewMessage {
         session_id: t.options.session.clone(), role: "user", content: .Some(if confirmed { m.text.clone() } else { "[Delivery unconfirmed] ${m.text}" }), active: confirmed,
         prompt_images: m.images.clone(), timestamp: m.timestamp, display_kind: if m.hidden { .Some(HANDOFF_HIDDEN.clone()) } else if confirmed { .Some("steer") } else { .None }, sender: m.sender.clone(),
@@ -589,7 +590,7 @@ priv fn save_steer(mut t: Turn, m: Steer, confirmed: bool) needs { sql.Db, std.s
 }
 
 /// Keeps what streamed before the stop, so the transcript shows where it ended.
-priv fn interrupt(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn interrupt(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     if t.heard.text != "" || t.heard.reasoning != "" {
         t.last_text = t.heard.text.clone()
         let _ = save_row(mut t, nako_agent.db.NewMessage {
@@ -601,11 +602,11 @@ priv fn interrupt(mut t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error
 }
 
 /// Stops at once. Running tools and model calls are told to end, and nothing waits for them.
-pub fn Turn.stop(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } { stop_because(mut t, "interrupted by the user")? }
+pub fn Turn.stop(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } { stop_because(mut t, "interrupted by the user")? }
 
-priv fn stop_because(mut t: Turn, reason: str) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+priv fn stop_because(mut t: Turn, reason: str) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     if t.phase is .Over { return }
-    nako_agent.tools.ToolState.stop(t.options.key)
+    TurnStore.halt(mut t.saved, t.options.key)
     for c in t.provider_calls.clone() { save_provider_call(mut t, c.0, "Error: $reason", true)? }
     if t.sending != "" { let id = t.sending.clone(); steer_sent(mut t, id, .Unsure)? }
     if t.phase is .Replying || t.phase is .Noting { .. } { end_round(mut t, "The operation was aborted.") }
@@ -625,7 +626,7 @@ priv fn stop_because(mut t: Turn, reason: str) needs { sql.Db, std.sys.Clock, na
 }
 
 /// Stops for a restart. Messages that were still waiting are saved, so the next run reads them.
-pub fn Turn.stop_for_restart(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+pub fn Turn.stop_for_restart(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     stop_because(mut t, "stopped because Nako restarted before it finished")?
     let _ = add_waiting(mut t)?
 }

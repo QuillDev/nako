@@ -21,16 +21,16 @@ priv fn find_bun() -> str needs { std.sys.Fs, ToolState } {
 }
 
 /// The parameter names of every tool, so Python code may pass them by position.
-priv fn param_names(ctx: ToolContext) -> std.json.Value needs { ToolState, HostTools } {
+priv fn param_names(on: Shelf, ctx: ToolContext) -> std.json.Value {
     let all = std.json.object()
-    for spec in all_specs(ctx.connected, is_owner_turn(ctx), ctx.replaced) {
+    for spec in all_specs(on, is_owner_turn(ctx), ctx.replaced) {
         if is_meta(spec.name) { continue }
         let schema = std.json.Value.parse(spec.schema) ?? std.json.Value.Null
         let names: Vec<str> = []
         match schema.get("properties") ?? std.json.Value.Null { .Object { keys, .. } => for i in 0..keys.len() { names.push(keys.get(i).clone()) }, _ => {} }
         all.push(spec.name, text_list(names))
     }
-    for spec in ctx.added { if !all_specs(ctx.connected, is_owner_turn(ctx), ctx.replaced).any({ s => s.name == spec.name }) { all.push(spec.name, text_list([])) } }
+    for spec in ctx.added { if !all_specs(on, is_owner_turn(ctx), ctx.replaced).any({ s => s.name == spec.name }) { all.push(spec.name, text_list([])) } }
     if ctx.work is .Some(w) && is_own(w.erp) { for t in ERP_TOOLS { all.push("${w.erp_prefix}$t", text_list([])) } }
     all.finish()
 }
@@ -62,7 +62,7 @@ priv fn start_worker(ctx: ToolContext, job: CodeJob) -> CodeWorker needs { std.s
     let helpers = std.json.Value.parse(HELPERS) ?? std.json.Value.Null
     let names: Vec<str> = []
     if job.page.is_some() { match helpers { .Object { keys, .. } => for i in 0..keys.len() { names.push(keys.get(i).clone()) }, _ => {} } }
-    o.push("params", if job.page.is_some() { helpers } else { param_names(ctx) })
+    o.push("params", if job.page.is_some() { helpers } else { param_names(shelf_of(ctx.connected), ctx) })
     o.push("globals", text_list(names))
     pipe.queue("${o.finish().encode()}\n")
     CodeWorker { child: std.sys.spawn_io(cmd, options)?, pipe, runs: 0 }

@@ -121,9 +121,14 @@ priv fn request_lines(rules: RequestRules, id: str) -> Vec<str> needs { sql.Db }
 }
 
 priv fn request_inbox(rules: RequestRules, now: f64) -> RequestInbox needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, requester, place, ask, created, expires, decision, response, answered, delivery, origin FROM owner_requests ORDER BY created DESC".query_as<RequestRow>()?
+    inbox_rows(rules, now, rows)
+}
+
+priv fn inbox_rows(rules: RequestRules, now: f64, rows: Vec<RequestRow>) -> RequestInbox {
     let items: Vec<OwnerRequest> = []
     let pending: u64 = 0
-    for r in sql"SELECT id, requester, place, ask, created, expires, decision, response, answered, delivery, origin FROM owner_requests ORDER BY created DESC".query_as<RequestRow>()? {
+    for r in rows {
         let origin = read_origin(r.origin)
         let expired = match r.expires { .Some(at) => at <= now, .None => false }
         if r.decision is .None && !expired { pending += 1 }
@@ -140,12 +145,16 @@ priv fn send_answer(id: str, answer: nako_gateway.OwnerAnswer, files: Vec<nako_g
     needs { sql.Db, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach } fails { sql.Error, Refused }
 {
     try {
-        if nako_gateway.unreachable_answer(id, answer.decision, answer.instruction)? is .Some(why) { fail Refused { status: 501, message: why.clone() } }
-        nako_gateway.OwnerRequests.answer(id, answer, files, model)?
+        deliver_answer(nako_gateway.unreachable_answer(id, answer.decision, answer.instruction)?, { => nako_gateway.OwnerRequests.answer(id, answer, files, model)? })?
     } catch {
         nako_gateway.Refused { why } => fail refuse(why),
         err => fail err,
     }
+}
+
+priv fn deliver_answer(problem: Option<str>, send: || -> Option<str> fails E) -> Option<str> fails { Refused, E } {
+    if problem is .Some(why) { fail Refused { status: 501, message: why.clone() } }
+    send()?
 }
 
 priv fn read_answer(req: http.Request) -> nako_gateway.OwnerAnswer fails { Refused } {

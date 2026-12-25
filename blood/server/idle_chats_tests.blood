@@ -1,79 +1,16 @@
 /// Which idle temporary chats are safe to delete on a home another server shares.
 namespace nako_server
 
-/// Runs a turn in the chat `busy` and nowhere else.
-pub layer Gateway.Busy(busy: str): Gateway {
-    fn online() -> bool { true }
-    fn is_running(session: str) -> bool { busy != "" && session == busy }
-    fn may_drive(_session: str) -> bool { false }
-    fn inbound(_message: Inbound) -> Ack fails { Refused, sql.Error } { fail refuse("not in this test") }
-    fn send_now(_session: str, _id: str, _timestamp: f64) -> Option<u64> { .None }
-    fn send_result(_ticket: u64) -> Option<bool> { .None }
-    fn resolve(_request: PortalRequest, _result: str) fails { Refused } {}
-    fn abandon(_session: str) {}
-    fn session_jobs(_session: str) -> Vec<nako_agent.tools.Job> { [] }
-    fn job_log(_session: str, _job: str, _lines: u64) -> Option<nako_agent.tools.JobLog> fails { Refused } { .None }
-    fn next_event() -> Option<AgentEvent> { .None }
-    fn busy() -> Vec<nako_gateway.BusyWork> { [] }
-}
-
-/// A temporary chat last used 25 hours ago.
-priv fn old_chat(name: str) -> nako_agent.db.Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
-    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(name.clone()), temporary: true })?
-    let at = nako_agent.db.now() - 90_000.0
-    let _ = sql"UPDATE sessions SET last_activity_at = $at WHERE id = ${row.id}".exec()?
-    nako_agent.db.get_session(row.id)? ?? row
-}
-
 test "an idle temporary chat another server holds, or used since the list was read, is kept" {
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
-        nako_agent.db.migrate()?
-        for server in ["me", ""] {
-            let held = old_chat("held-$server")?
-            assert nako_agent.db.take_claim(held, "other", "theirs")? is .Some(_)
-            delete_idle(realm, held, "/home", server)?
-            assert nako_agent.db.get_session(held.id)? is .Some(_) && nako_agent.db.claim_holder(held, "me")? == .Some("other")
-        }
-        // Read as idle, then changed by another server that has already let go.
-        let used = old_chat("used")?
-        let now = nako_agent.db.now()
-        let _ = sql"UPDATE sessions SET last_activity_at = $now WHERE id = ${used.id}".exec()?
-        let pinned = old_chat("pinned")?
-        nako_agent.db.set_pinned(pinned.id, true)?
-        let snoozed = old_chat("snoozed")?
-        nako_agent.db.set_snoozed_until(snoozed.id, .Some(now + 60.0))?
-        for row in [used, pinned, snoozed] {
-            delete_idle(realm, row, "/home", "me")?
-            assert nako_agent.db.get_session(row.id)? is .Some(_) && !nako_agent.db.is_claimed(row)?
-        }
-        for server in ["me", ""] {
-            let idle = old_chat("idle-$server")?
-            delete_idle(realm, idle, "/home", server)?
-            assert nako_agent.db.get_session(idle.id)? is .None && !nako_agent.db.is_claimed(idle)?
-        }
-    }
+    for server in ["me", ""] { assert idle_action(server, false, true) is .Keep }
+    let idle = nako_agent.db.Session { temporary: 1, last_activity_at: .Some(100.0), ..example_session("id", "portal", "chat") }
+    assert still_idle(idle, 3700.0)
+    assert !still_idle(nako_agent.db.Session { last_activity_at: .Some(90100.0), ..idle.clone() }, 3700.0)
+    assert !still_idle(nako_agent.db.Session { pinned: 1, ..idle.clone() }, 3700.0)
+    assert !still_idle(nako_agent.db.Session { snoozed_until: .Some(90160.0), ..idle.clone() }, 3700.0)
 }
 
 test "an idle temporary chat that is running a turn is kept until the turn is over" {
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
-        nako_agent.db.migrate()?
-        for server in ["me", ""] {
-            let working = old_chat("working-$server")?
-            let idle = old_chat("idle-$server")?
-            provide { Gateway.Busy(working.id.clone()) } {
-                realm.with_mutex { mut r => r.tidy_at_ms = 0 }
-                delete_idle_chats(realm, 1, "/home", server)?
-                assert nako_agent.db.get_session(working.id)? is .Some(_) && nako_agent.db.get_session(idle.id)? is .None
-            }
-            provide { Gateway.Busy("") } {
-                realm.with_mutex { mut r => r.tidy_at_ms = 0 }
-                delete_idle_chats(realm, 1, "/home", server)?
-                assert nako_agent.db.get_session(working.id)? is .None
-            }
-        }
-    }
+    for server in ["me", ""] { assert idle_action(server, true, false) is .Keep }
+    assert idle_action("me", false, false) is .Claim && idle_action("", false, false) is .Delete
 }

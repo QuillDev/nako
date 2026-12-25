@@ -2,11 +2,12 @@ namespace nako_gateway
 
 priv const D_OWNER: str = "123456789012345678"
 
-priv fn seed_discord() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, regex.Refused, nako_agent.db.UnknownMember } {
-    nako_agent.db.migrate()?
-    nako_agent.db.set_kv("config:default", TEST_CONFIG.replace("\"99999999999999999\"", "\"$D_OWNER\""))?
-    nako_agent.db.set_kv("access:default:discord-users", "[\"202\",\"$D_OWNER\"]")?
-    nako_agent.db.set_kv("access:default:discord-owners", "[\"$D_OWNER\"]")?
+priv fn discord_rows() -> AccessData {
+    let data = test_access()
+    data.values.insert("config:default", TEST_CONFIG.replace("99999999999999999", D_OWNER))
+    data.values.insert("access:default:discord-users", "[\"202\",\"$D_OWNER\"]")
+    data.values.insert("access:default:discord-owners", "[\"$D_OWNER\"]")
+    data
 }
 
 /// A direct message with no server, as Discord sends it.
@@ -17,42 +18,44 @@ priv fn discord_dm(user: str, text: str) -> std.json.Value {
 priv fn turn_of(next: DiscordNext) -> Option<DiscordPlan> { match next { .Turn { plan } => .Some(plan.clone()), _ => .None } }
 
 test "a teammate gets a turn only in a direct message Discord confirms is theirs" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_discord()?
-        let .AskPlace { m, token, team } = begin_discord("900", D_OWNER, discord_dm("202", "count orders"), false)? else { fail Refused { why: "not checked" } }
-        assert team && turn_of(place_discord("900", D_OWNER, m, token, team, .Group)?) is .None && turn_of(place_discord("900", D_OWNER, m, token, team, .NotTheirs)?) is .None
-        let plan = turn_of(place_discord("900", D_OWNER, m, token, team, .Private)?) ?? fail Refused { why: "no turn" }
-        assert plan.chat == "101:$token:dm:202" && plan.text == "count orders" && !plan.owner && discord_chat_current(D_OWNER, plan.chat)?
-        nako_agent.db.set_kv("access:default:discord-users", "[\"$D_OWNER\"]")?
-        assert turn_of(place_discord("900", D_OWNER, m, token, team, .Private)?) is .None && !discord_chat_current(D_OWNER, plan.chat)?
+    provide { AccessRows.Memory } {
+        let data = discord_rows()
+        let log = DiscordLog {}
+        let .AskPlace { m, token, team } = begin_discord_from(data, mut log, "900", D_OWNER, discord_dm("202", "count orders"), false)? else { fail Refused { why: "not checked" } }
+        assert team && turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Group)?) is .None && turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .NotTheirs)?) is .None
+        let plan = turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) ?? fail Refused { why: "no turn" }
+        assert plan.chat == "101:$token:dm:202" && plan.text == "count orders" && !plan.owner && discord_chat_current_from(data, D_OWNER, plan.chat)?
+        data.values.insert("access:default:discord-users", "[\"$D_OWNER\"]")
+        assert turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) is .None && !discord_chat_current_from(data, D_OWNER, plan.chat)?
     }
 }
 
 test "a request for a link code gets no turn and is never logged" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_discord()?
-        for text in ["!link", "x !LINKé"] { assert begin_discord("900", D_OWNER, discord_dm(D_OWNER, text), false)? is .Done }
-        assert sql"SELECT count(*) FROM platform_events".scalar_opt<i64>()? == Option<i64>.Some(0)
+    provide { AccessRows.Memory } {
+        let data = discord_rows()
+        let log = DiscordLog {}
+        for text in ["!link", "x !LINKé"] { assert begin_discord_from(data, mut log, "900", D_OWNER, discord_dm(D_OWNER, text), false)? is .Done }
+        assert log.events.len() == 0 && log.admission is .None
     }
 }
 
-priv fn count_events(kind: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM platform_events WHERE kind = $kind".scalar_opt<i64>()? ?? 0 }
-
 test "without the owner's opt-in Discord ignores listed and unlisted teammates, and keeps none of their words" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_discord()?
-        nako_agent.db.set_kv("config:default", TEST_CONFIG.replace("\"99999999999999999\"", "\"$D_OWNER\"").replace("\"coworker_access\":true,", ""))?
+    provide { AccessRows.Memory } {
+        let data = discord_rows()
+        let log = DiscordLog {}
+        data.values.insert("config:default", TEST_CONFIG.replace("\"99999999999999999\"", "\"$D_OWNER\"").replace("\"coworker_access\":true,", ""))
         for user in ["202", "203"] {
-            let .AskPlace { m, token, team } = begin_discord("900", D_OWNER, discord_dm(user, "private question"), false)? else { fail Refused { why: "not checked" } }
-            assert token == "" && turn_of(place_discord("900", D_OWNER, m, token, team, .Private)?) is .None
+            let .AskPlace { m, token, team } = begin_discord_from(data, mut log, "900", D_OWNER, discord_dm(user, "private question"), false)? else { fail Refused { why: "not checked" } }
+            assert token == "" && turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) is .None
+            if log.admission is .Some(who) { assert !may_request_from(data, "discord", who.0)? }
         }
-        assert count_events("message")? == 0 && count_events("decision")? == 2 && nako_agent.db.kv_with_prefix("team-admission:")?.len() == 0
-        assert sql"SELECT count(*) FROM platform_events WHERE text LIKE '%private question%' OR raw LIKE '%private question%'".scalar_opt<i64>()? == Option<i64>.Some(0)
+        assert log.events.len() == 2
+        for e in log.events { assert e.kind == "decision" && e.text is .None && e.raw is .None }
         // Once the owner opts in, the listed person gets a turn and the unlisted one still doesn't.
-        seed_discord()?
+        data = discord_rows()
         for c in [("202", true), ("203", false)] {
-            let .AskPlace { m, token, team } = begin_discord("900", D_OWNER, discord_dm(c.0, "private question"), false)? else { fail Refused { why: "not checked" } }
-            assert turn_of(place_discord("900", D_OWNER, m, token, team, .Private)?).is_some() == c.1
+            let .AskPlace { m, token, team } = begin_discord_from(data, mut log, "900", D_OWNER, discord_dm(c.0, "private question"), false)? else { fail Refused { why: "not checked" } }
+            assert turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?).is_some() == c.1
         }
     }
 }
@@ -61,11 +64,12 @@ test "without the owner's opt-in Discord ignores listed and unlisted teammates, 
 priv fn dm_with(v: std.json.Value, key: str, raw: str) -> std.json.Value fails { Refused } { json_with(v, key, parse_json(raw)?) }
 
 test "Discord gives out no link codes, and a pasted code is never answered or logged however it arrives" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_discord()?
-        nako_agent.db.set_kv("access:default:discord-users", "[\"202\",\"203\",\"$D_OWNER\"]")?
-        let code = change_links(.Issue { who: ChatUser { platform: "discord", user_id: "205" } })? ?? ""
-        assert code.len() == 11
+    provide { AccessRows.Memory } {
+        let data = discord_rows()
+        let log = DiscordLog {}
+        let code = "ABCDE-23456"
+        let hash = sha256_hex("ABCDE23456")
+        data.values.insert(LINKS_KEY.clone(), "{\"revision\":1,\"links\":[],\"codes\":[{\"platform\":\"discord\",\"user_id\":\"205\",\"issued\":1,\"hash\":\"$hash\"}],\"failures\":[]}")
         let bot = r#"{"id":"205","username":"bot","bot":true}"#
         let tagged = r#"[{"id":"900"}]"#
         for text in ["!link", " !link ", "<@900> !link extra", "here it is:\n$code", "Nako link code: $code", std.text.lower(code)] {
@@ -73,19 +77,23 @@ test "Discord gives out no link codes, and a pasted code is never answered or lo
             let server = dm_with(dm_with(dm, "guild_id", "\"301\"")?, "mentions", tagged)?
             for v in [dm.clone(), server, dm_with(dm, "webhook_id", "\"305\"")?, dm_with(dm, "author", bot)?] {
                 for edit in [false, true] {
-                    match begin_discord("900", D_OWNER, v, edit)? {
+                    match begin_discord_from(data, mut log, "900", D_OWNER, v, edit)? {
                         .Done | .Asked => {}
-                        .AskPlace { m, token, team } => assert turn_of(place_discord("900", D_OWNER, m, token, team, .Private)?) is .None,
+                        .AskPlace { m, token, team } => assert turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) is .None,
                         .Turn { .. } => fail Refused { why: "a turn started for: $text" },
                     }
                 }
             }
         }
-        assert count_events("message")? == 0 && count_events("edited")? == 0
-        let logged = std.text.lower(std.json.encode(sql"SELECT coalesce(group_concat(coalesce(text, '') || coalesce(raw, '') || coalesce(reason, '')), '') FROM platform_events".scalar_opt<str>()? ?? ""))
-        assert !logged.contains(std.text.lower(code)) && !logged.contains("!link")
+        assert log.admission is .None
+        for e in log.events {
+            assert e.kind == "decision" && e.text is .None && e.raw is .None
+            let reason = std.text.lower(e.reason ?? "")
+            assert !reason.contains(std.text.lower(code)) && !reason.contains("!link")
+        }
         // Words that only look like a code still get their turn, and only they are logged.
-        let .AskPlace { m, token, team } = begin_discord("900", D_OWNER, discord_dm("202", "SPLIT-SHIFT"), false)? else { fail Refused { why: "not checked" } }
-        assert turn_of(place_discord("900", D_OWNER, m, token, team, .Private)?) is .Some(_) && count_events("message")? == 1
+        let .AskPlace { m, token, team } = begin_discord_from(data, mut log, "900", D_OWNER, discord_dm("202", "SPLIT-SHIFT"), false)? else { fail Refused { why: "not checked" } }
+        assert turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) is .Some(_)
+        assert log.events.any({ e => e.kind == "message" && e.text == Option<str>.Some("SPLIT-SHIFT") })
     }
 }

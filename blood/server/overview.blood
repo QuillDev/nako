@@ -7,8 +7,7 @@ priv const TOOL_STALL_AFTER: f64 = 1800.0
 priv const KEEP: u64 = 8
 
 pub struct OverviewRules {
-    priv ci_wait: regex.Matcher,
-    priv ci_prose: regex.Matcher,
+    priv waiting: WaitingRules,
     priv review: regex.Matcher,
     priv cd: regex.Matcher,
     priv git_c: regex.Matcher,
@@ -21,10 +20,18 @@ priv fn rule(text: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher
 
 priv fn matches(m: regex.Matcher, text: str) -> bool { m.captures(text).is_some() }
 
+priv struct WaitingRules { ci_wait: regex.PcreMatcher, ci_prose: regex.PcreMatcher }
+
+priv fn waiting_rules() -> WaitingRules fails { regex.Refused } {
+    WaitingRules {
+        ci_wait: regex.compile_pcre(r#"(?i)gh\s+(?:pr\s+checks|run\s+(?:watch|view|list))|wait[-_]for[-_]ci|checks?\s+--watch|until\s+[^\n]*\bgh\b|sleep\s+\d{2,}"#)?,
+        ci_prose: regex.compile_pcre(r#"(?i)\b(?:waiting (?:on|for) (?:ci|checks|the checks|the build|review)|ci is (?:running|pending)|once ci|checks are (?:running|pending)|when ci (?:is )?(?:green|finishes|passes)|watching ci)\b"#)?,
+    }
+}
+
 pub fn OverviewRules.compile() -> OverviewRules fails { regex.Refused } {
     OverviewRules {
-        ci_wait: rule(r#"(?i)gh\s+(?:pr\s+checks|run\s+(?:watch|view|list))|wait[-_]for[-_]ci|checks?\s+--watch|until\s+[^\n]*\bgh\b|sleep\s+\d{2,}"#)?,
-        ci_prose: rule(r#"(?i)\b(?:waiting (?:on|for) (?:ci|checks|the checks|the build|review)|ci is (?:running|pending)|once ci|checks are (?:running|pending)|when ci (?:is )?(?:green|finishes|passes)|watching ci)\b"#)?,
+        waiting: waiting_rules()?,
         review: rule(r#"(?i)(?:^|[\s·:|/\-])review\b"#)?,
         cd: rule(r#"^\s*cd\s+((?:"[^"]+")|(?:'[^']+')|[^\s;&|]+)"#)?,
         git_c: rule(r#"\bgit\s+-C\s+((?:"[^"]+")|(?:'[^']+')|[^\s;&|]+)"#)?,
@@ -386,11 +393,11 @@ priv fn read_tail(id: str) -> Tail needs { sql.Db } fails { sql.Error } {
 pub struct Standing { pub hub_status: str, pub asked: bool, pub explicit: Option<str>, pub archived: bool }
 
 /// A thread's status and why. A saved "working" only counts while a turn is live.
-pub fn classify(rules: OverviewRules, s: Standing, tail: Tail, now: f64) -> (str, str) {
+priv fn classify(rules: WaitingRules, s: Standing, tail: Tail, now: f64) -> (str, str) {
     if s.asked { return ("needs_you", "Needs approval") }
     if s.hub_status == WORKING {
         if tail.open_tool is .Some(open) {
-            if matches(rules.ci_wait, open.0) { return ("waiting", "Waiting on CI") }
+            if rules.ci_wait.is_match(open.0) { return ("waiting", "Waiting on CI") }
             if now - open.1 > TOOL_STALL_AFTER { return ("needs_you", "Tool stalled") }
         }
         return ("working", "")
@@ -403,7 +410,7 @@ pub fn classify(rules: OverviewRules, s: Standing, tail: Tail, now: f64) -> (str
     }
     if tail.last_role == "assistant" {
         let reply = nako_agent.text.trim(without_tags(tail.last_text))
-        if matches(rules.ci_prose, nako_agent.text.tail(reply, 600)) { return ("waiting", "Waiting on CI") }
+        if rules.ci_prose.is_match(nako_agent.text.tail(reply, 600)) { return ("waiting", "Waiting on CI") }
         let end = std.text.rskip_bytes(reply, reply.len(), { c => c == '`' || c == '*' || c == '_' || c == ' ' || c == ')' || c == '\n' })
         if end > 0 && reply.byte(end - 1) == '?' { return ("needs_you", "Asked you") }
     }
@@ -420,7 +427,7 @@ priv fn standing(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.
 pub fn thread_status(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, row: nako_agent.db.Session, note: Option<ThreadNote>) -> str
     needs { sql.Db, std.sys.Clock } fails { sql.Error }
 {
-    classify(site.rules, standing(realm, row, note), read_tail(row.id)?, nako_agent.db.now()).0
+    classify(site.rules.waiting, standing(realm, row, note), read_tail(row.id)?, nako_agent.db.now()).0
 }
 
 /// What the group list shows about one thread. It leaves out what only a scan of the whole chat finds.
@@ -433,7 +440,7 @@ pub fn brief_thread(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, r
     let where_it_is = standing(realm, row, note)
     let summary = match note { .Some(n) => n.summary.clone(), .None => "" }
     if summary == "" { summary = clean_snippet(tail.last_reply) }
-    ThreadBrief { title: nako_agent.db.display_title(row)?, status: classify(site.rules, where_it_is, tail, nako_agent.db.now()).0, task_state: where_it_is.explicit.clone(), summary }
+    ThreadBrief { title: nako_agent.db.display_title(row)?, status: classify(site.rules.waiting, where_it_is, tail, nako_agent.db.now()).0, task_state: where_it_is.explicit.clone(), summary }
 }
 
 /// Everything the overview shows about one thread.
@@ -443,7 +450,7 @@ pub fn inspect_thread(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
     let scan = scan_chat(realm, site, row.id)?
     let tail = read_tail(row.id)?
     let where_it_is = standing(realm, row, note)
-    let (status, reason) = classify(site.rules, where_it_is, tail, nako_agent.db.now())
+    let (status, reason) = classify(site.rules.waiting, where_it_is, tail, nako_agent.db.now())
     let summary = match note { .Some(n) => n.summary.clone(), .None => "" }
     if summary == "" { summary = clean_snippet(tail.last_reply) }
     let pulls = scan.prs.clone()

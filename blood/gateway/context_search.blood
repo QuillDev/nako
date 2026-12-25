@@ -217,8 +217,17 @@ pub fn search_context(args: std.json.Value, db: str, store: str, chat: str, read
         if !searching { return tool_error("Pass a query, sql, or a doc_id to read.") }
         run_search(args, db, store, chat, reader, query, script)?
     } catch {
-        nako_sqlite.SqlFailed { why, late } => tool_error(if late { TOO_LATE } else { why })
+        nako_sqlite.SqlFailed { why, late } => search_error(why, late)
         e => fail e
+    }
+}
+
+priv fn search_error(why: str, late: bool) -> std.json.Value { tool_error(if late { TOO_LATE } else { why }) }
+
+priv fn search_scope(reader: ContextReader, chat: str, key: str, has_docs: bool) -> Search {
+    Search {
+        db: "h_$key", docs: if !has_docs { "" } else if reader.erp { "d_$key" } else { "docs" }, chat: chat.clone(), reader: reader.clone(),
+        sources: if reader.github { "'slack', 'discord'" } else { "'slack', 'discord', 'github'" },
     }
 }
 
@@ -232,10 +241,7 @@ priv fn run_search(args: std.json.Value, db: str, store: str, chat: str, reader:
     let key = random_hex(12) ?? fail Refused { why: "No random numbers are available" }
     let index = "$store/index.sqlite"
     let has_docs = std.sys.Fs.exists(index) ?? false
-    let s = Search {
-        db: "h_$key", docs: if !has_docs { "" } else if reader.erp { "d_$key" } else { "docs" }, chat: chat.clone(), reader: reader.clone(),
-        sources: if reader.github { "'slack', 'discord'" } else { "'slack', 'discord', 'github'" },
-    }
+    let s = search_scope(reader, chat, key, has_docs)
     let at = nako_sqlite.Scratch.open(SEARCH_MS)?
     defer nako_sqlite.Scratch.close(move at)
     at.attach(db, s.db)?
@@ -253,7 +259,7 @@ priv fn run_search(args: std.json.Value, db: str, store: str, chat: str, reader:
         }
         return json_object(["results"], [json_list(results)])
     }
-    if is_forbidden(script, reader.erp) { return tool_error(NOT_ALLOWED) }
+    let request = sql_request(args, script, s, limit) ?? return tool_error(NOT_ALLOWED)
     scope_tables(at, s)?
     do_all(at, "CREATE TEMP TABLE hits (rank, ${ROW.replace("text", "snippet")})")?
     for i in 0..hits.len() {
@@ -261,11 +267,28 @@ priv fn run_search(args: std.json.Value, db: str, store: str, chat: str, reader:
         vals.append_cloned(hits[i].vals)
         let _ = at.ask("INSERT INTO hits VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", vals, 0)?
     }
-    at.lock()?
+    locked_read(args, request, { => try at.lock() }, { r => try at.ask(r.script, r.params, r.limit) })?
+}
+
+priv fn locked_read(args: std.json.Value, request: SearchSql,
+    lock: () -> Result<(), nako_sqlite.SqlFailed> from { lock },
+    read: SearchSql -> Result<nako_sqlite.Found, nako_sqlite.SqlFailed> from { read },
+) -> std.json.Value fails { nako_sqlite.SqlFailed } {
+    lock()?
+    search_rows(args, read(request)?)
+}
+
+priv struct SearchSql { script: str, params: Vec<sql.Val>, limit: u64 }
+
+priv fn sql_request(args: std.json.Value, script: str, s: Search, limit: i64) -> Option<SearchSql> {
+    if is_forbidden(script, s.reader.erp) { return .None }
     let given = json_get(args, "params")
     let params: Vec<sql.Val> = []
     for i in 0..given.len() { params.push(bound(given.at(i) ?? .Null)) }
-    let found = at.ask(script, params, limit.to_u64())?
+    .Some(SearchSql { script: script.clone(), params, limit: limit.to_u64() })
+}
+
+priv fn search_rows(args: std.json.Value, found: nako_sqlite.Found) -> std.json.Value {
     let most = json_get(args, "max_cell").as_u64() ?? 4_000
     let rows: Vec<std.json.Value> = [json_list([cell_json(v, most) for v in row.vals]) for row in found.rows.items]
     json_object(["columns", "rows", "truncated"], [json_strings(found.rows.columns), json_list(rows), .Bool { value: found.more }])

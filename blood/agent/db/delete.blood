@@ -68,24 +68,27 @@ pub fn delete_chat(session: Session, root_home: str) -> DeletedChat needs { sql.
     }?
 }
 
-priv fn delete_threads(session: Session, root_home: str) -> DeletedChat needs { sql.Db } fails { sql.Error } {
+/// Every setting saved for a chat's threads and for the chat itself.
+priv fn saved_keys(session: Session, ids: Vec<str>, root_home: str) -> Vec<str> {
     let account = session.account_id.clone()
-    let chat = session.chat_id.clone() ?? ""
-    let ids = threads_of_chat(session)?
-    let dir = "$root_home/attachments"
-    let attached = attachments_in(ids, dir)?
     let keys: Vec<str> = []
     for id in ids {
         for key in THREAD_KEYS { keys.push("$key:$id") }
         for key in ["member_model", "nako_prompt"] { keys.push(pair_key(key, account, id)) }
         for key in ["claude_cache", "claude_account", "codex_account"] { keys.push(pair_key(key, root_home, id)) }
     }
+    if session.chat_id is .Some(chat) && chat != "" { for key in ["yolo:${session.source}:$account:$chat", "worker-origin:$chat", "portal:google-history:$account:$chat"] { keys.push(key.clone()) } }
+    keys
+}
+
+priv fn delete_threads(session: Session, root_home: str) -> DeletedChat needs { sql.Db } fails { sql.Error } {
+    let chat = session.chat_id.clone() ?? ""
+    let ids = threads_of_chat(session)?
+    let dir = "$root_home/attachments"
+    let attached = attachments_in(ids, dir)?
     let refs = ids.clone()
-    if chat != "" {
-        for key in ["yolo:${session.source}:$account:$chat", "worker-origin:$chat", "portal:google-history:$account:$chat"] { keys.push(key.clone()) }
-        refs.push(chat.clone())
-    }
-    for part in in_parts(keys) { let _ = sql"DELETE FROM kv WHERE key IN ${sql.list(part)}".exec()? }
+    if chat != "" { refs.push(chat.clone()) }
+    for part in in_parts(saved_keys(session, ids, root_home)) { let _ = sql"DELETE FROM kv WHERE key IN ${sql.list(part)}".exec()? }
     for part in in_parts(refs) {
         let these = sql.list(part)
         let _ = sql"DELETE FROM chat_group_members WHERE chat IN $these".exec()?

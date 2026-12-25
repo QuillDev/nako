@@ -42,21 +42,38 @@ priv fn message_route(s: nako_agent.db.Session, row: i64, event: Option<ChatEven
 
 /// The person's live chat, while it is still theirs.
 priv fn route_chat(route: str) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, Refused } {
-    let gone = Refused { why: "Chat unavailable" }
     let o = read_request_origin(route)?
-    if !workspace_enabled(get_config()?) { fail gone }
-    let s = request_destination(json_text(o.json, "session") ?? "", o)? ?? fail gone
-    if o.source == "portal" && !same_profile(s.id, o)? { fail gone }
-    s
+    let c = get_config()?
+    if !workspace_enabled(c) { fail Refused { why: "Chat unavailable" } }
+    let live = request_destination(json_text(o.json, "session") ?? "", o)?
+    provide { AccessRows.Db } { worker_parent(AccessData {}, c, o, live)? }
+}
+
+priv fn worker_parent(data: AccessData, c: Config, o: RequestOrigin, live: Option<nako_agent.db.Session>) -> nako_agent.db.Session needs { AccessRows } fails { sql.Error, Refused } {
+    let gone = Refused { why: "Chat unavailable" }
+    let s = live ?? fail gone
+    if o.source == "portal" {
+        let held = AccessRows.get(data, scope_key(s.id))?
+        if !profile_matches(c, held, o, accounts_from(data, o.account)?) { fail gone }
+    }
+    s.clone()
 }
 
 /// Whether this worker belongs to the same person, chat and Slack thread.
 priv fn same_worker(row: nako_agent.db.Session, route: RequestOrigin, parent: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    let chat: str = (row.chat_id ?? "").clone()
-    if row.hidden == 0 || row.ended_at is .Some(_) || !chat.starts_with("worker:") || row.source != route.source || row.account_id != route.account || row.user_id != Option<str>.Some(route.user.clone()) { return false }
+    let chat = worker_chat(row, route) ?? return false
     let raw = nako_agent.db.get_kv("worker-origin:$chat")? ?? return false
     let saved = read_request_origin(raw)?
-    (saved.source != "slack" || saved.thread == route.thread) && route_chat(raw)?.id == parent
+    if saved.source == "slack" && saved.thread != route.thread { return false }
+    worker_belongs_to(route_chat(raw)?, parent)
+}
+
+priv fn worker_belongs_to(chat: nako_agent.db.Session, parent: str) -> bool { chat.id == parent }
+
+priv fn worker_chat(row: nako_agent.db.Session, route: RequestOrigin) -> Option<str> {
+    let chat: str = (row.chat_id ?? "").clone()
+    if row.hidden == 0 || row.ended_at is .Some(_) || !chat.starts_with("worker:") || row.source != route.source || row.account_id != route.account || row.user_id != Option<str>.Some(route.user.clone()) { return .None }
+    .Some(chat)
 }
 
 /// Where a member's Portal turn answers, kept as the TypeScript keeps it. Their sign-in and work scope are the ones this turn started under.
@@ -79,10 +96,20 @@ priv fn asking_chat(s: nako_agent.db.Session) -> nako_agent.db.Session needs { s
 /// A worker ready for its brief, and the chat it works for.
 pub struct OpenWorker { pub id: str, pub parent: str, pub text: str }
 
-/// Opens a worker, or finds the one named by `to`.
-pub fn open_worker(route: str, args: std.json.Value) -> OpenWorker needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+priv fn worker_brief(args: std.json.Value) -> str fails { Refused } {
     let brief = json_text(args, "brief") ?? ""
     if nako_agent.text.trim_start(brief).starts_with("/") || (json_text(args, "reply_to") ?? "").len() > 0 { fail Refused { why: "Use a text brief. Results return to this chat automatically." } }
+    brief
+}
+
+priv fn worker_session(o: RequestOrigin, parent: nako_agent.db.Session, chat: str, args: std.json.Value) -> nako_agent.db.NewSession {
+    let cwd: Option<str> = match json_text(args, "cwd") { .Some(given) => .Some(given.clone()), .None => parent.cwd.clone() }
+    nako_agent.db.NewSession { source: o.source.clone(), account_id: o.account.clone(), user_id: .Some(o.user.clone()), chat_id: .Some(chat.clone()), chat_type: (parent.chat_type ?? "dm").clone(), hidden: true, archived: true, title: json_text(args, "title"), cwd }
+}
+
+/// Opens a worker, or finds the one named by `to`.
+pub fn open_worker(route: str, args: std.json.Value) -> OpenWorker needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let brief = worker_brief(args)?
     let parent = route_chat(route)?
     let o = read_request_origin(route)?
     let to = json_text(args, "to") ?? ""
@@ -93,8 +120,7 @@ pub fn open_worker(route: str, args: std.json.Value) -> OpenWorker needs { sql.D
         id = row.id.clone()
     } else {
         let chat = "worker:${new_uuid()?}"
-        let cwd: Option<str> = match json_text(args, "cwd") { .Some(given) => .Some(given.clone()), .None => parent.cwd.clone() }
-        let made = nako_agent.db.NewSession { source: o.source.clone(), account_id: o.account.clone(), user_id: .Some(o.user.clone()), chat_id: .Some(chat.clone()), chat_type: (parent.chat_type ?? "dm").clone(), hidden: true, archived: true, title: json_text(args, "title"), cwd }
+        let made = worker_session(o, parent, chat, args)
         id = try { nako_agent.db.create_session(made)?.id.clone() } catch { sql.Error.Busy => fail sql.Error.Busy, _ => fail Refused { why: "Worker unavailable" } }
         nako_agent.db.set_kv("worker-origin:$chat", route)?
     }
@@ -168,7 +194,11 @@ priv fn queue_task(mut all: SlackTurns, task: SlackTask) {
 
 /// Holds a message while another server still works in its chat.
 priv fn wait_elsewhere(mut all: SlackTurns, server: str, task: SlackTask) -> bool needs { sql.Db, std.sys.Clock } {
-    if task.text == "/stop" || !held_elsewhere(server, task.session) { return false }
+    wait_for_claim(mut all, task, task.text != "/stop" && held_elsewhere(server, task.session))
+}
+
+priv fn wait_for_claim(mut all: SlackTurns, task: SlackTask, held: bool) -> bool {
+    if !held { return false }
     queue_task(mut all, task)
     true
 }
@@ -194,11 +224,9 @@ priv fn start_queued(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn
         // The chat may have moved to a fresh thread while this waited.
         n.session = live_id(n.session)
         // One at a time in each chat, in the order they came.
-        if n.asked || all.runner.live.contains(n.session) || taken.contains(n.session) || held_elsewhere(setup.server, n.session) { let _ = taken.insert(n.session.clone()); all.queue.push(n.clone()); continue }
+        let busy = n.asked || all.runner.live.contains(n.session) || taken.contains(n.session) || held_elsewhere(setup.server, n.session)
         let _ = taken.insert(n.session.clone())
-        if n.event is .None { start_next(mut all, jobs, setup, n); continue }
-        all.checks.push(SlackCheck { id: n.id.clone(), user: n.user.clone(), chat: n.chat.clone() })
-        all.queue.push(SlackNext { asked: true, ..n.clone() })
+        if ready_to_start(mut all, n, busy) { start_next(mut all, jobs, setup, n) }
     }
 }
 
@@ -206,9 +234,7 @@ priv fn start_queued(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn
 priv fn end_queued(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, id: str, allowed: bool) -> bool
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
 {
-    let at = all.queue.find_index({ n => n.id == id }) ?? return false
-    let n = all.queue[at].clone()
-    let _ = (try all.queue.remove(at)).ok()
+    let n = take_queued(mut all, id) ?? return false
     // Someone may have spoken in a shared thread while Slack was asked.
     if allowed && n.task is .None && all.runner.live.contains(live_id(n.session)) { all.queue.push(SlackNext { asked: false, ..n.clone() }) }
     else if allowed { start_next(mut all, jobs, setup, n) }
@@ -234,12 +260,11 @@ priv fn start_findings(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.tu
     let at = work_place(n.route, if n.worker { n.session.clone() } else { "" }, n.job)?
     let (parent, row) = (at.parent.clone(), at.row.clone())
     let o = read_request_origin(n.route)?
-    if n.resumed && !n.worker && live_id(n.session) != parent.id { fail Refused { why: "Chat unavailable" } }
+    let ask = findings_ask(n, parent, if n.resumed && !n.worker { live_id(n.session) } else { "" })?
     let c = get_config()?
-    let ask = TurnAsk { session: parent.clone(), requester: n.user.clone(), text: "", row: 0, event: n.event.clone(), continues: true }
     let plan = if n.worker { turn_plan(setup.reach.home, work_settings(c), ask)? } else { chat_plan(setup.reach.home, work_settings(c), ask)? }
     if plan.owner { fail Refused { why: "Chat unavailable" } }
-    if n.resumed { note_restart(row.id, true)? } else { let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(n.text.clone()), display_kind: .Some(nako_agent.turn.HANDOFF_HIDDEN), sender: .Some(nako_agent.db.Sender { kind: if n.job.len() > 0 { "process" } else { "thread" }, id: .Some(n.from.clone()) }) })? }
+    if waiting_message(row, n) is .Some(m) { let _ = nako_agent.db.append_message(m)? } else { note_restart(row.id, true)? }
     let sent = match o.external { .Some(e) => SentMessage { id: e.id.clone(), workspace: e.workspace.clone(), bot: e.bot.clone(), thread: o.thread.clone(), channel_type: o.channel_type.clone(), text: "" }, .None => fail Refused { why: "Missing chat origin" } }
     let begun = try { launch(mut all, jobs, setup, c, Launch { task: n.id.clone(), row, plan: plan.clone(), sent, offer: .None, route: n.route.clone(), worker: n.worker, started_by: if n.resumed { "resume" } else { "process" } })?; "" } catch { Refused { why } => why, e => fail e }
     if begun.len() == 0 { return }
@@ -316,4 +341,23 @@ priv fn forget_places(mut all: SlackTurns) needs { nako_agent.tools.ToolState } 
     for j in nako_agent.tools.ToolState.jobs() { if j.notify && !j.told { let _ = kept.insert(j.turn.clone()) } }
     for n in all.ended { let _ = kept.insert(n.turn.clone()) }
     all.places.retain { key, _ => kept.contains(key) }
+}
+
+priv fn findings_ask(n: SlackNext, parent: nako_agent.db.Session, current: str) -> TurnAsk fails { Refused } {
+    if n.resumed && !n.worker && current != parent.id { fail Refused { why: "Chat unavailable" } }
+    TurnAsk { session: parent.clone(), requester: n.user.clone(), text: "", row: 0, event: n.event.clone(), continues: true }
+}
+
+/// A teammate needs fresh Slack confirmation after their wait.
+priv fn ready_to_start(mut all: SlackTurns, n: SlackNext, busy: bool) -> bool {
+    if busy { all.queue.push(n.clone()); return false }
+    if n.event is .None { return true }
+    all.checks.push(SlackCheck { id: n.id.clone(), user: n.user.clone(), chat: n.chat.clone() })
+    all.queue.push(SlackNext { asked: true, ..n.clone() })
+    false
+}
+
+priv fn take_queued(mut all: SlackTurns, id: str) -> Option<SlackNext> {
+    let at = all.queue.find_index({ n => n.id == id }) ?? return .None
+    (try all.queue.remove(at)).ok()
 }

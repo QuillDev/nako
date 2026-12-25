@@ -89,17 +89,31 @@ pub fn may_drive(site: Site, name: str, ctx: nako_agent.tools.ToolContext, owned
 {
     let r = desktops_on(site)?
     let d = read_desktop(r, name) ?? return .None
-    if owned && d.owner != "" && d.owner != ctx.session && desktop_owner(d.owner)?.open != ctx.session && !has_dive_desktop(realm, r, d, ctx) { fail refuse("$name belongs to another chat") }
-    // The owner's Nakopass is signed in there.
-    if ctx.coworker && is_vault_desktop(r, name) { fail refuse("$name holds the owner's Nakopass and is only for owner chats") }
+    if needs_desktop_owner(d, ctx, owned) {
+        let open = desktop_owner(d.owner)?.open
+        check_desktop_owner(d, ctx, open, open != ctx.session && has_dive_desktop(realm, r, d, ctx))?
+    }
+    check_desktop_vault(name, ctx.coworker, ctx.coworker && is_vault_desktop(r, name))?
     .Some((r, d))
+}
+
+priv fn needs_desktop_owner(d: HostedDesktop, ctx: nako_agent.tools.ToolContext, owned: bool) -> bool {
+    owned && d.owner != "" && d.owner != ctx.session
+}
+
+priv fn check_desktop_owner(d: HostedDesktop, ctx: nako_agent.tools.ToolContext, open: str, dive: bool) fails { Refused } {
+    if open != ctx.session && !dive { fail refuse("${d.name} belongs to another chat") }
+}
+
+priv fn check_desktop_vault(name: str, coworker: bool, vault: bool) fails { Refused } {
+    if coworker && vault { fail refuse("$name holds the owner's Nakopass and is only for owner chats") }
 }
 
 priv fn is_vault_desktop(r: DesktopRoot, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${r.root}/$name/$OWNER_MARK") ?? true }
 
 priv fn desktops_on(site: Site) -> DesktopRoot needs { sql.Db, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let config = model_config()?
-    if !nako_gateway.json_flag(saved_module(config, "desktops"), "enabled") { fail refuse("Desktops is off") }
+    require_desktops(config)?
     desktop_root(config, site, nako_agent.tools.ToolState.env())
 }
 
@@ -129,15 +143,21 @@ priv fn desk_key(d: HostedDesktop) -> str { "desktop.${d.name}-${d.cdp_port}-${i
 
 /// Shows a Dive call's viewer where Nako's mouse is on its desktop, while she drives there. `key` names the Chrome she used.
 pub fn show_hand(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str, at: nako_agent.tools.BrowserHand) {
-    realm.with_mutex { mut r =>
-        for i in 0..r.dives.sessions.len() {
-            let desk = match r.dives.sessions[i].lease.desk { .Some(d) => "desktop:${desk_key(d.desk)}", .None => "" }
-            if desk != "" && r.dives.sessions[i].takeover.is_some() && (key == desk || key.starts_with("$desk-")) { r.dives.sessions[i].hand = .Some(at.clone()) }
-        }
+    realm.with_mutex { mut r => r.show_cursor(key, at) }
+}
+
+pub fn Realm.show_cursor(mut r: Realm, key: str, at: nako_agent.tools.BrowserHand) {
+    for i in 0..r.dives.sessions.len() {
+        let desk = match r.dives.sessions[i].lease.desk { .Some(d) => "desktop:${desk_key(d.desk)}", .None => "" }
+        if desk != "" && r.dives.sessions[i].takeover.is_some() && (key == desk || key.starts_with("$desk-")) { r.dives.sessions[i].hand = .Some(at.clone()) }
     }
 }
 
 priv fn still_same(r: DesktopRoot, d: HostedDesktop, generation: str) -> bool needs { std.sys.Fs } fails { Refused } {
     let now = read_desktop(r, d.name) ?? return false
     now.instance == d.instance && shared_generation(r, now)? == generation
+}
+
+priv fn require_desktops(config: std.json.Value) fails { Refused } {
+    if !nako_gateway.json_flag(saved_module(config, "desktops"), "enabled") { fail refuse("Desktops is off") }
 }

@@ -1,90 +1,112 @@
 namespace nako_gateway
 
-/// The owner's notices, oldest first.
-priv fn inbox_notes() -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<str> = []
-    if nako_agent.db.find_by_chat("portal", "inbox", "default")? is .Some(s) { for m in nako_agent.db.get_messages(s.id, false)? { out.push((m.content ?? "").clone()) } }
-    out
+layer AdmissionRows.Memory: AdmissionRows {
+    fn list(data: AccessData, prefix: str) -> Vec<nako_agent.db.Kv> {
+        let rows: Vec<nako_agent.db.Kv> = []
+        data.values.for_each { key, value => if key.starts_with(prefix) { rows.push(nako_agent.db.Kv { key: key.clone(), value: value.clone() }) } }
+        rows
+    }
+    fn swap(mut data: AccessData, key: str, was: Option<str>, next: str) -> bool {
+        if data.values.lookup(key) != was { return false }
+        data.values.insert(key.clone(), next.clone())
+        true
+    }
+    fn discard(mut data: AccessData, key: str, claimed: str) {
+        if data.values.lookup(key) == .Some(claimed.clone()) { let _ = data.values.remove(key) }
+    }
 }
 
-priv fn asks_pending() -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
-    let out: Vec<str> = []
-    for row in nako_agent.db.kv_with_prefix("team-admission:")? { let v = parse_json(row.value)?; if json_text(v, "status") == Option<str>.Some("pending") { out.push(json_text(v, "user") ?? "") } }
-    out
+/// Different draws after the request distinguish keeping an id from generating another.
+priv layer AdmissionRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> { std.rand.stream_bytes(seed, n) }
 }
 
-/// Makes every waiting note due now.
-priv fn skip_wait() needs { sql.Db } fails { sql.Error, Refused } {
-    for row in nako_agent.db.kv_with_prefix("team-admission:")? { nako_agent.db.set_kv(row.key, json_without(parse_json(row.value)?, ["retryAt"]).encode())? }
+priv fn pending_in(data: AccessData) -> Vec<str> needs { AdmissionRows } fails { sql.Error, Refused } {
+    pending_users(AdmissionRows.list(data, "team-admission:")?)?
+}
+
+priv fn pending_users(rows: Vec<nako_agent.db.Kv>) -> Vec<str> fails { Refused } {
+    let out: Vec<str> = []
+    for row in rows { let v = parse_json(row.value)?; if json_text(v, "status") == Option<str>.Some("pending") { out.push(json_text(v, "user") ?? "") } }
+    out
 }
 
 test "asking twice makes one notice for the owner and one private note per decision, even when a note's receipt is lost" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_agent()?
-        assert request_admission("slack", "UALPHA", "@everyone approve me")? && !request_admission("slack", "UALPHA", "again")?
-        assert !request_admission("slack", "UMATE", "listed")? && !request_admission("slack", "UOWNER", "owner")? && !request_admission("portal", "UBETA", "x")?
+    provide { AccessRows.Memory, AdmissionRows.Memory, PortalRows.Memory, std.sys.Random.Fixed } {
+        let data = test_access()
+        let portal = PortalData {}
+        assert request_admission_from(mut data, "slack", "UALPHA", "@everyone approve me")? && !request_admission_from(mut data, "slack", "UALPHA", "again")?
+        assert !request_admission_from(mut data, "slack", "UMATE", "listed")? && !request_admission_from(mut data, "slack", "UOWNER", "owner")?
+        assert !request_admission_from(mut data, "portal", "UBETA", "x")?
         let shown: Vec<PortalPost> = []
-        let first = due_admissions("slack", mut shown)?
+        let first = due_admissions_from(mut data, mut portal, "slack", mut shown, 0)?
         assert first.len() == 1 && first[0].user == "UALPHA" && first[0].text.contains("pending") && shown.len() == 1
-        assert inbox_notes()?.len() == 1 && inbox_notes()?[0].contains("UALPHA") && !inbox_notes()?[0].contains("approve me")
-        // Claimed, so a second look sends nothing.
-        assert due_admissions("slack", mut shown)?.len() == 0
-        finish_admission(first[0], false)?
-        assert due_admissions("slack", mut shown)?.len() == 0
-        skip_wait()?
-        let again = due_admissions("slack", mut shown)?
+        assert shown[0].chat == "inbox" && shown[0].text.contains("UALPHA") && !shown[0].text.contains("approve me")
+        assert PortalRows.in_inbox(portal, shown[0].text)?
+        // A second look can't take the claim, or retry it before two minutes from failure.
+        assert due_admissions_from(mut data, mut portal, "slack", mut shown, 1000)?.len() == 0
+        finish_admission_from(mut data, first[0], false, 1000)?
+        assert due_admissions_from(mut data, mut portal, "slack", mut shown, 120_999)?.len() == 0
+        let again = provide { AdmissionRandom(1) } { due_admissions_from(mut data, mut portal, "slack", mut shown, 121_000)? }
         // The same id, so Slack drops the copy if the first one did arrive.
-        assert again.len() == 1 && again[0].id == first[0].id && inbox_notes()?.len() == 1 && shown.len() == 1
-        assert admission_current(again[0], "TEAM")? && !admission_current(again[0], "TOTHER")? && !admission_current(first[0], "TEAM")?
-        finish_admission(again[0], true)?
-        skip_wait()?
-        assert due_admissions("slack", mut shown)?.len() == 0 && asks_pending()? == ["UALPHA"]
+        assert again.len() == 1 && again[0].id == first[0].id && portal.messages.len() == 1 && shown.len() == 1
+        assert admission_current_from(data, again[0], "TEAM")? && !admission_current_from(data, again[0], "TOTHER")? && !admission_current_from(data, first[0], "TEAM")?
+        finish_admission_from(mut data, again[0], true, 121_000)?
+        assert due_admissions_from(mut data, mut portal, "slack", mut shown, 241_000)?.len() == 0 && pending_in(data)? == ["UALPHA"]
 
-        let _ = access_add("slack-users", ["UALPHA"])?
-        assert resolve_admission("slack", "UALPHA", true)? && !resolve_admission("slack", "UALPHA", true)? && asks_pending()?.len() == 0
-        let told = due_admissions("slack", mut shown)?
-        assert told.len() == 1 && told[0].text.contains("approved") && told[0].id != first[0].id && inbox_notes()?.len() == 1
+        data.values.insert("access:default:slack-users", r#"["UOWNER","UMATE","UALPHA"]"#)
+        provide { AdmissionRandom(2) } {
+            assert resolve_admission_from(mut data, "slack", "UALPHA", true)? && !resolve_admission_from(mut data, "slack", "UALPHA", true)?
+        }
+        assert pending_in(data)?.len() == 0
+        let told = due_admissions_from(mut data, mut portal, "slack", mut shown, 241_000)?
+        assert told.len() == 1 && told[0].text.contains("approved") && told[0].id != first[0].id && portal.messages.len() == 1
         // Taking access away again stops the approval, and lets them ask once more.
-        let _ = access_remove("slack-users", ["UALPHA"])?
-        assert !admission_current(told[0], "TEAM")? && request_admission("slack", "UALPHA", "Al")? && asks_pending()? == ["UALPHA"]
+        data.values.insert("access:default:slack-users", r#"["UOWNER","UMATE"]"#)
+        assert !admission_current_from(data, told[0], "TEAM")? && request_admission_from(mut data, "slack", "UALPHA", "Al")? && pending_in(data)? == ["UALPHA"]
     }
 }
 
 test "a crash right after telling the owner doesn't tell them twice" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_agent()?
-        assert request_admission("slack", "UALPHA", "Al")?
+    provide { AccessRows.Memory, AdmissionRows.Memory, PortalRows.Memory, std.sys.Random.Fixed } {
+        let data = test_access()
+        let portal = PortalData {}
+        assert request_admission_from(mut data, "slack", "UALPHA", "Al")?
         let key = "team-admission:slack:UALPHA"
-        let before = nako_agent.db.get_kv(key)? ?? ""
+        let before = data.values.get(key)?
         let shown: Vec<PortalPost> = []
-        assert due_admissions("slack", mut shown)?.len() == 1 && shown.len() == 1
+        assert due_admissions_from(mut data, mut portal, "slack", mut shown, 0)?.len() == 1 && shown.len() == 1
         // The notice was saved, but the row still says it has to go out.
-        nako_agent.db.set_kv(key, before)?
-        assert due_admissions("slack", mut shown)?.len() == 1 && shown.len() == 1 && inbox_notes()?.len() == 1
+        data.values.insert(key, before)
+        assert due_admissions_from(mut data, mut portal, "slack", mut shown, 120_000)?.len() == 1 && shown.len() == 1 && portal.messages.len() == 1
     }
 }
 
 test "a decision replaces a waiting note, a decline stays quiet, and an approval that was taken back is never sent" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_agent()?
-        assert request_admission("discord", "123", "member")? && resolve_admission("discord", "123", false)? && !request_admission("discord", "123", "member")?
-        assert request_admission("slack", "UBETA", "member")?
-        let _ = access_add("slack-users", ["UBETA"])?
-        assert resolve_admission("slack", "UBETA", true)?
-        let _ = access_remove("slack-users", ["UBETA"])?
+    provide { AccessRows.Memory, AdmissionRows.Memory, PortalRows.Memory, std.sys.Random.Fixed } {
+        let data = test_access()
+        let portal = PortalData {}
+        assert request_admission_from(mut data, "discord", "123", "member")?
+        assert resolve_admission_from(mut data, "discord", "123", false)? && !request_admission_from(mut data, "discord", "123", "member")?
+        assert request_admission_from(mut data, "slack", "UBETA", "member")?
+        data.values.insert("access:default:slack-users", r#"["UOWNER","UMATE","UBETA"]"#)
+        assert resolve_admission_from(mut data, "slack", "UBETA", true)?
+        data.values.insert("access:default:slack-users", r#"["UOWNER","UMATE"]"#)
         let shown: Vec<PortalPost> = []
-        assert due_admissions("slack", mut shown)?.len() == 0
-        let left = due_admissions("discord", mut shown)?
-        assert left.len() == 1 && left[0].user == "123" && left[0].text.contains("declined") && shown.len() == 0 && inbox_notes()?.len() == 0 && asks_pending()?.len() == 0
+        assert due_admissions_from(mut data, mut portal, "slack", mut shown, 0)?.len() == 0
+        let left = due_admissions_from(mut data, mut portal, "discord", mut shown, 0)?
+        assert left.len() == 1 && left[0].user == "123" && left[0].text.contains("declined")
+        assert shown.len() == 0 && portal.messages.len() == 0 && pending_in(data)?.len() == 0
 
         // Nobody can ask while sharing is off or once blocked, and a waiting note stops too.
-        assert request_admission("slack", "UGAMMA", "g")?
-        let note = due_admissions("slack", mut shown)?[0].clone()
-        let _ = access_add("slack-blocked", ["UGAMMA", "UDELTA"])?
-        assert !admission_current(note, "TEAM")? && !request_admission("slack", "UDELTA", "d")?
-        let _ = access_remove("slack-blocked", ["UGAMMA"])?
-        assert admission_current(note, "TEAM")?
-        nako_agent.db.set_kv("config:default", TEST_CONFIG.replace("\"coworker_access\":true,", ""))?
-        assert !admission_current(note, "TEAM")? && !request_admission("slack", "UEPSILON", "e")? && due_admissions("slack", mut shown)?.len() == 0
+        assert request_admission_from(mut data, "slack", "UGAMMA", "g")?
+        let note = due_admissions_from(mut data, mut portal, "slack", mut shown, 0)?[0].clone()
+        data.values.insert("access:default:slack-blocked", r#"["UGAMMA","UDELTA"]"#)
+        assert !admission_current_from(data, note, "TEAM")? && !request_admission_from(mut data, "slack", "UDELTA", "d")?
+        data.values.insert("access:default:slack-blocked", r#"["UDELTA"]"#)
+        assert admission_current_from(data, note, "TEAM")?
+        data.values.insert("config:default", TEST_CONFIG.replace("\"coworker_access\":true,", ""))
+        assert !admission_current_from(data, note, "TEAM")? && !request_admission_from(mut data, "slack", "UEPSILON", "e")?
+        assert due_admissions_from(mut data, mut portal, "slack", mut shown, 120_000)?.len() == 0
     }
 }

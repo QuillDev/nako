@@ -56,21 +56,31 @@ pub fn text_field(v: std.json.Value, key: str) -> str {
 priv fn strict_cbor() -> cbor.Options { cbor.Options { max_depth: 32, allow_indefinite: false, reject_duplicate_keys: true } }
 
 priv fn read_auth_data(raw: [u8], host: str) -> AuthData fails { Refused } {
+    let out = auth_header(raw)?
+    if (out.flags & ATTESTED) != 0 { read_attestation(mut out, raw)? }
+    check_auth(out, raw, host)?
+}
+
+priv fn auth_header(raw: [u8]) -> AuthData fails { Refused } {
     if raw.len < 37 { fail refuse("authenticator data too short") }
-    let out = AuthData { flags: raw[32], sign_count: std.bytes.load_u32_be(raw, 33), id: [], cose_key: [] }
-    if (out.flags & ATTESTED) != 0 {
-        if raw.len < 55 { fail refuse("attested credential data too short") }
-        let key_at = 55 + (raw[53].to_u64() << 8 | raw[54].to_u64())
-        if raw.len < key_at { fail refuse("credential id truncated") }
-        // Extensions may follow the key, so only the key's own bytes are kept.
-        let doc = cbor.Doc.parse_with(raw[key_at..], cbor.Options { allow_trailing: true, ..strict_cbor() }) ?? fail refuse("malformed credential public key")
-        out.id.push_bytes(raw[55..key_at])
-        out.cose_key.push_bytes(raw[key_at..key_at + doc.consumed_bytes()])
-    }
+    AuthData { flags: raw[32], sign_count: std.bytes.load_u32_be(raw, 33), id: [], cose_key: [] }
+}
+
+priv fn read_attestation(mut out: AuthData, raw: [u8]) fails { Refused } {
+    if raw.len < 55 { fail refuse("attested credential data too short") }
+    let key_at = 55 + (raw[53].to_u64() << 8 | raw[54].to_u64())
+    if raw.len < key_at { fail refuse("credential id truncated") }
+    // Extensions may follow the key, so only the key's own bytes are kept.
+    let doc = cbor.Doc.parse_with(raw[key_at..], cbor.Options { allow_trailing: true, ..strict_cbor() }) ?? fail refuse("malformed credential public key")
+    out.id.push_bytes(raw[55..key_at])
+    out.cose_key.push_bytes(raw[key_at..key_at + doc.consumed_bytes()])
+}
+
+priv fn check_auth(out: AuthData, raw: [u8], host: str) -> AuthData fails { Refused } {
     if !std.crypto.ct_eq(raw[0..32], std.crypto.sha256(std.bytes.of_str(host))) { fail refuse("RP ID mismatch") }
     if (out.flags & PRESENT) == 0 { fail refuse("user not present") }
     if (out.flags & VERIFIED) == 0 { fail refuse("user not verified") }
-    out
+    out.clone()
 }
 
 priv fn number_at(entries: Vec<cbor.MapEntry>, key: i64) -> Option<i64> {
@@ -122,10 +132,14 @@ pub fn verify_registration(client_data: [u8], attestation: [u8], want: Expected)
 pub fn verify_assertion(given: Assertion, want: Expected, cose_key: [u8], stored_count: i64) -> u32 fails { Refused } {
     check_client_data(given.client_data, "webauthn.get", want)?
     let data = read_auth_data(given.auth_data, want.host)?
+    verify_signed(given, data, read_key(cose_key)?, stored_count)?
+}
+
+priv fn verify_signed(given: Assertion, data: AuthData, key: PublicKey, stored_count: i64) -> u32 fails { Refused } {
     let signed: Vec<u8> = given.auth_data.clone()
     signed.push_bytes(std.crypto.sha256(given.client_data))
     let digest = std.crypto.sha256(signed)
-    match read_key(cose_key)? {
+    match key {
         .Ec { point } => tls.ecdsa_verify(.P256, point, digest, given.signature) ?? fail refuse("bad signature"),
         .Rsa { n, e } => tls.rsa_pkcs1_verify(n, e, .Sha256, digest, given.signature) ?? fail refuse("bad signature"),
     }

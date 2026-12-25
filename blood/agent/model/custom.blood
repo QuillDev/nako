@@ -17,12 +17,19 @@ pub fn is_custom_shape(v: std.json.Value) -> bool {
     true
 }
 
+priv fn is_plain_address(raw: str) -> bool { nako_agent.text.units(raw) <= 2048 && like(r"(?i)^https?://", raw) && !raw.contains("?") && !raw.contains("#") }
+
 /// The address as it is saved, or "" when it isn't a plain web address. The key's vault name depends on every byte of it.
 pub fn custom_address(raw: str) -> str {
-    if nako_agent.text.units(raw) > 2048 || !like(r"(?i)^https?://", raw) || raw.contains("?") || raw.contains("#") { return "" }
+    if !is_plain_address(raw) { return "" }
     let u = std.url.parse(raw) ?? return ""
-    if u.userinfo != "" { return "" }
-    let out = u.href()
+    saved_address(u.userinfo, u.href())
+}
+
+/// `href` is as the address parser writes it.
+priv fn saved_address(userinfo: str, href: str) -> str {
+    if userinfo != "" { return "" }
+    let out = href.clone()
     while out.ends_with("/") { out = out[..out.len() - 1].clone() }
     out
 }
@@ -150,13 +157,18 @@ priv fn is_public_ip(address: str, own: Vec<str>) -> bool {
     !is_reserved6(octets) && !own.contains(std.enc.hex_str(octets))
 }
 
+/// The first of a name's addresses that may not be dialed.
+priv fn private_among(found: Vec<str>, own: Vec<str>) -> Option<str> {
+    for a in found { if !is_public_ip(a, own) { return .Some(a.clone()) } }
+    .None
+}
+
 /// Looks a name up once and refuses it when any of its addresses isn't public. The connection goes only to what this returns, so a
 /// name that changes its answer in between leads nowhere else.
 pub layer PublicHosts: http.HostLookup needs { http.HostLookup, std.sys.Fs } {
     fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
         let found = http.HostLookup.resolve(host)?
-        let own = own_addresses()
-        for a in found { if !is_public_ip(a, own) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: a.clone() } } }
+        if private_among(found, own_addresses()) is .Some(a) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: a } }
         found
     }
 }
@@ -164,14 +176,15 @@ pub layer PublicHosts: http.HostLookup needs { http.HostLookup, std.sys.Fs } {
 /// Whether a member may use this address: public, over HTTPS, and never this machine or its network.
 pub fn is_member_address(url: str) -> bool needs { std.sys.Fs } {
     let u = std.url.parse(url) ?? return false
-    if u.scheme != "https" || u.port == .Some(0u16) { return false }
-    if u.host.starts_with("[") {
-        let ip = std.sys.Ipv6Addr.parse(u.host[1..u.host.len() - 1]) ?? return false
-        let octets = ip.octets()
-        return !is_reserved6(octets) && !own_addresses().contains(std.enc.hex_str(octets))
-    }
-    if (try std.sys.Ipv4Addr.parse(u.host)).ok() is .Some(ip) { return !is_reserved4(ip.bits()) && !own_addresses().contains(ip.text()) }
-    let name = if u.host.ends_with(".") { u.host[..u.host.len() - 1].clone() } else { u.host.clone() }
+    may_use_host(u.scheme, u.host, u.port, own_addresses())
+}
+
+/// `host` is as the address parser writes it, so every spelling of an IP address is already the plain one.
+priv fn may_use_host(scheme: str, host: str, port: Option<u16>, own: Vec<str>) -> bool {
+    if scheme != "https" || port == .Some(0u16) { return false }
+    if host.starts_with("[") { return is_public_ip(host[1..host.len() - 1].clone(), own) }
+    if (try std.sys.Ipv4Addr.parse(host)).is_ok() { return is_public_ip(host, own) }
+    let name = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
     if name.len() > 253 || !name.contains(".") || !like(r"(?i)^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\z", name) { return false }
     !like(r"(^|\.)(localhost|local|internal|home\.arpa)\z", name)
 }

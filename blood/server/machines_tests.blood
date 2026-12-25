@@ -25,18 +25,14 @@ test "a computer is shared only by answering the last poll's challenge after a p
 }
 
 test "a forgotten computer's key never pairs again, and accounts don't see each other's" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
-        create_portal_tables()?
-        provide { PortalStore.Sqlite(false) } {
-            assert PortalStore.pair_machine("i1", "ann", "k", "Mac", "macos")? is .Paired { .. }
-            let again = match PortalStore.pair_machine("i2", "ann", "k", "Mac", "macos")? { .Paired { id } => id.clone(), _ => "" }
-            assert again == "i1" && PortalStore.has_machine("ann", "i1", .Some("k"))?
-            assert !PortalStore.has_machine("ann", "i1", .Some("x"))? && !PortalStore.has_machine("bob", "i1", .None)?
-            assert !PortalStore.forget_machine("bob", "i1")? && PortalStore.forget_machine("ann", "i1")?
-            assert PortalStore.pair_machine("i3", "ann", "k", "Mac", "macos")? is .Removed
-            assert !PortalStore.has_machine("ann", "i1", .Some("k"))?
-        }
-    }
+    let paired = PairedComputer { id: "i1", profile: "ann", name: .Some("Mac"), key_hash: nako_gateway.sha256_hex("k") }
+    assert paired_before(.None).is_none()
+    assert paired_before(.Some(paired.clone())) is .Some(.Paired { id }) && id == "i1"
+    assert has_computer(paired, "ann", .Some("k")) && !has_computer(paired, "ann", .Some("x"))
+    assert !has_computer(paired, "bob", .None) && has_computer(paired, "ann", .None)
+    paired.name = .None
+    assert paired_before(.Some(paired.clone())) is .Some(.Removed)
+    assert !has_computer(paired, "ann", .Some("k"))
 }
 
 test "a computer's name can't hide characters, and only a whole JPEG has a size" {
@@ -47,31 +43,26 @@ test "a computer's name can't hide characters, and only a whole JPEG has a size"
 }
 
 test "a message reaches a shared computer's chat only from its signed-in person, as text, while it is shared" {
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    provide { std.sys.Clock.Live } {
-        let now = std.sys.Clock.now()
-        realm.with_mutex { mut r =>
-            let g = Grant { nonce: "g", terminal: true, lease: "h", chat: "machine-1", session: "s1" }
-            r.machines.live.insert("m", Presence { account: "ann", login: "l", challenge: "c", until: now + PRESENT_NS, ready: false, grant: .Some(g), used: Set.new() })
-        }
-        assert seat_for(realm, "s1", "machine-1", "open the browser", false, true) == "terminal"
-        assert seat_for(realm, "s1", "machine-1", "hi", false, false) == "Use direct text only"
-        assert seat_for(realm, "s1", "machine-1", "hi", true, true) == "Use direct text only"
-        assert seat_for(realm, "s1", "machine-1", "/model x", false, true) == "Use direct text only"
-        assert seat_for(realm, "s2", "machine-1", "hi", false, true) == NOT_SHARED
-        assert seat_for(realm, "s1", "ordinary", "hi", true, false) == "ordinary"
-        // Another hold can't take it back. Its own does, and then the chat is over but the computer is still shared.
-        realm.with_mutex { mut r => r.machines.let_go("m", "other") }
-        assert seat_for(realm, "s1", "machine-1", "hi", false, true) == "terminal"
-        realm.with_mutex { mut r => r.machines.let_go("m", "h") }
-        assert seat_for(realm, "s1", "machine-1", "hi", false, true) == NOT_SHARED
-        assert realm.with_mutex { mut r => r.machines.cancels.len() == 1 && (match r.machines.live.lookup("m") { .Some(p) => p.grant.is_some(), .None => false }) }
-    }
+    let d = MachineDesk.new()
+    let now: u64 = 1
+    let g = Grant { nonce: "g", terminal: true, lease: "h", chat: "machine-1", session: "s1" }
+    d.live.insert("m", Presence { account: "ann", login: "l", challenge: "c", until: now + PRESENT_NS, ready: false, grant: .Some(g), used: Set.new() })
+    assert seat_for(d, "s1", "machine-1", "open the browser", false, true) == "terminal"
+    assert seat_for(d, "s1", "machine-1", "hi", false, false) == "Use direct text only"
+    assert seat_for(d, "s1", "machine-1", "hi", true, true) == "Use direct text only"
+    assert seat_for(d, "s1", "machine-1", "/model x", false, true) == "Use direct text only"
+    assert seat_for(d, "s2", "machine-1", "hi", false, true) == NOT_SHARED
+    assert seat_for(d, "s1", "ordinary", "hi", true, false) == "ordinary"
+    // Another hold can't take it back. Its own does, and then the chat is over but the computer is still shared.
+    d.let_go("m", "other")
+    assert seat_for(d, "s1", "machine-1", "hi", false, true) == "terminal"
+    d.let_go("m", "h")
+    assert seat_for(d, "s1", "machine-1", "hi", false, true) == NOT_SHARED
+    assert d.cancels.len() == 1 && (match d.live.lookup("m") { .Some(p) => p.grant.is_some(), .None => false })
 }
 
-priv fn seat_for(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, chat: str, text: str, files: bool, direct: bool) -> str needs { std.sys.Clock } {
-    try { match desktop_seat(realm, session, chat, text, files, direct)? { .Some(s) => if s.terminal { "terminal" } else { "screen" }, .None => "ordinary" } } catch { Refused { message, .. } => message }
+priv fn seat_for(d: MachineDesk, session: str, chat: str, text: str, files: bool, direct: bool) -> str {
+    try { match d.seat(session, chat, text, files, direct, 1)? { .Some(s) => if s.terminal { "terminal" } else { "screen" }, .None => "ordinary" } } catch { Refused { message, .. } => message }
 }
 
 test "a restart waits for a shared computer, and none starts sharing until it is given up on" {

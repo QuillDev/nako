@@ -24,6 +24,10 @@ pub fn dive_login_env(folder: str, user_home: str, env: Vec<str>) -> Vec<str> ne
     for name in ["codex", "node"] {
         if dive_program(name, user_home, env) is .Some(path) { std.sys.Fs.symlink(path, "$folder/$name")? }
     }
+    login_only(folder, user_home, env)
+}
+
+priv fn login_only(folder: str, user_home: str, env: Vec<str>) -> Vec<str> {
     let login = "$user_home/.codex"
     for e in env { if e.starts_with("CODEX_HOME=") && e.len() > 11 { login = e[11..].clone() } }
     ["HOME=$folder", "PATH=$folder", "CODEX_HOME=$login"]

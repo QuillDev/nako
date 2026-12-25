@@ -8,9 +8,11 @@ pub struct Preset { pub id: str, pub name: str, pub instructions: str, pub provi
 /// The owner's saved presets.
 pub fn read_presets() -> Vec<Preset> needs { sql.Db } fails { sql.Error } { presets_at("portal:model_presets")? }
 
-priv fn presets_at(key: str) -> Vec<Preset> needs { sql.Db } fails { sql.Error } {
+priv fn presets_at(key: str) -> Vec<Preset> needs { sql.Db } fails { sql.Error } { presets_in(nako_agent.db.get_kv(key)? ?? "[]") }
+
+pub fn presets_in(raw: str) -> Vec<Preset> {
     let out: Vec<Preset> = []
-    let all = std.json.Value.parse(nako_agent.db.get_kv(key)? ?? "[]") ?? std.json.Value.Null
+    let all = std.json.Value.parse(raw) ?? std.json.Value.Null
     for i in 0..all.len() {
         let one = all.at(i) ?? std.json.Value.Null
         let pick = one.get("pick") ?? std.json.Value.Null
@@ -172,14 +174,22 @@ priv fn tune(reach: Reach, config: std.json.Value, mut routes: Vec<Route>, speed
     }
 }
 
+pub fn session_pin(row: nako_agent.db.Session, pin: Pin) -> Pin {
+    let own = Pin { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
+    if own.provider == "" && own.model == "" { pin.clone() } else { own }
+}
+
+pub fn shared_preset(presets: Vec<Preset>, id: str) -> Preset fails { NoChoice } {
+    presets.find({ p => p.id == id }) ?? fail NoChoice { why: "Shared preset unavailable" }
+}
+
 /// What one turn uses when its channel pins a model. The chat's own choice still comes first.
 pub fn pinned_model(reach: Reach, config: std.json.Value, row: nako_agent.db.Session, pin: Pin) -> TurnModel
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
 {
     if reach.fixed is .Some(only) { return TurnModel { routes: [only.clone()] } }
-    let pick = Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
-    let use = if pick.provider == "" && pick.model == "" { pin.clone() } else { Pin { provider: pick.provider.clone(), model: pick.model.clone() } }
-    pick = Choice { provider: use.provider.clone(), model: use.model.clone() }
+    let use = session_pin(row, pin)
+    let pick = Choice { provider: use.provider.clone(), model: use.model.clone() }
     let standard = first_filled(use.effort, text_at(section(config, "model"), "reasoning_effort"))
     let routes = turn_routes(reach, config, pick)?
     tune(reach, config, mut routes, first_filled(nako_agent.db.get_kv("session_speed:${row.id}")? ?? "", first_filled(use.speed, default_speed(config))))?
@@ -202,15 +212,20 @@ pub fn shared_model(reach: Reach, config: std.json.Value, preset: Option<str>, o
     let out = TurnModel { routes: [], effort: text_at(section(config, "model"), "reasoning_effort") }
     let speed = default_speed(config)
     if preset is .Some(id) {
-        let found = read_presets()?.find({ p => p.id == id }) ?? fail NoChoice { why: "Shared preset unavailable" }
+        let found = shared_preset(read_presets()?, id)?
         if route_to(reach, config, canonical_provider(found.provider), found.model, "", "")? is .Some(r) { out.routes.push(r.clone()) }
         out.effort = found.effort.clone()
         if owner { speed = found.speed.clone() }
     } else { out.routes = default_routes(reach, config, false)? }
-    // Antigravity acts on this machine, so it never answers a shared chat.
-    out.routes.retain { r => r.problem == "" && r.agy.is_none() }
-    for r in mut out.routes { if r.claude is .Some(plan) { let locked = plan.clone(); locked.locked = true; r.claude = .Some(locked) } }
+    out.routes = shareable_routes(out.routes)
     tune(reach, config, mut out.routes, speed)?
+    out
+}
+
+/// The routes a shared chat may use. Antigravity acts on this machine, so it never answers one, and Claude can't touch files there.
+priv fn shareable_routes(routes: Vec<Route>) -> Vec<Route> {
+    let out = [r.clone() for r in routes if r.problem == "" && r.agy.is_none()]
+    for r in mut out { if r.claude is .Some(plan) { let locked = plan.clone(); locked.locked = true; r.claude = .Some(locked) } }
     out
 }
 

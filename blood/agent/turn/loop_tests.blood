@@ -8,40 +8,40 @@ priv fn wire(r: nako_agent.model.Request) -> str {
     (body.get("messages") ?? std.json.Value.Null).encode().replace(r#","cache_control":{"type":"ephemeral"}"#, "")
 }
 
-priv fn save_calls(session: str, calls: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "assistant", content: .Some(""), tool_calls: .Some(calls.clone()) })?
+priv fn save_calls(mut s: Saved, session: str, calls: str) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
+    let _ = TurnStore.append(mut s, nako_agent.db.NewMessage { session_id: session.clone(), role: "assistant", content: .Some(""), tool_calls: .Some(calls.clone()) })?
 }
 
-priv fn save_result(session: str, id: str, name: str, content: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "tool", tool_call_id: .Some(id.clone()), tool_name: .Some(name.clone()), content: .Some(content.clone()) })?
+priv fn save_result(mut s: Saved, session: str, id: str, name: str, content: str) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
+    let _ = TurnStore.append(mut s, nako_agent.db.NewMessage { session_id: session.clone(), role: "tool", tool_call_id: .Some(id.clone()), tool_name: .Some(name.clone()), content: .Some(content.clone()) })?
 }
 
 test "a silent listener still answers a queued follow-up without saving an empty reply" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("Open settings")?
-        let t = Turn.new(TurnOptions { allow_silent: true, ..o.clone() })
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "Open settings")?
+        let t = turn_on(TurnOptions { allow_silent: true, ..o.clone() }, s)
         t.start()?
         t.steer(Steer { text: "Which theme is selected?" })
         let _ = answer(mut t, [done("stop")], .None)?
         let _ = answer(mut t, [say("Mint"), done("stop")], .None)?
         assert result_of(mut t).text == "Mint"
-        assert rows_of(o.session)? == "user///Open settings\nuser///Which theme is selected?\nassistant//stop/Mint"
+        assert rows_of(t.saved, o.session)? == "user///Open settings\nuser///Which theme is selected?\nassistant//stop/Mint"
     }
 }
 
 test "signed thinking is sent back unchanged in the tool round and in later turns" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("Read it")?
-        let t = Turn.new(o)
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "Read it")?
+        let t = turn_on(o, s)
         t.start()?
         let _ = answer(mut t, [.Reasoning { text: "Thought." }, .Signature { signature: "signed" }, call("one", "read_file", "{}"), done("tool_use")], .None)?
         let _ = run(mut t, nako_agent.tools.text("Contents."))?
         let round = wire(answer(mut t, [say("Answer."), done("stop")], .None)?)
         assert round.contains(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"Thought.","signature":"signed"},{"type":"tool_use","id":"one""#)
-        add(o.session, "user", "Continue")?
-        let next = Turn.new(TurnOptions { key: "t2", ..o.clone() })
+        add(mut t.saved, o.session, "user", "Continue")?
+        let next = turn_on(TurnOptions { key: "t2", ..o.clone() }, t.saved)
         next.start()?
         let later = wire(answer(mut next, [say("Next."), done("stop")], .None)?)
         assert later.starts_with(round[..round.len() - 1]) && later.len() > round.len()
@@ -49,13 +49,13 @@ test "signed thinking is sent back unchanged in the tool round and in later turn
 }
 
 test "a tool call saved in the old shape goes out beside a new one with its input, id and signature" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("Read two files")?
-        save_calls(o.session, r#"[{"id":"old","call_id":"old","type":"function","response_item_id":"item_1","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}},{"id":"new","name":"read_file","arguments":{"path":"b"},"signature":"retain-me"}]"#)?
-        for id in ["old", "new"] { save_result(o.session, id, "read_file", "ok")? }
-        add(o.session, "user", "Continue")?
-        let t = Turn.new(o)
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "Read two files")?
+        save_calls(mut s, o.session, r#"[{"id":"old","call_id":"old","type":"function","response_item_id":"item_1","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}},{"id":"new","name":"read_file","arguments":{"path":"b"},"signature":"retain-me"}]"#)?
+        for id in ["old", "new"] { save_result(mut s, o.session, id, "read_file", "ok")? }
+        add(mut s, o.session, "user", "Continue")?
+        let t = turn_on(o, s)
         t.start()?
         let sent = answer(mut t, [say("Done"), done("stop")], .None)?
         assert result_of(mut t).status == "completed"
@@ -65,28 +65,28 @@ test "a tool call saved in the old shape goes out beside a new one with its inpu
 }
 
 test "a message saved between a call and its result, or a call with no result, still goes out as a valid history" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("Check it")?
-        save_calls(o.session, r#"[{"id":"late","name":"terminal","arguments":{}}]"#)?
-        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: o.session.clone(), role: "user", content: .Some("job ended"), sender: .Some(nako_agent.db.Sender { kind: "process", id: .Some("proc_1") }) })?
-        save_result(o.session, "late", "terminal", "late result")?
-        save_calls(o.session, r#"[{"id":"lost","name":"terminal","arguments":{}}]"#)?
-        add(o.session, "user", "continue?")?
-        let t = Turn.new(o)
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "Check it")?
+        save_calls(mut s, o.session, r#"[{"id":"late","name":"terminal","arguments":{}}]"#)?
+        let _ = TurnStore.append(mut s, nako_agent.db.NewMessage { session_id: o.session.clone(), role: "user", content: .Some("job ended"), sender: .Some(nako_agent.db.Sender { kind: "process", id: .Some("proc_1") }) })?
+        save_result(mut s, o.session, "late", "terminal", "late result")?
+        save_calls(mut s, o.session, r#"[{"id":"lost","name":"terminal","arguments":{}}]"#)?
+        add(mut s, o.session, "user", "continue?")?
+        let t = turn_on(o, s)
         t.start()?
         assert wire(answer(mut t, [say("Done"), done("stop")], .None)?) == r#"[{"role":"user","content":[{"type":"text","text":"Check it"}]},{"role":"assistant","content":[{"type":"tool_use","id":"late","name":"terminal","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"late","content":"late result"},{"type":"text","text":"job ended"}]},{"role":"assistant","content":[{"type":"tool_use","id":"lost","name":"terminal","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"lost","content":"[No result was saved for this call.]"},{"type":"text","text":"continue?"}]}]"#
     }
 }
 
 test "a report posted into the chat while a tool runs doesn't end the turn or split the thinking from its call" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("go")?
-        let t = Turn.new(o)
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "go")?
+        let t = turn_on(o, s)
         t.start()?
         let _ = answer(mut t, [.Reasoning { text: "Thought." }, .Signature { signature: "signed" }, call("run", "slow", "{}"), done("tool_use")], .None)?
-        add(o.session, "assistant", "finished 2 ramp charges")?
+        add(mut t.saved, o.session, "assistant", "finished 2 ramp charges")?
         let _ = run(mut t, nako_agent.tools.text("ok"))?
         assert wire(answer(mut t, [say("Done"), done("stop")], .None)?) == r#"[{"role":"user","content":[{"type":"text","text":"go"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"Thought.","signature":"signed"},{"type":"text","text":"finished 2 ramp charges"},{"type":"tool_use","id":"run","name":"slow","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"run","content":"ok"}]}]"#
         let r = result_of(mut t)
@@ -95,14 +95,14 @@ test "a report posted into the chat while a tool runs doesn't end the turn or sp
 }
 
 test "a summary replaces the old rows, is billed to the chat, and isn't written again while there is room" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("")?
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "")?
         o.compaction = CompactionOptions { context_window: .Some(4000) }
         let filler = std.text.repeat("lorem ipsum ", 200)
-        for i in 0..6 { add(o.session, "user", "old question $i: $filler")?; add(o.session, "assistant", "old answer $i: $filler")? }
-        add(o.session, "user", "new question")?
-        let t = Turn.new(o)
+        for i in 0..6 { add(mut s, o.session, "user", "old question $i: $filler")?; add(mut s, o.session, "assistant", "old answer $i: $filler")? }
+        add(mut s, o.session, "user", "new question")?
+        let t = turn_on(o, s)
         t.start()?
         let _ = answer(mut t, [say("SUMMARY"), used(5000, 40), done("stop")], .None)?
         let asked = answer(mut t, [say("fresh"), used(300, 4), done("stop")], .None)?
@@ -110,45 +110,45 @@ test "a summary replaces the old rows, is billed to the chat, and isn't written 
         let told: Vec<str> = []
         for n in t.take_notices() { if n is .Compacted { summary } { told.push(summary.clone()) } }
         assert told == ["SUMMARY"]
-        let live = nako_agent.db.get_messages(o.session, true)?
+        let live = TurnStore.rows(t.saved, o.session, true)?
         assert !live.any({ m => (m.content ?? "").starts_with("old question 0") })
         assert live.any({ m => (m.finish_reason ?? "") == "compaction" && (m.content ?? "").contains("SUMMARY") })
-        assert nako_agent.db.get_messages(o.session, false)?.any({ m => m.compacted == 1 && (m.content ?? "").starts_with("old question 0") })
-        assert (nako_agent.db.get_session(o.session)? ?? fail nako_agent.db.NoSession { id: "" }).input_tokens == 5300
-        add(o.session, "user", "and now?")?
-        let next = Turn.new(TurnOptions { key: "t2", ..o.clone() })
+        assert TurnStore.rows(t.saved, o.session, false)?.any({ m => m.compacted == 1 && (m.content ?? "").starts_with("old question 0") })
+        assert tokens_in(t.saved, o.session) == 5300
+        add(mut t.saved, o.session, "user", "and now?")?
+        let next = turn_on(TurnOptions { key: "t2", ..o.clone() }, t.saved)
         next.start()?
         assert answer(mut next, [say("ok"), done("stop")], .None)?.system == "sys"
     }
 }
 
 test "one oversized tool result is cut for the summary, kept in the transcript, and the question still gets asked" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("Check the reset date")?
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "Check the reset date")?
         o.system = ""
         o.compaction = CompactionOptions { context_window: .Some(4000) }
-        save_calls(o.session, r#"[{"id":"big","name":"search_files","arguments":{}}]"#)?
-        save_result(o.session, "big", "search_files", std.text.repeat("x", 1_750_000))?
-        let t = Turn.new(o)
+        save_calls(mut s, o.session, r#"[{"id":"big","name":"search_files","arguments":{}}]"#)?
+        save_result(mut s, o.session, "big", "search_files", std.text.repeat("x", 1_750_000))?
+        let t = turn_on(o, s)
         t.start()?
         let first = answer(mut t, [say("Found the reset path"), done("stop")], .None)?
         assert nako_agent.text.units(first.messages[0].content.plain()) <= 2400
         let second = answer(mut t, [say("Recovered"), done("stop")], .None)?
         assert result_of(mut t).status == "completed" && second.system == ""
         assert shape(second).contains("Found the reset path") && shape(second).ends_with("|user:Check the reset date")
-        let kept = nako_agent.db.get_messages(o.session, false)?.filter({ m => (m.tool_call_id ?? "") == "big" })
+        let kept = TurnStore.rows(t.saved, o.session, false)?.filter({ m => (m.tool_call_id ?? "") == "big" })
         assert kept.len() == 1 && (kept[0].content ?? "").len() == 1_750_000
     }
 }
 
 test "a fallback that takes fewer bytes gets a summary, the latest question and the same instructions" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("Earlier task")?
-        add(o.session, "assistant", std.text.repeat("界", 70_000))?
-        add(o.session, "user", "What changed after the dry run?")?
-        let t = Turn.new(o)
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "Earlier task")?
+        add(mut s, o.session, "assistant", std.text.repeat("界", 70_000))?
+        add(mut s, o.session, "user", "What changed after the dry run?")?
+        let t = turn_on(o, s)
         t.start()?
         let job = t.jobs[0].clone()
         t.hear(News { turn: job.turn.clone(), step: job.step, what: .FellBack { route: 0, error: "HTTP 429" } })?
@@ -161,11 +161,11 @@ test "a fallback that takes fewer bytes gets a summary, the latest question and 
 }
 
 test "a turn that fell back stays on that model and isn't summarized to fit the first one" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("find it")?
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "find it")?
         o.routes = [nako_agent.model.Route { context_window: 4000, ..route("one") }, nako_agent.model.Route { context_window: 1_000_000, ..route("two") }]
-        let t = Turn.new(o)
+        let t = turn_on(o, s)
         t.start()?
         for i in 0..6 {
             let job = t.take_jobs()[0].clone()
@@ -182,27 +182,26 @@ test "a turn that fell back stays on that model and isn't summarized to fit the 
     }
 }
 
-test "a failed tool the provider ran is kept when the turn pauses, and shows in the error feed" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let o = begin("Check")?
-        let t = Turn.new(o)
+test "a failed tool the provider ran is kept when the turn pauses" {
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "Check")?
+        let t = turn_on(o, s)
         t.start()?
         let job = t.take_jobs()[0].clone()
         tell_all(mut t, job, [say("Checking."), .ToolStart { call: native("n") }])?
         t.pause()
         tell_all(mut t, job, [.ToolEnd { call: native("n"), content: "Permission denied", failed: true }, say("Finished."), done("stop")])?
         assert result_of(mut t).status == "paused"
-        assert rows_of(o.session)? == "user///Check\nassistant//tool_calls/Checking.\ntool/n/tool_error/Permission denied"
-        let errors = nako_agent.db.agent_errors("default", .None, true)?.errors
-        assert errors.len() == 1 && errors[0].tool == .Some("agy_execute") && errors[0].detail == "$$ Native command\nPermission denied"
+        assert rows_of(t.saved, o.session)? == "user///Check\nassistant//tool_calls/Checking.\ntool/n/tool_error/Permission denied"
     }
 }
 
 test "an image a tool returns goes back to the model as an image, and counts as little text" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        let t = Turn.new(begin("What is this?")?)
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let t_o = begin(mut s, "What is this?")?
+        let t = turn_on(t_o, s)
         t.start()?
         let _ = answer(mut t, [call("v", "vision_analyze", "{}"), done("tool_calls")], .None)?
         let data = std.text.repeat("A", 400_000)

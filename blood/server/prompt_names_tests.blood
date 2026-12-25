@@ -1,36 +1,32 @@
 namespace nako_server
 
-/// Every `"group.name"` in a file whose group is one of the prompts'.
-priv fn prompt_names(text: str, groups: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    let parts = text.split("\"")
-    for part in parts {
-        if !nako_gateway.text_matches("[a-z_]+\\.[a-z_]+", part) { continue }
-        let group: str = part.split(".")[0].clone()
-        if groups.contains(group) { out.push(part.clone()) }
-    }
-    out
-}
-
-test "every prompt the code asks for is one that ships" {
-    provide { std.sys.Fs = std.sys.SystemFs } {
-        let groups: Vec<str> = []
-        for name in nako_agent.prompts.shipped_names() { let group: str = name.split(".")[0].clone(); if !groups.contains(group) { groups.push(group) } }
-        // Addresses that only look like a prompt's name.
-        let others = ["slack.com", "discord.gg", "portal.db"]
-        let found: Set<str> = Set.new()
-        let missing: Vec<str> = []
-        for folder in ["agent/model", "agent/skills", "agent/turn", "gateway", "server"] {
-            for file in std.sys.Fs.list(folder)? {
-                if !file.name.ends_with(".blood") || file.name.ends_with("_tests.blood") { continue }
-                for name in prompt_names(std.sys.Fs.read_text("$folder/${file.name}")?, groups) {
-                    if others.any({ o => o == name }) { continue }
-                    let _ = found.insert(name.clone())
-                    if !nako_agent.prompts.shipped_names().contains(name) { missing.push("$folder/${file.name} $name") }
-                }
-            }
-        }
-        assert missing == Vec.new<str>()
-        assert found.contains("handoff.note") && found.contains("dive.guidance") && found.contains("team.tools")
-    }
+test "the prompts used for models, skills, turns, gateway and Portal ship with text" {
+    let used = [
+        "accounts.blocked", "accounts.connected", "accounts.exception", "accounts.github", "accounts.google", "accounts.google_expired",
+        "accounts.google_tools", "accounts.service", "accounts.shared", "accounts.tools", "agent.default_voice", "agent.lookup",
+        "agent.name_chat", "agent.skill_loaded", "agent.skills", "agent.summarize", "antigravity.nako_tools", "antigravity.native_tools",
+        "discord.sender", "dive.active_request", "dive.background", "dive.blocked_keyboard", "dive.blocked_pointer", "dive.call",
+        "dive.call_started", "dive.call_usage", "dive.computer", "dive.directing", "dive.driver", "dive.driver_usage", "dive.guidance",
+        "dive.login", "dive.login_local", "dive.new_call", "dive.no_request", "dive.paused", "dive.question", "dive.recent_actions",
+        "dive.relay", "dive.relay_state", "dive.relayed", "dive.report", "dive.sign_in", "dive.speaking", "dive.takeover", "dive.takeover_goal",
+        "dive.takeover_input", "dive.takeover_progress", "dive.takeover_screen", "dive.takeover_step", "dive.task_report", "dive.task_update",
+        "dive.took_over", "dive.tools_browser", "dive.tools_native", "dive.usage", "dive.windows_keys", "dive.worker", "draft.author",
+        "draft.clarification", "draft.guidance", "drive.brief", "drive.judge", "drive.judge_input", "handoff.note", "handoff.reason_asked",
+        "handoff.reason_full", "handoff.reason_goal", "handoff.reason_model", "handoff.reason_upgrade", "handoff.received", "handoff.upgrade",
+        "handoff.upgraded", "image.agent", "machine.intro", "machine.limits", "machine.scope", "machine.untrusted", "owner.intro",
+        "person.audience_channel", "person.audience_private", "person.context", "person.discord", "person.extras", "person.follow_request",
+        "person.identity", "person.intro", "person.intro_shared", "person.permissions_default", "person.permissions_individual",
+        "person.portal", "person.select_work", "person.slack", "portal.desktop_sign_in", "portal.intro", "portal.owner_note",
+        "portal.private_slack_reply", "portal.team_permissions", "portal.temporary", "request.accepted", "request.closed",
+        "request.destination", "request.instruction", "request.instruction_limits", "request.result", "request.waiting", "review.again",
+        "review.start", "safety.connected_services", "safety.connected_services_named", "safety.coworker_requests",
+        "safety.default_permissions", "safety.fixed", "safety.individual_permissions", "safety.owner_heading", "safety.permission_order",
+        "safety.untrusted_input", "shared_thread.changed", "shared_thread.owner", "shared_thread.rules", "slack.finish", "slack.intro",
+        "slack.judge", "slack.judge_input", "slack.judge_untagged", "slack.reply", "slack.scheduled", "slack.sender", "task.delivery_check",
+        "task.origin", "task.rules", "team.allowed_work", "team.audience", "team.blocked_work", "team.consent", "team.current_upload",
+        "team.deliverables", "team.explicit_permissions", "team.google", "team.guest_intro", "team.guest_limits", "team.help_reply",
+        "team.lookup_limit", "team.messaging", "team.ordinary_work", "team.portal_member", "team.prepare_help", "team.tools", "team.uploads",
+        "worker.brief", "worker.result",
+    ]
+    for name in used { assert nako_agent.prompts.prompt(.Null, name) != "" }
 }

@@ -51,11 +51,11 @@ fn run_turn(url: str, home: str, cwd: str, stop_ms: u64, move_to: str, via: str,
         let w4 = fork { nako_agent.turn.work(jobs, news) }
         defer { w1.join_ok(); w2.join_ok(); w3.join_ok(); w4.join_ok() }
         defer jobs.close()
-        turn.start()?
+        provide { nako_agent.turn.TurnStore.Db } { turn.start()? }
         while !turn.is_over() {
             for job in turn.take_jobs() { let _ = jobs.send(job.clone()) }
-            while news.try_recv() is .Ok(item) { turn.hear(item)? }
-            if stop_ms > 0 && std.sys.Clock.now() - started > stop_ms * 1_000_000 { turn.stop()? }
+            while news.try_recv() is .Ok(item) { provide { nako_agent.turn.TurnStore.Db } { turn.hear(item)? } }
+            if stop_ms > 0 && std.sys.Clock.now() - started > stop_ms * 1_000_000 { provide { nako_agent.turn.TurnStore.Db } { turn.stop()? } }
             std.sys.Clock.sleep(std.time.millis(2))
         }
         took = (std.sys.Clock.now() - started) / 1_000_000

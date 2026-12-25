@@ -15,7 +15,7 @@ pub struct Opened { pub row: nako_agent.db.Session, trace: nako_agent.turn.TurnT
 pub struct Run<W: Discard> { pub session: str, pub turn: nako_agent.turn.Turn, pub with: W }
 
 /// `live` holds one turn per chat, by its session.
-pub struct Runner<W: Discard> { live: Map<str, Run<W>> = Map.new(), ended: Vec<RunEnd> = [], traces: Vec<nako_agent.db.SavedTrace> = [], build: str = "" }
+pub struct Runner<W: Discard> { pub live: Map<str, Run<W>> = Map.new(), ended: Vec<RunEnd> = [], pub traces: Vec<nako_agent.db.SavedTrace> = [], pub build: str = "" }
 
 /// What a finished turn means for its chat.
 priv fn read_end(key: str, session: str, r: nako_agent.turn.TurnResult) -> RunEnd {
@@ -62,10 +62,16 @@ priv fn keep_run<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.Job
     if !run.turn.is_over() { r.live.insert(run.session.clone(), move run) }
 }
 
+/// The chat whose running turn has this key.
+pub fn Runner.session_of<W>(r: Runner<W>, key: str) -> Option<str> {
+    for session in r.live.keys() { if r.live.get_view(session) is .Some(run) && run.turn.options.key == key { return .Some(session.clone()) } }
+    .None
+}
+
 /// Takes out the turn with this key.
 pub fn Runner.take_turn<W>(mut r: Runner<W>, key: str) -> Option<Run<W>> {
-    for session in r.live.keys() { if r.live.get_view(session) is .Some(run) && run.turn.options.key == key { return r.live.remove(session) } }
-    .None
+    let session = r.session_of(key) ?? return .None
+    r.live.remove(session)
 }
 
 /// Takes one piece of news from the workers. False when there is none.

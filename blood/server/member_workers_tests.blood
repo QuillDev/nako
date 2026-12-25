@@ -35,7 +35,7 @@ test "findings follow a member's chat that moved to a new thread while its worke
             let old = nako_agent.db.get_session(member_made("ann", "member", "topic")?)? ?? fail Refused { status: 500, message: "no chat" }
             let _ = member_inbound(desk, jobs, setup, old, Inbound { session: old.id.clone(), chat: "topic", text: "count the boxes", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } })?
             let .Ok(first) = jobs.try_recv() else { fail Refused { status: 500, message: "no first turn" } }
-            let route = desk.with_mutex({ mut d => match d.turns.get_view(old.id) { .Some(l) => match l.member { .Some(m) => m.route.clone(), .None => "" }, .None => "" } })
+            let route = desk.with_mutex({ mut d => match d.runner.live.get_view(old.id) { .Some(l) => match l.with.member { .Some(m) => m.route.clone(), .None => "" }, .None => "" } })
             let made = nako_gateway.open_worker(route, nako_gateway.parse_json("{\"brief\":\"count them\"}")?)?
             queue_work(desk, MemberWork { session: made.id.clone(), route, private: true, text: made.text.clone(), sender: nako_agent.db.Sender { kind: "thread", id: .Some(old.id.clone()) } })
             finish_reply(desk, jobs, first, "Sent a worker.")?

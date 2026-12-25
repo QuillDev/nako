@@ -57,7 +57,7 @@ test "a member's turn goes on under a new team model with what they said meanwhi
                 }
                 let want: Vec<str> = match change { "none" | "unrelated" => ["Seven boxes."], "model" => ["Eight boxes."], "stop" => [], _ => [nako_gateway.ACCESS_CHANGED.clone()] }
                 assert answers_in(row.id)? == want
-                assert jobs.try_recv() is .Err(_) && !desk.with_mutex({ mut d => d.turns.contains(row.id) })
+                assert jobs.try_recv() is .Err(_) && !desk.with_mutex({ mut d => d.runner.live.contains(row.id) })
             }
         }
     }
@@ -97,7 +97,7 @@ test "a switch that fails still ends the member's turn, and leaves a chat anothe
                 if how == "database" { let _ = sql"DROP TRIGGER full".exec()? }
                 let ends: Vec<str> = [o.clone() for o in desk.with_mutex({ mut d => [match n { .TurnFinished { outcome, .. } => outcome.clone(), _ => "" } for n in d.news] }) if o != ""]
                 assert ends == [if how == "taken" { "cancelled" } else { "failure" }]
-                assert !desk.with_mutex({ mut d => d.turns.contains(row.id) }) && jobs.try_recv() is .Err(_)
+                assert !desk.with_mutex({ mut d => d.runner.live.contains(row.id) }) && jobs.try_recv() is .Err(_)
                 assert nako_agent.db.get_messages(row.id, false)?.len() == before
                 assert nako_agent.db.get_kv(key)? == (if how == "taken" { Option<str>.Some(theirs) } else { Option<str>.None })
             }
@@ -125,7 +125,7 @@ test "a private worker whose settings changed goes on and reports once, or repor
                 let row = nako_agent.db.get_session(member_made("ann", "member", "asks-$preset")?)? ?? fail Refused { status: 500, message: "no chat" }
                 let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "asks-$preset", text: "count the boxes", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } })?
                 let .Ok(first) = jobs.try_recv() else { fail Refused { status: 500, message: "no first call" } }
-                let route = desk.with_mutex({ mut d => match d.turns.get_view(row.id) { .Some(l) => match l.member { .Some(m) => m.route.clone(), .None => "" }, .None => "" } })
+                let route = desk.with_mutex({ mut d => match d.runner.live.get_view(row.id) { .Some(l) => match l.with.member { .Some(m) => m.route.clone(), .None => "" }, .None => "" } })
                 let made = nako_gateway.open_worker(route, nako_gateway.parse_json("{\"brief\":\"count them\"}")?)?
                 queue_work(desk, MemberWork { session: made.id.clone(), route, private: true, text: made.text.clone(), sender: nako_agent.db.Sender { kind: "thread", id: .Some(row.id.clone()) } })
                 finish_reply(desk, jobs, first, "Sent a worker.")?

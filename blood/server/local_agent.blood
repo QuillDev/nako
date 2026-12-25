@@ -6,10 +6,10 @@ namespace nako_server
 /// empty unless another server may share the home.
 pub struct AgentSetup { pub build: str = "", pub server: str = "", pub read_only: bool = false, pub reach: nako_agent.model.Reach, pub home: str, pub cwd: str, pub background: bool }
 
+/// What the Portal keeps beside a running turn.
 priv struct Live {
     account: str,
     chat: str,
-    turn: nako_agent.turn.Turn,
     reply_id: str,
     /// Text since the last tool started. It goes out whole, not as it streams.
     round: str = "",
@@ -46,14 +46,14 @@ priv struct SendWait { ticket: u64, key: str, id: str, at: u64, accepted: Option
 /// Results nobody asked for are dropped after this long, past any wait for one.
 priv const KEEP_SENDS_NS: u64 = 600_000_000_000
 
-pub struct Desk { priv traces: Vec<nako_agent.db.SavedTrace> = [], priv sends: Vec<SendWait> = [], priv last_send: u64 = 0, priv turns: Map<str, Live>, priv news: Vec<AgentEvent>, priv replies: nako_gateway.PortalReplies, priv renewed: u64 = 0, priv held_notes: Vec<nako_agent.tools.JobNotice> = [], priv names: Vec<Naming> = [], priv members_checked: u64 = 0, priv team_read_ms: u64 = 0, priv member_jobs: Map<str, MemberTurn>, priv work: Vec<MemberWork> = [], priv drain: Drain = Drain {}, priv looked: bool = false, priv cut_off: Vec<str> = [], priv team: Vec<nako_gateway.ActiveMember> = [], priv owner_calls: Vec<OwnerCall> = [], priv own_done: Vec<(str, std.json.Value)> = [] }
+pub struct Desk { priv runner: nako_gateway.Runner<Live> = nako_gateway.Runner {}, priv sends: Vec<SendWait> = [], priv last_send: u64 = 0, priv news: Vec<AgentEvent>, priv replies: nako_gateway.PortalReplies, priv renewed: u64 = 0, priv held_notes: Vec<nako_agent.tools.JobNotice> = [], priv names: Vec<Naming> = [], priv members_checked: u64 = 0, priv team_read_ms: u64 = 0, priv member_jobs: Map<str, MemberTurn>, priv work: Vec<MemberWork> = [], priv drain: Drain = Drain {}, priv looked: bool = false, priv cut_off: Vec<str> = [], priv team: Vec<nako_gateway.ActiveMember> = [], priv owner_calls: Vec<OwnerCall> = [], priv own_done: Vec<(str, std.json.Value)> = [] }
 
 /// An `owner_requests` call waiting for the server's tick. Answering can start another chat's turn, so it can't happen while a turn is being handled.
 priv struct OwnerCall { session: str, turn: str, step: u64, index: u64, args: std.json.Value,
     /// Set when a worker waits for the answer instead of the turn.
     ask: str = "" }
 
-pub fn Desk.new() -> Desk { Desk { turns: Map.new(), member_jobs: Map.new(), news: [], replies: nako_gateway.PortalReplies {} } }
+pub fn Desk.new() -> Desk { Desk { member_jobs: Map.new(), news: [], replies: nako_gateway.PortalReplies {} } }
 
 /// `said` is what was typed, without the lines that name files.
 priv struct Prompt { text: str, images: Option<str>, said: str = "" }
@@ -270,9 +270,9 @@ priv fn desktop_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str
 }
 
 /// Whether the person behind a restricted turn may still have it go on. Asked before every model call and tool, and before the reply.
-priv fn may_go_on(live: Live, session: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
-    if live.member is .Some(m) { if !member_may_go_on(m) { return false } }
-    live.seat.is_none() || nako_gateway.machine_chat_open(session, live.account)
+priv fn may_go_on(live: nako_gateway.Run<Live>, session: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    if live.with.member is .Some(m) { if !member_may_go_on(m) { return false } }
+    live.with.seat.is_none() || nako_gateway.machine_chat_open(session, live.with.account)
 }
 
 /// Saves the message and starts its turn.
@@ -295,7 +295,7 @@ priv fn begin(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channe
     turn.begin()?
     let said: Option<nako_gateway.TurnAsk> = if sender.kind == "user" && (sender.id ?? "") == "owner" { .Some(nako_gateway.TurnAsk { session: row.clone(), requester: "owner", text: prompt.text.clone(), row: saved.id, event: .None }) } else { .None }
     desk.with_mutex { mut d => d.news.push(AgentEvent.TurnStarted { chat: chat.clone() }) }
-    let _ = settle(desk, jobs, row.id, Live { account: row.account_id.clone(), chat: chat.clone(), turn, reply_id: new_id(), sender: sender.clone(), claim: claim.clone(), said, seat: seat.clone() })?
+    let _ = settle(desk, jobs, row.id, nako_gateway.Run { session: row.id.clone(), turn: turn, with: Live { account: row.account_id.clone(), chat: chat.clone(), reply_id: new_id(), sender: sender.clone(), claim: claim.clone(), said, seat: seat.clone() } })?
     saved
 }
 
@@ -311,23 +311,23 @@ priv fn tool_summary(args: std.json.Value) -> str {
     nako_agent.text.head(found.split("\n")[0], 80)
 }
 
-priv fn send_text(mut live: Live, mut news: Vec<AgentEvent>, text: str) {
-    live.sent = text.clone()
-    news.push(AgentEvent.Outgoing { chat: live.chat.clone(), id: live.reply_id.clone(), text: text.clone() })
+priv fn send_text(mut live: nako_gateway.Run<Live>, mut news: Vec<AgentEvent>, text: str) {
+    live.with.sent = text.clone()
+    news.push(AgentEvent.Outgoing { chat: live.with.chat.clone(), id: live.with.reply_id.clone(), text: text.clone() })
 }
 
-priv fn change_access(desk: std.sync.Shared<std.sync.Mutex<Desk>>, live: Live, name: str, args: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let .Some(ask) = live.said else { return nako_agent.tools.error("Private owner message required.") }
+priv fn change_access(desk: std.sync.Shared<std.sync.Mutex<Desk>>, live: nako_gateway.Run<Live>, name: str, args: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let .Some(ask) = live.with.said else { return nako_agent.tools.error("Private owner message required.") }
     let sent = nako_gateway.SentMessage { id: "", workspace: .None, bot: .None, thread: .None, channel_type: .None, text: ask.text.clone() }
-    nako_gateway.call_access_tool(nako_gateway.OwnerTurn { ask: ask.clone(), sent, joined: live.joined }, name, args, desk.with_mutex({ mut d => d.team.clone() }))
+    nako_gateway.call_access_tool(nako_gateway.OwnerTurn { ask: ask.clone(), sent, joined: live.with.joined }, name, args, desk.with_mutex({ mut d => d.team.clone() }))
 }
 
 /// Runs a call to one of the turn's own tools that came through a worker, by the same rules as one its model makes directly. None when `owner_requests` answers later.
-priv fn run_own_ask(desk: std.sync.Shared<std.sync.Mutex<Desk>>, ask: nako_gateway.OwnAsk, live: Live) -> Option<std.json.Value> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error } {
+priv fn run_own_ask(desk: std.sync.Shared<std.sync.Mutex<Desk>>, ask: nako_gateway.OwnAsk, live: nako_gateway.Run<Live>) -> Option<std.json.Value> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error } {
     let o = live.turn.options.clone()
     if o.disabled.contains(ask.name) || !o.tools.any({ s => s.name == ask.name }) { return .Some(nako_agent.tools.error("Unknown tool \"${ask.name}\"")) }
-    if live.claim is .Some(c) { let held: Option<()> = try nako_agent.db.check_claim(c); if held is .None { return .Some(nako_agent.tools.error("Chat unavailable")) } }
-    if live.member is .Some(m) {
+    if live.with.claim is .Some(c) { let held: Option<()> = try nako_agent.db.check_claim(c); if held is .None { return .Some(nako_agent.tools.error("Chat unavailable")) } }
+    if live.with.member is .Some(m) {
         if !may_go_on(live, ask.session) { return .Some(nako_agent.tools.error("Chat unavailable")) }
         return .Some(if m.own.contains(ask.name) { call_member_tool(m, nako_agent.db.ToolCall { id: ask.id.clone(), name: ask.name.clone(), arguments: ask.args.clone() }) } else { nako_agent.tools.error("Unknown tool \"${ask.name}\"") })
     }
@@ -350,7 +350,7 @@ priv fn answer_own_asks(desk: std.sync.Shared<std.sync.Mutex<Desk>>, posts: std.
         out
     }
     for ask in fresh {
-        let live = desk.with_mutex({ mut d => match d.turns.get_view(ask.session) { .Some(l) if l.turn.options.key == ask.turn && !l.lost => Option<Live>.Some(l.to_owned()), _ => Option<Live>.None } })
+        let live = desk.with_mutex({ mut d => match d.runner.live.get_view(ask.session) { .Some(l) if l.turn.options.key == ask.turn && !l.with.lost => Option<nako_gateway.Run<Live>>.Some(l.to_owned()), _ => Option<nako_gateway.Run<Live>>.None } })
         let said: Option<std.json.Value> = .Some(nako_agent.tools.error("Chat unavailable"))
         if live is .Some(l) { said = try { run_own_ask(desk, ask, l)? } catch { _ => Option<std.json.Value>.Some(nako_agent.tools.error("The database failed.")) } }
         if said is .Some(v) { ready.push((ask.id.clone(), v.clone())) }
@@ -360,15 +360,15 @@ priv fn answer_own_asks(desk: std.sync.Shared<std.sync.Mutex<Desk>>, posts: std.
 
 /// Sends the turn's new work to the workers. The tools that hand a request's result back write to the database, so they
 /// run here instead, and only in the chats that were given them.
-priv fn hand_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, mut live: Live) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error } {
+priv fn hand_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, mut live: nako_gateway.Run<Live>) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error } {
     while true {
         let work = live.turn.take_jobs()
         if work.len() == 0 { return }
-        if (live.member.is_some() || live.seat.is_some()) && !may_go_on(live, session) {
-            if live.member is .Some(m) && still_admitted(m, session) { live.turn.leave()? } else { live.lost = true; live.turn.stop()? }
+        if (live.with.member.is_some() || live.with.seat.is_some()) && !may_go_on(live, session) {
+            if live.with.member is .Some(m) && still_admitted(m, session) { live.turn.leave()? } else { live.with.lost = true; live.turn.stop()? }
             return
         }
-        if live.member is .Some(m) {
+        if live.with.member is .Some(m) {
             for job in work {
                 let .Tool { index, call } = job.work else { let _ = jobs.send(job.clone()); continue }
                 if m.workers.contains(call.name) || (!m.guest && !m.own.contains(call.name)) { let _ = jobs.send(job.clone()); continue }
@@ -400,7 +400,7 @@ priv fn hand_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Cha
 }
 
 /// Asks an accepted request's chat, once per turn, for the result it still owes. The question and its answer stay out of the chat's view.
-priv fn ask_for_result(session: str, mut live: Live, question: str) needs { sql.Db, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error } {
+priv fn ask_for_result(session: str, mut live: nako_gateway.Run<Live>, question: str) needs { sql.Db, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error } {
     let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(question.clone()), display_kind: .Some("delivery_check"), sender: .Some(nako_agent.db.Sender { kind: "agent", id: .None }) })?
     let options = live.turn.options.clone()
     options.key = new_id()
@@ -408,41 +408,41 @@ priv fn ask_for_result(session: str, mut live: Live, question: str) needs { sql.
     let next = nako_agent.turn.Turn.new(options)
     next.follow(live.turn)
     live.turn = next
-    live.asked = true
-    live.reply_id = new_id()
+    live.with.asked = true
+    live.with.reply_id = new_id()
     live.turn.begin()?
 }
 
 /// Hands out the turn's new work, tells the Portal its news, and keeps the turn unless it is over. Answers with the
 /// note when the chat must go on in a new thread, which only a model's reply leads to.
-priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, move live: Live) -> Option<nako_agent.turn.Handoff>
+priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, move live: nako_gateway.Run<Live>) -> Option<nako_agent.turn.Handoff>
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error }
 {
     hand_out(desk, jobs, session, mut live)?
     let question = ""
     let news: Vec<AgentEvent> = []
-    let private = live.member.is_some()
+    let private = live.with.member.is_some()
     let moved: Option<nako_agent.turn.Handoff> = .None
     for note in live.turn.take_notices() {
         match note {
             // A teammate's window gets only the finished answer, never what went on around the tools.
             .Text { text } => if !private {
-                live.round.push(text)
-                if is_dive_chat(live.chat) { news.push(AgentEvent.Draft { chat: live.chat.clone(), text: live.round.clone() }) }
+                live.with.round.push(text)
+                if is_dive_chat(live.with.chat) { news.push(AgentEvent.Draft { chat: live.with.chat.clone(), text: live.with.round.clone() }) }
             },
             .ToolStarted { call } => {
-                if live.round != "" { let said = std.mem.take(mut live.round); send_text(mut live, mut news, said) }
+                if live.with.round != "" { let said = std.mem.take(mut live.with.round); send_text(mut live, mut news, said) }
                 news.push(AgentEvent.Tool { session: session.clone(), tool: LiveTool { id: call.id.clone(), name: call.name.clone(), context: if private { "" } else { tool_summary(call.arguments) }, state: "running" } })
             }
             .ToolFinished { call, failed, .. } => {
-                live.reply_id = new_id()
+                live.with.reply_id = new_id()
                 news.push(AgentEvent.Tool { session: session.clone(), tool: LiveTool { id: call.id.clone(), name: call.name.clone(), context: if private { "" } else { tool_summary(call.arguments) }, state: if failed { "failed" } else { "done" } } })
             }
             .SendSettled { id, accepted } => { let key = live.turn.options.key.clone(); desk.with_mutex { mut d => for w in mut d.sends { if w.key == key && w.id == id && w.accepted.is_none() { w.accepted = .Some(accepted) } } } }
-            .Steered { id, row_id, .. } => news.push(AgentEvent.Steered { chat: live.chat.clone(), id: id.clone(), row_id: .Some(row_id) }),
+            .Steered { id, row_id, .. } => news.push(AgentEvent.Steered { chat: live.with.chat.clone(), id: id.clone(), row_id: .Some(row_id) }),
             .Ask { ask } => {
                 // The chat may be set to approve everything.
-                if nako_agent.db.get_kv("yolo:portal:default:${live.chat}")? == .Some("1") {
+                if nako_agent.db.get_kv("yolo:portal:default:${live.with.chat}")? == .Some("1") {
                     if live.turn.answer_ask(ask.id) { nako_agent.model.AgyDesk.answer(ask.id, "once") }
                     continue
                 }
@@ -450,45 +450,45 @@ priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chann
                 o.push("description", nako_agent.tools.text(ask.title))
                 o.push("command", nako_agent.tools.text(ask.command))
                 o.push("choices", nako_agent.tools.text_list(ask.choices))
-                news.push(AgentEvent.Ask { chat: live.chat.clone(), request: PortalRequest { id: ask.id.clone(), method: "approval", params: o.finish().encode(), answerable: true } })
+                news.push(AgentEvent.Ask { chat: live.with.chat.clone(), request: PortalRequest { id: ask.id.clone(), method: "approval", params: o.finish().encode(), answerable: true } })
             }
             .AskClosed { id } => news.push(AgentEvent.Settled { id: id.clone() }),
             .HandoffStarted => news.push(AgentEvent.Tool { session: session.clone(), tool: LiveTool { id: "handoff", name: "handoff", context: "", state: "running" } }),
             .Finished { result } => {
                 if result.handoff.is_some() { moved = result.handoff.clone(); continue }
-                if result.status == "switched" { live.switching = true; continue }
+                if result.status == "switched" { live.with.switching = true; continue }
                 if result.status == "paused" {
                     // Goes on after the restart.
-                    live.paused = true
+                    live.with.paused = true
                     keep_portal_turn(session, live)?
                     note_trace(desk, live, "cancelled")
-                    name_from_reply(desk, jobs, live.account, live.chat, "")
-                    news.push(AgentEvent.TurnFinished { chat: live.chat.clone(), outcome: "cancelled" })
+                    name_from_reply(desk, jobs, live.with.account, live.with.chat, "")
+                    news.push(AgentEvent.TurnFinished { chat: live.with.chat.clone(), outcome: "cancelled" })
                     continue
                 }
                 let outcome = if result.status == "completed" { "success" } else if result.status == "interrupted" { "cancelled" } else { "failure" }
-                let member = live.member.clone()
-                if (member.is_some() || live.seat.is_some()) && (live.lost || (outcome == "success" && !may_go_on(live, session))) { outcome = "failure"; live.lost = true }
+                let member = live.with.member.clone()
+                if (member.is_some() || live.with.seat.is_some()) && (live.with.lost || (outcome == "success" && !may_go_on(live, session))) { outcome = "failure"; live.with.lost = true }
                 let text = result.text.clone()
                 if outcome == "failure" {
                     let why = if result.error != "" { result.error.clone() } else if result.status == "max-turns" { "Reached the tool-round limit" } else { result.status.clone() }
                     // A member never sees why: it could name a path or a login of this machine.
-                    text = if result.provider_down { nako_agent.turn.PROVIDER_DOWN.clone() } else if member is .Some(m) { if live.lost && m.route != "" { nako_gateway.ACCESS_CHANGED.clone() } else { MEMBER_FAILED.clone() } } else if result.status == "refused" { result.text.clone() } else { "The turn failed: $why" }
+                    text = if result.provider_down { nako_agent.turn.PROVIDER_DOWN.clone() } else if member is .Some(m) { if live.with.lost && m.route != "" { nako_gateway.ACCESS_CHANGED.clone() } else { MEMBER_FAILED.clone() } } else if result.status == "refused" { result.text.clone() } else { "The turn failed: $why" }
                     // A refused command already saved its answer.
                     if result.status != "refused" {
                         let row = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "assistant", content: .Some(text.clone()), finish_reason: .Some("failure") })?
                         // The owner's message never reached a model, so sending it again repeats nothing.
-                        if result.status == "error" && result.rounds == 1 && result.provider == "" && live.said.is_some() && !live.asked { nako_agent.db.set_kv("never_started:$session", "${row.id}")? }
+                        if result.status == "error" && result.rounds == 1 && result.provider == "" && live.with.said.is_some() && !live.with.asked { nako_agent.db.set_kv("never_started:$session", "${row.id}")? }
                     }
                 }
                 // What follows the question about a missing result isn't a reply to the owner.
-                if text != "" && text != live.sent && !(live.asked && outcome == "success") { send_text(mut live, mut news, text) }
-                if outcome == "success" && !live.asked && member.is_none() && live.turn.options.command.is_none() { question = try { nako_gateway.request_check(session)? } catch { nako_gateway.Refused { .. } => "", err => fail err } }
+                if text != "" && text != live.with.sent && !(live.with.asked && outcome == "success") { send_text(mut live, mut news, text) }
+                if outcome == "success" && !live.with.asked && member.is_none() && live.turn.options.command.is_none() { question = try { nako_gateway.request_check(session)? } catch { nako_gateway.Refused { .. } => "", err => fail err } }
                 if question != "" { continue }
                 note_trace(desk, live, outcome)
-                if member is .Some(m) && m.private && !live.paused { return_findings(desk, session, m.route, outcome, text) }
-                name_from_reply(desk, jobs, live.account, live.chat, if outcome == "success" { result.text.clone() } else { "" })
-                news.push(AgentEvent.TurnFinished { chat: live.chat.clone(), outcome })
+                if member is .Some(m) && m.private && !live.with.paused { return_findings(desk, session, m.route, outcome, text) }
+                name_from_reply(desk, jobs, live.with.account, live.with.chat, if outcome == "success" { result.text.clone() } else { "" })
+                news.push(AgentEvent.TurnFinished { chat: live.with.chat.clone(), outcome })
             }
             _ => {}
         }
@@ -499,21 +499,21 @@ priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chann
         return settle(desk, jobs, session, move live)?
     }
     // Nobody watches a private worker.
-    if live.member is .Some(m) && m.private { news = [] }
-    let over = live.turn.is_over() && !live.switching
+    if live.with.member is .Some(m) && m.private { news = [] }
+    let over = live.turn.is_over() && !live.with.switching
     desk.with_mutex { mut d => d.news.append_move(move news); if over { d.replies.due = true } }
-    if over && live.member is .Some(m) && !m.guest { desk.with_mutex { mut d => d.member_jobs.insert(session.clone(), m.clone()) } }
-    if !over { desk.with_mutex { mut d => d.turns.insert(session.clone(), move live) } }
+    if over && live.with.member is .Some(m) && !m.guest { desk.with_mutex { mut d => d.member_jobs.insert(session.clone(), m.clone()) } }
+    if !over { desk.with_mutex { mut d => d.runner.live.insert(session.clone(), move live) } }
     moved
 }
 
 /// Keeps a finished turn's timings until its own writes are done.
-priv fn note_trace(desk: std.sync.Shared<std.sync.Mutex<Desk>>, live: Live, outcome: str) needs { std.sys.Clock } {
+priv fn note_trace(desk: std.sync.Shared<std.sync.Mutex<Desk>>, live: nako_gateway.Run<Live>, outcome: str) needs { std.sys.Clock } {
     let row = live.turn.trace_record(outcome)
-    desk.with_mutex { mut d => d.traces.push(row.clone()) }
+    desk.with_mutex { mut d => d.runner.traces.push(row.clone()) }
 }
 
-priv fn save_timings(desk: std.sync.Shared<std.sync.Mutex<Desk>>, build: str) needs { sql.Db, std.sys.Stdio } { nako_agent.db.save_traces(desk.with_mutex({ mut d => std.mem.take(mut d.traces) }), build) }
+priv fn save_timings(desk: std.sync.Shared<std.sync.Mutex<Desk>>, build: str) needs { sql.Db, std.sys.Stdio } { nako_agent.db.save_traces(desk.with_mutex({ mut d => std.mem.take(mut d.runner.traces) }), build) }
 
 /// Takes the chat on a shared home. None when the home isn't shared.
 priv fn claim_chat(setup: AgentSetup, row: nako_agent.db.Session) -> Option<nako_agent.db.Claim> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused, std.sys.IoError } {
@@ -528,7 +528,7 @@ priv fn let_go(desk: std.sync.Shared<std.sync.Mutex<Desk>>, claim: Option<nako_a
     let .Some(c) = claim else { return }
     let used = desk.with_mutex { mut d =>
         let found = false
-        for i in 0..d.turns.len() { if d.turns.values_view()[i].claim is .Some(held) && held.token == c.token { found = true } }
+        for i in 0..d.runner.live.len() { if d.runner.live.values_view()[i].with.claim is .Some(held) && held.token == c.token { found = true } }
         found
     }
     if !used { let _ = (try nako_agent.db.release_claim(c)).ok() }
@@ -540,27 +540,27 @@ priv fn renew_claims(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync
     let at = std.sys.Clock.now()
     if at < desk.with_mutex({ mut d => d.renewed }) + nako_agent.db.RENEW_MS.to_u64() * 1_000_000 { return }
     desk.with_mutex { mut d => d.renewed = at }
-    for session in desk.with_mutex({ mut d => d.turns.keys() }) {
+    for session in desk.with_mutex({ mut d => d.runner.live.keys() }) {
         let .Some(live) = take_turn(desk, session) else { continue }
         // A failed write is tried again next time. Every save checks the claim anyway.
-        let kept = match live.claim { .Some(c) => nako_agent.db.renew_claim(c) ?? true, .None => true }
-        if kept { desk.with_mutex { mut d => d.turns.insert(session.clone(), move live) }; continue }
+        let kept = match live.with.claim { .Some(c) => nako_agent.db.renew_claim(c) ?? true, .None => true }
+        if kept { desk.with_mutex { mut d => d.runner.live.insert(session.clone(), move live) }; continue }
         std.sys.Stdio.eprintln("agent: a turn stopped because another server took over its chat")
         nako_agent.tools.ToolState.stop(live.turn.options.key)
-        name_from_reply(desk, jobs, live.account, live.chat, "")
-        desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat: live.chat.clone(), outcome: "cancelled" }) }
+        name_from_reply(desk, jobs, live.with.account, live.with.chat, "")
+        desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat: live.with.chat.clone(), outcome: "cancelled" }) }
     }
 }
 
-priv fn take_turn(desk: std.sync.Shared<std.sync.Mutex<Desk>>, session: str) -> Option<Live> { desk.with_mutex { mut d => d.turns.remove(session) } }
+priv fn take_turn(desk: std.sync.Shared<std.sync.Mutex<Desk>>, session: str) -> Option<nako_gateway.Run<Live>> { desk.with_mutex { mut d => d.runner.live.remove(session) } }
 
 priv fn stop(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, resume: bool = false)
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error }
 {
     let .Some(live) = take_turn(desk, session) else { return }
-    live.paused = resume
-    let claim = live.claim.clone()
-    let (account, chat) = (live.account.clone(), live.chat.clone())
+    live.with.paused = resume
+    let claim = live.with.claim.clone()
+    let (account, chat) = (live.with.account.clone(), live.with.chat.clone())
     defer let_go(desk, claim)
     if claim.is_none() { return stop_step(desk, jobs, session, move live) ?? { name_from_reply(desk, jobs, account, chat, ""); fail sql.Error.Transaction } }
     try { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { stop_step(desk, jobs, session, move live)? } }? } catch {
@@ -570,18 +570,18 @@ priv fn stop(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel
     }
 }
 
-priv fn stop_step(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, move live: Live)
+priv fn stop_step(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, move live: nako_gateway.Run<Live>)
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.db.ClaimLost }
 {
-    if live.claim is .Some(c) { nako_agent.db.check_claim(c)? }
-    if live.switching {
+    if live.with.claim is .Some(c) { nako_agent.db.check_claim(c)? }
+    if live.with.switching {
         // Nothing runs, so only its chat has to hear that it ended.
         live.turn.save_waiting()?
-        live.switching = false
-        let private = match live.member { .Some(m) => m.private, .None => false }
-        if !private { let chat = live.chat.clone(); desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat, outcome: "cancelled" }) } }
+        live.with.switching = false
+        let private = match live.with.member { .Some(m) => m.private, .None => false }
+        if !private { let chat = live.with.chat.clone(); desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat, outcome: "cancelled" }) } }
     }
-    if live.paused { live.turn.stop_for_restart()?; keep_portal_turn(session, live)? } else { live.turn.stop()? }
+    if live.with.paused { live.turn.stop_for_restart()?; keep_portal_turn(session, live)? } else { live.turn.stop()? }
     let _ = settle(desk, jobs, session, move live)?
 }
 
@@ -591,7 +591,7 @@ pub fn stop_all(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chan
 {
     nako_agent.tools.ToolState.stop(nako_gateway.PORTAL_REPLIES)
     stop_all_naming(desk)
-    for session in desk.with_mutex({ mut d => d.turns.keys() }) {
+    for session in desk.with_mutex({ mut d => d.runner.live.keys() }) {
         if (try stop(desk, jobs, session, resume)) is .Err(_) { std.sys.Stdio.eprintln("agent: a stopped turn couldn't be saved") }
     }
     save_timings(desk, build)
@@ -607,12 +607,12 @@ priv fn deliver(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chan
         // Dive's own words never join a turn that has the owner's tools, whoever started it since.
         let by_dive = match dive { .Some(d) => d.hidden && !d.owner, .None => false }
         if by_dive && !live.turn.options.isolated {
-            desk.with_mutex { mut d => d.turns.insert(row.id.clone(), move live) }
+            desk.with_mutex { mut d => d.runner.live.insert(row.id.clone(), move live) }
             fail nako_gateway.Refused { why: "Nako is busy in this chat" }
         }
         let held = if id == "" { new_id() } else { id.clone() }
         let at = nako_agent.db.now()
-        live.joined = true
+        live.with.joined = true
         live.turn.steer(nako_agent.turn.Steer { id: held.clone(), text: prompt.text.clone(), images: prompt.images.clone(), timestamp: .Some(at), sender: .Some(sender.clone()), hidden: match dive { .Some(d) => d.hidden, .None => false } })
         let _ = settle(desk, jobs, row.id, move live)?
         return Ack.Queued { id: held, text: prompt.text.clone(), timestamp: at }
@@ -650,7 +650,7 @@ priv fn open_next_thread(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std
         turn.trace = handoff.trace.clone()
         turn.begin()?
         desk.with_mutex { mut d => d.news.push(AgentEvent.SessionsChanged); d.news.push(AgentEvent.TurnStarted { chat: chat.clone() }) }
-        let _ = settle(desk, jobs, live.id, Live { account: live.account_id.clone(), chat: chat.clone(), turn, reply_id: new_id(), sender: sender.clone(), claim: claim.clone() })?
+        let _ = settle(desk, jobs, live.id, nako_gateway.Run { session: live.id.clone(), turn: turn, with: Live { account: live.account_id.clone(), chat: chat.clone(), reply_id: new_id(), sender: sender.clone(), claim: claim.clone() } })?
         return
     } catch {
         nako_gateway.Refused { why: reason } => reason.clone(),
@@ -675,11 +675,11 @@ priv fn add_carried(session: str, text: str, images: Option<str>, sender: nako_a
 }
 
 /// Takes one piece of news and saves what follows from it, unless another server has the chat now.
-priv fn hear_step(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, move live: Live, item: nako_agent.turn.News) -> Option<nako_agent.turn.Handoff>
+priv fn hear_step(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, move live: nako_gateway.Run<Live>, item: nako_agent.turn.News) -> Option<nako_agent.turn.Handoff>
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.db.ClaimLost }
 {
-    if live.claim is .Some(c) { nako_agent.db.check_claim(c)? }
-    if live.member is .Some(m) && m.route != "" && (item.what is .ReplyEnded { .. } || item.what is .ToolEnded { .. }) {
+    if live.with.claim is .Some(c) { nako_agent.db.check_claim(c)? }
+    if live.with.member is .Some(m) && m.route != "" && (item.what is .ReplyEnded { .. } || item.what is .ToolEnded { .. }) {
         live.turn.stale = !member_may_go_on(m)
         live.turn.changed = live.turn.stale
     }
@@ -695,13 +695,13 @@ priv fn hear_worker(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync
     if hear_name(desk, jobs, item) { return true }
     let session = desk.with_mutex { mut d => session_of_turn(d, item.turn) } ?? return true
     let .Some(live) = take_turn(desk, session) else { return true }
-    let chat = live.chat.clone()
-    let account = live.account.clone()
-    let claim = live.claim.clone()
+    let chat = live.with.chat.clone()
+    let account = live.with.account.clone()
+    let claim = live.with.claim.clone()
     defer let_go(desk, claim)
     try {
-        let sender = live.sender.clone()
-        let moved = if live.claim.is_none() { hear_step(desk, jobs, session, move live, item)? } else {
+        let sender = live.with.sender.clone()
+        let moved = if live.with.claim.is_none() { hear_step(desk, jobs, session, move live, item)? } else {
             sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { hear_step(desk, jobs, session, move live, item)? } }?
         }
         if moved is .Some(handoff) {
@@ -732,10 +732,7 @@ priv fn hear_worker(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync
 /// What a turn heard wasn't saved, so no message sent into it counts as accepted.
 priv fn unsaved_sends(desk: std.sync.Shared<std.sync.Mutex<Desk>>, key: str) { desk.with_mutex { mut d => for w in mut d.sends { if w.key == key { w.accepted = .Some(false) } } } }
 
-priv fn session_of_turn(d: Desk, key: str) -> Option<str> {
-    for i in 0..d.turns.len() { if d.turns.values_view()[i].turn.options.key == key { return .Some(d.turns.keys_view()[i].clone()) } }
-    .None
-}
+priv fn session_of_turn(d: Desk, key: str) -> Option<str> { d.runner.session_of(key) }
 
 /// Tells each chat about its background jobs that ended.
 priv fn tell_job_ends(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, posts: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, setup: AgentSetup)
@@ -766,7 +763,7 @@ priv fn answer_members(desk: std.sync.Shared<std.sync.Mutex<Desk>>, setup: Agent
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
 {
     // Only this thread touches the state, so it can leave the lock while the database is read.
-    let (state, busy) = desk.with_mutex { mut d => (std.mem.replace(mut d.replies, nako_gateway.PortalReplies {}), d.turns.keys()) }
+    let (state, busy) = desk.with_mutex { mut d => (std.mem.replace(mut d.replies, nako_gateway.PortalReplies {}), d.runner.live.keys()) }
     if (try nako_gateway.pump_replies(mut state, setup.reach, busy, work, checks, done)) is .Err(err) { std.sys.Stdio.eprintln("requests: a member's reply is waiting because the database failed: ${std.text.show(err)}") }
     desk.with_mutex { mut d => d.replies = state }
 }
@@ -792,9 +789,9 @@ priv fn show_secrets(desk: std.sync.Shared<std.sync.Mutex<Desk>>, posts: std.syn
         if live is .Some(l) {
             open = l.turn.options.key == ask.turn
             if open { l.turn.open_ask(ask.id) }
-            let chat = l.chat.clone()
+            let chat = l.with.chat.clone()
             desk.with_mutex { mut d =>
-                d.turns.insert(ask.session.clone(), move l)
+                d.runner.live.insert(ask.session.clone(), move l)
                 // Never answered by the setting that approves everything.
                 if open { d.news.push(AgentEvent.Ask { chat: chat.clone(), request: PortalRequest { id: ask.id.clone(), method: "secret", params: ask.params.clone(), answerable: true } }) }
             }
@@ -845,7 +842,7 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
     fn busy() -> Vec<nako_gateway.BusyWork> {
         let out = nako_gateway.busy_elsewhere(posts)
         desk.with_mutex { mut d =>
-            for id in d.turns.keys() { if d.turns.get_view(id) is .Some(l) { out.push(nako_gateway.BusyWork { session: id.clone(), turn: l.turn.options.key.clone(), status: "Running" }) } }
+            for id in d.runner.live.keys() { if d.runner.live.get_view(id) is .Some(l) { out.push(nako_gateway.BusyWork { session: id.clone(), turn: l.turn.options.key.clone(), status: "Running" }) } }
             for n in d.held_notes { out.push(nako_gateway.BusyWork { session: n.session.clone(), status: "Waiting to start" }) }
             for w in d.work { out.push(nako_gateway.BusyWork { session: w.session.clone(), status: "Waiting to start" }) }
         }
@@ -853,12 +850,12 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
         out
     }
 
-    fn is_running(session: str) -> bool { desk.with_mutex { mut d => d.turns.contains(session) } }
+    fn is_running(session: str) -> bool { desk.with_mutex { mut d => d.runner.live.contains(session) } }
 
     fn may_drive(session: str) -> bool {
         let .Some(live) = take_turn(desk, session) else { return false }
-        let good = live.seat.is_some() && !live.lost && may_go_on(live, session) && !nako_agent.tools.ToolState.stopped(live.turn.options.key)
-        desk.with_mutex { mut d => d.turns.insert(session.clone(), move live) }
+        let good = live.with.seat.is_some() && !live.with.lost && may_go_on(live, session) && !nako_agent.tools.ToolState.stopped(live.turn.options.key)
+        desk.with_mutex { mut d => d.runner.live.insert(session.clone(), move live) }
         good
     }
 
@@ -869,7 +866,7 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
         need_seat(message.session, message.desktop)?
         let literal = match message.dive { .Some(d) => d.literal, .None => false }
         if message.text == "/stop" && !literal { stop(desk, jobs, message.session)?; return Ack.Stopped }
-        let running = desk.with_mutex { mut d => d.turns.contains(message.session) }
+        let running = desk.with_mutex { mut d => d.runner.live.contains(message.session) }
         let row = nako_agent.db.get_session(message.session)? ?? fail refuse("No chat with that id")
         if !running && !literal && nako_agent.turn.is_handoff_command(message.text) {
             let config = try { nako_gateway.get_config()?.root } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }
@@ -891,7 +888,7 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
         let .Some(live) = take_turn(desk, session) else { return .None }
         let key = live.turn.options.key.clone()
         let message = live.turn.send_now(id, timestamp)
-        desk.with_mutex { mut d => d.turns.insert(session.clone(), move live) }
+        desk.with_mutex { mut d => d.runner.live.insert(session.clone(), move live) }
         let .Some(m) = message else { return .None }
         let now = std.sys.Clock.now()
         let ticket = desk.with_mutex { mut d =>
@@ -915,10 +912,10 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
     }
 
     fn resolve(request: PortalRequest, result: str) fails { Refused } {
-        for session in desk.with_mutex({ mut d => d.turns.keys() }) {
+        for session in desk.with_mutex({ mut d => d.runner.live.keys() }) {
             let .Some(live) = take_turn(desk, session) else { continue }
             let open = live.turn.answer_ask(request.id)
-            desk.with_mutex { mut d => d.turns.insert(session.clone(), move live) }
+            desk.with_mutex { mut d => d.runner.live.insert(session.clone(), move live) }
             if !open { continue }
             let said = std.json.Value.parse(result) ?? std.json.Value.Null
             // Another server's answer doesn't say what was asked, so the waiting ask itself decides.
@@ -998,7 +995,7 @@ pub layer RequestChats.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: 
 pub fn answer_owner_calls(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>) needs { sql.Db, std.sys.Clock, nako_gateway.OwnerRequests } {
     for c in desk.with_mutex({ mut d => std.mem.take(mut d.owner_calls) }) {
         let found: Option<(Option<nako_gateway.TurnAsk>, bool, bool, Option<nako_agent.db.Claim>)> = desk.with_mutex { mut d =>
-            match d.turns.get_view(c.session) { .Some(l) if l.turn.options.key == c.turn => .Some((l.said.clone(), l.joined, l.used, l.claim.clone())), _ => .None }
+            match d.runner.live.get_view(c.session) { .Some(l) if l.turn.options.key == c.turn => .Some((l.with.said.clone(), l.with.joined, l.with.used, l.with.claim.clone())), _ => .None }
         }
         let gone = (c.ask.clone(), nako_agent.tools.error("Chat unavailable"))
         let .Some(at) = found else { if c.ask != "" { desk.with_mutex { mut d => d.own_done.push(gone.clone()) } }; continue }
@@ -1009,7 +1006,7 @@ pub fn answer_owner_calls(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std
             let sent = nako_gateway.SentMessage { id: "", workspace: .None, bot: .None, thread: .None, channel_type: .None, text: ask.text.clone() }
             let t = nako_gateway.OwnerTurn { ask: ask.clone(), sent, joined: at.1, used: at.2, private_chats: true }
             result = nako_gateway.call_owner_tool(mut t, c.args)
-            if t.used && take_turn(desk, c.session) is .Some(live) { live.used = true; desk.with_mutex { mut d => d.turns.insert(c.session.clone(), move live) } }
+            if t.used && take_turn(desk, c.session) is .Some(live) { live.with.used = true; desk.with_mutex { mut d => d.runner.live.insert(c.session.clone(), move live) } }
         }
         if c.ask != "" { desk.with_mutex { mut d => d.own_done.push((c.ask.clone(), result.clone())) }; continue }
         let _ = news.send(nako_agent.turn.News { turn: c.turn.clone(), step: c.step, what: .ToolEnded { index: c.index, result } })
@@ -1036,7 +1033,7 @@ priv fn start_saved(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.
         let turn = nako_agent.turn.Turn.new(turn_options(setup, row, chat, sender, "", .None)?)
         turn.trace = nako_agent.turn.TurnTrace.new(session, if resumed { "resume" } else { "message" })
         turn.begin()?
-        let _ = settle(desk, jobs, session, Live { account: row.account_id.clone(), chat: chat.clone(), turn, reply_id: new_id(), sender: sender.clone(), claim: claim.clone() })?
+        let _ = settle(desk, jobs, session, nako_gateway.Run { session: session.clone(), turn: turn, with: Live { account: row.account_id.clone(), chat: chat.clone(), reply_id: new_id(), sender: sender.clone(), claim: claim.clone() } })?
         return
     } catch {
         nako_gateway.Refused { why: reason } => reason.clone(),

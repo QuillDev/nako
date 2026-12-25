@@ -1,4 +1,4 @@
-Nako for Windows, test build
+Nako for Windows, nightly build
 
 Keep nako.exe, the fonts folder and the two pictures together in one folder, then open nako.exe.
 

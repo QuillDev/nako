@@ -1,0 +1,21 @@
+/// The phone this runs on. `blood/android` answers these.
+namespace nako_phone
+
+pub shareable extern service C {
+    /// 1 on a phone.
+    pub fn here() -> i32 = "nako_phone_here";
+    /// Opens a page in the browser. 1 when it did.
+    pub fn open(url: [u8]) -> i32 = "nako_phone_open";
+    /// Asks for files and waits. Fills in their paths, a line each, and returns the size.
+    pub fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_phone_pick";
+    /// Saves to the phone's downloads. 1 when it did.
+    pub fn save(name: [u8], bytes: [u8]) -> i32 = "nako_phone_save";
+    /// Whether a box with more than one line has the keyboard.
+    pub fn typing(on: i32) -> i32 = "nako_phone_typing";
+    /// 1 when the phone is in its light theme.
+    pub fn light() -> i32 = "nako_phone_light";
+    /// Goes to the home screen, and leaves the app running.
+    pub fn leave() -> i32 = "nako_phone_leave";
+    /// How many times Back was pressed.
+    pub fn backs() -> i32 = "nako_phone_backs";
+}

@@ -20,7 +20,7 @@ priv fn drag_reply(e: ui.InputEvent, from: Option<(f32, f32)>) -> ui.Reply<Msg> 
 
 /// Makes what was just drawn move the window. Buttons on it keep their presses.
 pub fn drags_window(s: State, mut v: ui.View<Msg>) {
-    if s.in_tab { return }
+    if s.in_tab || s.on_phone { return }
     let from = s.grabbed
     v.on_input { move e => drag_reply(e, from) }
 }
@@ -35,7 +35,7 @@ priv fn draw_caption(mut v: ui.View<Msg>, key: str, label: str, hover: Option<ui
 
 /// `below` keeps the buttons on whole points in a bar whose content sits a point low.
 pub fn draw_captions(s: State, mut v: ui.View<Msg>, below: f32 = 0.0) needs { Theme } {
-    if s.in_tab { return }
+    if s.in_tab || s.on_phone { return }
     v.row("captions", ui.Box { w: .Hug, gap: 2.0, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: below } }) { mut v =>
         draw_caption(mut v, "minimize", "Minimize", veil(0.06), .Window(.Minimize)) { mut v => v.rect("line", ui.Box { w: .Fixed(10.0), h: .Fixed(1.0), style: v.style(ui.Style { bg: ink(MUTED) }) }) }
         draw_caption(mut v, "maximize", "Maximize", veil(0.06), .Window(.Maximize)) { mut v => v.rect("square", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { border_w: 1.0, border: ink(MUTED) }) }) }

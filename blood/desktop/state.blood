@@ -100,6 +100,9 @@ pub struct Preset { pub label: str, pub time: str, pub until: f64 }
 pub struct Answer { pub request: str, pub qid: str, pub text: str }
 
 pub enum Msg {
+    /// The phone's Back.
+    Back,
+    TabList,
     Pick(str),
     NewChat,
     Edit(EditOp),
@@ -358,6 +361,11 @@ pub struct State {
     pub closing: bool = false,
     /// Runs in a browser tab, which has its own window buttons and only ever talks to the server it came from.
     pub in_tab: bool = false,
+    pub on_phone: bool = false,
+    /// Whether the settings list has a narrow window to itself.
+    pub tab_list: bool = false,
+    /// Back was pressed with nothing left to close.
+    pub leaving: bool = false,
     /// Set when the window should come forward, to the token that allows it.
     pub raise: Option<str> = .None,
     pub relaunch: bool = false,
@@ -1516,6 +1524,25 @@ priv fn is_saving(s: State, key: str) -> bool {
 }
 
 /// Applies one user action. Returns what to ask for next.
+/// Closes what is on top, then goes from a chat or page to the chat list, then leaves the app.
+priv fn go_back(mut s: State) -> Vec<Ask> needs { std.sys.Clock } {
+    if s.viewer is .Some(_) { return act(mut s, .Dive(.Escape)) }
+    if !(s.modal is .None) { return act(mut s, .CloseModal) }
+    if s.picking { return act(mut s, .ClosePicker) }
+    if s.menu.session.len() + s.menu.snoozed.len() + s.menu.group.len() + s.menu.desk.len() > 0 { return act(mut s, .CloseMenu) }
+    if s.set.unfolded.len() > 0 { return act(mut s, .Unfold("")) }
+    if s.jobs_open { return act(mut s, .ShowJobs(false)) }
+    if s.find.open { return act(mut s, .ToggleFind) }
+    if s.files_docked { s.files_docked = false; return [] }
+    if s.tab.len() == 0 && (s.dock.open || s.dock.mini.len() > 0) { return act(mut s, .StepDock) }
+    if narrow(s.window_w) && s.screen == .Main && !s.prefs.side_open {
+        if s.tab.len() > 0 && !in_list(s.tab) && !s.tab_list { s.tab_list = true } else { leave_tab(mut s); s.prefs.side_open = true }
+        return []
+    }
+    s.leaving = true
+    []
+}
+
 pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
     // Pressing anything else closes the Context page's tag menu.
     if s.set.context.draft is .Some(_) && !(msg is .Context(_)) { cancel_tag(mut s.set.context) }
@@ -1539,6 +1566,8 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .ResetModel => return pick_model(mut s, ModelSelection { reset: .Some(true) }),
         .ToggleTemporary => s.new_temporary = !s.new_temporary,
         .ToggleSide => toggle_side(mut s),
+        .TabList => { if s.tab.len() == 0 || in_list(s.tab) { open_tab(mut s, "general") }; s.tab_list = true },
+        .Back => return go_back(mut s),
         .TypeList(text) => if type_list(mut s, text) is .Some(go) { let asked = act(mut s, move go); s.row_moved = true; return asked },
         .StepList(step) => { s.row_typed = ""; if step_list(s, step) is .Some(go) { let asked = act(mut s, move go); s.row_moved = true; return asked } },
         .FocusRow => (),
@@ -1708,7 +1737,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
                 return [Ask.Search { query }]
             }
         },
-        .Tab(tab) => { s.menu = Menu {}; s.picking = false; open_tab(mut s, move tab) },
+        .Tab(tab) => { s.tab_list = false; s.menu = Menu {}; s.picking = false; open_tab(mut s, move tab) },
         .ReloadTab => { if s.tab == "requests" { load_tab(mut s); return [] }; if s.tab == "desktops" && s.desks_on != .Some(true) { load_modules(mut s) }; s.desks.loaded_at = 0; s.machines.due = 0; let tab = s.tab.clone(); open_tab(mut s, move tab) },
         .Access(op) => act_access(mut s, move op),
         .Service(op) => act_service(mut s, move op),

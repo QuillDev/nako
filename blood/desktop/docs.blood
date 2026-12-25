@@ -66,11 +66,11 @@ pub fn doc_path(id: str, tab: str) -> str {
 }
 
 /// How wide the reader's text is in a window `w` points wide.
-pub fn doc_room(w: f32) -> f32 { std.num.max(std.num.min(w - 209.0, 868.0) - 48.0, 200.0) }
+pub fn doc_room(w: f32) -> f32 { std.num.max(std.num.min(w, 868.0) - 48.0, 200.0) }
 
 /// Breaks the open document into lines at the window's width. Returns whether it did.
 pub fn prepare_doc(mut s: State, mut w: Widths, sh: ui.Window, width: f32) -> bool needs { ui.WindowHost } {
-    let room = doc_room(width - side_width(s, width))
+    let room = doc_room(width - side_width(s, width) - tabs_width(width))
     let .Some(c) = s.set.doc.content else { return false }
     if s.set.doc.room == room || c.markdown.len() == 0 { return false }
     let laid = lay_out(mut w, sh, s.refs, c.markdown, room)
@@ -198,7 +198,7 @@ priv fn draw_reader(s: State, mut v: ui.View<Msg>) needs { Theme } {
         rule(mut v, "rule")
     }
     let .Some(c) = s.set.doc.content else {
-        if s.set.error.len() == 0 { draw_doc_waiting(mut v, doc_room(v.width() - side_width(s, v.width()))); return }
+        if s.set.error.len() == 0 { draw_doc_waiting(mut v, doc_room(v.width() - side_width(s, v.width()) - tabs_width(v.width()))); return }
         v.col("gone", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
             icon_in(s, mut v, "icon", "library", 24.0, 0.45)
             quiet_in(mut v, "text", "Document unavailable.")

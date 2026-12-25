@@ -49,6 +49,28 @@ static const char *const ROOTS[] = {
     "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem",
 };
 
+#ifdef __ANDROID__
+#include <dirent.h>
+#include <stdio.h>
+// Android keeps an authority a file, under names OpenSSL can't look up.
+static int android_roots(SSL_CTX *c) {
+    static const char *const DIRS[] = { "/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts" };
+    int n = 0;
+    for (size_t i = 0; i < sizeof DIRS / sizeof *DIRS && n == 0; i++) {
+        DIR *d = opendir(DIRS[i]);
+        if (!d) continue;
+        for (struct dirent *e; (e = readdir(d));) {
+            char path[512];
+            if (e->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s", DIRS[i], e->d_name) >= (int)sizeof path) continue;
+            if (SSL_CTX_load_verify_file(c, path) == 1) n++;
+        }
+        closedir(d);
+    }
+    ERR_clear_error();
+    return n;
+}
+#endif
+
 static SSL_CTX *make(void) {
     SSL_CTX *c = SSL_CTX_new(TLS_client_method());
     if (!c) return NULL;
@@ -56,6 +78,9 @@ static SSL_CTX *make(void) {
     SSL_CTX_set_security_level(c, 2);
     SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     if (SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION) == 1) {
+#ifdef __ANDROID__
+        if (android_roots(c) > 0) return c;
+#endif
         for (size_t i = 0; i < sizeof ROOTS / sizeof *ROOTS; i++) if (SSL_CTX_load_verify_file(c, ROOTS[i]) == 1) return c;
         why_not = T_NO_ROOTS;
     }

@@ -276,7 +276,7 @@ priv fn has(text: str, query: str) -> bool { lower(text).contains(query) }
 pub fn draw_users(s: State, mut v: ui.View<Msg>) needs { Theme } { v.col("users", ui.Box {}) { mut v => draw_directory(s, mut v) } }
 
 priv fn draw_directory(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let w = std.num.min(v.width() - side_width(s, v.width()) - 209.0, 576.0) - 48.0
+    let w = std.num.min(v.width() - side_width(s, v.width()) - tabs_width(v.width()), 576.0) - 48.0
     let ready = s.set.users is .Some(_) && !s.set.busy
     v.row("top", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
         words_in(mut v, "title", "Users", 14.0, SANS_MEDIUM, TEXT)

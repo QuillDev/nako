@@ -71,7 +71,10 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let search = msg is .Context(.Begin { .. }) || msg is .Context(.Pick(_)) || msg is .Context(.Remove(_)) || msg is .Context(.Clear) || msg is .Context(.Focus)
     let server = msg is .EditServer
     let new_secret = msg is .Module(.NewSecret(_)) || msg is .Keep(.New)
+    // Opening something takes a narrow window from the chat list.
+    let opens = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Tab(_) || msg is .TabList
     ask_all(asks, pages, act(mut s, move msg))
+    if opens && narrow(s.window_w) { s.prefs.side_open = false; s.files_docked = false }
     // A dialog opened from the loop isn't declared until the next draw, so focus it after that.
     if code { cmds.after(std.time.millis(20), .Provider(.FocusCode)) }
     if new_model { cmds.focus(last_model_id(s)) }
@@ -92,7 +95,8 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if film { cmds.focus(film_id()) }
     if dive_box { cmds.focus(dive_field_id(s)) }
     if dive_out { cmds.focus(viewer_id().child("screen")) }
-    if chat || (reply && s.replying.len() > 0) { cmds.focus(draft_id(s)) }
+    // Focus would bring up a phone's keyboard before anyone asked for it.
+    if (chat && !s.on_phone) || (reply && s.replying.len() > 0) { cmds.focus(draft_id(s)) }
     if find { cmds.focus(if s.find.open { find_id() } else { draft_id(s) }) }
     if eye { cmds.focus(secret_field_id(s)) }
     if module_menu { cmds.focus(ui.Id.root().child("all").child("pick-menu").child("place").child("panel").child("filter-row").child("filter")) }
@@ -458,133 +462,152 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Stat
     .None
 }
 
+/// What the phone was last told about the keyboard, and how many times Back was pressed.
+priv struct PhoneKeys { typing: bool = false, backs: i32 = 0 }
+
+/// Passes on Back, and tells the phone when a box wants its keyboard.
+priv fn turn_phone(l: Lines, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako_phone.C } {
+    let typing = s.edit.focused || s.set.preset.note.edit.focused || s.set.module.boxes.values_view().any({ b => b.edit.focused })
+    if typing != k.typing { k.typing = typing; let _ = nako_phone.C.typing(if typing { 1 } else { 0 }) }
+    let backs = nako_phone.C.backs()
+    while k.backs < backs {
+        k.backs += 1
+        let _ = r.send(mut s, ui.app.MAIN, .Back) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
+    }
+    if s.leaving { s.leaving = false; let _ = nako_phone.C.leave() }
+}
+
 /// How often to look whether the window can be seen while it shows a desktop.
 priv const LOOK_NS: u64 = 500_000_000
 
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, std.sys.ProcSys } {
-        let test_ca = std.sys.Env.var(TEST_CA) ?? ""
-        let line = std.sync.Shared.new_mutex(Server {})
-        defer std.sync.Shared.release_mutex(move line)
-        let signs: std.sync.Channel<SignAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move signs)
-        let alerts: std.sync.Channel<Alert> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move alerts)
-        let asks: std.sync.Channel<Ask> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move asks)
-        let pages: std.sync.Channel<Ask> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move pages)
-        let news: std.sync.Channel<News> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move news)
-        let watch: std.sync.Channel<str> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move watch)
-        let links: std.sync.Channel<str> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move links)
-        let files: std.sync.Channel<FileAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move files)
-        let tabs: std.sync.Channel<TabAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move tabs)
-        let desks: std.sync.Channel<DeskAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move desks)
-        let views: std.sync.Channel<ViewAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move views)
-        let voice: std.sync.Channel<VoiceAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move voice)
-        let looks: std.sync.Channel<bool> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move looks)
-        let media: std.sync.Channel<MediaAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move media)
-        let updates: std.sync.Channel<UpdateAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move updates)
-        let calls: std.sync.Channel<CallAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move calls)
-        let heard: std.sync.Channel<Heard> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move heard)
-        let video: std.sync.Channel<VideoAsk> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move video)
-        let played: std.sync.Channel<VideoSaid> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move played)
-        let own = this_install(test_ca.len() > 0)
-        let desktop = this_desktop()
-        let here = this_machine()
-        let code = scope {
-            let stop = std.tasks.scope_token()
-            let caller = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, asks, news) } }
-            let loader_a = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
-            let loader_b = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
-            let loader_c = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
-            let loader_d = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
-            let follower = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { follow_events(line, news, watch, stop) } }
-            let opener = fork { while (try links.recv()).ok() is .Some(url) { if !open_link(url) { let _ = news.send(News.NotOpened { url: url.clone() }) } } }
-            let filer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_files(line, files, news) } }
-            let tabber = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_tabs(line, tabs, news) } }
-            let desker = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_desks(line, desks, news) } }
-            let viewer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_views(line, views, calls, heard, video, played, news) } }
-            let screener = fork { answer_video(line, test_ca, video, news, played) }
-            let player = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_media(line, media, news) } }
-            let caller_sound = fork { answer_calls(calls, heard) }
-            let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, voice, news) } }
-            let signer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_signs(signs, news) } }
-            let updater = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_updates(own, updates, news) } }
-            let assets = std.path.parent(here.fonts) ?? "."
-            let tray = fork { answer_tray(assets, news, stop) }
-            let watcher = fork { follow_system(desktop, looks, stop) }
-            let alerter = fork { answer_alerts(alerts, news) }
-            let code = provide { Place.Machine(here.clone()) } {
-                let (r, s, k) = open_window(own.list.len() > 0)
-                defer r.close()
-                choose_server(mut s, std.sys.Env.var("NAKO_BLOOD_URL") ?? "", std.sys.Env.var("NAKO_BLOOD_TOKEN") ?? "", test_ca.len() > 0)
-                let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, tabs, desks, views, voice, looks, media, updates }
-                let done: Option<u8> = .None
-                while done is .None { done = turn_window(l, mut r, mut s, mut k) }
-                write_saved(mut s, mut k.written)
-                done ?? 0
-            }
-            signs.close()
-            alerts.close()
-            asks.close()
-            pages.close()
-            links.close()
-            files.close()
-            tabs.close()
-            desks.close()
-            views.close()
-            voice.close()
-            media.close()
-            updates.close()
-            stop.cancel()
-            caller.join_ok()
-            loader_a.join_ok()
-            loader_b.join_ok()
-            loader_c.join_ok()
-            loader_d.join_ok()
-            follower.join_ok()
-            opener.join_ok()
-            filer.join_ok()
-            tabber.join_ok()
-            desker.join_ok()
-            viewer.join_ok()
-            player.join_ok()
-            video.close()
-            screener.join_ok()
-            calls.close()
-            caller_sound.join_ok()
-            listener.join_ok()
-            signer.join_ok()
-            updater.join_ok()
-            tray.join_ok()
-            alerter.join_ok()
-            watcher.join_ok()
-            code
+pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, std.sys.ProcSys } { run_app() } }
+
+/// Runs the app until its window closes.
+pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, std.sys.ProcSys } {
+    let test_ca = std.sys.Env.var(TEST_CA) ?? ""
+    let line = std.sync.Shared.new_mutex(Server {})
+    defer std.sync.Shared.release_mutex(move line)
+    let signs: std.sync.Channel<SignAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move signs)
+    let alerts: std.sync.Channel<Alert> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move alerts)
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move asks)
+    let pages: std.sync.Channel<Ask> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move pages)
+    let news: std.sync.Channel<News> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move news)
+    let watch: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move watch)
+    let links: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move links)
+    let files: std.sync.Channel<FileAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move files)
+    let tabs: std.sync.Channel<TabAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move tabs)
+    let desks: std.sync.Channel<DeskAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move desks)
+    let views: std.sync.Channel<ViewAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move views)
+    let voice: std.sync.Channel<VoiceAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move voice)
+    let looks: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move looks)
+    let media: std.sync.Channel<MediaAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move media)
+    let updates: std.sync.Channel<UpdateAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move updates)
+    let calls: std.sync.Channel<CallAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move calls)
+    let heard: std.sync.Channel<Heard> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move heard)
+    let video: std.sync.Channel<VideoAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move video)
+    let played: std.sync.Channel<VideoSaid> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move played)
+    let own = this_install(test_ca.len() > 0)
+    let desktop = this_desktop()
+    let here = this_machine()
+    let phone = nako_phone.C.here() == 1
+    let code = scope {
+        let stop = std.tasks.scope_token()
+        let caller = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, asks, news) } }
+        let loader_a = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
+        let loader_b = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
+        let loader_c = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
+        let loader_d = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
+        let follower = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { follow_events(line, news, watch, stop) } }
+        let opener = fork { while (try links.recv()).ok() is .Some(url) { if !(if phone { nako_phone.C.open(std.bytes.of_str(url)) == 1 } else { open_link(url) }) { let _ = news.send(News.NotOpened { url: url.clone() }) } } }
+        let filer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_files(line, files, news) } }
+        let tabber = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_tabs(line, tabs, news) } }
+        let desker = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_desks(line, desks, news) } }
+        let viewer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_views(line, views, calls, heard, video, played, news) } }
+        let screener = fork { answer_video(line, test_ca, video, news, played) }
+        let player = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_media(line, media, news) } }
+        let caller_sound = fork { answer_calls(calls, heard) }
+        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, voice, news) } }
+        let signer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_signs(signs, news) } }
+        let updater = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_updates(own, updates, news) } }
+        let assets = std.path.parent(here.fonts) ?? "."
+        let tray = fork { answer_tray(assets, news, stop) }
+        let watcher = fork { if phone { follow_phone(looks, stop) } else { follow_system(desktop, looks, stop) } }
+        let alerter = fork { answer_alerts(alerts, news) }
+        let code = provide { Place.Machine(here.clone()) } {
+            let (r, s, k) = open_window(own.list.len() > 0)
+            defer r.close()
+            s.on_phone = phone
+            choose_server(mut s, std.sys.Env.var("NAKO_BLOOD_URL") ?? "", std.sys.Env.var("NAKO_BLOOD_TOKEN") ?? "", test_ca.len() > 0)
+            let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, tabs, desks, views, voice, looks, media, updates }
+            let done: Option<u8> = .None
+            let keys = PhoneKeys {}
+            while done is .None { done = turn_window(l, mut r, mut s, mut k); if phone { turn_phone(l, mut r, mut s, mut keys) } }
+            write_saved(mut s, mut k.written)
+            done ?? 0
         }
-        if code == RELAUNCH {
-            // The window is closed and what it kept is saved, so the new build takes this one's place.
-            let _ = try std.sys.exec_replace(own.program, [own.program.clone()], std.sys.Env.snapshot())
-            return 1
-        }
+        signs.close()
+        alerts.close()
+        asks.close()
+        pages.close()
+        links.close()
+        files.close()
+        tabs.close()
+        desks.close()
+        views.close()
+        voice.close()
+        media.close()
+        updates.close()
+        stop.cancel()
+        caller.join_ok()
+        loader_a.join_ok()
+        loader_b.join_ok()
+        loader_c.join_ok()
+        loader_d.join_ok()
+        follower.join_ok()
+        opener.join_ok()
+        filer.join_ok()
+        tabber.join_ok()
+        desker.join_ok()
+        viewer.join_ok()
+        player.join_ok()
+        video.close()
+        screener.join_ok()
+        calls.close()
+        caller_sound.join_ok()
+        listener.join_ok()
+        signer.join_ok()
+        updater.join_ok()
+        tray.join_ok()
+        alerter.join_ok()
+        watcher.join_ok()
         code
     }
+    if code == RELAUNCH {
+        // The window is closed and what it kept is saved, so the new build takes this one's place.
+        let _ = try std.sys.exec_replace(own.program, [own.program.clone()], std.sys.Env.snapshot())
+        return 1
+    }
+    code
 }

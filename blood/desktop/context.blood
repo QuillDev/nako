@@ -402,7 +402,7 @@ pub fn prepare_context(mut s: State, mut w: Widths, sh: ui.Window, scene: ui.Sce
         moved = true
     }
     let width = scene.vp().w
-    let room = doc_room(width - side_width(s, width)) - 16.0
+    let room = doc_room(width - side_width(s, width) - tabs_width(width)) - 16.0
     if s.set.context.room == room || s.set.context.rows.len() == 0 { return moved }
     let folded: Vec<Vec<Line>> = []
     let whole: Vec<Vec<Line>> = []
@@ -565,7 +565,7 @@ pub fn draw_context(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if s.set.doc.id.len() > 0 { draw_reader(s, mut v); return }
     let c = s.set.context.clone()
     let width = v.width()
-    let room = doc_room(width - side_width(s, width))
+    let room = doc_room(width - side_width(s, width) - tabs_width(width))
     v.col("context", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: if s.set.error.len() > 0 { 7.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.col("bar", ui.Box {}) { mut v => draw_context_bar(s, mut v, room) }
         if c.filter_error.len() > 0 { words_in(mut v, "filter-error", c.filter_error, 13.0, SANS, DANGER) }

@@ -123,6 +123,16 @@ priv fn system_light(from: Desktop) -> bool needs { std.sys.Process, std.sys.Fs 
     gnome_light() ?? gtk_light(from.config) ?? kde_light(from.config) ?? false
 }
 
+/// Reports the phone's theme now and whenever it changes.
+pub fn follow_phone(looks: std.sync.Channel<bool>, stop: std.tasks.CancelToken) needs { nako_phone.C, std.tasks.Tasks } {
+    let last: i32 = -1
+    while !stop.is_cancelled() {
+        let now = nako_phone.C.light()
+        if now != last { last = now; let _ = looks.send(now == 1) }
+        let _ = stop.wait_timeout(500_000_000)
+    }
+}
+
 /// Reports the desktop's preference now and whenever it changes.
 pub fn follow_system(from: Desktop, looks: std.sync.Channel<bool>, stop: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let _ = looks.send(system_light(from))

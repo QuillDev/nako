@@ -34,18 +34,28 @@ pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-pub layer Place.Machine(move at: Folders): Place needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer Place.Machine(move at: Folders): Place needs { nako_phone.C, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn fonts() -> str { at.fonts.clone() }
     fn asset(name: str) -> Option<Vec<u8>> { (try std.sys.Fs.read(std.path.join(std.path.parent(at.fonts) ?? ".", name))).ok() }
     fn kept(name: str) -> Option<str> { (try std.sys.Fs.read_text(std.path.join(at.config, name))).ok() }
     fn keep(name: str, body: str) -> bool { write_private(at.config, name, body) }
     fn read(path: str, most: u64) -> Option<Vec<u8>> { if (try std.sys.Fs.read_regular_bounded(path, most)).ok() is .Some(bytes) { .Some(bytes.view_of().to_vec()) } else { .None } }
-    fn save(name: str, bytes: Vec<u8>) -> Option<str> { (try save_new(at.downloads, name, bytes)).ok() }
+    fn save(name: str, bytes: Vec<u8>) -> Option<str> {
+        if nako_phone.C.here() == 1 { return if nako_phone.C.save(std.bytes.of_str(name), bytes) == 1 { .Some("Downloads/$name") } else { .None } }
+        (try save_new(at.downloads, name, bytes)).ok()
+    }
     fn pick(what: Picking) -> Option<Vec<str>> {
+        if nako_phone.C.here() == 1 { return .Some(pick_on_phone(what)) }
         (try run_picker(if what is .Picture { ["--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp"] } else { ["--multiple", "--separator=\n"] })).ok()
     }
     fn paper(pdf: Vec<u8>, at: u64, side: u64) -> PaperDrawn { draw_paper(pdf, at, side) }
-    fn pasted() -> Vec<str> { (try clipboard_files(at.pasted)).ok() ?? [] }
+    fn pasted() -> Vec<str> { if nako_phone.C.here() == 1 { return [] }; (try clipboard_files(at.pasted)).ok() ?? [] }
+}
+
+priv fn pick_on_phone(what: Picking) -> Vec<str> needs { nako_phone.C } {
+    let out: Vec<u8> = Vec.zeroed_u8(65536)
+    let n = nako_phone.C.pick(if what is .Picture { 1 } else { 0 }, mut out)
+    [line.clone() for line in std.text.from_utf8_lossy(out[0..n.to_u64()]).split("\n") if line.len() > 0]
 }
 
 /// The fonts sit in a folder beside the program.

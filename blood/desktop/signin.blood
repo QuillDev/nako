@@ -208,6 +208,7 @@ priv fn clear_login(mut s: State) {
     s.origin = old.origin.clone()
     s.test_tls = old.test_tls
     s.in_tab = old.in_tab
+    s.on_phone = old.on_phone
     s.app = old.app.clone()
     s.app_at = old.app_at
     s.updates_on = old.updates_on

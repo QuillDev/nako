@@ -43,10 +43,10 @@ priv fn pass_hook(hook: Hook, port: u16) -> u16 needs { nako_gateway.ChatWire } 
 }
 
 /// Passes webhooks on to Nako. It gets one again after an error, which is safe because it acts on each delivery once. Waits longer after each failure, up to 30 seconds.
-priv fn pass_hooks(hooks: std.sync.Shared<std.sync.Mutex<Hooks>>, port: u16, over: std.tasks.CancelToken) needs { nako_gateway.ChatWire, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn pass_hooks(hooks: std.sync.Shared<std.sync.Mutex<Hooks>>, to: Goal, over: std.tasks.CancelToken) needs { std.sys.Fs, nako_gateway.ChatWire, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while !over.is_cancelled() {
         let hook = hooks.with_mutex({ mut h => h.next_due(std.sys.Clock.now()) }) ?? { if over.wait_timeout(50_000_000) { return }; continue }
-        let status = pass_hook(hook, port)
+        let status = pass_hook(hook, to.now())
         let unknown = hook.unknown + (if status == 404 { 1u64 } else { 0u64 })
         if (status > 0 && status < 500 && status != 404) || unknown >= MAX_UNKNOWN { continue }
         let now = std.sys.Clock.now()
@@ -94,11 +94,17 @@ priv fn port_setting(name: str) -> Option<u16> needs { std.sys.Env } fails { Mis
 
 /// Runs until the process is stopped. Without a port there is nothing to do, so the service just ends.
 pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.ConnectorProxies)
-    needs { nako_tls.C, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
     fails { Missing, std.sys.IoError, http.RouteConflict }
 {
     let port = front_port()? ?? return
     let portal = port_setting("NAKO_BLOOD_FRONT_PORTAL_PORT")?
+    let private = port_setting("NAKO_BLOOD_FRONT_LOCAL_PORT")?
+    let local_port = port_setting("NAKO_BLOOD_LOCAL_PORT")? ?? 0
+    let held = held_sockets()
+    // With the usual ports in the proxy's own hands, only a server that named itself can be reached.
+    let main = Goal { home: home.clone(), port: if portal == .Some(main_port) { 0 } else { main_port } }
+    let local = Goal { home: home.clone(), private: true, port: if private == .Some(local_port) { 0 } else { local_port } }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, tick_ms: .Some(1000), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
     defer http.ServerHandle.release(move handle)
     let start = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
@@ -120,8 +126,9 @@ pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.Connect
         defer Vec.drain_with(move crew, { move t => t.join_ok() })
         crew.push_linear(fork { nako_gateway.hold_slack(slack, slack_news, at, home, over.token()) })
         crew.push_linear(fork { nako_gateway.hold_discord(discord, discord_news, at, home, over.token()) })
-        provide { nako_gateway.ChatWire.Live("") } { crew.push_linear(fork { pass_hooks(hooks, main_port, over.token()) }) }
-        if portal is .Some(open) { crew.push_linear(fork { keep_relay(open, main_port, over.token()) }) }
+        provide { nako_gateway.ChatWire.Live("") } { crew.push_linear(fork { pass_hooks(hooks, main, over.token()) }) }
+        if portal is .Some(open) { crew.push_linear(fork { keep_relay(open, held, main, over.token()) }) }
+        if private is .Some(open) { crew.push_linear(fork { keep_relay(open, held, local, over.token()) }) }
         // Only a failed server gets here. A stop signal ends the process as it is.
         defer { over.cancel(); nako_gateway.end_link("slack"); nako_gateway.end_link("discord") }
         provide { FrontApi(token, slack, slack_news, discord, discord_news, hooks), http.Ticker.None, http.PipeLane.None, http.WorkerLane.None, http.SseHub.None } { http.BoundServer.run(move server)? }

@@ -11,6 +11,27 @@ priv const RELAY_RETRY_NS: u64 = 100_000_000
 priv const RELAY_WAIT_NS: u64 = 60_000_000_000
 priv const MAX_LINKS: u64 = 4096
 
+/// The file in a home's `servers` folder that names the ports of the server new work goes to: the main one, then the private API's.
+priv const SERVING: str = "servers/serving"
+
+/// Says that new work goes to this server from now on.
+pub fn serve_here(home: str, port: u16, local: u16) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let mine = "$home/$SERVING.${nako_agent.tools.random_name()}"
+    write_private(mine, "$port $local")?
+    std.sys.Fs.rename(mine, "$home/$SERVING")?
+}
+
+/// Where the proxy sends connections. `private` picks the private API. `port` is used while no server has named itself.
+pub struct Goal { home: str, private: bool = false, port: u16 }
+
+pub fn Goal.now(g: Goal) -> u16 needs { std.sys.Fs } {
+    let parts = (std.sys.Fs.read_text("${g.home}/$SERVING") ?? "").split(" ")
+    let at: u64 = if g.private { 1 } else { 0 }
+    if at >= parts.len() { return g.port }
+    let port = std.num.parse_u64(parts[at]) ?? 0
+    if port == 0 || port > 65_535 { g.port } else { port.to_u16() }
+}
+
 /// One end of a connection. `raw` is -1 while there is none. `out` is still to be sent there.
 priv struct End { raw: i32 = -1, out: std.bytes.Bytes, sent: u64 = 0, ended: bool = false, shut: bool = false, watched: std.sys.Interest = std.sys.Interest.empty() }
 
@@ -87,10 +108,10 @@ priv fn finish_dial(mut l: Link) -> bool needs { std.sys.Net } {
 }
 
 /// Moves one connection along after `ready`. False once it is over.
-priv fn move_link(mut poll: std.sys.Poller, mut l: Link, id: u64, port: u16, now: u64, caller_ready: bool, nako_ready: bool) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn move_link(mut poll: std.sys.Poller, mut l: Link, id: u64, goal: Goal, now: u64, caller_ready: bool, nako_ready: bool) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     if l.nako.raw < 0 {
         if now >= l.until { return false }
-        if now >= l.due { l.due = now + RELAY_RETRY_NS; let _ = dial_nako(mut l, port) }
+        if now >= l.due { l.due = now + RELAY_RETRY_NS; let _ = dial_nako(mut l, goal.now()) }
     }
     if l.dialing && nako_ready {
         l.dialing = false
@@ -119,11 +140,13 @@ priv fn drop_links(mut poll: std.sys.Poller, mut links: Map<u64, Link>) needs { 
 }
 
 /// Keeps the Portal's port open and relays it to Nako's. A failure is logged and the port is opened again, since the rest of the proxy goes on.
-pub fn keep_relay(port: u16, to: u16, over: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn keep_relay(port: u16, held: u64, to: Goal, over: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while !over.is_cancelled() {
         try {
-            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", port)?, std.sys.ListenOptions {})?
-            defer std.sys.Net.close_quiet(move listener)
+            let mine = held_socket(held, port)
+            let listener = match mine { .Some(raw) => std.os.from_raw(raw), .None => std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", port)?, std.sys.ListenOptions {})? }
+            // systemd's stays open for the next try.
+            defer { if mine.is_some() { let _ = std.os.into_raw(move listener) } else { std.sys.Net.close_quiet(move listener) } }
             std.sys.Stdio.eprintln("nako front: the Portal is on http://127.0.0.1:$port")
             run_relay(listener, to, over)?
         } catch { _ => std.sys.Stdio.eprintln("nako front: the Portal's port $port can't be used") }
@@ -131,8 +154,8 @@ pub fn keep_relay(port: u16, to: u16, over: std.tasks.CancelToken) needs { std.s
     }
 }
 
-/// Relays every connection on `listener` to Nako's port until `over`.
-pub fn run_relay(listener: std.os.Fd, port: u16, over: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Relays every connection on `listener` to the serving Nako until `over`.
+pub fn run_relay(listener: std.os.Fd, to: Goal, over: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -163,7 +186,7 @@ pub fn run_relay(listener: std.os.Fd, port: u16, over: std.tasks.CancelToken) ne
         for id in heard.keys() {
             let .Some(l) = links.remove(id) else { continue }
             let (a, b) = heard.lookup(id) ?? (false, false)
-            if move_link(mut poll, mut l, id, port, now, a, b) ?? false { links.insert(id, move l) } else { drop_end(mut poll, mut l.caller); drop_end(mut poll, mut l.nako) }
+            if move_link(mut poll, mut l, id, to, now, a, b) ?? false { links.insert(id, move l) } else { drop_end(mut poll, mut l.caller); drop_end(mut poll, mut l.nako) }
         }
     }
 }

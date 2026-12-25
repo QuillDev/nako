@@ -1,0 +1,20 @@
+namespace nako_server
+
+test "the home's work moves only to a live next server, one step at a time, and comes back when that one is gone" {
+    let now = HandNow { holds: true, next: true, eased: false, given: false, passes: false, quiet: false }
+    assert hand_step(now) == .Ease
+    now.eased = true
+    assert hand_step(now) == .Stay
+    now.passes = true
+    assert hand_step(now) == .Give
+    now.given = true
+    assert hand_step(now) == .Stay
+    now.quiet = true
+    assert hand_step(now) == .LetGo
+    now.next = false
+    assert hand_step(now) == .Resume
+    now.holds = false
+    assert hand_step(now) == .Take
+    now.next = true
+    assert hand_step(now) == .Stay
+}

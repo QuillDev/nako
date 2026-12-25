@@ -13,11 +13,22 @@ pub fn passed_sockets(for_pid: str, count: str, pid: u64) -> u64 {
 /// How many sockets systemd passed to this process.
 pub fn held_sockets() -> u64 needs { std.sys.Env, std.sys.Process } { passed_sockets(std.sys.Env.var("LISTEN_PID") ?? "", std.sys.Env.var("LISTEN_FDS") ?? "", std.sys.Process.pid().to_u64()) }
 
+/// The descriptor of the socket systemd holds for `port`, or none.
+pub fn held_socket(held: u64, port: u16) -> Option<i32> needs { std.sys.Net } {
+    for i in 0..held {
+        let raw = FIRST_PASSED + i.to_i32()
+        let fd = std.os.from_raw(raw)
+        let found = std.sys.Net.local_port(fd) ?? 0
+        let _ = std.os.into_raw(move fd)
+        if found == port { return .Some(raw) }
+    }
+    .None
+}
+
 /// Serves on the socket systemd holds for `config.port`, or opens the port itself when there is none.
 pub fn bind_or_take(held: u64, move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
-    for i in 0..held {
-        let fd = std.os.from_raw(FIRST_PASSED + i.to_i32())
-        if (std.sys.Net.local_port(fd) ?? 0) != config.port { let _ = std.os.into_raw(move fd); continue }
+    if held_socket(held, config.port) is .Some(raw) {
+        let fd = std.os.from_raw(raw)
         if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) { std.sys.Net.close_quiet(move fd); fail err }
         let addr = http.BoundAddr.Tcp { addr: config.addr, port: config.port }
         return http.BoundServer.from_listener(move fd, addr, move config)

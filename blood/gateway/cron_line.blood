@@ -125,6 +125,14 @@ pub struct HomeTaken { pub why: str }
 /// Held for as long as this process does the home's background work. The TypeScript refuses to start meanwhile.
 pub linear struct HomeLease { lock: Option<std.os.Fd> }
 
+/// The lock's descriptor, or -1 while another server has it. The server gives it away and takes it back while it runs.
+pub fn HomeLease.into_raw(move l: HomeLease) -> i32 {
+    let HomeLease { lock } = move l
+    match move lock { .Some(fd) => std.os.into_raw(move fd), .None => -1 }
+}
+
+pub fn drop_lease(raw: i32) needs { std.sys.Fs } { if raw >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } }
+
 pub fn HomeLease.release(move l: HomeLease) needs { std.sys.Fs } {
     let HomeLease { lock } = move l
     match move lock { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
@@ -149,6 +157,14 @@ pub fn hold_home(home: str, on: bool) -> HomeLease needs { std.sys.Fs, std.sys.P
     errdefer std.sys.Fs.close_quiet(move fd)
     if other_gateway(home)? is .Some(pid) { fail HomeTaken { why: "another Nako of this home is running (process $pid)" } }
     HomeLease { lock: .Some(move fd) }
+}
+
+/// The home lock's descriptor, or -1 when this server does no such work or `waits` for another one's.
+pub fn first_lease(home: str, on: bool, waits: bool) -> i32 needs { std.sys.Fs, std.sys.Process } fails { HomeTaken, std.sys.IoError } {
+    try { HomeLease.into_raw(hold_home(home, on)?) } catch {
+        HomeTaken { why } => if waits { -1 } else { fail HomeTaken { why } }
+        err => fail err,
+    }
 }
 
 /// Decides whether this server runs jobs. Call it only while holding the home. Off means no file is touched. It refuses, and leaves
@@ -253,6 +269,9 @@ pub fn run_cron(home: str, on: bool, calls: std.sync.Channel<CronCall>, jobs: st
 /// Starts no more jobs that are due. Running ones finish, because a scheduled job can't go on after a restart. A job that a turn asks for
 /// still runs, as in the TypeScript, because the turn waits for its output.
 pub fn drain_cron(news: std.sync.Shared<std.sync.Mutex<HostNews>>) { news.with_mutex { mut n => n.cron.draining = true } }
+
+/// Lets jobs that are due start again.
+pub fn undrain_cron(news: std.sync.Shared<std.sync.Mutex<HostNews>>) { news.with_mutex { mut n => n.cron.draining = false } }
 
 pub fn cron_idle(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool { news.with_mutex { mut n => n.cron.running.len() == 0 && !n.cron.asked.any({ r => r.result is .None }) } }
 

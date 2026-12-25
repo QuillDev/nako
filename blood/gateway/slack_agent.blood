@@ -8,6 +8,8 @@ pub struct SlackSetup {
     pub cwd: str,
     /// Whether this server can run the private chat an accept or reply opens.
     pub private_chats: bool = false,
+    /// This server's name in the chats it claims, or "" when no other server may share the home.
+    pub server: str = "",
 }
 
 /// A tool call waiting for Slack to confirm its sender.
@@ -33,11 +35,14 @@ priv struct SlackLive { route: str = "", back: Option<SlackBack> = .None, worker
 /// A teammate's session whose background commands are still running. `turn` is the turn that started them.
 priv struct SlackWatch { session: str, turn: str, plan: TurnPlan }
 
-pub struct SlackTurns { runner: Runner<SlackLive> = Runner {}, moves: Vec<SlackMove> = [], switches: Vec<Run<SlackLive>> = [], done: Vec<SlackDone> = [], watched: Vec<SlackWatch> = [], checks: Vec<SlackCheck> = [], checked: u64 = 0, queue: Vec<SlackNext> = [], ended: Vec<nako_agent.tools.JobNotice> = [], places: Map<str, JobPlace> = Map.new(), count: u64 = 0,
+pub struct SlackTurns { runner: Runner<SlackLive> = Runner {},
+    /// The chats this server holds, by claim key, each with the session its turn runs in.
+    claims: Map<str, ChatClaim> = Map.new(), renewed: u64 = 0,
+    moves: Vec<SlackMove> = [], switches: Vec<Run<SlackLive>> = [], done: Vec<SlackDone> = [], watched: Vec<SlackWatch> = [], checks: Vec<SlackCheck> = [], checked: u64 = 0, queue: Vec<SlackNext> = [], ended: Vec<nako_agent.tools.JobNotice> = [], places: Map<str, JobPlace> = Map.new(), count: u64 = 0,
     /// Discord's connection has ended and everything it brought was handed to the workers. Slack's is in its own state.
     heard_all: bool = false,
-    /// Turns the last run left were looked for.
-    resumed: bool = false,
+    /// When turns the last run left were looked for.
+    looked: u64 = 0,
     /// Checks a worker waits for before it changes something, with Slack's answer once it is in.
     writes: Map<str, Option<bool>> = Map.new(),
     /// Calls to a turn's own tools that a worker waits for.
@@ -381,6 +386,7 @@ priv fn launch(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>,
     turn.next_speaker = l.waiting.len() > 0
     turn.trace = l.trace.clone() ?? nako_agent.turn.TurnTrace.new(row.id, l.started_by)
     all.runner.build = setup.build.clone()
+    hold_chat(mut all, setup.server, row)?
     turn.begin()?
     // An ended command in a shared thread is the owner's only when their turn is known to have started it.
     if plan.owner && plan.shared is .Some(_) { all.places.insert(turn.options.key.clone(), JobPlace { route: "", event: .None }) }
@@ -411,7 +417,7 @@ priv fn accept_task(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.
             keep_turn(mut all, jobs, live)?
             // The next turn must not revive what this person cancelled.
             if !task.owner && !discord { let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some("stop"), display_kind: .Some("steer"), sender: .Some(sender) })? }
-        }
+        } else { let _ = stop_elsewhere(setup.server, task.session)? }
         return .Stopped
     }
     let c = get_config()?
@@ -490,6 +496,11 @@ priv fn check_running(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.tur
     let now = std.sys.Clock.now()
     if now < all.checked + 500_000_000 { return }
     all.checked = now
+    for session in stops_asked(all) ?? [] {
+        let .Some(live) = all.runner.live.remove(session) else { continue }
+        let stopped = try { live.turn.stop()?; keep_turn(mut all, jobs, live)?; true } catch { _ => false }
+        if !stopped { std.sys.Stdio.eprintln("chats: a stopped turn couldn't be saved") }
+    }
     for session in all.runner.live.keys() {
         let .Some(live) = all.runner.live.remove(session) else { continue }
         let plan = live.with.plan.clone()
@@ -557,6 +568,7 @@ pub fn stop_slack_turns(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, home
             drop_uploads(live.with.uploads)
         }
         save_timings(mut t)
+        for key in t.claims.keys() { if t.claims.remove(key) is .Some(c) { let _ = (try nako_agent.db.release_claim(c.claim)).ok() } }
         if resume { keep_queue(mut t, home) }
     }
 }
@@ -567,7 +579,7 @@ pub layer SlackAgent.Local(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, j
     fn accept(task: SlackTask) -> SlackAccepted fails { Refused } {
         let got: Option<SlackAccepted> = turns.with_mutex({ mut t =>
             let now = SlackTask { session: live_id(task.session), ..task.clone() }
-            let said = if wait_behind(mut t, now) { Option<SlackAccepted>.Some(.Started) } else { accept_safely(mut t, jobs, setup, now) }
+            let said = if wait_elsewhere(mut t, setup.server, now) || wait_behind(mut t, now) { Option<SlackAccepted>.Some(.Started) } else { accept_safely(mut t, jobs, setup, now) }
             start_moves(mut t, jobs, setup)
             said
         })
@@ -583,6 +595,7 @@ pub layer SlackAgent.Local(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, j
             start_queued(mut t, jobs, setup)
             while t.done.len() == 0 && hear_turn(mut t, jobs, news) { start_moves(mut t, jobs, setup) }
             save_timings(mut t)
+            keep_claims(mut t, setup.server)
             if t.done.len() == 0 { Option<SlackDone>.None } else { (try t.done.remove(0)).ok() }
         }
     }

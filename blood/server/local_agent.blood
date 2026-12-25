@@ -45,7 +45,7 @@ priv struct SendWait { ticket: u64, key: str, id: str, at: u64, accepted: Option
 /// Results nobody asked for are dropped after this long, past any wait for one.
 priv const KEEP_SENDS_NS: u64 = 600_000_000_000
 
-pub struct Desk { priv runner: nako_gateway.Runner<Live> = nako_gateway.Runner {}, priv sends: Vec<SendWait> = [], priv last_send: u64 = 0, priv news: Vec<AgentEvent>, priv replies: nako_gateway.PortalReplies, priv renewed: u64 = 0, priv held_notes: Vec<nako_agent.tools.JobNotice> = [], priv names: Vec<Naming> = [], priv members_checked: u64 = 0, priv team_read_ms: u64 = 0, priv member_jobs: Map<str, MemberTurn>, priv work: Vec<MemberWork> = [], priv drain: Drain = Drain {}, priv looked: bool = false, priv cut_off: Vec<str> = [], priv team: Vec<nako_gateway.ActiveMember> = [], priv owner_calls: Vec<OwnerCall> = [], priv own_done: Vec<(str, std.json.Value)> = [] }
+pub struct Desk { priv runner: nako_gateway.Runner<Live> = nako_gateway.Runner {}, priv sends: Vec<SendWait> = [], priv last_send: u64 = 0, priv news: Vec<AgentEvent>, priv replies: nako_gateway.PortalReplies, priv renewed: u64 = 0, priv held_notes: Vec<nako_agent.tools.JobNotice> = [], priv names: Vec<Naming> = [], priv members_checked: u64 = 0, priv team_read_ms: u64 = 0, priv member_jobs: Map<str, MemberTurn>, priv work: Vec<MemberWork> = [], priv drain: Drain = Drain {}, priv looked: u64 = 0, priv cut_off: Vec<str> = [], priv team: Vec<nako_gateway.ActiveMember> = [], priv owner_calls: Vec<OwnerCall> = [], priv own_done: Vec<(str, std.json.Value)> = [] }
 
 /// An `owner_requests` call waiting for the server's tick. Answering can start another chat's turn, so it can't happen while a turn is being handled.
 priv struct OwnerCall { session: str, turn: str, step: u64, index: u64, args: std.json.Value,
@@ -957,9 +957,10 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
             tell_job_ends(desk, jobs, posts, setup)
             open_workers(desk, posts)
             answer_own_asks(desk, posts)
-            if setup.background { resume_portal(desk, jobs, setup) }
+            let background = setup.background && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER)
+            if background { resume_portal(desk, jobs, setup) }
             start_member_work(desk, jobs, setup)
-            if setup.background { answer_members(desk, setup, replies, checks, written) }
+            if background { answer_members(desk, setup, replies, checks, written) }
             show_posts(desk, posts)
             show_secrets(desk, posts)
             return desk.with_mutex({ mut d => take_news(mut d) })

@@ -642,6 +642,8 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
     }
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        // The next request belongs to the server that took over.
+        if realm.with_mutex({ mut r => r.handover.left > 0 }) && _meta.match_status != 101 { head.headers.set("Connection", "close") ?? () }
         for pair in HEADERS { if !head.headers.contains(pair.0) { head.headers.set(pair.0, pair.1) ?? () } }
     }
 
@@ -771,6 +773,7 @@ priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, backgro
 
 pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
     fn on_tick(now_ms: u64) -> http.TickAction {
+        let background = does_background(site)
         note_members(desk, now_ms)
         answer_owner_calls(desk, news)
         tick_peers(line, realm, site, token)

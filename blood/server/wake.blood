@@ -86,7 +86,7 @@ pub fn answer_wake(route: Route, req: http.Request, request: u64, realm: std.syn
 pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { PortalStore, sql.Db, std.sys.Clock } {
     let found: Option<WakePhone> = realm.with_mutex { mut r => match r.alarm.phones.find({ p => p.request == request }) { .Some(p) => .Some(p.clone()), .None => .None } }
     let phone = found ?? return .None
-    if is_closing(realm) { return .Some(.Done) }
+    if is_closing(realm) || realm.with_mutex({ mut r => r.handover.left > 0 }) { return .Some(.Done) }
     let now = std.sys.Clock.now()
     let beat = now >= phone.beat
     if phone.left == "" && !beat { return .Some(.Wait) }
@@ -105,6 +105,8 @@ pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, to
 /// Passes on what the hub told people about the owner's own chats, and answers waiting workers. Runs on the database thread.
 pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     for (session, title, body) in realm.with_mutex({ mut r => std.mem.replace(mut r.hub.phone_alerts, []) }) {
+        // The server that took over tells people now.
+        if realm.with_mutex({ mut r => r.handover.left > 0 }) { continue }
         let mine = try { match owner_session(session)? { .Some(row) => row.source == "portal", .None => false } } catch { _ => false }
         if !mine { continue }
         queue_push(realm, site, session, title, body)

@@ -367,7 +367,7 @@ priv fn document_settings(site: Site, module: str) -> Option<DocSettings> needs 
 /// The first comes a whole interval after the start, as in the TypeScript.
 pub fn DocTimer.is_due(mut t: DocTimer, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> bool needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
     let now = std.sys.Clock.now()
-    if !site.background || now < t.look { return false }
+    if !does_background(site) || now < t.look { return false }
     t.look = now + 5 * SECOND
     let .Some(set) = document_settings(site, t.module) else { t.settings = ""; return false }
     if t.module == "erp" && !nako_gateway.json_flag(set.values, "sync_enabled") { t.settings = ""; return false }

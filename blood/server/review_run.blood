@@ -33,7 +33,7 @@ priv fn has_waiting_reviews(site: Site) -> bool needs { nako_sqlite.C, std.sys.C
 
 /// Whether to start a pass now. A thread was taken for it.
 pub fn plan_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> bool needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
-    if !site.background { return false }
+    if !does_background(site) { return false }
     let now = std.sys.Clock.now()
     if realm.with_mutex({ mut r => now >= r.review.look }) {
         let wanted = review_settings(site)
@@ -59,6 +59,8 @@ pub fn plan_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -
     realm.with_mutex { mut r => r.review.running = true }
     true
 }
+
+pub fn ReviewBoard.is_running(b: ReviewBoard) -> bool { b.running }
 
 pub fn reviews_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => !r.review.running } }
 

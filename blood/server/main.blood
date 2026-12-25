@@ -69,7 +69,7 @@ priv fn read_proxies(secure: nako_agent.model.Secure) -> nako_gateway.ConnectorP
 }
 
 /// Reads the front's settings, which are the server's own, and runs it.
-priv fn start_front() needs { nako_tls.C, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict } {
+priv fn start_front() needs { nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict } {
     let home = std.path.parent(setting("NAKO_BLOOD_DB")?) ?? "."
     let port = std.num.parse_u64(setting("NAKO_BLOOD_PORT")?) ?? fail Missing { name: "NAKO_BLOOD_PORT" }
     run_front(home, port.to_u16(), setting("NAKO_BLOOD_TOKEN")?, read_proxies(read_reach(home, true)?.secure)?)?
@@ -93,10 +93,10 @@ priv fn read_setup() -> Setup needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
         // A read-only server owns no work, whatever the other setting says.
         background: !read_only && std.sys.Env.var("NAKO_BLOOD_BACKGROUND") == .Some("1"),
         // Off on a read-only server, where nobody may act as the owner.
-        local: if read_only { .None } else { read_local_port(std.sys.Env.var("NAKO_BLOOD_LOCAL_PORT") ?? "", port, std.path.parent(portal_db) ?? ".", std.sys.Env.var("NAKO_BLOOD_LOCAL_URL") == .Some("1"))? },
+        local: if read_only { .None } else { read_local_port(std.sys.Env.var("NAKO_BLOOD_LOCAL_PORT") ?? "", port, std.path.parent(portal_db) ?? ".", std.sys.Env.var("NAKO_BLOOD_LOCAL_URL") == .Some("1"), port_setting("NAKO_BLOOD_SERVE_LOCAL_PORT")?)? },
         db, portal_db,
         site: Site { contact: std.sys.Env.var("NAKO_BLOOD_CONTACT") ?? "", restart: restart_words(std.sys.Env.var("NAKO_BLOOD_RESTART") ?? "", std.sys.Env.var("HOME") ?? "", read_only)?, port: port.to_u16(), web: web_folder(), extension: extension_folder(std.sys.Env.var("NAKO_BLOOD_EXTENSION") ?? ""), portal_dir: std.path.parent(portal_db) ?? ".", background: !read_only && std.sys.Env.var("NAKO_BLOOD_BACKGROUND") == .Some("1"), db: db.clone(), server: if shared == "1" && !read_only { nako_gateway.random_hex(16)? } else { "" }, peer_token: nako_gateway.random_hex(16)?, read_only, origin: origin.clone(), home: home.clone(), user_home: std.sys.Env.var("HOME") ?? "", own_host, preview_host, rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: std.path.join(std.path.parent(portal_db) ?? ".", "voice"), speech: SpeechRules.compile()?, doc_store: doc_store(home), doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?, environments: if read_only { .None } else { EnvCommand.parse(std.sys.Env.var("NAKO_BLOOD_ENVIRONMENTS") ?? "", std.sys.Env.var("NAKO_BLOOD_ENVIRONMENTS_STOP") ?? "", std.sys.Env.var("HOME") ?? "", nako_agent.tools.host_env())? }, reach: read_reach(home, read_only)?, hex: if read_only { .None } else { HexCommand.find(std.sys.Env.var("NAKO_BLOOD_HEX") ?? "", std.sys.Env.var("HOME") ?? "", nako_agent.tools.host_env())? }, proxies: read_proxies(read_reach(home, read_only)?.secure)? }, token: setting("NAKO_BLOOD_TOKEN")?,
-        port: port.to_u16(),
+        port: (port_setting("NAKO_BLOOD_SERVE_PORT")? ?? port.to_u16()),
     }
 }
 
@@ -127,111 +127,126 @@ pub fn main() -> u8 {
                 _ => { std.sys.Stdio.eprintln("nako front stopped: its port can't be used"); 1 }
             }
         }
-        try {
-            let setup = read_setup()?
-            let read_only = setup.site.read_only
-            // Held until everything below has ended, so two servers never both do this home's background work.
-            let lease = nako_gateway.hold_home(setup.site.home, setup.background)?
-            defer nako_gateway.HomeLease.release(move lease)
-            let signals = std.sys.Signals.open([.Int, .Term])?
-            defer { let _ = (try std.sys.SignalWatcher.close(move signals)).ok() }
-            let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-            defer std.sync.Channel.release(move jobs)
-            let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-            defer std.sync.Channel.release(move news)
-            let replies: std.sync.Channel<nako_gateway.ReplyWork> = std.sync.Channel.unbounded()
-            defer std.sync.Channel.release(move replies)
-            let checks: std.sync.Channel<nako_gateway.ReplyCheck> = std.sync.Channel.unbounded()
-            defer nako_gateway.close_checks(move checks)
-            let written: std.sync.Channel<nako_gateway.ReplyWritten> = std.sync.Channel.unbounded()
-            defer std.sync.Channel.release(move written)
-            let desk = std.sync.Shared.new_mutex(Desk.new())
-            defer std.sync.Shared.release_mutex(move desk)
-            let realm = std.sync.Shared.new_mutex(Realm.new())
-            defer std.sync.Shared.release_mutex(move realm)
-            let build = own_build()
-            realm.with_mutex { mut r => r.hub.build = .Some(build.clone()) }
-            let hub = std.sync.Shared.new_mutex(nako_agent.mcp.Hub.new(setup.background, setup.site.reach.secure))
-            defer std.sync.Shared.release_with(move hub, { move m => nako_agent.mcp.drop_hub(std.sync.Mutex.into_inner(move m)) })
-            let slack = nako_gateway.SlackLine.new()
-            defer nako_gateway.SlackLine.release(move slack)
-            let discord = nako_gateway.DiscordLine.new()
-            defer nako_gateway.DiscordLine.release(move discord)
-            let host = nako_gateway.HostLine.new()
-            defer nako_gateway.HostLine.release(move host)
-            let host_calls = host.calls
-            let cron = nako_gateway.CronLine.new()
-            defer nako_gateway.CronLine.release(move cron)
-            let line: std.sync.Channel<PeerWork> = std.sync.Channel.unbounded()
-            defer release_peer_line(move line)
-            let launches: std.sync.Channel<nako_agent.mcp.Launch> = std.sync.Channel.unbounded()
-            defer nako_agent.mcp.drop_launches(move launches)
-            let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-            defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-            let agy_calls = nako_agent.model.listen_agy()?
-            defer { let _ = (try std.sys.Net.close(move agy_calls)).ok() }
-            let agy_address = "127.0.0.1:${std.sys.Net.local_port(agy_calls)?}"
-            // The Portal's settings live in their own database, so their layer binds to it first.
-            provide { nako_sqlite.OpenAs(setup.portal_db, read_only) } {
-                if read_only { let parts = missing_portal_tables()?; if parts.len() > 0 { fail OldSchema { file: setup.portal_db, parts } } } else { create_portal_tables()? }
-                provide { PortalStore.Sqlite(read_only) } {
-                    // The first write is made here for the same reason as below.
-                    if !read_only {
-                        PortalStore.set_meta("blood:started", "${nako_agent.db.now()}")?
-                        write_setup_link(setup.site, std.path.parent(setup.portal_db) ?? ".")?
+        run_server()
+    }
+}
+
+/// Everything a server holds from its start to its end. Kept out of `main`, which Blood 0.0.20 refuses to build once it grows too large:
+/// it says only "the request is invalid".
+priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
+    try {
+        let setup = read_setup()?
+        let read_only = setup.site.read_only
+        // Held until the process ends or hands over, so two servers never both do this home's background work.
+        // Beside a server it can take over from, this one starts without that work. `serve` checks that there is one.
+        let lease = nako_gateway.first_lease(setup.site.home, setup.background, setup.site.server != "")?
+        let waits = setup.background && lease < 0
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { let _ = (try std.sys.SignalWatcher.close(move signals)).ok() }
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let replies: std.sync.Channel<nako_gateway.ReplyWork> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move replies)
+        let checks: std.sync.Channel<nako_gateway.ReplyCheck> = std.sync.Channel.unbounded()
+        defer nako_gateway.close_checks(move checks)
+        let written: std.sync.Channel<nako_gateway.ReplyWritten> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move written)
+        let desk = std.sync.Shared.new_mutex(Desk.new())
+        defer std.sync.Shared.release_mutex(move desk)
+        let realm = std.sync.Shared.new_mutex(Realm.new())
+        defer std.sync.Shared.release_mutex(move realm)
+        let build = own_build()
+        realm.with_mutex { mut r => r.hub.build = .Some(build.clone()); r.handover.lease = lease; r.handover.on = setup.background && setup.site.server != "" }
+        let hub = std.sync.Shared.new_mutex(nako_agent.mcp.Hub.new(setup.background && !waits, setup.site.reach.secure))
+        defer std.sync.Shared.release_with(move hub, { move m => nako_agent.mcp.drop_hub(std.sync.Mutex.into_inner(move m)) })
+        let slack = nako_gateway.SlackLine.new()
+        defer nako_gateway.SlackLine.release(move slack)
+        let discord = nako_gateway.DiscordLine.new()
+        defer nako_gateway.DiscordLine.release(move discord)
+        let host = nako_gateway.HostLine.new()
+        defer nako_gateway.HostLine.release(move host)
+        let host_calls = host.calls
+        let cron = nako_gateway.CronLine.new()
+        defer nako_gateway.CronLine.release(move cron)
+        let line: std.sync.Channel<PeerWork> = std.sync.Channel.unbounded()
+        defer release_peer_line(move line)
+        let launches: std.sync.Channel<nako_agent.mcp.Launch> = std.sync.Channel.unbounded()
+        defer nako_agent.mcp.drop_launches(move launches)
+        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
+        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
+        let agy_calls = nako_agent.model.listen_agy()?
+        defer { let _ = (try std.sys.Net.close(move agy_calls)).ok() }
+        let agy_address = "127.0.0.1:${std.sys.Net.local_port(agy_calls)?}"
+        // The Portal's settings live in their own database, so their layer binds to it first.
+        provide { nako_sqlite.OpenAs(setup.portal_db, read_only) } {
+            if read_only { let parts = missing_portal_tables()?; if parts.len() > 0 { fail OldSchema { file: setup.portal_db, parts } } } else { create_portal_tables()? }
+            provide { PortalStore.Sqlite(read_only) } {
+                // The first write is made here for the same reason as below.
+                if !read_only {
+                    PortalStore.set_meta("blood:started", "${nako_agent.db.now()}")?
+                    write_setup_link(setup.site, std.path.parent(setup.portal_db) ?? ".")?
+                }
+                if sample_cpu() is .Some(first) { realm.with_mutex { mut r => r.cpu.push(first.clone()) } }
+                provide { nako_sqlite.OpenAs(setup.db, read_only), http.SseHub.None, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()), nako_agent.tools.CodeWorkers.Memory, nako_agent.tools.Servers.Mcp(hub, launches, setup.site.home.clone()), nako_agent.tools.HostTools.Gateway(host_calls, setup.db, setup.site.doc_store, setup.site.reach, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }), nako_agent.model.ClaudePool.Memory, nako_agent.model.AgyDesk.Memory(agy, agy_address) } {
+                    if setup.site.server != "" { nako_agent.model.ClaudePool.share_logins() }
+                    if waits { nako_agent.tools.ToolState.stop(nako_agent.turn.HANDED_OVER); nako_gateway.drain_cron(host.news) }
+                    if read_only { let parts = nako_agent.db.missing_schema()?; if parts.len() > 0 { fail OldSchema { file: setup.db, parts } } } else { nako_agent.db.migrate()? }
+                    // bsqlite answers Busy to a connection's first write when another process has used the file since it
+                    // was opened. Writing now spends that on startup instead of on someone's request.
+                    if !read_only { nako_agent.db.set_kv("blood:started", "${nako_agent.db.now()}")? }
+                    std.sys.Stdio.eprintln(if setup.background { "background work: on. No other Nako may run on this home" } else { "background work: off. Slack, Discord, scheduled jobs, answers, snoozes and login renewals are left to the main Nako" })
+                    // Beside another Nako, that one opens it. Two servers opening it at once could make two.
+                    warn_no_extension(setup.site)
+                    if !read_only && !setup.site.reach.secure.on { std.sys.Stdio.eprintln("alerts: browsers get none from this server, because NAKO_BLOOD_HTTPS isn't 1") }
+                    if setup.background {
+                        let _ = nako_gateway.open_inbox()?
+                        let read: Option<()> = try nako_gateway.import_old_requests()
+                        if read is .None { std.sys.Stdio.eprintln("requests: help requests from an earlier release couldn't be read") }
                     }
-                    if sample_cpu() is .Some(first) { realm.with_mutex { mut r => r.cpu.push(first.clone()) } }
-                    provide { nako_sqlite.OpenAs(setup.db, read_only), http.SseHub.None, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()), nako_agent.tools.CodeWorkers.Memory, nako_agent.tools.Servers.Mcp(hub, launches, setup.site.home.clone()), nako_agent.tools.HostTools.Gateway(host_calls, setup.db, setup.site.doc_store, setup.site.reach, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }), nako_agent.model.ClaudePool.Memory, nako_agent.model.AgyDesk.Memory(agy, agy_address) } {
-                        if setup.site.server != "" { nako_agent.model.ClaudePool.share_logins() }
-                        if read_only { let parts = nako_agent.db.missing_schema()?; if parts.len() > 0 { fail OldSchema { file: setup.db, parts } } } else { nako_agent.db.migrate()? }
-                        // bsqlite answers Busy to a connection's first write when another process has used the file since it
-                        // was opened. Writing now spends that on startup instead of on someone's request.
-                        if !read_only { nako_agent.db.set_kv("blood:started", "${nako_agent.db.now()}")? }
-                        std.sys.Stdio.eprintln(if setup.background { "background work: on. No other Nako may run on this home" } else { "background work: off. Slack, Discord, scheduled jobs, answers, snoozes and login renewals are left to the main Nako" })
-                        // Beside another Nako, that one opens it. Two servers opening it at once could make two.
-                        warn_no_extension(setup.site)
-                        if !read_only && !setup.site.reach.secure.on { std.sys.Stdio.eprintln("alerts: browsers get none from this server, because NAKO_BLOOD_HTTPS isn't 1") }
-                        if setup.background {
-                            let _ = nako_gateway.open_inbox()?
-                            let read: Option<()> = try nako_gateway.import_old_requests()
-                            if read is .None { std.sys.Stdio.eprintln("requests: help requests from an earlier release couldn't be read") }
-                        }
-                        let chats = if read_only { nako_gateway.ConnectorKeys {} } else { nako_gateway.read_connectors(setup.site.home, if setup.background { setup.site.proxies } else { nako_gateway.ConnectorProxies {} })? }
-                        let wants_jobs = setup.background && std.sys.Env.var("NAKO_BLOOD_CRON") == .Some("1")
-                        let crews = plan_crews(setup.background, chats, wants_jobs, local_servers()? + (if setup.background { own_modules_on(setup.site.home)? } else { 0 }), setup.local.is_some(), loads_nakopass(setup.site))?
-                        let readers = ReaderCrew.new(crews.readers)?
-                        defer ReaderCrew.release(move readers)
-                        if setup.background { nako_gateway.load_place(slack.seat, discord.seat)? }
-                        let run_jobs = setup.background && nako_gateway.open_cron(setup.site.home, wants_jobs, read_only, host.news)
-                        let wires = std.sync.Shared.new_mutex(nako_tls.new_table())
-                        defer std.sync.Shared.release_mutex(move wires)
-                        let room = std.sync.Shared.new_mutex(nako_agent.tools.BrowserRoom.new())
-                        defer std.sync.Shared.release_with(move room, { move m => provide { nako_tls.OpenSsl.Over(wires, setup.site.reach.secure.test_ca) } { nako_agent.tools.drop_browsers(std.sync.Mutex.into_inner(move m)) } })
-                        let browser = browser_settings(nako_gateway.get_config()?.root, setup.site.home, setup.site.reach.secure)
-                        provide { nako_agent.tools.HostTools.Local(room, wires, browser, setup.site, realm, host_calls) } {
-                            serve_all(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, chats, cron, run_jobs, crews, line)?
-                        }
-                        if realm.with_mutex({ mut r => r.local_failed }) { return 1 }
+                    let chats = if read_only { nako_gateway.ConnectorKeys {} } else { nako_gateway.read_connectors(setup.site.home, if setup.background { setup.site.proxies } else { nako_gateway.ConnectorProxies {} })? }
+                    let wants_jobs = setup.background && std.sys.Env.var("NAKO_BLOOD_CRON") == .Some("1")
+                    let crews = plan_crews(setup.background, chats, wants_jobs, local_servers()? + (if setup.background { own_modules_on(setup.site.home)? } else { 0 }), setup.local.is_some(), loads_nakopass(setup.site))?
+                    let readers = ReaderCrew.new(crews.readers)?
+                    defer ReaderCrew.release(move readers)
+                    if setup.background && !waits { nako_gateway.load_place(slack.seat, discord.seat)? }
+                    let run_jobs = setup.background && nako_gateway.open_cron(setup.site.home, wants_jobs, read_only, host.news)
+                    let wires = std.sync.Shared.new_mutex(nako_tls.new_table())
+                    defer std.sync.Shared.release_mutex(move wires)
+                    let room = std.sync.Shared.new_mutex(nako_agent.tools.BrowserRoom.new())
+                    defer std.sync.Shared.release_with(move room, { move m => drop_room(move m, wires, setup.site.reach.secure.test_ca) })
+                    let browser = browser_settings(nako_gateway.get_config()?.root, setup.site.home, setup.site.reach.secure)
+                    provide { nako_agent.tools.HostTools.Local(room, wires, browser, setup.site, realm, host_calls) } {
+                        serve_all(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, chats, cron, run_jobs, crews, line)?
                     }
+                    if realm.with_mutex({ mut r => r.local_failed }) { return 1 }
                 }
             }
-            0
-        } catch {
-            TooFewThreads { limit, need } => { std.sys.Stdio.eprintln("nako stopped: too few threads. This process can have $limit and these settings need $need. Blood takes about a quarter of the task limit, so set TasksMax to at least ${(need + 2) * 4} in systemd, or turn off Slack, Discord, scheduled jobs or MCP servers"); 1 }
-            OldSchema { file, parts } => { std.sys.Stdio.eprintln("nako stopped: read-only, and $file still needs ${std.text.join(parts, ", ")}"); 1 }
-            Missing { name } => { std.sys.Stdio.eprintln("Set $name"); 2 }
-            BadCommand { why } => { std.sys.Stdio.eprintln("A command set for this server can't be used: $why"); 2 }
-            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("nako stopped: $kind"); 1 }
-            std.os.Errno { code } => { std.sys.Stdio.eprintln("nako stopped: system error $code"); 1 }
-            nako_agent.db.UnknownMember { .. } => { std.sys.Stdio.eprintln("nako stopped: a Portal member's old chats name no account"); 1 }
-            regex.Refused { why, .. } => { std.sys.Stdio.eprintln("nako stopped: a pattern didn't compile: $why"); 1 }
-            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("nako stopped: two routes conflict"); 1 }
-            nako_gateway.HomeTaken { why } => { std.sys.Stdio.eprintln("nako stopped: this server can't do the background work: $why"); 1 }
-            nako_gateway.Refused { why } => { std.sys.Stdio.eprintln("nako stopped: the settings can't be read: $why"); 1 }
-            http.WorkerLimitExceeded { .. } => { std.sys.Stdio.eprintln("nako stopped: too many workers"); 1 }
-            err => { std.sys.Stdio.eprintln("nako stopped: database error: ${std.text.show(err)}"); 1 }
         }
+        0
+    } catch {
+        TooFewThreads { limit, need } => { std.sys.Stdio.eprintln("nako stopped: too few threads. This process can have $limit and these settings need $need. Blood takes about a quarter of the task limit, so set TasksMax to at least ${(need + 2) * 4} in systemd, or turn off Slack, Discord, scheduled jobs or MCP servers"); 1 }
+        OldSchema { file, parts } => { std.sys.Stdio.eprintln("nako stopped: read-only, and $file still needs ${std.text.join(parts, ", ")}"); 1 }
+        Missing { name } => { std.sys.Stdio.eprintln("Set $name"); 2 }
+        BadCommand { why } => { std.sys.Stdio.eprintln("A command set for this server can't be used: $why"); 2 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("nako stopped: $kind"); 1 }
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("nako stopped: system error $code"); 1 }
+        nako_agent.db.UnknownMember { .. } => { std.sys.Stdio.eprintln("nako stopped: a Portal member's old chats name no account"); 1 }
+        regex.Refused { why, .. } => { std.sys.Stdio.eprintln("nako stopped: a pattern didn't compile: $why"); 1 }
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("nako stopped: two routes conflict"); 1 }
+        nako_gateway.HomeTaken { why } => { std.sys.Stdio.eprintln("nako stopped: this server can't do the background work: $why"); 1 }
+        nako_gateway.Refused { why } => { std.sys.Stdio.eprintln("nako stopped: the settings can't be read: $why"); 1 }
+        http.WorkerLimitExceeded { .. } => { std.sys.Stdio.eprintln("nako stopped: too many workers"); 1 }
+        err => { std.sys.Stdio.eprintln("nako stopped: database error: ${std.text.show(err)}"); 1 }
     }
+}
+
+/// Closes every browser. In its own function because a closure can't be given a layer.
+priv fn drop_room(move m: std.sync.Mutex<nako_agent.tools.BrowserRoom>, wires: std.sync.Shared<std.sync.Mutex<nako_tls.Table>>, test_ca: str)
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    provide { nako_tls.OpenSsl.Over(wires, test_ca) } { nako_agent.tools.drop_browsers(std.sync.Mutex.into_inner(move m)) }
 }
 
 /// The MCP servers this process will run itself. Each holds a thread for as long as it runs.
@@ -378,22 +393,24 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
         provide { Gateway.Local(desk, realm, jobs, news, replies, checks, written, host.news, agent.clone()) } {
             provide { RequestChats.Local(desk, jobs, agent), nako_gateway.ConnectorReach.Local(slack.state, discord.state, slack.seat, discord.seat, setup.background, setup.site.home), nako_gateway.OwnerRequests.Local(setup.site.home, setup.background), Api(setup.token, setup.site, realm), Pump(desk, news, realm, setup.background, line, setup.site, setup.token), TwoLanes(readers, realm, setup.site, setup.token), http.PipeLane.None } {
                 std.sys.Stdio.eprintln("nako (blood) on http://127.0.0.1:${setup.port}")
-                let chat_setup = nako_gateway.SlackSetup { build: own_build().build, reach: setup.site.reach.clone(), cwd, private_chats: true }
+                let chat_setup = nako_gateway.SlackSetup { build: own_build().build, reach: setup.site.reach.clone(), cwd, private_chats: true, server: setup.site.server.clone() }
                 let name = if setup.site.server == "" { nako_gateway.random_hex(16)? } else { setup.site.server.clone() }
                 if !setup.site.read_only { announce(setup.site.home, name, setup.port.to_u64(), setup.site.peer_token, setup.site.server != "")? }
                 defer leave(setup.site.home, name)
+                if setup.background && realm.with_mutex({ mut r => r.handover.lease }) < 0 && !may_stand_by(setup.site) { fail nako_gateway.Refused { why: "another Nako that can't hand over does this home's background work" } }
+                if setup.site.server != "" && realm.with_mutex({ mut r => r.handover.lease }) >= 0 { serve_here(setup.site.home, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 })? }
                 let (server, handle) = bind_or_take(setup.held, http.ServerConfig { port: setup.port, tick_ms: .Some(25), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
                 defer http.ServerHandle.release(move handle)
                 provide { nako_gateway.ConnectorTick(slack.news, slack.calls, slack.work, slack.jobs, slack.turn_news, slack.turns, slack.state, slack.looked, slack.stop, slack.seat, discord.news, discord.calls, discord.work, discord.jobs, discord.turn_news, discord.turns, discord.state, discord.looked, discord.stop, discord.seat, crews.chat, chat_setup, host.news) } {
                     provide { nako_gateway.HostTick(host.calls, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, setup.site.reach, setup.background) } {
                         provide { nako_gateway.CronTick(cron.calls, cron.jobs, cron.turn_news, cron.turns, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, chat_setup) } {
-                            provide { Drainer(signals, desk, host.news, slack.turns, slack.state, discord.turns, discord.state, discord.seat, setup.background && !setup.site.read_only, setup.drain_ms) } { http.BoundServer.run(move server)? }
+                            provide { Handover(realm, setup.site, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 }, hub, host.news, slack.turns, slack.state, slack.seat, discord.turns, discord.state, discord.seat) } { provide { Drainer(signals, desk, host.news, slack.turns, slack.state, discord.turns, discord.state, discord.seat, setup.background && !setup.site.read_only, setup.drain_ms) } { http.BoundServer.run(move server)? } }
                         }
                     }
                 }
                 // Before the shared jobs are stopped, so no turn here can start another.
                 nako_gateway.close_cron(cron.calls, cron.jobs, cron.turns, host.news, cron.stop)
-                if setup.background && !setup.site.read_only && (try nako_gateway.save_place(slack.state, discord.seat)) is .Err(_) { std.sys.Stdio.eprintln("chats: the place in Slack and Discord couldn't be saved") }
+                if realm.with_mutex({ mut r => r.handover.lease }) >= 0 && (try nako_gateway.save_place(slack.state, discord.seat)) is .Err(_) { std.sys.Stdio.eprintln("chats: the place in Slack and Discord couldn't be saved") }
                 nako_gateway.close_slack(slack.calls, slack.work, slack.jobs, slack.turns, slack.stop, setup.site.home, true)
                 nako_gateway.close_discord(discord.calls, discord.work, discord.jobs, discord.turns, discord.stop, setup.site.home, true)
             }

@@ -115,6 +115,10 @@ pub struct LiveTool { pub id: str, pub name: str, pub context: str, pub state: s
 @derive(std.Json, std.Eq)
 pub struct LiveTurn { pub messages: Vec<LiveMessage>, pub tools: Vec<LiveTool> }
 
+/// A turn as one server tells it to another on the same home.
+@derive(std.Json)
+pub struct PeerTurn { pub session: str, pub status: str, pub live: LiveTurn, pub queued: Vec<QueuedMessage> }
+
 /// The reply so far, for a window that just started watching.
 @derive(std.Json)
 pub struct SyncedTurn { running: bool, live: LiveTurn, queued: Vec<QueuedMessage> }

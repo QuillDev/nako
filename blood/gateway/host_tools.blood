@@ -574,7 +574,7 @@ pub layer HostTick(calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.
         for note in news.with_mutex({ mut n => std.mem.take(mut n.ended) }) {
             if note.platform == "slack" { slack_turns.with_mutex { mut t => t.ended.push(note.clone()) } } else { discord_turns.with_mutex { mut t => t.ended.push(note.clone()) } }
         }
-        tick_host(calls, news, slack_turns, discord_turns, read_up(slack_state, slack_stop, discord_state, discord_stop, reach, background))
+        tick_host(calls, news, slack_turns, discord_turns, read_up(slack_state, slack_stop, discord_state, discord_stop, reach, background && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER)))
         http.Ticker.on_tick(now_ms)
     }
 }

@@ -350,7 +350,7 @@ priv fn CommentRun.is_due(c: CommentRun, now: u64, woken: bool) -> bool {
 /// Whether to start a pass, and whether to start listening for events. A thread was taken for each.
 /// The channel never keeps one for itself: without a free thread it waits for the next look.
 pub fn plan_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> (bool, bool) needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
-    if !site.background { return (false, false) }
+    if !does_background(site) { return (false, false) }
     let now = std.sys.Clock.now()
     if realm.with_mutex({ mut r => now >= r.watch.run.look }) {
         let wanted = comment_settings(site)

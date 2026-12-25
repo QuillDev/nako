@@ -117,11 +117,19 @@ priv fn read_saved(all: SlackTurns, session: str, saved: std.json.Value, team: s
     .Some(next)
 }
 
-/// Queues what the last run left, once per run and only after the platform accepted this bot. Each record is removed before its turn
+/// Whether to look for saved turns now: once per run, and every second with `again`, for what the server before this one still saves.
+/// A server that is stopping would find its own.
+pub fn looks_again(looked: u64, now: u64, again: bool) -> bool needs { nako_agent.tools.ToolState } {
+    if nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) || nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) { return false }
+    looked == 0 || (again && now >= looked + 1_000_000_000)
+}
+
+/// Queues what the last run left, only after the platform accepted this bot. Each record is removed before its turn
 /// starts, so a turn that crashes Nako isn't resumed at every start.
-pub fn resume_saved(mut all: SlackTurns, platform: str, team: str, bot: str) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
-    if all.resumed { return }
-    all.resumed = true
+pub fn resume_saved(mut all: SlackTurns, platform: str, team: str, bot: str, again: bool = false) needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    if !looks_again(all.looked, now, again) { return }
+    all.looked = std.num.max<u64>(now, 1)
     for kept in nako_agent.db.kv_with_prefix(RESUME)? {
         let saved = parse_json(kept.value) ?? continue
         if json_text(saved, "platform") != Option<str>.Some(platform.clone()) { continue }

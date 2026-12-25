@@ -64,7 +64,8 @@ Run `python3 compare/https.py <server binary>` after changing any of this. It us
 - A server claims a chat before it starts a turn there: a `kv` row `turn-claim:["account","source","chat id"]` holding `server`, `token` and `expires` in milliseconds. A claim lasts 20 seconds and is renewed every 5. After a crash the other server waits for it to run out. Every save checks the claim first, so a server that lost its chat saves nothing more there.
 - Each server writes `servers/<server id>.json` in the home with `server`, `pid`, `port`, `token` and `claims`. The other one uses it to pass on messages, stops, send-now and approval answers with `POST /call` (`join`, `sendNow`, `answer`, `asks`). One of the first three with no clear answer within 10 seconds is reported as unconfirmed and never sent again.
 - Blood refuses to start a turn beside a live Nako on that home that doesn't claim chats. With the setting off, it refuses beside any live Nako. It writes its `servers/` file either way, with `claims` 0 when off.
-- Only Portal chats are claimed. Slack, Discord and scheduled-job turns are not.
+- Portal, Slack and Discord chats are claimed. Scheduled jobs aren't: only the server with the home's lock starts them.
+- Between two Blood servers the lock moves while both run (`server/handover.blood`). The next one names itself in the `kv` row `blood:handover`. Run `python3 compare/handover.py <server binary>` after changing it.
 - `NAKO_BLOOD_BACKGROUND=1` can't run beside the TypeScript gateway, because both need `gateway-supervisor.lock`.
 - Each server shows the owner's open approvals from the other and can answer them. Once a second it calls `asks` on the servers holding one of the owner's Portal chats. Nothing is stored. Only the first answer counts. No clear reply keeps what is shown until the claim runs out. Members' chats are never listed.
 - Once a second each server reads the saved MCP list again, and the TypeScript reads `.env` again for provider keys (Blood reads it on every use). Only MCP servers whose own settings changed stop or start, once per process.
@@ -231,7 +232,7 @@ Run `python3 compare/browser.py <server binary>` after changing it. It starts it
 
 - `gateway/front.blood` numbers what arrives. The server asks for what is held, confirms it, and only then acts on it. `server/front.blood` has the routes and passes webhooks on until the server takes them.
 - Updates don't restart it, so a change to it only takes effect when `nako-front.service` is restarted. That loses what it holds.
-- `NAKO_BLOOD_FRONT_PORTAL_PORT` opens a second port that passes the Portal's connections on to the server byte for byte (`server/relay.blood`). Point the web server there instead of at `NAKO_BLOOD_PORT`.
+- `NAKO_BLOOD_FRONT_PORTAL_PORT` opens a second port that passes the Portal's connections on to the server byte for byte (`server/relay.blood`). Point the web server there, or give it the server's usual port and the server another one with `NAKO_BLOOD_SERVE_PORT`. `NAKO_BLOOD_FRONT_LOCAL_PORT` and `NAKO_BLOOD_SERVE_LOCAL_PORT` do the same for the private API. The proxy sends connections to the ports in the home's `servers/serving`.
 - Run `python3 compare/front.py <server binary>` after changing it, and `compare/relay.py` for the Portal's port. The first restarts and kills the server while made-up messages arrive.
 
 ## Private local API

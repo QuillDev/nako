@@ -2,16 +2,16 @@
 /// on one of the owner's Portal chats are asked. The database thread plans and shows, and `keep_asks` makes the calls.
 namespace nako_server
 
-priv const LOOK_GAP_MS: u64 = 1000
+priv const LOOK_GAP_MS: u64 = 500
 priv const ASKS_MS: u64 = 2000
 
 @derive(std.Json)
 pub struct PeerAskRow { pub session: str, pub id: str, pub method: str, pub params: std.json.Value }
 
 /// `look` is there from when a look is planned until it is over, so there is never more than one.
-pub struct AskBoard { look: Option<Vec<Peer>> = .None, fresh: bool = false, next_ms: u64 = 0, shown: Map<str, Vec<PeerAskRow>>, sent: str = "[]" }
+pub struct AskBoard { look: Option<Vec<Peer>> = .None, fresh: bool = false, next_ms: u64 = 0, shown: Map<str, Vec<PeerAskRow>>, turns: Map<str, Vec<PeerTurn>>, sent: str = "[]" }
 
-pub fn AskBoard.new() -> AskBoard { AskBoard { shown: Map.new() } }
+pub fn AskBoard.new() -> AskBoard { AskBoard { shown: Map.new(), turns: Map.new() } }
 
 /// What waits for the owner here. Members' chats stay out.
 priv fn open_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { sql.Db } fails { sql.Error } {
@@ -92,6 +92,11 @@ priv fn ask_servers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool)
     let look: Option<Vec<Peer>> = if fresh || !shared { .None } else { planned }
     let .Some(peers) = look else { std.sys.Clock.sleep(std.time.millis(25)); return }
     for p in peers {
+        match call_peer(p, "turns", [], ASKS_MS) {
+            .Said { value } => if (try std.json.decode<Vec<PeerTurn>>(value.encode())).ok() is .Some(rows) { realm.with_mutex { mut r => r.asks.turns.insert(p.server.clone(), rows.clone()) } },
+            .Gone | .Refused { .. } => realm.with_mutex { mut r => r.asks.turns.insert(p.server.clone(), []) },
+            .Unsure => {}
+        }
         if asks_in(call_peer(p, "asks", [], ASKS_MS)) is .Some(rows) { realm.with_mutex { mut r => r.asks.shown.insert(p.server.clone(), rows.clone()) } }
     }
     realm.with_mutex { mut r => r.asks.fresh = true }
@@ -111,6 +116,30 @@ priv fn held_elsewhere(shown: Map<str, Vec<PeerAskRow>>, holders: Map<str, str>)
     open
 }
 
+/// Shows the turns the other servers have, and ends those they no longer do.
+priv fn show_peer_turns(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (all, shown, tells) = realm.with_mutex { mut r => (r.asks.turns.clone(), r.hub.mirrored.keys(), r.handover.lease >= 0) }
+    let known: Map<str, str> = Map.new()
+    for server in all.keys() {
+        for t in all.lookup(server) ?? [] {
+            if known.lookup(t.session) != .Some(WORKING.clone()) { known.insert(t.session.clone(), t.status.clone()) }
+            if t.status == WORKING { realm.with_mutex { mut r => r.hub.mirror(t) } }
+        }
+    }
+    for session in shown {
+        let status = known.lookup(session) ?? ""
+        if status == WORKING { continue }
+        let reply = sql"SELECT content FROM messages WHERE session_id = $session AND role = 'assistant' AND active = 1 AND content <> '' ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
+        let quiet = is_quiet(session)?
+        let now = match nako_agent.db.live_session(session)? { .Some(row) => row.id.clone(), .None => session.clone() }
+        realm.with_mutex { mut r =>
+            // Its thread went on in a new one, which the other server shows by itself.
+            if now != session { r.hub.mirror_over(session, false, true, false, ""); r.hub.move_viewers(session, now) } else { r.hub.mirror_over(session, status == FAILED, quiet, tells, reply) }
+            r.hub.broadcast(Frame.SessionsChanged)
+        }
+    }
+}
+
 /// Plans the next look and shows what the last one found. Never blocks.
 pub fn show_peer_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
     if site.server == "" || site.read_only { return }
@@ -124,19 +153,19 @@ pub fn show_peer_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
         r.asks.shown.clone()
     }
     let open = held_elsewhere(shown, holders)?
+    if fresh { show_peer_turns(realm)? }
     let ids: Vec<str> = [h.request.id.clone() for h in open]
     let text = std.json.encode(ids)
-    realm.with_mutex { mut r => if r.asks.sent != text { r.asks.sent = text.clone(); r.hub.peer_requests(open) } }
+    realm.with_mutex { mut r => if r.asks.sent != text { r.asks.sent = text.clone(); r.hub.peer_requests(open, r.handover.lease >= 0) } }
     if !due { return }
-    let peers: Vec<Peer> = []
-    if holders.len() > 0 { peers = other_servers(site.home, site.server) }
-    peers.retain { p => holders.values().contains(p.server) }
+    let peers = other_servers(site.home, site.server)
     realm.with_mutex { mut r =>
         r.asks.next_ms = now_ms + LOOK_GAP_MS
         if r.asks.look.is_none() {
             // One that is gone has nothing open, and nobody to ask.
             r.asks.shown.retain { server, _ => peers.any({ p => p.server == server }) }
-            if peers.len() > 0 { r.asks.look = .Some(peers.clone()) }
+            r.asks.turns.retain { server, _ => peers.any({ p => p.server == server }) }
+            if peers.len() > 0 { r.asks.look = .Some(peers.clone()) } else if r.hub.mirrored.len() > 0 { r.asks.fresh = true }
         }
     }
 }

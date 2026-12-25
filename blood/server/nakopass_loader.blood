@@ -37,7 +37,7 @@ pub fn keep_desktops(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
     while !is_closing(realm) {
         let reaps = std.sys.Clock.now() >= reap_at
         if reaps { reap_at = std.sys.Clock.now() + REAP_NS }
-        if module_config(site, "desktops") is .Some(config) {
+        if does_background(site) && module_config(site, "desktops") is .Some(config) {
             if reaps { reap_desktops(config, site, nako_agent.db.now(), realm) }
             let r = desktop_root(config, site, nako_agent.tools.ToolState.env())
             for d in list_desktops(r) { if !is_closing(realm) { let _ = load_nakopass(r, d, site, realm, false) } }

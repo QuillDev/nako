@@ -39,6 +39,12 @@ pub linear struct Launch { name: str, round: u64, config: ServerConfig, env: Vec
 
 pub fn Hub.new(renews: bool, secure: nako_agent.model.Secure) -> Hub { Hub { managed: [], held: [], entries: Vec.new_linear(), rounds: 0, closing: false, changed: false, flows: [], renews, secure: secure.clone() } }
 
+/// Starts or stops renewing logins here, when the home's work moves between two servers.
+pub fn Hub.set_renews(mut h: Hub, on: bool) { h.renews = on }
+
+/// Whether a login is being renewed or changed right now.
+pub fn Hub.is_renewing(h: Hub) -> bool { h.held.len() > 0 }
+
 /// What the owner reads when a login is refused and another process has to renew it.
 pub const RENEWED_ELSEWHERE: str = "The saved login was refused, and this server doesn't renew logins. Try again once your main Nako has renewed it, or sign in again"
 

@@ -11,7 +11,7 @@ cp -r "$repo/extensions/nako-passkeys" "$work/app/extensions/"
 [[ -f $repo/blood/web/dist/nako.wasm ]] || { echo "Run blood/web/build.sh first" >&2; exit 1; }
 cp -r "$repo/blood/web/dist" "$work/app/web"
 cp "$here/install.sh" "$work/app/scripts/"
-cp -r "$here/systemd" "$work/app/scripts/"
+cp -r "$here/systemd" "$here/systemd-pair" "$work/app/scripts/"
 echo "$version" >"$work/app/VERSION"
 tar -C "$work/app" -czf "$out/nako-blood-$version.tar.gz" .
 (cd "$out" && sha256sum "nako-blood-$version.tar.gz" >SHA256SUMS && echo "$version" >VERSION)

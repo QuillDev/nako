@@ -92,14 +92,15 @@ priv fn resume_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
     run_member(desk, jobs, setup, row, "", SavedUploads { body: "" }, work, claim, .None, message, sender, true)?
 }
 
-/// Goes on with what the last server left, found once per run. A record waits while its chat is busy, and is removed right before its turn
+/// Goes on with what the last server left. A record waits while its chat is busy, and is removed right before its turn
 /// starts, so a turn that crashes Nako isn't resumed at every start. Only for the server that does the background work.
 priv fn resume_portal(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup)
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
 {
-    if !desk.with_mutex({ mut d => d.looked }) {
+    let now = std.sys.Clock.now()
+    if nako_gateway.looks_again(desk.with_mutex({ mut d => d.looked }), now, setup.server != "") {
         let found = nako_agent.db.kv_with_prefix(nako_gateway.RESUME) ?? return
-        desk.with_mutex { mut d => d.looked = true; d.cut_off = [r.key[nako_gateway.RESUME.len()..].clone() for r in found if r.key.starts_with(nako_gateway.RESUME)] }
+        desk.with_mutex { mut d => d.looked = std.num.max<u64>(now, 1); d.cut_off = [r.key[nako_gateway.RESUME.len()..].clone() for r in found if r.key.starts_with(nako_gateway.RESUME)] }
     }
     for session in desk.with_mutex({ mut d => std.mem.take(mut d.cut_off) }) {
         try {

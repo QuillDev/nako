@@ -39,7 +39,7 @@ priv fn may_reap(d: HostedDesktop) -> bool { d.owner != "" && d.task == "" && !d
 /// Whether a pass is due and a spare thread was taken for it. Only on a server that doesn't load Nakopass, whose own thread does this.
 pub fn may_run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, mut due: u64) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
     let now = std.sys.Clock.now()
-    if !site.background || loads_nakopass(site) || now < due { return false }
+    if !does_background(site) || loads_nakopass(site) || now < due { return false }
     let got = !realm.with_mutex({ mut r => r.nakopass.reaping }) && nako_agent.tools.ToolState.take_thread()
     due = now + (if got { REAP_NS } else { REAP_AGAIN_NS })
     if got { realm.with_mutex { mut r => r.nakopass.reaping = true } }

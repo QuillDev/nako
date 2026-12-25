@@ -1,0 +1,58 @@
+/// Keeps two servers on one home out of each other's Slack and Discord chats while one hands over to the next.
+namespace nako_gateway
+
+priv struct ChatClaim { claim: nako_agent.db.Claim, session: str }
+
+priv const STOP_ASKED: str = "turn-stop:"
+
+/// Whether another server works in this chat now.
+priv fn held_elsewhere(server: str, session: str) -> bool needs { sql.Db, std.sys.Clock } {
+    if server == "" { return false }
+    try { match nako_agent.db.get_session(session)? { .Some(row) => nako_agent.db.claim_holder(row, server)?.is_some(), .None => false } } catch { _ => false }
+}
+
+/// Takes the chat for a turn that is about to start. A chat that moved to a fresh thread keeps its claim.
+priv fn hold_chat(mut all: SlackTurns, server: str, row: nako_agent.db.Session) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    if server == "" { return }
+    let key = nako_agent.db.claim_key(row)
+    // A stop that came too late for the last turn isn't meant for this one.
+    nako_agent.db.delete_kv("$STOP_ASKED$key")?
+    let claim = match all.claims.lookup(key) { .Some(mine) => mine.claim.clone(), .None => nako_agent.db.take_claim(row, server, random_hex(16) ?? fail Refused { why: "Couldn't start the turn" })? ?? fail Refused { why: "Another Nako is working in this chat" } }
+    all.claims.insert(key, ChatClaim { claim, session: row.id.clone() })
+}
+
+/// Asks the server working in this chat to end its turn. False when none is.
+priv fn stop_elsewhere(server: str, session: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !held_elsewhere(server, session) { return false }
+    let row = nako_agent.db.get_session(session)? ?? return false
+    nako_agent.db.set_kv("$STOP_ASKED${nako_agent.db.claim_key(row)}", "1")?
+    true
+}
+
+/// The sessions whose turn here someone asked another server to stop.
+priv fn stops_asked(all: SlackTurns) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    if all.claims.len() == 0 { return out }
+    for asked in nako_agent.db.kv_with_prefix(STOP_ASKED)? {
+        let .Some(c) = all.claims.lookup(asked.key[STOP_ASKED.len()..].clone()) else { continue }
+        nako_agent.db.delete_kv(asked.key)?
+        out.push(c.session.clone())
+    }
+    out
+}
+
+/// Lets go of chats whose turn is over, and renews the others.
+priv fn keep_claims(mut all: SlackTurns, server: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    if server == "" { return }
+    let now = std.sys.Clock.now()
+    let renew = now >= all.renewed + nako_agent.db.RENEW_MS.to_u64() * 1_000_000
+    if renew { all.renewed = now }
+    for key in all.claims.keys() {
+        let .Some(c) = all.claims.lookup(key) else { continue }
+        if !all.runner.live.contains(c.session) {
+            if (try nako_agent.db.release_claim(c.claim)).is_ok() { let _ = all.claims.remove(key) }
+        } else if renew && (try nako_agent.db.renew_claim(c.claim)).ok() == .Some(false) {
+            std.sys.Stdio.eprintln("chats: another server took over a chat while its turn ran here")
+        }
+    }
+}

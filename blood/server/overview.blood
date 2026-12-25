@@ -38,6 +38,9 @@ pub fn OverviewRules.compile() -> OverviewRules fails { regex.Refused } {
 /// `server` is this server's name on a shared home, or empty. `peer_token` lets the home's other servers call it.
 pub struct Site { pub background: bool, pub db: str, pub server: str, pub peer_token: str, pub read_only: bool, pub origin: str, pub home: str, pub user_home: str, pub own_host: str, pub preview_host: str, pub rules: OverviewRules, pub media: MediaRules, pub clips: str, pub speech: SpeechRules, pub doc_store: str, pub doc_rules: DocRules, pub request_rules: RequestRules, pub environments: Option<EnvCommand>, pub reach: nako_agent.model.Reach, pub hex: Option<HexCommand>, pub proxies: nako_gateway.ConnectorProxies, pub portal_dir: str = "", pub port: u16 = 0, pub extension: str = "", pub web: str = "", pub restart: Vec<str> = [], pub contact: str = "" }
 
+/// Whether this server does the home's background work now. It stops for good once the next server takes over.
+pub fn does_background(site: Site) -> bool needs { nako_agent.tools.ToolState } { site.background && !nako_agent.tools.ToolState.stopped(nako_agent.turn.EASING) && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) }
+
 @derive(std.Json, std.Eq)
 pub struct PreviewLink { pub label: str, pub url: str }
 

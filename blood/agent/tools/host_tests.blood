@@ -1,108 +1,32 @@
 namespace nako_agent.tools
 
-priv layer HostTools.Made: HostTools needs { std.sys.Fs } {
-    fn browse(_ask: BrowserAsk) -> BrowserSaid { no_browser() }
-    fn desktop(_name: str, _ctx: ToolContext) -> DesktopClaim { .Missing }
-    fn let_go(move hold: DesktopHold) { drop_hold(move hold) }
-    fn open(_links: Vec<LinkAsk>, _turn: str) -> Vec<LinkReply> { [] }
-    fn specs() -> Vec<ToolSpec> {
-        let schema = r#"{"type":"object","properties":{"text":{"type":"string","minLength":1}},"required":["text"]}"#
-        [ToolSpec { name: "send_note", description: "Send a made-up note", schema: schema.clone() }, ToolSpec { name: "todo_list", description: "Send a made-up note", schema: schema.clone() }, ToolSpec { name: "toy_do", description: "Spend the owner's money", schema, owner_only: true }]
-    }
-    fn call(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.Value { text("$name ${arg_text(args, "text")} for ${ctx.chat_id}") }
-}
-
 priv fn args_of(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? .Null }
-
-test "a host tool is found and called like a built-in one, and never takes a built-in name" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ToolState.Memory([]), CodeWorkers.Memory, Servers.None, HostTools.Made } {
-        for connected in [false, true] {
-            let ctx = ToolContext { session: "s", root_home: "/none", cwd: "/", chat_id: "c", connected }
-            let good = "{\"text\":\"hi\"}"
-            assert call_tool("send_note", args_of(good), ctx).as_str() == .Some("send_note hi for c")
-            let nested = call_tool("tool_call", args_of("{\"calls\":[{\"name\":\"send_note\",\"arguments\":$good},{\"name\":\"send_note\",\"arguments\":{}}]}"), ctx).encode()
-            assert nested.contains("send_note hi for c") && nested.contains("Invalid arguments for send_note")
-            assert call_tool("tool_search", args_of("{\"queries\":[\"made-up note\"]}"), ctx).encode().contains("\"send_note\"")
-            assert call_tool("tool_describe", args_of("{\"names\":\"send_note\"}"), ctx).encode().contains("minLength")
-            assert !request_specs(connected).any({ s => s.name == "send_note" })
-            assert call_tool("todo_list", args_of("{}"), ctx).get_view("todos").is_some()
-
-            let off = ToolContext { disabled: ["send_note"], ..ctx.clone() }
-            assert !call_tool("tool_search", args_of("{\"queries\":[\"made-up note\"]}"), off).encode().contains("\"send_note\"")
-            assert call_tool("tool_call", args_of("{\"calls\":[{\"name\":\"send_note\",\"arguments\":$good}]}"), off).encode().contains("Unknown tool")
-            assert call_tool("tool_describe", args_of("{\"names\":\"send_note\"}"), off).encode().contains("Unknown tool")
-            assert tool_failure("send_note", call_tool("send_note", args_of(good), off)).is_some()
-        }
-    }
-}
-
-/// What a turn gets from looking for the owner-only tool, asking about it, and calling it both ways.
-priv fn tries(ctx: ToolContext) -> Vec<bool> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolState, CodeWorkers, Servers, HostTools } {
-    let good = "{\"text\":\"hi\"}"
-    [
-        call_tool("tool_search", args_of("{\"queries\":[\"spend money\"]}"), ctx).encode().contains("\"toy_do\""),
-        call_tool("tool_describe", args_of("{\"names\":\"toy_do\"}"), ctx).encode().contains("minLength"),
-        call_tool("toy_do", args_of(good), ctx).encode().contains("toy_do hi"),
-        call_tool("tool_call", args_of("{\"calls\":[{\"name\":\"toy_do\",\"arguments\":$good}]}"), ctx).encode().contains("toy_do hi"),
-        param_names(ctx).encode().contains("toy_do"),
-    ]
-}
-
-test "only the owner's own turns can find, describe or call an owner-only tool" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ToolState.Memory([]), CodeWorkers.Memory, Servers.None, HostTools.Made } {
-        for connected in [false, true] {
-            let owner = ToolContext { session: "s", root_home: "/none", cwd: "/", chat_id: "c", connected }
-            assert tries(owner) == [true, true, true, true, true]
-            assert tries(ToolContext { coworker: true, ..owner.clone() }) == [false, false, false, false, false]
-            assert tries(ToolContext { own: [made("draft", "d", "{}")], ..owner.clone() }) == [false, false, false, false, false]
-            // Tools of its own beside the usual ones don't open the owner's to a teammate's turn.
-            assert tries(ToolContext { coworker: true, added: [made("find_links", "Spend time finding links", "{}")], ..owner.clone() }) == [false, false, false, false, false]
-        }
-    }
-}
 
 priv fn made(name: str, description: str, schema: str) -> ToolSpec { ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone() } }
 
-priv layer HostTools.Chat: HostTools needs { std.sys.Fs } {
-    fn browse(_ask: BrowserAsk) -> BrowserSaid { no_browser() }
-    fn desktop(_name: str, _ctx: ToolContext) -> DesktopClaim { .Missing }
-    fn let_go(move hold: DesktopHold) { drop_hold(move hold) }
-    fn open(_links: Vec<LinkAsk>, _turn: str) -> Vec<LinkReply> { [] }
-    fn specs() -> Vec<ToolSpec> {
-        [made("slack_send", "Send a Slack message to a channel", r#"{"type":"object","properties":{"channel":{"type":"string"},"text":{"type":"string","minLength":1},"urgent":{"type":"boolean","default":false}},"required":["channel","text"]}"#)]
-    }
-    fn call(_name: str, args: std.json.Value, _ctx: ToolContext) -> std.json.Value { args.clone() }
-}
+/// A connected server's tool.
+priv fn served(server: str, tool: str, description: str, schema: str) -> ToolSpec { ToolSpec { deferred: true, source: "mcp:$server", ..made("mcp__${server}__$tool", description, schema) } }
 
-priv layer HostTools.Asking: HostTools needs { std.sys.Fs } {
-    fn browse(_ask: BrowserAsk) -> BrowserSaid { no_browser() }
-    fn desktop(_name: str, _ctx: ToolContext) -> DesktopClaim { .Missing }
-    fn let_go(move hold: DesktopHold) { drop_hold(move hold) }
-    fn open(_links: Vec<LinkAsk>, _turn: str) -> Vec<LinkReply> { [] }
-    fn specs() -> Vec<ToolSpec> {
-        let none = r#"{"type":"object","properties":{}}"#
-        [made("secret_prompt", "Ask the user to store a secret in the vault through a secure card.", none),
-            made("user_input", "Ask a question and wait for the answer. Not for secrets.", none), made("calendar_list", "List calendars", none)]
-    }
-    fn call(_name: str, _args: std.json.Value, _ctx: ToolContext) -> std.json.Value { .Null }
-}
+priv const NOTE: str = r#"{"type":"object","properties":{"text":{"type":"string","minLength":1}},"required":["text"]}"#
 
-/// A connected server that answers with the arguments it was given.
-priv layer Servers.Echo: Servers {
-    fn call(_name: str, args: std.json.Value, _turn: str) -> std.json.Value { args.clone() }
-    fn use_settings(_config: std.json.Value, _managed: Vec<nako_agent.mcp.Managed>) {}
-    fn list() -> std.json.Value { .Null }
-    fn sign_in(_name: str, _redirect: str) -> std.json.Value { .Null }
-    fn sign_in_state(_flow: str) -> std.json.Value { .Null }
-    fn cancel_sign_in(_flow: str) {}
-    fn finish(_name: str, _code: str, _state: str, _error: str, _iss: str) -> str { "" }
-    fn take_changed() -> bool { false }
-    fn try_out(_name: str) -> std.json.Value { .Null }
+priv fn with_host(host: Vec<ToolSpec>) -> Shelf { Shelf { host: host.clone() } }
+
+priv fn turn_in(connected: bool) -> ToolContext { ToolContext { session: "s", root_home: "/none", cwd: "/", chat_id: "c", connected } }
+
+/// Who runs a call and with which arguments, or why it is refused.
+priv fn planned(name: str, args: str, on: Shelf, ctx: ToolContext) -> str {
+    match plan_call(name, args_of(args), on, ctx, { _ => false }) {
+        .Refused { why } => "refused: $why",
+        .Host { args: given } => "host: ${given.encode()}",
+        .Server { args: given } => "server: ${given.encode()}",
+        .Here { args: given } => "here: ${given.encode()}",
+    }
 }
 
 /// The names found for each query, as "a,b|c".
-priv fn found(queries: str, ctx: ToolContext) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolState, CodeWorkers, Servers, HostTools } {
-    let results = call_tool("tool_search", args_of("{\"queries\":$queries}"), ctx).get("results") ?? std.json.Value.Null
+priv fn found(queries: str, on: Shelf, ctx: ToolContext) -> str {
+    let asked = read_args("tool_search", args_of("{\"queries\":$queries}"), args_of(spec_of("tool_search").schema), { _ => false }).value.clone()
+    let results = tool_search(asked, on, ctx).get("results") ?? std.json.Value.Null
     let rows: Vec<str> = []
     for i in 0..results.len() {
         let tools = (results.at(i) ?? std.json.Value.Null).get("tools") ?? std.json.Value.Null
@@ -113,46 +37,86 @@ priv fn found(queries: str, ctx: ToolContext) -> str needs { std.sys.Fs, std.sys
     std.text.join(rows, "|")
 }
 
-test "tools that aren't sent with a request are found, described with their defaults and called, and later ones leave the request unchanged" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ToolState.Memory([]), CodeWorkers.Memory, Servers.Echo, HostTools.Chat } {
-        let ctx = ToolContext { session: "s", root_home: "/none", cwd: "/", chat_id: "c", connected: true }
-        let before: Vec<str> = []
-        for s in request_specs(true) { before.push("${s.name} ${s.description} ${s.schema}") }
-        assert before.len() > 3 && !before.any({ s => s.starts_with("slack_send ") })
-        assert before[before.len() - 3].starts_with("tool_search ") && before[before.len() - 2].starts_with("tool_describe ") && before[before.len() - 1].starts_with("tool_call ")
-        let schema = r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"},"includeExplanation":{"type":"boolean"},"arguments":{"type":"object"},"tags":{"type":"array"}}}"#
-        ToolState.set_connected("mcp:sentry", [ToolSpec { deferred: true, source: "mcp:sentry", ..made("mcp__sentry__search_issues", "Search Sentry issues", schema) }])
-        let after: Vec<str> = []
-        for s in request_specs(true) { after.push("${s.name} ${s.description} ${s.schema}") }
-        assert std.text.join(before, "\n") == std.text.join(after, "\n")
+priv fn spec_of(name: str) -> ToolSpec {
+    for s in builtin_specs() { if s.name == name { return s.clone() } }
+    made("", "", "{}")
+}
 
-        assert found(r#"["slack send message","github"]"#, ctx) == "slack_send|"
-        let about = call_tool("tool_describe", args_of(r#"{"names":"slack_send"}"#), ctx).encode()
-        assert about.contains(r#""required":["channel","text"]"#) && about.contains(r#""urgent":{"type":"boolean","default":false}"#)
-        let sent = call_tool("tool_call", args_of(r#"{"calls":[{"name":"slack_send","arguments":{"channel":"dev","text":"hi"}},{"name":"slack_send","arguments":{"channel":"dev","text":""}}]}"#), ctx).get("results") ?? std.json.Value.Null
-        assert (sent.at(0) ?? std.json.Value.Null).encode() == r#"{"channel":"dev","text":"hi","urgent":false}"#
-        assert arg_text(sent.at(1) ?? std.json.Value.Null, "error").contains("Invalid arguments for slack_send")
+priv fn described(name: str, on: Shelf, ctx: ToolContext) -> str { tool_describe(args_of("{\"names\":\"$name\"}"), on, ctx).encode() }
 
-        let typed = call_tool("mcp__sentry__search_issues", args_of(r#"{"query":"50","limit":"50","includeExplanation":"true","arguments":"{\"org\":\"acme\"}","tags":"[\"api\"]"}"#), ctx)
-        assert typed.encode() == r#"{"query":"50","limit":50,"includeExplanation":true,"arguments":{"org":"acme"},"tags":["api"]}"#
+test "a host tool is found and called like a built-in one, and never takes a built-in name" {
+    let on = with_host([made("send_note", "Send a made-up note", NOTE), made("todo_list", "Send a made-up note", NOTE)])
+    for connected in [false, true] {
+        let ctx = turn_in(connected)
+        let good = "{\"text\":\"hi\"}"
+        assert planned("send_note", good, on, ctx) == "host: $good"
+        assert planned("send_note", "{}", on, ctx).starts_with("refused: Invalid arguments for send_note")
+        assert found("[\"made-up note\"]", on, ctx).starts_with("send_note,")
+        assert described("send_note", on, ctx).contains("minLength")
+        assert planned("todo_list", "{}", on, ctx).starts_with("here: ")
+
+        let off = ToolContext { disabled: ["send_note"], ..ctx.clone() }
+        assert !found("[\"made-up note\"]", on, off).contains("send_note")
+        assert planned("send_note", good, on, off) == "refused: Unknown tool \"send_note\""
+        assert described("send_note", on, off).contains("Unknown tool")
+        assert tool_failure("send_note", error("Unknown tool \"send_note\"")).is_some()
     }
+}
+
+/// What a turn gets from looking for the owner-only tool, asking about it, calling it, and listing it for code.
+priv fn tries(on: Shelf, ctx: ToolContext) -> Vec<bool> {
+    [
+        found("[\"spend money\"]", on, ctx).contains("toy_do"), described("toy_do", on, ctx).contains("minLength"),
+        planned("toy_do", "{\"text\":\"hi\"}", on, ctx).starts_with("host: "), param_names(on, ctx).encode().contains("toy_do"),
+    ]
+}
+
+test "only the owner's own turns can find, describe or call an owner-only tool" {
+    let on = with_host([ToolSpec { owner_only: true, ..made("toy_do", "Spend the owner's money", NOTE) }])
+    for connected in [false, true] {
+        let owner = turn_in(connected)
+        assert tries(on, owner) == [true, true, true, true]
+        assert tries(on, ToolContext { coworker: true, ..owner.clone() }) == [false, false, false, false]
+        assert tries(on, ToolContext { own: [made("draft", "d", "{}")], ..owner.clone() }) == [false, false, false, false]
+        // Tools of its own beside the usual ones don't open the owner's to a teammate's turn.
+        assert tries(on, ToolContext { coworker: true, added: [made("find_links", "Spend time finding links", "{}")], ..owner.clone() }) == [false, false, false, false]
+    }
+}
+
+test "tools that aren't sent with a request are found, described with their defaults and called, and later ones leave the request unchanged" {
+    let slack = made("slack_send", "Send a Slack message to a channel", r#"{"type":"object","properties":{"channel":{"type":"string"},"text":{"type":"string","minLength":1},"urgent":{"type":"boolean","default":false}},"required":["channel","text"]}"#)
+    let schema = r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"},"includeExplanation":{"type":"boolean"},"arguments":{"type":"object"},"tags":{"type":"array"}}}"#
+    let on = Shelf { host: [slack], servers: [served("sentry", "search_issues", "Search Sentry issues", schema)] }
+    let ctx = turn_in(true)
+    let before = ["${s.name} ${s.description} ${s.schema}" for s in sent_specs([], [])]
+    assert before.len() > 3 && !before.any({ s => s.starts_with("slack_send ") })
+    assert before[before.len() - 3].starts_with("tool_search ") && before[before.len() - 2].starts_with("tool_describe ") && before[before.len() - 1].starts_with("tool_call ")
+    assert before == ["${s.name} ${s.description} ${s.schema}" for s in sent_specs(on.servers, [])]
+
+    assert found(r#"["slack send message","github"]"#, on, ctx) == "slack_send|"
+    let about = described("slack_send", on, ctx)
+    assert about.contains(r#""required":["channel","text"]"#) && about.contains(r#""urgent":{"type":"boolean","default":false}"#)
+    assert planned("slack_send", r#"{"channel":"dev","text":"hi"}"#, on, ctx) == r#"host: {"channel":"dev","text":"hi","urgent":false}"#
+    assert planned("slack_send", r#"{"channel":"dev","text":""}"#, on, ctx).starts_with("refused: Invalid arguments for slack_send")
+    assert planned("mcp__sentry__search_issues", r#"{"query":"50","limit":"50","includeExplanation":"true","arguments":"{\"org\":\"acme\"}","tags":"[\"api\"]"}"#, on, ctx)
+        == r#"server: {"query":"50","limit":50,"includeExplanation":true,"arguments":{"org":"acme"},"tags":["api"]}"#
 }
 
 test "a search finds tools when some words are missing, and full matches come first" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ToolState.Memory([]), CodeWorkers.Memory, Servers.None, HostTools.Asking } {
-        let ctx = ToolContext { session: "s", root_home: "/none", cwd: "/", chat_id: "c", connected: false }
-        assert found(r#"["vault secret prompt","secret answer","github"]"#, ctx) == "secret_prompt,browser_vault,secret_request,secret_list,user_input|user_input,secret_list,secret_prompt,secret_request,browser_vault|"
-        // A word in the name counts for more than one in the description.
-        assert found(r#"["user calendar"]"#, ctx) == "calendar_list,user_input,mcp_signin,secret_prompt,secret_request"
-    }
+    let none = r#"{"type":"object","properties":{}}"#
+    let on = with_host([
+        made("secret_prompt", "Ask the user to store a secret in the vault through a secure card.", none),
+        made("user_input", "Ask a question and wait for the answer. Not for secrets.", none), made("calendar_list", "List calendars", none),
+    ])
+    assert found(r#"["vault secret prompt","secret answer","github"]"#, on, turn_in(false)) == "secret_prompt,browser_vault,secret_request,secret_list,user_input|user_input,secret_list,secret_prompt,secret_request,browser_vault|"
+    // A word in the name counts for more than one in the description.
+    assert found(r#"["user calendar"]"#, on, turn_in(false)) == "calendar_list,user_input,mcp_signin,secret_prompt,secret_request"
 }
 
 test "a connected tool that the sender's own login replaces can't be found or called, and one switched off can't either" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ToolState.Memory([]), CodeWorkers.Memory, Servers.Echo, HostTools.Chat } {
-        for server in ["alpha", "beta", "gamma"] { ToolState.set_connected("mcp:$server", [ToolSpec { deferred: true, source: "mcp:$server", ..made("mcp__${server}__peek", "Peek at zebras", "{\"type\":\"object\"}") }]) }
-        let ctx = ToolContext { session: "s", root_home: "/none", cwd: "/", chat_id: "c", connected: true, replaced: ["mcp:alpha"], disabled: ["mcp__beta__peek"] }
-        assert found(r#"["zebras"]"#, ctx) == "mcp__gamma__peek"
-        for name in ["mcp__alpha__peek", "mcp__beta__peek"] { assert arg_text(call_tool(name, args_of("{\"a\":1}"), ctx), "error").contains("Unknown tool") }
-        assert call_tool("mcp__gamma__peek", args_of("{\"a\":1}"), ctx).encode() == "{\"a\":1}"
-    }
+    let on = Shelf { servers: [served(s, "peek", "Peek at zebras", "{\"type\":\"object\"}") for s in ["alpha", "beta", "gamma"]] }
+    let ctx = ToolContext { replaced: ["mcp:alpha"], disabled: ["mcp__beta__peek"], ..turn_in(true) }
+    assert found(r#"["zebras"]"#, on, ctx) == "mcp__gamma__peek"
+    for name in ["mcp__alpha__peek", "mcp__beta__peek"] { assert planned(name, "{\"a\":1}", on, ctx) == "refused: Unknown tool \"$name\"" }
+    assert planned("mcp__gamma__peek", "{\"a\":1}", on, ctx) == "server: {\"a\":1}"
 }

@@ -69,8 +69,8 @@ priv fn spec_chars(tools: Vec<nako_agent.tools.ToolSpec>) -> u64 {
 
 /// What the next request will cost: the larger of a count of all it sends, and the size the provider last
 /// reported plus what was added since.
-priv fn next_request_tokens(t: Turn, split: Split) -> i64 needs { sql.Db } fails { sql.Error } {
-    let saved = std.json.Value.parse(nako_agent.db.get_kv(measured_key(t.options.session))? ?? "null") ?? std.json.Value.Null
+priv fn next_request_tokens(t: Turn, split: Split) -> i64 needs { TurnStore } fails { sql.Error } {
+    let saved = std.json.Value.parse(TurnStore.key(t.saved, measured_key(t.options.session))? ?? "null") ?? std.json.Value.Null
     let through = nako_agent.tools.arg_int(saved, "through")
     let all: Vec<nako_agent.model.ChatMessage> = []
     let since: Vec<nako_agent.model.ChatMessage> = []
@@ -105,10 +105,10 @@ priv fn pending_messages(o: TurnOptions, h: HandoffOptions, talk: Vec<nako_agent
 }
 
 /// Asks for the note when the chat is nearly full, or when a handoff was asked for. False when it isn't time.
-priv fn start_note(mut t: Turn) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn start_note(mut t: Turn) -> bool needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let .Some(h) = t.options.handoff.clone() else { return false }
     if t.note_tried || t.routes.len() == 0 { return false }
-    let rows = nako_agent.db.get_messages(t.options.session, true)?
+    let rows = TurnStore.rows(t.saved, t.options.session, true)?
     let split = split_rows(rows)
     let window = (t.options.compaction.context_window ?? t.routes[0].context_window).to_f64()
     let tokens = next_request_tokens(t, split)?.to_f64()
@@ -133,7 +133,7 @@ priv fn start_note(mut t: Turn) -> bool needs { sql.Db, std.sys.Clock } fails { 
     t.heard = Heard {}
     t.answered = .None
     t.step += 1
-    nako_agent.model.recall_claude(mut t.asked, t.options.session)?
+    TurnStore.recall(t.saved, mut t.asked, t.options.session)?
     let sent = nako_agent.model.Request {
             session: t.options.session.clone(), source: t.options.platform.clone(), system: t.options.system.clone(), messages, tools,
             max_tokens: t.options.max_tokens, effort: t.options.effort.clone(),
@@ -148,7 +148,7 @@ priv fn start_note(mut t: Turn) -> bool needs { sql.Db, std.sys.Clock } fails { 
 }
 
 /// Saves the note and ends the turn, or carries on in this thread when there is none.
-priv fn note_ended(mut t: Turn, request: str, pending: Vec<Pending>, upgrade: bool, failed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn note_ended(mut t: Turn, request: str, pending: Vec<Pending>, upgrade: bool, failed: bool) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let noted = std.mem.take(mut t.trace.note)
     end_span(mut t.trace, noted)
     let note = if failed || (upgrade && t.heard.calls.len() > 0) { "" } else { nako_agent.text.trim(t.heard.text) }

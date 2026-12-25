@@ -142,16 +142,34 @@ priv fn use_requests(mut t: OwnerTurn, action: str, search: str) -> std.json.Val
     if t.used || task || said.len() == 0 || !takes_instruction(ask) { return clarify }
     let fresh = said_by(ask.session.id, ask.requester, ask.row)? ?? return clarify
     if !owner_trusted(t)? { return clarify }
-    let shared = is_shared_chat(ask.session)
-    let items = read_items(now_seconds())?
+    owner_response(mut t, action, search, read_items(now_seconds())?, fresh.timestamp)?
+}
+
+priv fn owner_response(mut t: OwnerTurn, action: str, search: str, items: Vec<Item>, at: f64) -> std.json.Value needs { OwnerRequests } fails { sql.Error, Refused } {
+    match owner_action(t, action, search, items, at) {
+        .Show { value } => value.clone(),
+        .Answer { answer } => {
+            t.used = true
+            let chat = OwnerRequests.answer(answer.id, answer_words(answer), [], .None)?
+            answered_words(answer, chat, is_shared_chat(t.ask.session))
+        }
+    }
+}
+
+priv enum OwnerAction { Show { value: std.json.Value }, Answer { answer: Explicit } }
+
+priv fn answer_words(a: Explicit) -> OwnerAnswer { OwnerAnswer { decision: a.decision.clone(), text: a.text.clone() } }
+
+priv fn owner_action(t: OwnerTurn, action: str, search: str, items: Vec<Item>, at: f64) -> OwnerAction {
+    let clarify = OwnerAction.Show { value: tool_error(CLARIFY) }
+    let said = nako_agent.text.trim(t.sent.text)
+    let shared = is_shared_chat(t.ask.session)
     if action == "answer" {
-        let answer = explicit_answer(said, items, fresh.timestamp) ?? return clarify
+        let answer = explicit_answer(said, items, at) ?? return clarify
         for i in items { if i.row.id == answer.id && !is_visible(t, i.origin) { return clarify } }
         let opens = answer.decision == "reply" || (answer.decision == "accept" && !answer.manual)
-        if opens && !t.private_chats { return tool_error("This server can't open private chats yet, so nothing was recorded. The owner can still decline here.") }
-        t.used = true
-        let chat = OwnerRequests.answer(answer.id, OwnerAnswer { decision: answer.decision.clone(), text: answer.text.clone() }, [], .None)?
-        return answered_words(answer, chat, shared)
+        if opens && !t.private_chats { return .Show { value: tool_error("This server can't open private chats yet, so nothing was recorded. The owner can still decline here.") } }
+        return .Answer { answer }
     }
     let query = std.text.lower(nako_agent.text.trim(search))
     let results: Vec<std.json.Value> = []
@@ -160,7 +178,7 @@ priv fn use_requests(mut t: OwnerTurn, action: str, search: str) -> std.json.Val
         results.push(pending_result(i))
     }
     if action == "inspect" && results.len() != 1 { return clarify }
-    json_object(["scope", "results"], [json_str(if shared { "this thread only; use a private chat for other requests" } else { "pending" }), json_list(results)])
+    .Show { value: json_object(["scope", "results"], [json_str(if shared { "this thread only; use a private chat for other requests" } else { "pending" }), json_list(results)]) }
 }
 
 priv fn owner_specs(p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec> { if p.owner && p.adds.contains("owner_requests") { requests_spec() } else { [] } }

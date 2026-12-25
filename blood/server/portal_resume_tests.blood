@@ -1,150 +1,90 @@
-/// Portal turns that a restart cut off.
 namespace nako_server
 
-/// What a record leads to on a server that just started: the model call, or none.
-priv fn resumed_job(jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, key: str, record: std.json.Value) -> Option<nako_agent.turn.Job>
-    needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error }
-{
-    nako_agent.db.set_kv(key, record.encode())?
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    resume_portal(desk, jobs, setup)
-    resume_portal(desk, jobs, setup)
-    let first = jobs.try_recv().ok()
-    if jobs.try_recv() is .Ok(_) { return .None }
-    first
+priv layer ResumeHistory.Examples: ResumeHistory {
+    fn last(_row: nako_agent.db.Session, rows: ResumeRows) -> Option<LastWords> fails { sql.Error } { rows.last.clone() }
+    fn changed(_row: nako_agent.db.Session, rows: ResumeRows) -> bool fails { sql.Error, nako_gateway.Refused } { rows.changed }
+    fn previous(_row: nako_agent.db.Session, rows: ResumeRows) -> i64 fails { sql.Error } { rows.previous }
 }
 
-test "a cut-off Portal turn goes on once for the owner or member it was saved for, and a record that doesn't fit its chat never runs" {
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: true }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_team()?
-            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            let bob = member_made("bob", "member", "topic")?
-            for member in [false, true] {
-                let row = nako_agent.db.get_session(if member { member_made("ann", "member", "topic")? } else { member_made("default", "owner", "mine")? })? ?? fail Refused { status: 500, message: "no chat" }
-                let desk = std.sync.Shared.new_mutex(Desk.new())
-                defer std.sync.Shared.release_mutex(move desk)
-                if member { let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "topic", text: "count the boxes", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } })? } else {
-                    let _ = deliver(desk, jobs, setup, row, "mine", Prompt { text: "count the boxes", images: .None }, "", nako_agent.db.Sender { kind: "user", id: .Some("owner") })?
-                }
-                assert jobs.try_recv() is .Ok(_)
-                stop_all(desk, jobs, true)
-                let key = "resume_turn:${row.id}"
-                let good = nako_gateway.parse_json(nako_agent.db.get_kv(key)? ?? "")?
-                let bad: Vec<std.json.Value> = [
-                    nako_gateway.json_with(good, "accountId", nako_gateway.json_str(if member { "bob" } else { "ann" })), nako_gateway.json_with(good, "chatId", nako_gateway.json_str("other")),
-                    nako_gateway.json_with(good, "userId", nako_gateway.json_str(if member { "owner" } else { "member" })), nako_gateway.json_with(good, "platform", nako_gateway.json_str("cli")),
-                ]
-                if member {
-                    let route = nako_gateway.parse_json(nako_gateway.json_text(good, "continuation") ?? "")?
-                    for r in [nako_gateway.json_with(route, "account", nako_gateway.json_str("bob")), nako_gateway.json_with(route, "session", nako_gateway.json_str(bob)), nako_gateway.json_with(route, "user", nako_gateway.json_str("owner"))] {
-                        bad.push(nako_gateway.json_with(good, "continuation", nako_gateway.json_str(r.encode())))
-                    }
-                }
-                for record in bad { assert resumed_job(jobs, setup, key, record)? is .None && nako_agent.db.get_kv(key)? is .None }
-                if member {
-                    nako_agent.db.delete_kv("portal:role:ann")?
-                    assert resumed_job(jobs, setup, key, good)? is .None && nako_agent.db.get_kv(key)? is .None
-                    nako_agent.db.set_kv("portal:role:ann", "user")?
-                }
-                let job = resumed_job(jobs, setup, key, good)? ?? fail Refused { status: 500, message: "the turn didn't go on" }
-                assert job.context.coworker == member && nako_agent.db.get_kv(key)? is .None
+test "resuming a Portal turn requires a matching chat, account and sender, and preserves the member role" {
+    provide { nako_gateway.AccessRows.Memory, nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for member in [false, true] {
+            let row = if member { my_topic() } else { portal_row("owner", "default", "owner", "mine") }
+            let record = portal_record(row, if member { MEMBER_ROUTE } else { "" })
+            let good = nako_gateway.parse_json(record.encode())?
+            check_saved(row, good)?
+            for (key, bad) in [("accountId", "bob"), ("chatId", "other"), ("userId", "other"), ("platform", "cli")] {
+                assert (try check_saved(row, nako_gateway.json_with(good, key, nako_gateway.json_str(bad)))).is_err()
             }
+            let data = nako_gateway.AccessData {}
+            if member {
+                let route = nako_gateway.json_text(good, "continuation") ?? fail refuse("missing route")
+                check_resume_origin(row, route)?
+                for (key, bad) in [("account", "bob"), ("user", "owner")] {
+                    let other = nako_gateway.json_with(nako_gateway.parse_json(route)?, key, nako_gateway.json_str(bad))
+                    assert (try check_resume_origin(row, other.encode())).is_err()
+                }
+                assert !same_work_chat(row.id, portal_row("other", "bob", "member", "topic"))
+                let revoked: Option<bool> = try nako_gateway.member_chat_from(data, row.account_id, row.source, row.user_id, row.chat_id)
+                assert revoked.is_none()
+                data.values.insert("portal:role:ann", "user")
+            }
+            let team = nako_gateway.member_chat_from(data, row.account_id, row.source, row.user_id, row.chat_id)?
+            let turn = portal_turn(row.id, "m", team)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some("count the boxes") })?
+            let job = only_reply(mut turn)?
+            assert job.context.coworker == member && reply_text(job).contains("count the boxes") && turn.take_jobs().len() == 0
         }
     }
 }
 
 test "a cut-off turn of a member without the team workspace goes on, but not on old messages once their connected accounts changed" {
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: true }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_team()?
-            nako_agent.db.set_kv("config:default", r#"{"model":{"provider":"openai","default":"own"}}"#)?
-            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            let row = nako_agent.db.get_session(member_made("ann", "member", "topic")?)? ?? fail Refused { status: 500, message: "no chat" }
-            let desk = std.sync.Shared.new_mutex(Desk.new())
-            defer std.sync.Shared.release_mutex(move desk)
-            let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: "topic", text: "count the boxes", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } })?
-            assert jobs.try_recv() is .Ok(_)
-            stop_all(desk, jobs, true)
-            let key = "resume_turn:${row.id}"
-            let good = nako_gateway.parse_json(nako_agent.db.get_kv(key)? ?? "")?
-            let job = resumed_job(jobs, setup, key, good)? ?? fail Refused { status: 500, message: "the turn didn't go on" }
-            assert !job.context.coworker
-            let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "assistant", content: .Some("Seven so") })?
-            assert resumed_job(jobs, setup, key, good)? is .Some(_)
-            nako_agent.db.set_kv("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6")?
-            assert resumed_job(jobs, setup, key, good)? is .None && nako_agent.db.get_kv(key)? is .None
-        }
+    provide { ResumeHistory.Examples } {
+        let row = my_topic()
+        let config = nako_gateway.Config { root: .Null }
+        let fresh = LastWords { id: 3, role: "user", sender_type: .Some("user"), sender_id: .Some("member") }
+        let partial = LastWords { id: 2, role: "assistant", sender_type: .None, sender_id: .None }
+        let saved = nako_gateway.portal_scope(config, "ann", false, nako_gateway.WorkAccounts.none())
+        let linked = nako_gateway.WorkAccounts { github: .Some("3b589d2d-d601-4d78-a48b-1a07af6750b6"), ..nako_gateway.WorkAccounts.none() }
+        let changed = saved != nako_gateway.portal_scope(config, "ann", false, linked)
+        assert resume_message(row, ResumeRows { last: .Some(partial.clone()), previous: 1 })? == 1
+        assert resume_message(row, ResumeRows { last: .Some(partial), previous: 1, changed })? == 0
+        assert resume_message(row, ResumeRows { last: .Some(fresh), previous: 1, changed })? == 3
     }
 }
 
-priv fn said_in(session: str, text: str) -> (i64, str) needs { sql.Db } fails { sql.Error } {
-    (sql"SELECT count(*) FROM messages WHERE session_id = $session AND instr(content, $text) > 0".scalar_opt<i64>()? ?? 0,
-        sql"SELECT coalesce(max(display_kind), '') FROM messages WHERE session_id = $session AND instr(content, $text) > 0".scalar_opt<str>()? ?? "")
-}
-
-test "work waiting in a Portal chat at a restart is kept once, and one turn goes on with it and the turn that was cut off" {
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: true }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_team()?
-            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            for member in [false, true] {
-                let (chat, who): (str, str) = if member { ("topic", "member") } else { ("mine", "owner") }
-                let row = nako_agent.db.get_session(member_made(if member { "ann" } else { "default" }, who, chat)?)? ?? fail Refused { status: 500, message: "no chat" }
-                let desk = std.sync.Shared.new_mutex(Desk.new())
-                defer std.sync.Shared.release_mutex(move desk)
-                let sender = nako_agent.db.Sender { kind: "user", id: .Some(who.clone()) }
-                if member { let _ = member_inbound(desk, jobs, setup, row, Inbound { session: row.id.clone(), chat: chat.clone(), text: "count the boxes", files: [], id: .None, sender })? } else { let _ = deliver(desk, jobs, setup, row, chat, Prompt { text: "count the boxes", images: .None }, "", sender)? }
-                assert jobs.try_recv() is .Ok(_)
-                desk.with_mutex { mut d => d.held_notes.push(nako_agent.tools.JobNotice { session: row.id.clone(), job: "proc_1", platform: "portal", chat_id: chat.clone(), turn: "k", text: "The crate ended." }) }
-                let worker = ""
-                if member {
-                    let route = desk.with_mutex({ mut d => match d.runner.live.get_view(row.id) { .Some(l) => match l.with.member { .Some(m) => m.route.clone(), .None => "" }, .None => "" } })
-                    let made = nako_gateway.open_worker(route, nako_gateway.parse_json("{\"brief\":\"look again\"}")?)?
-                    worker = made.id.clone()
-                    queue_work(desk, MemberWork { session: made.id.clone(), route: route.clone(), private: true, text: made.text.clone(), sender: nako_agent.db.Sender { kind: "thread", id: .Some(row.id.clone()) } })
-                    return_findings(desk, made.id, route, "success", "Seven boxes.")
+test "a resumed model call sees its own pending work once and never the private worker brief" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for member in [false, true] {
+            let row = if member { my_topic() } else { portal_row("owner", "default", "owner", "topic") }
+            let note = nako_agent.tools.JobNotice { session: row.id.clone(), job: "proc_1", platform: "portal", chat_id: "topic", turn: "k", text: "The crate ended." }
+            let turn = portal_turn(row.id, "m", member)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some("count the boxes") })?
+            let record = portal_record(row, if member { MEMBER_ROUTE } else { "" })
+            assert nako_gateway.json_text(record, "continuation").is_some() == member
+            if member {
+                assert (try owner_notice(row, note)).is_err()
+                let command = MemberWork { session: row.id.clone(), job: row.id.clone(), text: note.text.clone(), route: MEMBER_ROUTE, sender: nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) } }
+                let findings = worker_report("worker", MEMBER_ROUTE, "Seven boxes.") ?? fail refuse("no report")
+                let brief = MemberWork { private: true, session: "worker", text: "look again", ..command.clone() }
+                let waiting: Vec<MemberWork> = [command, findings, brief]
+                for w in take_member_work(mut waiting) {
+                    let message = if w.private { waiting_work(portal_row("worker", "ann", "member", "worker:one"), w) } else { waiting_work(row, w) }
+                    let saved = nako_agent.turn.TurnStore.append(mut turn.saved, message)?
+                    assert saved.display_kind == .Some(nako_agent.turn.HANDOFF_HIDDEN)
                 }
-                stop_all(desk, jobs, true)
-                stop_all(desk, jobs, true)
-                let hidden: str = if member { nako_agent.turn.HANDOFF_HIDDEN.clone() } else { "" }
-                assert said_in(row.id, "The crate ended.")? == (1, hidden.clone())
-                let key = "resume_turn:${row.id}"
-                let saved = nako_gateway.parse_json(nako_agent.db.get_kv(key)? ?? "")?
-                assert nako_gateway.json_text(saved, "continuation").is_some() == member
-                if member {
-                    assert said_in(row.id, "Seven boxes.")? == (1, hidden.clone()) && said_in(worker, "look again")? == (1, hidden.clone())
-                    let brief_key = "resume_turn:$worker"
-                    let brief = nako_gateway.parse_json(nako_agent.db.get_kv(brief_key)? ?? "")?
-                    nako_agent.db.delete_kv(key)?
-                    let counting = resumed_job(jobs, setup, brief_key, brief)? ?? fail Refused { status: 500, message: "the brief didn't go on" }
-                    assert counting.context.session == worker && counting.context.coworker
-                }
-                let job = resumed_job(jobs, setup, key, saved)? ?? fail Refused { status: 500, message: "the turn didn't go on" }
-                let .Reply { request, .. } = job.work else { fail Refused { status: 500, message: "not a model call" } }
-                let said: str = ""
-                for m in request.messages { said.push(m.content.plain()) }
-                assert job.context.session == row.id && job.context.coworker == member && said.contains("count the boxes") && said.contains("The crate ended.") && said.contains("Seven boxes.") == member
+                assert take_member_work(mut waiting).len() == 0
+                let worker = portal_turn("worker", "m", true)
+                worker.saved = turn.saved.clone()
+                let counting = only_reply(mut worker)?
+                assert counting.context.coworker && reply_text(counting).contains("look again")
+            } else {
+                let saved = nako_agent.turn.TurnStore.append(mut turn.saved, owner_notice(row, note)?)?
+                assert saved.display_kind.is_none()
             }
+            let said = reply_text(only_reply(mut turn)?)
+            assert said.contains("count the boxes") && said.split("The crate ended.").len() == 2
+            assert said.contains("Seven boxes.") == member && !said.contains("look again")
         }
     }
 }

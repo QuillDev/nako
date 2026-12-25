@@ -18,10 +18,8 @@ pub service RequestChats {
 @derive(sql.Row)
 pub struct OwnerRequestRow {
     pub id: str, pub session_id: str, pub origin: str, pub requester: str, pub place: str, pub ask: str, pub expires: Option<f64>,
-    pub decision: Option<str>, pub response: Option<str>, pub answered: Option<f64>, pub handback: Option<str>, pub delivery: Option<str>,
+    pub decision: Option<str>, pub response: Option<str>, pub answered: Option<f64>, pub handback: Option<str>, pub delivery: Option<str>, pub attempt: Option<f64> = .None,
 }
-
-priv const REQUEST_FIELDS: str = "id, session_id, origin, requester, place, ask, expires, decision, response, answered, handback, delivery"
 
 /// The owner's words, checked. A refusal's text is what they read.
 priv fn check_answer(a: OwnerAnswer, files: u64, has_model: bool) -> str fails { Refused } {
@@ -44,13 +42,21 @@ pub fn new_uuid() -> str needs { std.sys.Random } fails { Refused } {
     "${h[0..8]}-${h[8..12]}-4${h[13..16]}-$variant${h[17..20]}-${h[20..32]}"
 }
 
-/// Claims an open request. A second answer, or one after it expired, changes nothing.
-priv fn record_answer(id: str, a: OwnerAnswer, text: str, at: f64) -> OwnerRequestRow needs { sql.Db } fails { sql.Error, Refused } {
-    let response: Option<str> = if a.instruction || text.len() > 0 { .Some(text.clone()) } else { .None }
-    let delivery: str = if a.decision == "decline" { "queued" } else { "private" }
-    let n = sql"UPDATE owner_requests SET decision = ${a.decision}, response = $response, answered = $at, delivery = $delivery WHERE id = $id AND decision IS NULL AND (expires IS NULL OR expires > $at)".exec()?
-    if n != 1 { fail Refused { why: "This request has already been answered or expired." } }
-    sql"SELECT ${sql.frag(REQUEST_FIELDS)} FROM owner_requests WHERE id = $id".query_opt<OwnerRequestRow>()? ?? fail Refused { why: "This request has already been answered or expired." }
+priv const ANSWER_CLOSED: str = "This request has already been answered or expired."
+
+/// Decide what can leave the private chat before claiming the request.
+pub fn answered_request(row: OwnerRequestRow, a: OwnerAnswer, files: u64, has_model: bool, at: f64) -> OwnerRequestRow fails { Refused } {
+    let text = check_answer(a, files, has_model)?
+    if has_model { fail Refused { why: "Model selection unavailable." } }
+    if row.decision is .Some(_) || (row.expires is .Some(until) && until <= at) { fail Refused { why: ANSWER_CLOSED } }
+    let response: Option<str> = if a.instruction || text.len() > 0 { .Some(text) } else { .None }
+    let delivery: str = if a.decision == "decline" { "queued" } else if a.decision == "accept" && row.expires is .None { "notice" } else { "private" }
+    OwnerRequestRow { decision: .Some(a.decision.clone()), response, answered: .Some(at), delivery: .Some(delivery), ..row.clone() }
+}
+
+/// An exact proposal to merge, deploy, change production or pay expires. The owner does those by hand.
+pub fn opens_request_chat(row: OwnerRequestRow) -> bool {
+    row.decision == Option<str>.Some("reply") || (row.decision == Option<str>.Some("accept") && row.expires is .None)
 }
 
 priv fn take_inputs(id: str) -> str needs { sql.Db } fails { sql.Error } {
@@ -97,14 +103,15 @@ priv fn request_quote(row: OwnerRequestRow, o: RequestOrigin, work: bool, contex
 }
 
 /// Everything an accept or reply writes. Runs inside one transaction, so a failure leaves the request open.
-priv fn open_answer(home: str, id: str, a: OwnerAnswer, text: str, said: OwnerMessage, at: f64) -> Option<str>
+priv fn open_answer(home: str, row: OwnerRequestRow, a: OwnerAnswer, said: OwnerMessage) -> Option<str>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
-    let row = record_answer(id, a, text, at)?
+    let id = row.id.clone()
+    let n = sql"UPDATE owner_requests SET decision = ${row.decision}, response = ${row.response}, answered = ${row.answered}, delivery = ${row.delivery} WHERE id = $id AND decision IS NULL AND expires IS NOT DISTINCT FROM ${row.expires} AND session_id = ${row.session_id} AND origin = ${row.origin} AND ask = ${row.ask} AND requester = ${row.requester} AND place = ${row.place}".exec()?
+    if n != 1 { fail Refused { why: ANSWER_CLOSED } }
     let raw = take_inputs(id)?
+    if !opens_request_chat(row) { return .None }
     let accept = a.decision == "accept"
-    // An exact proposal to merge, deploy, change production or pay expires. The owner does those by hand.
-    if accept && row.expires is .Some(_) { return .None }
     let o = read_request_origin(row.origin)?
     let work = a.instruction && row.expires is .None
     let live: Option<nako_agent.db.Session> = .None
@@ -117,7 +124,7 @@ priv fn open_answer(home: str, id: str, a: OwnerAnswer, text: str, said: OwnerMe
     if accept {
         write_task_origin(chat, TaskOrigin { reply_to: "request:$id", rules: .None })?
         let next = json_with(o.json, "noticeId", json_str(new_uuid()?)).encode()
-        let _ = sql"UPDATE owner_requests SET delivery = 'notice', origin = $next WHERE id = $id".exec()?
+        let _ = sql"UPDATE owner_requests SET origin = $next WHERE id = $id".exec()?
     }
     let images: Option<str> = .Some("[]")
     let paths: Vec<str> = []
@@ -131,12 +138,18 @@ priv fn open_answer(home: str, id: str, a: OwnerAnswer, text: str, said: OwnerMe
     }
     let quote = request_quote(row, o, work, context, paths)
     if work { quote = hide_secrets(home, quote)? }
-    let from: str = if work { "request-context" } else if accept { "accepted-help" } else { "owner-request" }
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: chat.clone(), role: "user", content: .Some(quote), prompt_images: images, sender: .Some(nako_agent.db.Sender { kind: "agent", id: .Some(from) }) })?
-    if !accept {
-        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: chat.clone(), role: "user", content: .Some(said.text.clone()), prompt_images: said.images.clone(), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("owner") }) })?
-    }
+    for m in answer_messages(chat, accept, work, said, quote, images) { let _ = nako_agent.db.append_message(m)? }
     .Some(chat)
+}
+
+priv fn answer_messages(chat: str, accept: bool, work: bool, said: OwnerMessage, quote: str, images: Option<str>) -> Vec<nako_agent.db.NewMessage> {
+    let messages: Vec<nako_agent.db.NewMessage> = []
+    let from: str = if work { "request-context" } else if accept { "accepted-help" } else { "owner-request" }
+    messages.push(nako_agent.db.NewMessage { session_id: chat.clone(), role: "user", content: .Some(quote.clone()), prompt_images: images.clone(), sender: .Some(nako_agent.db.Sender { kind: "agent", id: .Some(from) }) })
+    if !accept {
+        messages.push(nako_agent.db.NewMessage { session_id: chat.clone(), role: "user", content: .Some(said.text.clone()), prompt_images: said.images.clone(), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("owner") }) })
+    }
+    messages
 }
 
 /// Answers a request. Returns the private chat a reply or instruction opened, and nothing for accept or decline.
@@ -144,15 +157,10 @@ pub fn answer_request(home: str, id: str, a: OwnerAnswer, files: Vec<AnswerFile>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, RequestChats } fails { sql.Error, Refused }
 {
     let has_model = model is .Some(m) && !m.is_null()
-    let text = check_answer(a, files.len(), has_model)?
-    if has_model { fail Refused { why: "Model selection unavailable." } }
-    let at = now_seconds()
-    if a.decision == "decline" {
-        sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { let _ = record_answer(id, a, text, at)?; let _ = take_inputs(id)? } }?
-        return .None
-    }
-    let said = if a.decision == "reply" { RequestChats.save_files(text, files)? } else { OwnerMessage { text: "", images: .None } }
-    let chat: Option<str> = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { open_answer(home, id, a, text, said, at)? } }?
+    let original = request_row(id)? ?? fail Refused { why: ANSWER_CLOSED }
+    let row = answered_request(original, a, files.len(), has_model, now_seconds())?
+    let said = if a.decision == "reply" { RequestChats.save_files(row.response ?? "", files)? } else { OwnerMessage { text: "", images: .None } }
+    let chat: Option<str> = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { open_answer(home, row, a, said)? } }?
     if chat is .Some(opened) { RequestChats.start(opened) }
     if a.decision == "reply" { chat } else { .None }
 }

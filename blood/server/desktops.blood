@@ -103,7 +103,11 @@ priv fn pair_in(pairs: Map<str, str>, key: str) -> str { pairs.lookup(key) ?? ""
 
 priv fn read_desktop(r: DesktopRoot, name: str) -> Option<HostedDesktop> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read("${r.root}/$name/env") ?? return .None
-    let env = read_pairs(std.text.from_utf8_lossy(raw))
+    desktop_from_env(name, std.text.from_utf8_lossy(raw), r.viewer_url, r.service)
+}
+
+priv fn desktop_from_env(name: str, text: str, template: str, service: str) -> Option<HostedDesktop> {
+    let env = read_pairs(text)
     let kind = pair_in(env, "KIND")
     if kind != "wayland" && kind != "hypr" { return .None }
     let id = pair_in(env, "DESK_ID")
@@ -111,12 +115,12 @@ priv fn read_desktop(r: DesktopRoot, name: str) -> Option<HostedDesktop> needs {
     let target = pair_in(env, "TARGET")
     let viewer_port = all_digits(pair_in(env, "VIEWER_PORT")) ?? all_digits(pair_in(env, "STREAM_WEB_PORT")) ?? 0
     let viewer = pair_in(env, "VIEWER_URL")
-    if viewer == "" && r.viewer_url != "" { viewer = r.viewer_url.replace("{name}", name).replace("{port}", "$viewer_port") }
+    if viewer == "" && template != "" { viewer = template.replace("{name}", name).replace("{port}", "$viewer_port") }
     .Some(HostedDesktop {
         name: name.clone(), kind, instance: if is_desktop_id(id) { id } else { "" }, stream_port: all_digits(pair_in(env, "STREAM_PORT")) ?? 0, viewer_port,
         cdp_port: all_digits(pair_in(env, "CDP_PORT")) ?? 0, owner: pair_in(env, "OWNER_SESSION"), task: task_label(pair_in(env, "DESK_TASK_B64")),
         stack: if nako_gateway.text_matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", stack) { stack } else { "" }, pinned: pair_in(env, "PINNED") == "1",
-        viewer: if viewer == "" { "http://127.0.0.1:$viewer_port/" } else { viewer }, target: if target == "" { "${r.service}@$name.service" } else { target },
+        viewer: if viewer == "" { "http://127.0.0.1:$viewer_port/" } else { viewer }, target: if target == "" { "$service@$name.service" } else { target },
     })
 }
 
@@ -277,6 +281,10 @@ priv fn seat_privacy(r: DesktopRoot, d: HostedDesktop) -> Option<SeatPrivacy> ne
 /// What is shared now, or "" for a seat without private sign-in. Refuses while someone signs in.
 priv fn shared_generation(r: DesktopRoot, d: HostedDesktop) -> str needs { std.sys.Fs } fails { Refused } {
     let state = seat_privacy(r, d)? ?? return ""
+    tools_generation(state)?
+}
+
+priv fn tools_generation(state: SeatPrivacy) -> str fails { Refused } {
     if !state.shared || state.blocked { fail refuse("Desktop is private. Wait for sign-in to finish or restart the desktop.") }
     state.generation.clone()
 }

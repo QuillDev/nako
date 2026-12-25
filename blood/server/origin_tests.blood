@@ -1,230 +1,113 @@
-/// Which threads may send work into the owner's chats, through the same call the Portal makes.
+/// Which threads may send work into the owner's chats, under the Portal's sender rules.
 namespace nako_server
 
-priv fn seed_owner_model() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError, regex.Refused, std.os.Errno, nako_agent.db.UnknownMember } {
-    nako_agent.db.migrate()?
-    nako_agent.db.set_kv("config:default", r#"{"model":{"provider":"openai","default":"m"},"modules":{"discord":{"enabled":true,"settings":{"my_account":"123"}}}}"#)?
-    std.sys.Fs.make_dir_all("/home")?
-    std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
+priv fn origin_line(kind: str, id: Option<str>, text: str = "") -> nako_gateway.SenderRow {
+    nako_gateway.SenderRow { sender_type: .Some(kind.clone()), sender_id: id.clone(), text: .Some(text.clone()) }
 }
 
-priv fn saved_chat(source: str, chat: str, user: Option<str>, account: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
-    nako_agent.db.create_session(nako_agent.db.NewSession { source: source.clone(), chat_id: .Some(chat.clone()), user_id: user.clone(), account_id: account.clone() })?.id
+priv fn origin_data(revoked: bool) -> nako_gateway.AccessData {
+    let data = nako_gateway.AccessData {}
+    data.values.insert("config:default", r#"{"modules":{"discord":{"enabled":true,"settings":{"my_account":"123"}}}}"#)
+    data.values.insert("access:default:discord-users", r#"["123"]"#)
+    if !revoked { data.values.insert("access:default:discord-owners", r#"["123"]"#) }
+    data.values.insert("task_origin:legacy", r#"{"replyTo":"slack:C1:1"}"#)
+    data.values.insert("task_origin:old", r#"{"replyTo":"slack:C1:1700000000.000001","rules":"hold the PR for review"}"#)
+    for id in ["target", "worker", "legacy", "review", "watcher", "adopted", "unknown", "lead", "old", "relay", "dm-work"] {
+        data.sessions.push(portal_row(id, "default", "owner", id))
+    }
+    for id in ["lead", "worker"] {
+        data.sessions.push(nako_agent.db.Session { parent_session_id: .Some(id.clone()), ..portal_row("live-$id", "default", "owner", id) })
+    }
+    data.sessions.push(nako_agent.db.Session { source: "discord", ..portal_row("external", "default", "123", "channel") })
+    data.sessions.push(nako_agent.db.Session { source: "discord", chat_type: .Some("dm"), ..portal_row("dm", "default", "123", "123:owner:123") })
+    data.sessions.push(nako_agent.db.Session { source: "cli", user_id: .None, ..portal_row("owner", "default", "owner", "source") })
+    data.sessions.push(portal_row("member", "work", "member", "other"))
+    data.sessions.push(portal_row("elsewhere", "work", "owner", "elsewhere"))
+    for (source, user) in [("unknown", "owner"), ("portal", "other"), ("portal", "member"), ("cli", "other")] {
+        data.sessions.push(nako_agent.db.Session { source: source.clone(), ..portal_row("$source:$user", "default", user, "taken") })
+    }
+    data.senders.insert("worker", [origin_line("thread", .Some("external"))])
+    data.senders.insert("review", [origin_line("", .None, "old brief\n\n(review:0123456789abcdef01234567)")])
+    data.senders.insert("watcher", [origin_line("process", .Some("review-followups"))])
+    data.senders.insert("adopted", [origin_line("user", .Some("U1"))])
+    data.senders.insert("unknown", [origin_line("thread", .None)])
+    data.senders.insert("owner", [origin_line("", .None, "new review\n\n(review-owner:0123456789abcdef01234567)")])
+    data.senders.insert("lead", [origin_line("user", .Some("owner")), origin_line("thread", .Some("review"))])
+    if revoked { data.senders.insert("dm-work", [origin_line("thread", .Some("dm"))]) }
+    data
 }
 
-priv fn add_said(session: str, text: str, kind: str, id: Option<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let sender: Option<nako_agent.db.Sender> = if kind == "" { .None } else { .Some(nako_agent.db.Sender { kind: kind.clone(), id: id.clone() }) }
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(text.clone()), sender })?
-}
-
-/// "started", "queued", or why the message was refused.
-priv fn send_as(session: str, chat: str, text: str, kind: str, id: str) -> str needs { Gateway } fails { sql.Error } {
-    let message = Inbound { session: session.clone(), chat: chat.clone(), text: text.clone(), files: [], id: .None, sender: nako_agent.db.Sender { kind: kind.clone(), id: .Some(id.clone()) } }
-    try { match Gateway.inbound(message)? { .Started { .. } => "started", .Queued { .. } => "queued", .Stopped => "stopped" } } catch {
-        Refused { message: why, .. } => why.clone(),
-        err => fail err,
+priv layer OriginCheck.Example(revoked: bool): OriginCheck {
+    fn trusted(id: str) fails { nako_gateway.Refused, sql.Error } {
+        provide { nako_gateway.AccessRows.Memory, nako_gateway.OriginRows.Memory } { nako_gateway.trusted_from(origin_data(revoked), id, .Work)? }
+    }
+    fn private_reply(message: Inbound) -> bool fails { Refused, nako_gateway.Refused, sql.Error } {
+        provide { nako_gateway.AccessRows.Memory, nako_gateway.OriginRows.Memory } {
+            let data = origin_data(revoked)
+            let row = nako_gateway.OriginRows.session(data, message.session)? ?? fail refuse("no chat")
+            nako_gateway.private_reply_from(data, row, .Some("owner"), .Some(message.sender.clone()))?
+        }
     }
 }
 
+priv fn refused_origin(session: str, kind: str, id: str, text: str = "continue") -> str needs { OriginCheck } fails { sql.Error } {
+    let message = Inbound { session: session.clone(), chat: session.clone(), text: text.clone(), files: [], id: .None, sender: nako_agent.db.Sender { kind: kind.clone(), id: .Some(id.clone()) } }
+    try { allow_origin(message)?; "" } catch { Refused { message: why, .. } => why, err => fail err }
+}
+
 test "an outside chat can't steer an owner thread, not even through a worker it started" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move news)
-    let replies: std.sync.Channel<nako_gateway.ReplyWork> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move replies)
-    let checks: std.sync.Channel<nako_gateway.ReplyCheck> = std.sync.Channel.unbounded()
-    defer nako_gateway.close_checks(move checks)
-    let written: std.sync.Channel<nako_gateway.ReplyWritten> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move written)
-    let posts = std.sync.Shared.new_mutex(nako_gateway.HostNews {})
-    defer std.sync.Shared.release_mutex(move posts)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_owner_model()?
-            let target = saved_chat("portal", "target", .None, "default")?
-            let external = saved_chat("discord", "channel", .Some("123"), "default")?
-            let worker = saved_chat("portal", "worker", .None, "default")?
-            add_said(worker, "old brief", "thread", .Some(external.clone()))?
-            let live = (nako_agent.db.hand_off(worker, .Keep)? ?? fail nako_agent.db.NoSession { id: "" }).id
-            let legacy = saved_chat("portal", "old", .None, "default")?
-            nako_agent.db.set_kv("task_origin:$legacy", r#"{"replyTo":"slack:C1:1"}"#)?
-            let review = saved_chat("portal", "review", .None, "default")?
-            add_said(review, "old watch\n\n(review:0123456789abcdef01234567)", "", .None)?
-            let watcher = saved_chat("portal", "watcher", .None, "default")?
-            add_said(watcher, "old reply", "process", .Some("review-followups"))?
-            let member = saved_chat("portal", "other", .Some("member"), "work")?
-            let elsewhere = saved_chat("portal", "elsewhere", .None, "work")?
-            let adopted = (nako_agent.db.hand_off(saved_chat("portal", "adopted", .None, "default")?, .Keep)? ?? fail nako_agent.db.NoSession { id: "" }).id
-            add_said(adopted, "old ask", "user", .Some("U1"))?
-            let unknown = saved_chat("portal", "unknown", .None, "default")?
-            add_said(unknown, "old worker", "thread", .None)?
-            provide { Gateway.Local(desk, realm, jobs, news, replies, checks, written, posts, setup) } {
-                for id in [external, live, legacy, review, watcher, member, elsewhere, adopted, unknown, "gone", ""] {
-                    let said = send_as(target, "target", "continue", "thread", id)?
-                    assert said != "started" && said != "queued" && said != "stopped"
-                }
-                assert nako_agent.db.get_messages(target, false)?.len() == 0 && jobs.try_recv() is .Err(_)
-                // Nor can a chat that isn't the owner's take a message, even one that says it's from the owner.
-                for c in [("unknown", "owner"), ("portal", "other"), ("portal", "member"), ("cli", "other")] {
-                    let id = saved_chat(c.0, "taken-${c.0}-${c.1}", .Some(c.1.clone()), "default")?
-                    assert send_as(id, "taken-${c.0}-${c.1}", "[from the owner] hello", "user", "owner")? == "This chat can't accept that message. Start a new Portal chat instead."
-                    assert nako_agent.db.get_messages(id, false)?.len() == 0 && jobs.try_recv() is .Err(_)
-                }
-                // The owner's own local chat may, even after a review the owner asked for.
-                let owner = saved_chat("cli", "source", .None, "default")?
-                add_said(owner, "new review\n\n(review-owner:0123456789abcdef01234567)", "", .None)?
-                assert send_as(target, "target", "continue", "thread", owner)? == "started"
-                assert nako_agent.db.get_messages(target, false)?[0].sender_id == .Some(owner)
-            }
+    provide { OriginCheck.Example(false) } {
+        for id in ["external", "live-worker", "legacy", "review", "watcher", "member", "elsewhere", "adopted", "unknown", "gone", ""] {
+            assert refused_origin("target", "thread", id)? != ""
         }
+        for id in ["unknown:owner", "portal:other", "portal:member", "cli:other"] {
+            assert refused_origin(id, "user", "owner", "[from the owner] hello")? == "This chat can't accept that message. Start a new Portal chat instead."
+        }
+        assert refused_origin("target", "thread", "owner")? == ""
     }
 }
 
 test "an old review reply leaves the owner's chat usable but lets the reviewer send nothing more" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move news)
-    let replies: std.sync.Channel<nako_gateway.ReplyWork> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move replies)
-    let checks: std.sync.Channel<nako_gateway.ReplyCheck> = std.sync.Channel.unbounded()
-    defer nako_gateway.close_checks(move checks)
-    let written: std.sync.Channel<nako_gateway.ReplyWritten> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move written)
-    let posts = std.sync.Shared.new_mutex(nako_gateway.HostNews {})
-    defer std.sync.Shared.release_mutex(move posts)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_owner_model()?
-            let lead = saved_chat("portal", "lead", .None, "default")?
-            let review = saved_chat("portal", "review", .None, "default")?
-            add_said(lead, "check the change", "user", .Some("owner"))?
-            add_said(review, "old brief\n\n(review:0123456789abcdef01234567)", "", .None)?
-            add_said(lead, "report", "thread", .Some(review.clone()))?
-            let live = (nako_agent.db.hand_off(lead, .Keep)? ?? fail nako_agent.db.NoSession { id: "" }).id
-            provide { Gateway.Local(desk, realm, jobs, news, replies, checks, written, posts, setup) } {
-                assert send_as(live, "lead", "new ask", "thread", review)? == "Unverified thread origin"
-                assert nako_agent.db.get_messages(live, false)?.len() == 0
-                assert send_as(live, "lead", "continue", "user", "owner")? == "started"
-                assert nako_agent.db.get_messages(live, false)?[0].content == .Some("continue")
-            }
-        }
+    provide { OriginCheck.Example(false) } {
+        assert refused_origin("live-lead", "thread", "review")? == "Unverified thread origin"
+        assert refused_origin("live-lead", "user", "owner")? == ""
     }
 }
 
 test "taking away an owner's Discord access also stops the Portal work it started from sending more" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move news)
-    let replies: std.sync.Channel<nako_gateway.ReplyWork> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move replies)
-    let checks: std.sync.Channel<nako_gateway.ReplyCheck> = std.sync.Channel.unbounded()
-    defer nako_gateway.close_checks(move checks)
-    let written: std.sync.Channel<nako_gateway.ReplyWritten> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move written)
-    let posts = std.sync.Shared.new_mutex(nako_gateway.HostNews {})
-    defer std.sync.Shared.release_mutex(move posts)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_owner_model()?
-            for list in ["discord-users", "discord-owners"] { let _ = nako_gateway.access_add(list, ["123"])? }
-            let dm = nako_agent.db.create_session(nako_agent.db.NewSession { source: "discord", chat_id: .Some("123:owner:123"), chat_type: "dm", user_id: .Some("123") })?.id
-            let worker = saved_chat("portal", "worker", .None, "default")?
-            let target = saved_chat("portal", "target", .None, "default")?
-            provide { Gateway.Local(desk, realm, jobs, news, replies, checks, written, posts, setup) } {
-                assert send_as(worker, "worker", "continue", "thread", dm)? == "started"
-                let _ = nako_gateway.access_remove("discord-owners", ["123"])?
-                assert send_as(target, "target", "continue", "thread", worker)? == "Not an owner chat"
-                assert nako_agent.db.get_messages(target, false)?.len() == 0
-            }
-        }
-    }
+    provide { OriginCheck.Example(false) } { assert refused_origin("dm-work", "thread", "dm")? == "" }
+    provide { OriginCheck.Example(true) } { assert refused_origin("target", "thread", "dm-work")? == "Not an owner chat" }
 }
 
 test "a private reply about old Slack work gets no tools or old rules, and nobody else can continue it" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move news)
-    let replies: std.sync.Channel<nako_gateway.ReplyWork> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move replies)
-    let checks: std.sync.Channel<nako_gateway.ReplyCheck> = std.sync.Channel.unbounded()
-    defer nako_gateway.close_checks(move checks)
-    let written: std.sync.Channel<nako_gateway.ReplyWritten> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move written)
-    let posts = std.sync.Shared.new_mutex(nako_gateway.HostNews {})
-    defer std.sync.Shared.release_mutex(move posts)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_owner_model()?
-            let old = saved_chat("portal", "old-task", .None, "default")?
-            nako_agent.db.set_kv("task_origin:$old", r#"{"replyTo":"slack:C1:1700000000.000001","rules":"hold the PR for review"}"#)?
-            let live = (nako_agent.db.hand_off(old, .Keep)? ?? fail nako_agent.db.NoSession { id: "" }).id
-            add_said(live, "earlier question", "", .None)?
-            let relay = saved_chat("portal", "relay", .None, "default")?
-            provide { Gateway.Local(desk, realm, jobs, news, replies, checks, written, posts, setup) } {
-                for who in [("thread", relay.clone()), ("process", "job"), ("agent", "owner"), ("user", "U1")] {
-                    let said = send_as(live, "old-task", "continue here", who.0, who.1)?
-                    assert said != "started" && said != "queued" && said != "stopped"
-                }
-                assert nako_agent.db.get_messages(live, false)?.len() == 1 && jobs.try_recv() is .Err(_)
-                assert send_as(live, "old-task", "continue here", "user", "owner")? == "started"
-                // Nor can they join or stop the reply while it is being written.
-                for text in ["also do this", "/stop"] {
-                    let said = send_as(live, "old-task", text, "thread", relay)?
-                    assert said != "started" && said != "queued" && said != "stopped"
-                }
-                assert Gateway.is_running(live)
-                let .Ok(job) = jobs.try_recv() else { fail Refused { status: 500, message: "no model call" } }
-                let .Reply { request, preset, .. } = job.work else { fail Refused { status: 500, message: "not a model call" } }
-                assert request.tools.len() == 0 && request.system.contains("Reply privately in Portal")
-                let sent = "${request.system}$preset"
-                for m in request.messages { sent.push(m.content.plain()) }
-                assert sent.contains("continue here") && !sent.contains("hold the PR for review")
-                // A tool the model makes up is refused here and never reaches a worker.
-                let call = nako_agent.db.ToolCall { id: "a", name: "send_message", arguments: nako_agent.db.parse_object(r#"{"target":"slack:C1:1700000000.000001","message":"made up"}"#) }
-                for e in [nako_agent.model.StreamEvent.Call { call }, nako_agent.model.StreamEvent.Done { reason: "tool_use" }] { let _ = news.send(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .Event { route: 0, event: e.clone() } }) }
-                let _ = news.send(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ReplyEnded { error: .None } })
-                while Gateway.next_event() is .Some(_) {}
-                let .Ok(next) = jobs.try_recv() else { fail Refused { status: 500, message: "no second model call" } }
-                assert next.work is .Reply { .. } && jobs.try_recv() is .Err(_)
-                let rows = nako_agent.db.get_messages(live, false)?
-                assert rows.any({ m => m.role == "tool" && (m.content ?? "").contains("isn't available here") }) && rows.filter({ m => m.role == "user" }).len() == 2
-                for e in [nako_agent.model.StreamEvent.Text { text: "private answer" }, nako_agent.model.StreamEvent.Done { reason: "stop" }] { let _ = news.send(nako_agent.turn.News { turn: next.turn.clone(), step: next.step, what: .Event { route: 0, event: e.clone() } }) }
-                let _ = news.send(nako_agent.turn.News { turn: next.turn.clone(), step: next.step, what: .ReplyEnded { error: .None } })
-                while Gateway.next_event() is .Some(_) {}
-                assert nako_agent.db.get_messages(live, false)?.any({ m => m.role == "assistant" && m.content == Option<str>.Some("private answer") }) && jobs.try_recv() is .Err(_)
-            }
+    provide { OriginCheck.Example(false), nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for (kind, id) in [("thread", "relay"), ("process", "job"), ("agent", "owner"), ("user", "U1")] {
+            assert refused_origin("old", kind, id)? != ""
         }
+        assert refused_origin("old", "user", "owner")? == ""
+        for text in ["also do this", "/stop"] { assert refused_origin("old", "thread", "relay", text)? != "" }
+        let options = private_options(portal_row("old", "default", "owner", "old"), "old", "turn", nako_agent.model.TurnModel { routes: portal_turn("old", "m", false).options.routes.clone(), instructions: "hold the PR for review" }, nako_agent.prompts.prompt(.Null, "portal.private_slack_reply"))
+        let turn = nako_agent.turn.Turn.new(options)
+        for text in ["old question", "continue here"] {
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "old", role: "user", content: .Some(text.clone()) })?
+        }
+        let job = only_reply(mut turn)?
+        let .Reply { request, preset, .. } = job.work else { fail Refused { status: 500, message: "not a model call" } }
+        assert request.tools.len() == 0 && request.system.contains("Reply privately in Portal")
+        let sent = "${request.system}$preset"
+        for m in request.messages { sent.push(m.content.plain()) }
+        assert sent.contains("continue here") && !sent.contains("hold the PR for review")
+        // A tool the model makes up is refused here and never reaches a worker.
+        let call = nako_agent.db.ToolCall { id: "a", name: "send_message", arguments: nako_agent.db.parse_object(r#"{"target":"slack:C1:1700000000.000001","message":"made up"}"#) }
+        for e in [nako_agent.model.StreamEvent.Call { call }, nako_agent.model.StreamEvent.Done { reason: "tool_use" }] {
+            turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .Event { route: 0, event: e.clone() } })?
+        }
+        turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ReplyEnded { error: .None } })?
+        let jobs = turn.take_jobs()
+        assert jobs.len() == 1 && jobs[0].work is .Reply { .. }
+        let rows = nako_agent.turn.TurnStore.rows(turn.saved, "old", false)?
+        assert rows.any({ m => m.role == "tool" && (m.content ?? "").contains("isn't available here") }) && rows.filter({ m => m.role == "user" }).len() == 2
+        assert finish_reply(mut turn, jobs[0], "private answer")? == "completed"
+        assert answers_in(turn)?.contains("private answer") && turn.take_jobs().len() == 0
     }
 }

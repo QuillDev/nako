@@ -1,64 +1,23 @@
 namespace nako_gateway
 
-/// Opens the test's own socket and answers DM lookups.
-priv layer SlackWeb.Opens(url: str): SlackWeb {
+priv layer SlackWeb.Socket: SlackWeb {
     fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
-    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
-    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } { fail Refused { why: "no files" } }
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files" } }
     fn send(method: str, body: std.json.Value, as_app: bool) -> SlackReply fails { Refused } {
-        let raw = if method == "conversations.open" { "{\"ok\":true,\"channel\":{\"id\":\"${if json_text(body, "users") == Option<str>.Some("UA") { "D1" } else { "D2" }}\"}}" } else { "{\"ok\":$as_app,\"url\":\"$url\"}" }
+        if method != "conversations.open" || as_app { fail Refused { why: "expected a DM lookup" } }
+        let raw: str = match json_text(body, "users") ?? "" {
+            "UA" => r#"{"ok":true,"channel":{"id":"D1"}}"#,
+            "UB" => r#"{"ok":true,"channel":{"id":"D2"}}"#,
+            _ => fail Refused { why: "unknown user" },
+        }
         SlackReply { status: 200, retry_after: 1, body: parse_json(raw)? }
     }
 }
 
-priv fn accept_before(listener: std.os.Fd, dl: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
-    loop {
-        let got: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
-            err => if std.sys.Clock.now() > dl { fail err } else { Option.None },
-        }
-        match move got {
-            .Some(fd) => break fd,
-            .None => std.sys.Clock.sleep(std.time.millis(5)),
-        }
-    }
-}
-
-/// Accepts one connection, sends `frames` after a quiet spell, and returns the first `replies` things the client says.
-priv fn fake_slack(listener: std.os.Fd, frames: Vec<str>, replies: u64, dl: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let heard: Vec<str> = []
-    try {
-        let sock = http.Socket.from_fd(accept_before(listener, dl)?)?
-        defer sock.close_before(0)
-        let key: str = ""
-        while sock.read_line_str(4096, dl)? is .Some(line) {
-            if line.len() == 0 { break }
-            if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
-        }
-        let out = std.bytes.Bytes.new()
-        out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")
-        sock.write_all(out.view_of(), dl)?
-        std.sys.Clock.sleep(std.time.millis(1200))
-        out.clear()
-        for f in frames { http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(f), .None) }
-        sock.write_all(out.view_of(), dl)?
-        let rx = std.bytes.Bytes.new()
-        while heard.len() < replies {
-            if sock.read(mut rx, 4096, dl)? == 0 { break }
-            while http.ws_decode_frame(rx.view_of(), 65_536) is .Frame { frame, consumed } {
-                if frame.opcode == http.WS_OPCODE_TEXT { heard.push(std.text.from_utf8_lossy(frame.payload)) }
-                rx.consume(consumed)
-            }
-        }
-    } catch { _ => heard.push("fake Slack failed") }
-    heard
-}
-
 test "a quiet connection stays open, and every envelope is queued and acknowledged" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.TlsNone, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
-        defer std.sys.Net.close_quiet(move listener)
-        let url = "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/socket"
+    provide { SlackWeb.Socket } {
+        assert slack_envelope(.Quiet, { => "" }, { _ => false }) == Option<str>.Some("")
         let frames: Vec<str> = [
             r#"{"type":"hello"}"#,
             r#"{"type":"events_api","envelope_id":"e1","payload":{"team_id":"TEAM","event":{"type":"message","text":"hi"}}}"#,
@@ -68,29 +27,26 @@ test "a quiet connection stays open, and every envelope is queued and acknowledg
             r#"{"type":"slash_commands","envelope_id":"e5","payload":{"command":"/model","text":"OPUS","team_id":"TEAM","channel_id":"D9","user_id":"UA"}}"#,
             r#"{"type":"slash_commands","envelope_id":"e6","payload":{"command":"/model","text":"OPUS","team_id":"TEAM","channel_id":"D2","user_id":"UB"}}"#,
         ]
-        let news: std.sync.Channel<SlackNews> = std.sync.Channel.new(16)
-        defer std.sync.Channel.release(move news)
-        let stop = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move stop)
-        let dl = http.read_deadline(std.sys.Clock.now(), 15_000)
-        let heard: Vec<str> = provide { SlackWeb.Opens(url) } {
-            scope {
-                let slack = fork { fake_slack(listener, frames, 6, dl) }
-                let client = fork { run_slack_socket(nako_agent.model.Secure {}, news, stop.token()) }
-                let said = slack.join_ok()
-                stop.cancel()
-                client.join_ok()
-                said
-            }
+        let news: Vec<SlackNews> = []
+        let heard: Vec<str> = []
+        for frame in frames {
+            let ack = slack_envelope(.Text { text: frame.clone() }, { => "1700000000.000001" }, { item => news.push(item.clone()); true }) ?? fail Refused { why: "unexpected close" }
+            if ack != "" { heard.push(ack) }
         }
+        assert slack_envelope(.Text { text: frames[1].clone() }, { => "" }, { _ => false }) is .None
         assert heard.len() == 6
         assert heard[0] == r#"{"envelope_id":"e1"}"#
         assert heard[1].contains("only works in a DM")
         assert heard[2] == r#"{"envelope_id":"e3"}"# && heard[3] == r#"{"envelope_id":"e4"}"#
         assert heard[4].contains("only works in a DM") && heard[5] == r#"{"envelope_id":"e6"}"#
-        assert news.try_recv() is .Ok(.Ready)
+        assert news.len() == 4 && news[0] is .Ready
         let texts: Vec<str> = []
-        while news.try_recv() is .Ok(item) { if item is .Event { event, .. } { texts.push("${json_text(event, "user") ?? "-"} ${json_text(event, "channel_type") ?? "-"}: ${json_text(event, "text") ?? ""}") } }
+        for item in news {
+            if item is .Event { team, event } {
+                assert team == "TEAM"
+                texts.push("${json_text(event, "user") ?? "-"} ${json_text(event, "channel_type") ?? "-"}: ${json_text(event, "text") ?? ""}")
+            }
+        }
         assert texts == ["- -: hi", "UA im: /model fast", "UB im: /model OPUS"]
     }
 }

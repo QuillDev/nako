@@ -15,7 +15,7 @@ test "sealing makes the published token, and every length opens again" {
     let iv: Vec<u8> = []
     for i in 0..16 { iv.push(i.to_u8()) }
     assert seal_with(KEY, "hello", 499_162_800, iv)? == "gAAAAAAdwJ6wAAECAwQFBgcICQoLDA0ODy021cpGVWKZ_eEwCGM4BLLF_5CV9dOPmrhuVUPgJobwOz7JcbmrR64jVmpU4IwqDA=="
-    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let key = new_key()?
         for text in ["", "fifteen letters", "sixteen letters!", "two lines\nand é界😀, longer than one block"] { assert open_token(key, seal_token(key, text)?)? == text }
     }

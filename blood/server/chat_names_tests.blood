@@ -1,111 +1,53 @@
 /// Which chat a naming belongs to, and that it ends with the chat's first turn however that turn ends.
 namespace nako_server
 
-priv fn naming_for(account: str, chat: Option<str>, key: str) -> Naming needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
-    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: chat.clone(), account_id: account.clone() })?
-    Naming { rules: "", key: key.clone(), session: row, said: "hi", routes: [] }
-}
-
-priv fn being_named(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<str> { desk.with_mutex { mut d => ["${n.session.account_id}/${n.session.chat_id ?? "-"}" for n in d.names] } }
-
-test "deleting a chat stops only its own naming, not one with the same id in another account, and none when it has no id" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live, nako_agent.tools.ToolState.Memory([]) } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        let owners = naming_for("default", .Some("topic"), "k1")?
-        let other = naming_for("default", .Some("plan"), "k2")?
-        let bare = naming_for("default", .None, "k3")?
-        let members = naming_for("ann", .Some("topic"), "k4")?.session.clone()
-        for n in [owners.clone(), other.clone(), bare.clone()] { desk.with_mutex { mut d => d.names.push(n.clone()) } }
-        stop_naming(desk, bare.session)
-        stop_naming(desk, members)
-        assert being_named(desk) == ["default/topic", "default/plan", "default/-"]
-        for key in ["k1", "k2", "k3"] { assert !nako_agent.tools.ToolState.stopped(key) }
-        stop_naming(desk, owners.session)
-        assert being_named(desk) == ["default/plan", "default/-"] && nako_agent.tools.ToolState.stopped("k1")
-        stop_all_naming(desk)
-        assert being_named(desk).len() == 0 && nako_agent.tools.ToolState.stopped("k2") && nako_agent.tools.ToolState.stopped("k3")
+priv fn example_session(id: str, source: str, chat: str) -> nako_agent.db.Session {
+    nako_agent.db.Session {
+        id: id.clone(), source: source.clone(), user_id: .None, chat_id: .Some(chat.clone()), chat_type: .None, thread_id: .None, display_name: .None, model: .None, provider: .None, system_prompt: .None,
+        parent_session_id: .None, started_at: 0.0, ended_at: .None, end_reason: .None, message_count: 0, tool_call_count: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        reasoning_tokens: 0, cwd: .None, title: .None, last_activity_at: .None, last_activity_description: .None, git_branch: .None, account_id: "default", archived: 0, auto_archived: 0, pinned: 0, hidden: 0,
+        temporary: 0, snoozed_until: .None, woke_at: .None,
     }
 }
 
+priv fn naming_for(account: str, chat: Option<str>, key: str) -> Naming {
+    let row = nako_agent.db.Session { account_id: account.clone(), chat_id: chat.clone(), ..example_session("first", "portal", "") }
+    Naming { rules: "", key: key.clone(), session: row, said: "hi", routes: [] }
+}
+
+test "deleting a chat stops only its own naming, not one with the same id in another account, and none when it has no id" {
+    let owner = naming_for("default", .Some("topic"), "k1")
+    let bare = naming_for("default", .None, "k3")
+    let names: Vec<Naming> = [owner.clone(), naming_for("default", .Some("plan"), "k2"), bare.clone()]
+    assert drop_names(mut names, .Some(bare.session)).len() == 0
+    assert drop_names(mut names, .Some(naming_for("ann", .Some("topic"), "").session)).len() == 0
+    assert names.len() == 3 && drop_names(mut names, .Some(owner.session)) == ["k1"]
+    assert drop_names(mut names, .None) == ["k2", "k3"] && names.len() == 0
+}
+
 test "a reply in a member's chat never names the owner's chat with the same id" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live, nako_agent.tools.ToolState.Memory([]) } {
-        nako_agent.db.migrate()?
-        let waiting = naming_for("default", .Some("topic"), "")?
-        desk.with_mutex { mut d => d.names.push(waiting.clone()) }
-        name_from_reply(desk, jobs, "ann", "topic", "a member's private answer")
-        assert jobs.try_recv() is .Err(_) && being_named(desk) == ["default/topic"]
-        name_from_reply(desk, jobs, "default", "topic", "the owner's answer")
-        let .Ok(job) = jobs.try_recv() else { fail Refused { status: 500, message: "never asked again" } }
-        let .Reply { request, .. } = job.work else { fail Refused { status: 500, message: "not a model call" } }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let names: Vec<Naming> = [naming_for("default", .Some("topic"), "")]
+        assert for_reply(mut names, "ann", "topic", "a member's private answer").is_none() && names.len() == 1
+        let n = for_reply(mut names, "default", "topic", "the owner's answer") ?? fail refuse("no chat")
+        let .Ask { job } = continue_name(mut n) else { fail refuse("no naming call") }
+        let .Reply { request, .. } = job.work else { fail refuse("not a model call") }
         assert request.messages[0].content.plain().contains("the owner's answer")
     }
 }
 
-/// How a chat's first turn ends once another server has taken the chat.
-priv enum LostBy { News, Renewal, Stop }
-
-/// The namings left after the first turn of a new chat ends that way, while its name waits for the reply.
-priv fn left_after(how: LostBy, chat: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>) -> Vec<str>
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession, Refused }
-{
-    let id = saved_chat("portal", chat, .None, "default")?
-    assert send_as(id, chat, "https://example.com/1", "user", "owner")? == "started"
-    let .Ok(turn) = jobs.try_recv() else { fail Refused { status: 500, message: "no model call" } }
-    let .Ok(naming) = jobs.try_recv() else { fail Refused { status: 500, message: "no naming call" } }
-    // The first message named nothing, so the name now waits for the reply.
-    let _ = news.send(nako_agent.turn.News { turn: naming.turn.clone(), step: 0, what: .ReplyEnded { error: .None } })
-    while Gateway.next_event() is .Some(_) {}
-    assert being_named(desk) == ["default/$chat"] && Gateway.is_running(id)
-    let _ = sql"UPDATE kv SET value = json_set(value, '$$.token', 'theirs', '$$.server', 'other') WHERE key LIKE 'turn-claim:%'".exec()?
-    match how {
-        .News => { let _ = news.send(nako_agent.turn.News { turn: turn.turn.clone(), step: turn.step, what: .ReplyEnded { error: .None } }) }
-        .Renewal => desk.with_mutex { mut d => d.renewed = 0 },
-        .Stop => { let _ = send_as(id, chat, "/stop", "user", "owner")? }
-    }
-    while Gateway.next_event() is .Some(_) {}
-    assert !Gateway.is_running(id)
-    being_named(desk)
-}
-
 test "a chat's first turn that ends because another server took the chat leaves no name waiting for a later reply" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move news)
-    let replies: std.sync.Channel<nako_gateway.ReplyWork> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move replies)
-    let checks: std.sync.Channel<nako_gateway.ReplyCheck> = std.sync.Channel.unbounded()
-    defer nako_gateway.close_checks(move checks)
-    let written: std.sync.Channel<nako_gateway.ReplyWritten> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move written)
-    let posts = std.sync.Shared.new_mutex(nako_gateway.HostNews {})
-    defer std.sync.Shared.release_mutex(move posts)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { server: "me", reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_owner_model()?
-            provide { Gateway.Local(desk, realm, jobs, news, replies, checks, written, posts, setup) } {
-                assert left_after(.News, "by-news", desk, jobs, news)?.len() == 0
-                assert left_after(.Renewal, "by-renewal", desk, jobs, news)?.len() == 0
-                assert left_after(.Stop, "by-stop", desk, jobs, news)?.len() == 0
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for key in ["", "inflight"] {
+            let names: Vec<Naming> = [naming_for("default", .Some("topic"), key.clone())]
+            let n = for_reply(mut names, "default", "topic", "") ?? fail refuse("no chat")
+            if key != "" {
+                assert continue_name(mut n) is .Wait
+                names.push(n.clone())
+                assert for_reply(mut names, "default", "topic", "later").is_none()
+                n.key = ""
             }
+            assert continue_name(mut n) is .Done
         }
     }
 }

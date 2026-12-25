@@ -28,9 +28,9 @@ priv fn admit_links(c: Config, me: SlackSelf, team: str, m: SlackMessage, f: Sla
 priv fn links_spec() -> nako_agent.tools.ToolSpec { nako_agent.tools.ToolSpec { name: LINKS_TOOL.clone(), description: LINKS_ABOUT.clone(), schema: LINKS_SCHEMA.clone() } }
 
 /// Whether this turn is offered the tool. One that goes on after a restart, a move or a worker sees it but can't use it, as in the TypeScript.
-priv fn may_ask_links(c: Config, ask: TurnAsk, who: Teammate) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+priv fn may_ask_links(data: AccessData, c: Config, ask: TurnAsk, who: Teammate) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let user = ask.session.user_id ?? ""
-    if ask.session.source != "slack" || who.scope != "team" || !who.team_workspace || user == "" || user != ask.requester || !access_list("slack-users")?.contains(user) { return false }
+    if ask.session.source != "slack" || who.scope != "team" || !who.team_workspace || user == "" || user != ask.requester || !list_from(data, "slack-users")?.contains(user) { return false }
     let e = ask.event ?? return false
     if e.draft is .Some(_) { return false }
     let chat = ask.session.chat_id ?? ""
@@ -91,15 +91,23 @@ pub fn link_phrase(l: EventLinks, query: str) -> Option<str> {
 
 /// Whether Slack's answers and the settings still let this person have links. Links already given out also need unchanged settings.
 priv fn links_allowed(me: SlackSelf, l: EventLinks, facts: SlackFacts, given: bool) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { links_allowed_from(AccessData {}, me, l, facts, given)? }
+}
+
+priv fn links_allowed_from(data: AccessData, me: SlackSelf, l: EventLinks, facts: SlackFacts, given: bool) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let internal = match facts.person { .Some(p) => p.internal, .None => false }
-    if !internal || facts.user != l.user || !access_list("slack-users")?.contains(l.user) { return false }
-    let c = get_config()?
+    if !internal || facts.user != l.user || !list_from(data, "slack-users")?.contains(l.user) { return false }
+    let c = config_from(data)?
     link_source(c, me.team, l.channel, l.user) == .Some(l.source.clone()) && (!given || c.slack().encode() == l.slack)
 }
 
 /// Whether Slack's own copy of a message is really this person's, typed by them, and still says the phrase.
 priv fn is_own_message(me: SlackSelf, l: EventLinks, phrase: str, m: SlackPast) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    m.user == l.user && is_from_person(me, m.raw) && !mentions_link(m.raw)? && std.text.lower(m.text).contains(phrase)
+    provide { AccessRows.Db } { own_message_from(AccessData {}, me, l, phrase, m)? }
+}
+
+priv fn own_message_from(data: AccessData, me: SlackSelf, l: EventLinks, phrase: str, m: SlackPast) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    m.user == l.user && is_from_person(me, m.raw) && !mentions_link_from(data, m.raw)? && std.text.lower(m.text).contains(phrase)
 }
 
 priv fn slack_link(channel: str, ts: str, root: Option<str>) -> str {

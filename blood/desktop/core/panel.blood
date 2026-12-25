@@ -1,0 +1,33 @@
+/// Placement of the chat beside a program.
+namespace nako_desktop
+
+pub const CARD_W: f32 = 380.0
+pub const CARD_H: f32 = 460.0
+/// Room around the card for its shadow. Linux windows here can't be see-through, so there the card fills the window.
+pub fn panel_margin() -> f32 { if std.os.target() is .Windows { 20.0 } else { 0.0 } }
+/// The program's picture, and how far the figure reaches from its middle.
+priv const PICTURE: f32 = 560.0
+priv const REACH: f32 = 110.0
+priv const APART: f32 = 8.0
+
+/// Puts the window on the side of the figure with more room, its bottom near her knees, inside the screen.
+pub fn place_panel(at: Option<Corner>, x: f32, y: f32, w: f32, h: f32) -> Corner {
+    let left = if at is .Some(p) { p.x.to_f32() } else { x + w - PICTURE }
+    let top = if at is .Some(p) { p.y.to_f32() } else { y + h - PICTURE }
+    let middle = left + PICTURE / 2.0
+    let side = if middle > x + w / 2.0 { middle - REACH - APART - CARD_W } else { middle + REACH + APART }
+    let px = std.num.max(std.num.min(side, x + w - CARD_W - APART), x + APART) - panel_margin()
+    let py = std.num.max(std.num.min(top + PICTURE * 0.86 - CARD_H, y + h - CARD_H - APART), y + APART) - panel_margin()
+    Corner { x: px.to_i64(), y: py.to_i64() }
+}
+
+priv fn card_at(window: Corner) -> (f32, f32) { (window.x.to_f32() + panel_margin(), window.y.to_f32() + panel_margin()) }
+
+test "the panel opens beside the figure and stays on the screen" {
+    let right = card_at(place_panel(.Some(Corner { x: 1360, y: 480 }), 0.0, 0.0, 1920.0, 1040.0))
+    assert right.0 > 0.0 && right.0 + CARD_W < 1640.0 - REACH
+    let left = card_at(place_panel(.Some(Corner { x: 0, y: 480 }), 0.0, 0.0, 1920.0, 1040.0))
+    assert left.0 > 280.0 + REACH
+    let off = card_at(place_panel(.Some(Corner { x: 1900, y: 2000 }), 0.0, 0.0, 1920.0, 1040.0))
+    assert off.0 + CARD_W <= 1920.0 && off.1 + CARD_H <= 1040.0
+}

@@ -17,15 +17,22 @@ pub fn AskBoard.new() -> AskBoard { AskBoard { shown: Map.new(), turns: Map.new(
 priv fn open_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { sql.Db } fails { sql.Error } {
     let out: Vec<std.json.Value> = []
     for held in realm.with_mutex({ mut r => r.hub.requests_here() }) {
-        if chat_of(held.session)? is .None { continue }
-        let o = std.json.object()
-        o.push("session", nako_agent.tools.text(held.session))
-        o.push("id", nako_agent.tools.text(held.request.id))
-        o.push("method", nako_agent.tools.text(held.request.method))
-        o.push("params", std.json.Value.parse(held.request.params) ?? std.json.object().finish())
-        out.push(o.finish())
+        let row = nako_agent.db.get_session(held.session)? ?? continue
+        if local_ask(row, held) is .Some(v) { out.push(v.clone()) }
     }
     nako_gateway.json_list(out)
+}
+
+priv fn approval_chat(row: nako_agent.db.Session) -> bool { is_owner_session(row) && row.source == "portal" && row.chat_id.is_some() }
+
+priv fn local_ask(row: nako_agent.db.Session, held: Held) -> Option<std.json.Value> {
+    if !approval_chat(row) { return .None }
+    let o = std.json.object()
+    o.push("session", nako_agent.tools.text(held.session))
+    o.push("id", nako_agent.tools.text(held.request.id))
+    o.push("method", nako_agent.tools.text(held.request.method))
+    o.push("params", std.json.Value.parse(held.request.params) ?? std.json.object().finish())
+    .Some(o.finish())
 }
 
 /// None when there was no clear answer. That isn't an empty list, so what is shown stays.
@@ -107,13 +114,16 @@ priv fn held_elsewhere(shown: Map<str, Vec<PeerAskRow>>, holders: Map<str, str>)
     let open: Vec<Held> = []
     for server in shown.keys() {
         for a in shown.lookup(server) ?? [] {
-            if chat_of(a.session)? is .None { continue }
             let row = nako_agent.db.get_session(a.session)? ?? continue
-            if holders.lookup(nako_agent.db.claim_key(row)) != .Some(server.clone()) { continue }
-            open.push(Held { session: a.session.clone(), elsewhere: true, request: PortalRequest { id: a.id.clone(), method: a.method.clone(), params: a.params.encode(), answerable: ["approval", "clarify", "secret"].any({ m => m == a.method }) } })
+            if peer_ask(row, a, holders, server) is .Some(h) { open.push(h.clone()) }
         }
     }
     open
+}
+
+priv fn peer_ask(row: nako_agent.db.Session, a: PeerAskRow, holders: Map<str, str>, server: str) -> Option<Held> {
+    if !approval_chat(row) || holders.lookup(nako_agent.db.claim_key(row)) != .Some(server.clone()) { return .None }
+    .Some(Held { session: a.session.clone(), elsewhere: true, request: PortalRequest { id: a.id.clone(), method: a.method.clone(), params: a.params.encode(), answerable: ["approval", "clarify", "secret"].any({ m => m == a.method }) } })
 }
 
 /// Shows the turns the other servers have, and ends those they no longer do.

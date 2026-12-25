@@ -72,7 +72,7 @@ priv fn list_for(site: Site, ctx: nako_agent.tools.ToolContext, realm: std.sync.
 
 pub fn visible_desktops(r: DesktopRoot, coworker: bool) -> Vec<HostedDesktop> needs { std.sys.Fs } {
     let all = list_desktops(r)
-    all.retain { d => !coworker || !is_vault_desktop(r, d.name) }
+    all.retain { d => !coworker || (try check_desktop_vault(d.name, coworker, is_vault_desktop(r, d.name))).is_ok() }
     all
 }
 

@@ -1,32 +1,5 @@
 namespace nako_gateway
 
-/// Gives both teammates permissions of their own, and shares C1's threads.
-priv fn set_shared(mate: str, enabled: bool) needs { sql.Db } fails { sql.Error, Refused } {
-    let c = get_config()?
-    let people = json_list([json_object(["slack_id", "permissions"], [json_str("UMATE"), json_str(mate)]), json_object(["slack_id", "permissions"], [json_str("UTWO"), json_str("SAM-GRANT")])])
-    let slack = json_with(json_with(json_with(c.slack(), "people", people), "shared_threads", json_strings(["C1"])), "coworker_access", .Bool { value: enabled })
-    nako_agent.db.set_kv("config:default", json_with(c.root, "slack", slack).encode())?
-}
-
-priv fn seed_shared() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, Refused, std.os.Errno, regex.Refused, nako_agent.db.UnknownMember, std.sys.IoError } {
-    seed_agent()?
-    let _ = access_add("slack-users", ["UTWO"])?
-    set_shared("ALEX-GRANT", true)?
-}
-
-/// A message from `user` in the shared thread C1:17.1.
-priv fn shared_task(user: str, id: str, text: str) -> SlackTask needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
-    let chat = "C1:17.1:shared"
-    let session: str = match nako_agent.db.find_by_chat("slack", chat, "default")? {
-        .Some(row) => row.id.clone(),
-        .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: "thread" })?.id.clone(),
-    }
-    SlackTask {
-        id: id.clone(), session, chat, text: text.clone(), user: user.clone(), owner: user == "UOWNER", correction: false, event: work_event(user, "C1"),
-        sent: SentMessage { id: "18.1", workspace: .Some("TEAM"), bot: .Some("UBOT"), thread: .Some("17.1"), channel_type: .Some("channel"), text: text.clone() },
-    }
-}
-
 /// What a model call shows the model: its system prompt, then the conversation.
 priv fn call_text(job: nako_agent.turn.Job) -> (str, str) fails { Refused } {
     let .Reply { request, .. } = job.work else { fail Refused { why: "not a model call" } }
@@ -35,8 +8,6 @@ priv fn call_text(job: nako_agent.turn.Job) -> (str, str) fails { Refused } {
     (request.system.clone(), said)
 }
 
-priv fn must_job(jobs: std.sync.Channel<nako_agent.turn.Job>) -> nako_agent.turn.Job fails { Refused } { next_job(jobs) ?? fail Refused { why: "no model call" } }
-
 /// Whether these appear in this order.
 priv fn in_order(text: str, parts: Vec<str>) -> bool {
     let from: u64 = 0
@@ -44,304 +15,274 @@ priv fn in_order(text: str, parts: Vec<str>) -> bool {
     true
 }
 
-priv fn is_trusted(session: str) -> bool needs { sql.Db } { try { assert_trusted_origin(session, .Work)?; true } catch { _ => false } }
+priv fn sample_shared(mate: str = "ALEX-GRANT", enabled: bool = true) -> Config fails { Refused } {
+    let c = read_config(TEST_CONFIG)?
+    let people = json_list([json_object(["slack_id", "permissions"], [json_str("UMATE"), json_str(mate)]), json_object(["slack_id", "permissions"], [json_str("UTWO"), json_str("SAM-GRANT")])])
+    let slack = json_with(json_with(json_with(c.slack(), "people", people), "shared_threads", json_strings(["C1"])), "coworker_access", .Bool { value: enabled })
+    Config { root: json_with(c.root, "slack", slack) }
+}
 
-priv fn marks_work(ctx: nako_agent.tools.ToolContext) -> bool needs { sql.Db } { try { mark_owner_work(ctx)?; true } catch { _ => false } }
+priv fn speakers_of(l: Run<SlackLive>) -> std.json.Value {
+    match l.with.plan.shared { .Some(s) => s.speakers.clone(), .None => std.json.Value.Null }
+}
 
-/// Who a message in this chat counts as, by the settings now.
-priv fn heard_as(chat: str, kind: str, user: str, event: Option<ChatEvent>) -> Audience needs { sql.Db } fails { sql.Error, Refused } {
-    audience(get_config()?, "slack", .Some(chat.clone()), .Some(kind.clone()), .Some(user.clone()), event)?
+priv fn sample_refresh(mut l: Run<SlackLive>, c: Config) fails { Refused, sql.Error } {
+    let data = sample_access(c)
+    let (ready, _) = sample_access_now(data, c, l.with.plan)
+    let changed = provide { AccessRows.Memory } { speakers_differ(data, c, speakers_of(l))? }
+    refresh_turn(mut l, !ready, changed)
+}
+
+priv fn sample_end(mut live: Run<SlackLive>) -> nako_agent.turn.TurnResult fails { Refused } {
+    for n in live.turn.take_notices() { if n is .Finished { result } { return result.clone() } }
+    fail Refused { why: "turn still running" }
+}
+
+priv fn sample_continue(live: Run<SlackLive>, c: Config, presets: str = TEAM_PRESETS) -> Run<SlackLive> needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error } {
+    let row = live.with.plan.ask.session.clone()
+    let plan = sample_plan(sample_access(c), c, continue_ask(live.with.plan, row), speakers_of(live))?
+    sample_start(c, continue_launch(live, row, plan)?, live.turn.saved, "", presets)?
+}
+
+priv fn sample_move(mut live: Run<SlackLive>, c: Config) -> Run<SlackLive> needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error } {
+    let h = sample_end(mut live)?.handoff ?? fail Refused { why: "no handoff" }
+    let opening = nako_agent.turn.handoff_opening(c.root, live.session, if live.with.plan.owner { live.with.plan.ask.text.clone() } else { "Slack" }, h)
+    let m = SlackMove { live: live.clone(), handoff: h.clone() }
+    let row = live.with.plan.ask.session.clone()
+    row.id = "new-${row.id}"
+    carry_move(mut live.turn.saved, row.id, m, .Some(opening))?
+    let plan = sample_plan(sample_access(c), c, continue_ask(live.with.plan, row))?
+    sample_start(c, continue_launch(live, row, plan)?, live.turn.saved)?
+}
+
+priv fn sample_next(mut live: Run<SlackLive>, c: Config) -> Run<SlackLive> needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error } {
+    let task = (try live.with.waiting.remove(0)).ok() ?? fail Refused { why: "no next speaker" }
+    sample_chat(c, sample_row(task.user, task.chat, "thread"), task.user, task.text, live.turn.saved, "", speakers_of(live), TEAM_PRESETS, .None, .Some(live.clone()), task.id)?
+}
+
+priv fn sample_text(mut live: Run<SlackLive>, text: str) needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error } {
+    let job = sample_job(mut live)?
+    sample_answer(mut live, job, .Text { text: text.clone() }, "stop")?
 }
 
 test "a second speaker joining running work brings their own permissions, and the thread gets one reply" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            assert SlackAgent.accept(shared_task("UMATE", "t1", "pull november")?)? is .Started
-            let first = must_job(jobs)?
-            assert !call_text(first)?.1.contains("SAM-GRANT")
-            assert SlackAgent.accept(shared_task("UTWO", "t2", "use december")?)? is .Queued
-            assert SlackAgent.accept(shared_task("UMATE", "t3", "and january")?)? is .Queued
-            model_says(news, first, .Text { text: "half done" }, "stop")
-            assert SlackAgent.next_done() is .None
-            let second = must_job(jobs)?
-            assert in_order(call_text(second)?.1, ["ALEX-GRANT", "<coworker_request>\npull november", "half done", "SAM-GRANT", "<coworker_request>\nuse december", "<coworker_request>\nand january"])
-            assert call_text(first)?.0 == call_text(second)?.0
-            model_says(news, second, .Text { text: "both months" }, "stop")
-            let done = SlackAgent.next_done() ?? fail Refused { why: "no answer" }
-            assert done.id == "t1" && done.outcome == "success" && done.text == "both months"
-            assert SlackAgent.next_done() is .None && next_job(jobs) is .None
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let live = sample_run(c, "UMATE", "pull november", true)?
+        let first = sample_job(mut live)?
+        assert !call_text(first)?.1.contains("SAM-GRANT")
+        for (id, user, text) in [("t2", "UTWO", "use december"), ("t3", "UMATE", "and january")] {
+            let task = sample_task(live, id, user, text)
+            assert next_step(true, slack_standing(task, live.with, true)) == .Next
+            queue_speaker(mut live, task)
         }
+        sample_answer(mut live, first, .Text { text: "half done" }, "stop")?
+        assert sample_end(mut live)?.status == "switched"
+        let middle = sample_next(mut live, c)?
+        assert sample_end(mut middle)?.status == "switched" && middle.turn.take_jobs().len() == 0
+        let last = sample_next(mut middle, c)?
+        let second = sample_job(mut last)?
+        assert in_order(call_text(second)?.1, ["ALEX-GRANT", "<coworker_request>\npull november", "half done", "SAM-GRANT", "<coworker_request>\nuse december", "<coworker_request>\nand january"])
+        assert call_text(first)?.0 == call_text(second)?.0
+        sample_answer(mut last, second, .Text { text: "both months" }, "stop")?
+        let done = sample_done(mut last)?
+        assert done.id == "t1" && done.outcome == "success" && done.text == "both months" && last.turn.take_jobs().len() == 0
     }
 }
 
 test "the owner and a teammate share one session without the owner's private instructions" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            nako_agent.db.set_kv("config:default", json_with(get_config()?.root, "slack", json_with(get_config()?.slack(), "channel_prompts", parse_json(r#"{"C1":"CHANNEL-RULES<!-- owner only below -->PRIVATE-RULES"}"#)?)).encode())?
-            let _ = SlackAgent.accept(shared_task("UOWNER", "t1", "start the report")?)?
-            let first = must_job(jobs)?
-            let seen = call_text(first)?
-            assert !seen.0.contains("Owner secrets") && !seen.0.contains("PRIVATE-RULES") && !seen.1.contains("PRIVATE-RULES") && seen.1.contains("CHANNEL-RULES")
-            assert seen.1.contains("messages from UOWNER: this is the owner") && !seen.1.contains("<coworker_request>\nstart the report")
-            model_says(news, first, .Text { text: "started" }, "stop")
-            let _ = SlackAgent.next_done()
-            let _ = SlackAgent.accept(shared_task("UMATE", "t2", "what did they ask for")?)?
-            let next = call_text(must_job(jobs)?)?
-            assert next.0 == seen.0 && in_order(next.1, ["start the report", "started", "ALEX-GRANT", "<coworker_request>\nwhat did they ask for"])
-            assert !next.1.contains("<coworker_request>\nstart the report")
-        }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        c.root = json_with(c.root, "slack", json_with(c.slack(), "channel_prompts", parse_json(r#"{"C1":"CHANNEL-RULES<!-- owner only below -->PRIVATE-RULES"}"#)?))
+        let live = sample_run(c, "UOWNER", "start the report", true)?
+        let first = sample_job(mut live)?
+        let seen = call_text(first)?
+        assert !seen.0.contains("Owner secrets") && !seen.0.contains("PRIVATE-RULES") && !seen.1.contains("PRIVATE-RULES") && seen.1.contains("CHANNEL-RULES")
+        assert seen.1.contains("messages from UOWNER: this is the owner") && !seen.1.contains("<coworker_request>\nstart the report")
+        sample_answer(mut live, first, .Text { text: "started" }, "stop")?
+        let mate = sample_run(c, "UMATE", "what did they ask for", true, live.turn.saved, "", speakers_of(live))?
+        let next = call_text(sample_job(mut mate)?)?
+        assert next.0 == seen.0 && in_order(next.1, ["start the report", "started", "ALEX-GRANT", "<coworker_request>\nwhat did they ask for"])
+        assert !next.1.contains("<coworker_request>\nstart the report")
     }
 }
 
 test "cancelling one person's shared work still answers what someone else asked meanwhile" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            let _ = SlackAgent.accept(shared_task("UMATE", "t1", "pull november")?)?
-            let _ = must_job(jobs)?
-            let _ = SlackAgent.accept(shared_task("UTWO", "t2", "use december")?)?
-            assert SlackAgent.accept(shared_task("UMATE", "t3", "/stop")?)? is .Stopped
-            let stopped = SlackAgent.next_done() ?? fail Refused { why: "still running" }
-            assert stopped.id == "t1" && stopped.outcome == "cancelled" && stopped.next == Option<str>.Some("UTWO")
-            let next = must_job(jobs)?
-            assert call_text(next)?.1.contains("SAM-GRANT")
-            model_says(news, next, .Text { text: "december" }, "stop")
-            let done = SlackAgent.next_done() ?? fail Refused { why: "no answer" }
-            assert done.id == "t1" && done.text == "december" && done.next is .None
-        }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let live = sample_run(c, "UMATE", "pull november", true)?
+        let task = sample_task(live, "t2", "UTWO", "use december")
+        queue_speaker(mut live, task)
+        live.turn.stop()?
+        let stopped = sample_done(mut live)?
+        let all = SlackTurns {}
+        pass_on(mut all, live, live.session, mut stopped)
+        assert stopped.id == "t1" && stopped.outcome == "cancelled" && stopped.next == Option<str>.Some("UTWO")
+        let held = all.switches[0].clone()
+        let next = sample_next(mut held, c)?
+        let job = sample_job(mut next)?
+        assert call_text(job)?.1.contains("SAM-GRANT")
+        sample_answer(mut next, job, .Text { text: "december" }, "stop")?
+        let done = sample_done(mut next)?
+        assert done.id == "t1" && done.text == "december" && done.next is .None
     }
 }
 
 test "changing a speaker's permissions moves the shared thread to a fresh session, and a new speaker doesn't" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            let _ = SlackAgent.accept(shared_task("UMATE", "t1", "start the report")?)?
-            model_says(news, must_job(jobs)?, .Text { text: "started" }, "stop")
-            let _ = SlackAgent.next_done()
-            let _ = SlackAgent.accept(shared_task("UTWO", "t2", "add totals")?)?
-            model_says(news, must_job(jobs)?, .Text { text: "added" }, "stop")
-            let same = SlackAgent.next_done() ?? fail Refused { why: "no answer" }
-            set_shared("ALEX-REDUCED", true)?
-            let _ = SlackAgent.accept(shared_task("UTWO", "t3", "carry on")?)?
-            let note = must_job(jobs)?
-            assert call_text(note)?.1.contains("someone's permissions in this shared thread changed")
-            model_says(news, note, .Text { text: "the report has totals" }, "stop")
-            assert SlackAgent.next_done() is .None
-            let fresh = must_job(jobs)?
-            let seen = call_text(fresh)?.1
-            assert seen.contains("the report has totals") && seen.contains("carry on") && !seen.contains("ALEX-GRANT")
-            model_says(news, fresh, .Text { text: "ok" }, "stop")
-            let moved = SlackAgent.next_done() ?? fail Refused { why: "no answer" }
-            assert moved.id == "t3" && moved.text == "ok" && moved.session != same.session
-        }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let first = sample_run(c, "UMATE", "start the report", true)?
+        sample_text(mut first, "started")?
+        let more = sample_run(c, "UTWO", "add totals", true, first.turn.saved, "", speakers_of(first))?
+        sample_text(mut more, "added")?
+        let same = sample_done(mut more)?
+        assert same.session == first.session && same.text == "added"
+        let changed = sample_shared("ALEX-REDUCED")?
+        let live = sample_chat(changed, sample_row("UTWO", "C1:17.1:shared", "thread"), "UTWO", "carry on", more.turn.saved, "", speakers_of(more), TEAM_PRESETS, .None, .None, "t3")?
+        let note = sample_job(mut live)?
+        assert call_text(note)?.1.contains("someone's permissions in this shared thread changed")
+        sample_answer(mut live, note, .Text { text: "the report has totals" }, "stop")?
+        let next = sample_move(mut live, changed)?
+        let fresh = sample_job(mut next)?
+        let seen = call_text(fresh)?.1
+        assert seen.contains("the report has totals") && seen.contains("carry on") && !seen.contains("ALEX-GRANT")
+        sample_answer(mut next, fresh, .Text { text: "ok" }, "stop")?
+        let moved = sample_done(mut next)?
+        assert moved.id == "t3" && moved.text == "ok" && moved.session != same.session
     }
+}
+
+priv fn reduced_turn(mut live: Run<SlackLive>, changed: Config) -> Run<SlackLive> needs { nako_agent.turn.TurnStore, std.sys.Clock, std.test.Asserts } fails { Refused, sql.Error } {
+    assert sample_end(mut live)?.status == "switched" && live.turn.take_jobs().len() == 0
+    let note = sample_continue(live, changed)?
+    sample_text(mut note, "note")?
+    sample_move(mut note, changed)?
 }
 
 test "permissions changed while shared work runs apply before its next step, and lost access ends it" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            let _ = SlackAgent.accept(shared_task("UMATE", "t1", "pull november")?)?
-            let first = must_job(jobs)?
-            set_shared("ALEX-REDUCED", true)?
-            model_says(news, first, .Call { call: nako_agent.db.ToolCall { id: "a", name: "terminal", arguments: nako_agent.db.parse_object("{\"command\":\"id\"}") } }, "tool_use")
-            assert SlackAgent.next_done() is .None
-            let note = must_job(jobs)?
-            assert note.work is .Reply { .. } && next_job(jobs) is .None
-            model_says(news, note, .Text { text: "note" }, "stop")
-            assert SlackAgent.next_done() is .None
-            let last = must_job(jobs)?
-            assert call_text(last)?.1.contains("ALEX-REDUCED") && !call_text(last)?.1.contains("ALEX-GRANT")
-            set_shared("ALEX-REDUCED", false)?
-            model_says(news, last, .Text { text: "private total" }, "stop")
-            let done = SlackAgent.next_done() ?? fail Refused { why: "still running" }
-            assert done.outcome != "success" && !done.text.contains("private") && next_job(jobs) is .None
-        }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let live = sample_run(c, "UMATE", "pull november", true)?
+        let first = sample_job(mut live)?
+        let changed = sample_shared("ALEX-REDUCED")?
+        sample_refresh(mut live, changed)?
+        ask_terminal(mut live, first)?
+        let next = reduced_turn(mut live, changed)?
+        let last = sample_job(mut next)?
+        assert call_text(last)?.1.contains("ALEX-REDUCED") && !call_text(last)?.1.contains("ALEX-GRANT")
+        let off = sample_shared("ALEX-REDUCED", false)?
+        sample_answer(mut next, last, .Text { text: "private total" }, "stop")?
+        let done = sample_done(mut next, sample_access_now(sample_access(off), off, next.with.plan).0)?
+        assert done.outcome != "success" && !done.text.contains("private") && next.turn.take_jobs().len() == 0
     }
-}
-
-/// The settings with one of Slack's own, or another top-level one, replaced.
-priv fn change_setting(slack: bool, key: str, value: str) needs { sql.Db } fails { sql.Error, Refused } {
-    let c = get_config()?
-    let root = if slack { json_with(c.root, "slack", json_with(c.slack(), key, parse_json(value)?)) } else { json_with(c.root, key, parse_json(value)?) }
-    nako_agent.db.set_kv("config:default", root.encode())?
 }
 
 test "a teammate's running work ignores unrelated settings, goes on under changed work settings, and stops once access is off" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            nako_agent.db.set_kv("portal:model_presets", r#"[{"id":"tp","name":"Team","pick":{"provider":"openai","model":"team-model"}},{"id":"other","name":"Other","pick":{"provider":"openai","model":"other-model"}}]"#)?
-            let base = get_config()?.root.encode()
-            // Whether Slack's own setting changes, its key and value, whether the thread is shared, and the model that answers. "" means it stops.
-            for (slack, key, value, shared, model) in [
-                (false, "terminal", "{\"timeout\":9}", true, "team-model"), (true, "work_tools", "{\"stock\":[\"search\"]}", true, "team-model"),
-                (true, "team_preset", "\"other\"", true, "other-model"), (true, "team_preset", "\"other\"", false, "other-model"),
-                (true, "work_tools", "{\"stock\":[\"search\"]}", false, ""), (true, "coworker_access", "false", true, ""), (true, "coworker_access", "false", false, ""),
-            ] {
-                nako_agent.db.set_kv("config:default", base)?
-                for row in nako_agent.db.kv_with_prefix("shared-speakers:")? { nako_agent.db.delete_kv(row.key)? }
-                let id = "$key $shared"
-                let _ = SlackAgent.accept(if shared { shared_task("UMATE", id, "pull november")? } else { SlackTask { id: id.clone(), ..agent_task("UMATE", "t1", "pull november")? } })?
-                let first = must_job(jobs)?
-                change_setting(slack, key, value)?
-                model_says(news, first, .Text { text: "old answer $id" }, "stop")
-                let done = SlackAgent.next_done()
-                if key == "terminal" { assert done is .Some(d) && d.text == "old answer $id"; continue }
-                if model == "" { assert done is .Some(d) && d.outcome == "failure" && d.notice && d.text == ACCESS_CHANGED && next_job(jobs) is .None; continue }
-                assert done is .None
-                let next = must_job(jobs)?
-                let .Reply { routes, .. } = next.work else { fail Refused { why: "not a model call" } }
-                assert routes[0].model == model && !call_text(next)?.1.contains("old answer $id")
-                model_says(news, next, .Text { text: "new answer" }, "stop")
-                assert SlackAgent.next_done() is .Some(d) && d.text == "new answer"
-            }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let presets = r#"[{"id":"tp","name":"Team","pick":{"provider":"openai","model":"team-model"}},{"id":"other","name":"Other","pick":{"provider":"openai","model":"other-model"}}]"#
+        for (slack, key, value, shared, model) in [
+            (false, "terminal", "{\"timeout\":9}", true, "team-model"), (true, "work_tools", "{\"stock\":[\"search\"]}", true, "team-model"),
+            (true, "team_preset", "\"other\"", true, "other-model"), (true, "team_preset", "\"other\"", false, "other-model"),
+            (true, "work_tools", "{\"stock\":[\"search\"]}", false, ""), (true, "coworker_access", "false", true, ""), (true, "coworker_access", "false", false, ""),
+        ] {
+            let live = sample_run(c, "UMATE", "pull november", shared)?
+            let changed = Config { root: if slack { json_with(c.root, "slack", json_with(c.slack(), key, parse_json(value)?)) } else { json_with(c.root, key, parse_json(value)?) } }
+            sample_refresh(mut live, changed)?
+            sample_text(mut live, "old answer")?
+            if key == "terminal" { assert sample_done(mut live)?.text == "old answer"; continue }
+            assert sample_end(mut live)?.status == "switched" && live.turn.take_jobs().len() == 0
+            let next = (try sample_continue(live, changed, presets)).ok()
+            if model == "" { assert next.is_none(); continue }
+            let more = next ?? fail Refused { why: "didn't resume" }
+            let job = sample_job(mut more)?
+            let .Reply { routes, .. } = job.work else { fail Refused { why: "not a model call" } }
+            assert routes[0].model == model && !call_text(job)?.1.contains("old answer")
+            sample_answer(mut more, job, .Text { text: "new answer" }, "stop")?
+            assert sample_done(mut more)?.text == "new answer"
         }
     }
-}
-
-/// The model asks for a tool, and `mate` and `enabled` are saved after the turn heard it but before the tool is handed out.
-priv fn change_before_tool(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, job: nako_agent.turn.Job, session: str, mate: str, enabled: bool)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
-{
-    let live = all.runner.live.remove(session) ?? fail Refused { why: "no running turn" }
-    let call = nako_agent.db.ToolCall { id: "a", name: "terminal", arguments: nako_agent.db.parse_object("{\"command\":\"id\"}") }
-    for what in [nako_agent.turn.What.Event { route: 0, event: .Call { call } }, nako_agent.turn.What.Event { route: 0, event: .Done { reason: "tool_use" } }, nako_agent.turn.What.ReplyEnded { error: .None }] {
-        live.turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: what.clone() })?
-    }
-    set_shared(mate, enabled)?
-    keep_turn(mut all, jobs, live)?
 }
 
 test "permissions that change just before a tool is handed out end the step, and only someone still admitted goes on" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
-            for enabled in [true, false] {
-                set_shared("ALEX-GRANT", true)?
-                let task = shared_task("UMATE", if enabled { "t1" } else { "t2" }, "pull november")?
-                let _ = SlackAgent.accept(task)?
-                let job = must_job(jobs)?
-                // The second round starts with a note, since these permissions differ from the last ones.
-                if !enabled { model_says(news, job, .Text { text: "note" }, "stop"); assert SlackAgent.next_done() is .None; job = must_job(jobs)? }
-                let session = live_id(task.session)
-                let kept = turns.with_mutex { mut t => try { change_before_tool(mut t, jobs, job, session, "ALEX-REDUCED", enabled)?; true } catch { _ => false } }
-                assert kept
-                let done = SlackAgent.next_done()
-                if enabled {
-                    assert done is .None
-                    model_says(news, must_job(jobs)?, .Text { text: "note" }, "stop")
-                    assert SlackAgent.next_done() is .None
-                    let last = must_job(jobs)?
-                    assert call_text(last)?.1.contains("ALEX-REDUCED") && !call_text(last)?.1.contains("ALEX-GRANT")
-                    model_says(news, last, .Text { text: "ok" }, "stop")
-                    assert SlackAgent.next_done() is .Some(d) && d.text == "ok"
-                } else { assert done is .Some(d) && d.outcome == "failure" && d.text == ACCESS_CHANGED && next_job(jobs) is .None }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        for enabled in [true, false] {
+            let live = sample_run(c, "UMATE", "pull november", true)?
+            let job = sample_job(mut live)?
+            ask_terminal(mut live, job)?
+            let changed = sample_shared("ALEX-REDUCED", enabled)?
+            assert sample_dispatch(mut live, sample_access(changed), changed)?.len() == 0
+            if enabled {
+                let next = reduced_turn(mut live, changed)?
+                let last = sample_job(mut next)?
+                assert call_text(last)?.1.contains("ALEX-REDUCED") && !call_text(last)?.1.contains("ALEX-GRANT")
+                sample_answer(mut next, last, .Text { text: "ok" }, "stop")?
+                assert sample_done(mut next)?.text == "ok"
+            } else {
+                let done = sample_done(mut live)?
+                assert done.outcome == "failure" && done.text == ACCESS_CHANGED
             }
         }
     }
 }
 
+priv fn heard_as(data: AccessData, c: Config, chat: str, kind: str, user: str, event: Option<ChatEvent>) -> Audience needs { AccessRows } fails { sql.Error, Refused } {
+    audience_from(data, c, "slack", .Some(chat.clone()), .Some(kind.clone()), .Some(user.clone()), event)?
+}
+
 test "a shared thread only admits people who could chat there themselves, where the owner turned it on" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_shared()?
-        let _ = access_add("slack-users", ["UTHREE"])?
-        let _ = access_add("slack-blocked", ["UTHREE"])?
-        let c = get_config()?
-        assert heard_as("C1:17.1:shared", "thread", "UOWNER", .None)? is .Owner
-        assert heard_as("C1:17.1:shared", "thread", "UMATE", .Some(work_event("UMATE", "C1")))? is .Team { .. }
+    provide { AccessRows.Memory } {
+        let c = sample_shared()?
+        let data = sample_access(c)
+        data.values.insert("access:default:slack-users", r#"["UMATE","UOWNER","UTHREE"]"#)
+        data.values.insert("access:default:slack-blocked", r#"["UTHREE"]"#)
+        assert heard_as(data, c, "C1:17.1:shared", "thread", "UOWNER", .None)? is .Owner
+        assert heard_as(data, c, "C1:17.1:shared", "thread", "UMATE", .Some(work_event("UMATE", "C1")))? is .Team { .. }
         // Nobody unlisted or blocked, no message Slack didn't verify, no other channel, and no other kind of chat.
-        for user in ["USTRANGER", "UTHREE"] { assert heard_as("C1:17.1:shared", "thread", user, .Some(work_event(user, "C1")))? is .Nobody }
-        assert heard_as("C1:17.1:shared", "thread", "UMATE", .None)? is .Nobody && heard_as("C1:17.1:shared", "thread", "UMATE", .Some(work_event("UTWO", "C1")))? is .Nobody
-        assert heard_as("C1:17.1:shared", "thread", "UMATE", .Some(work_event("UMATE", "C2")))? is .Nobody
+        for user in ["USTRANGER", "UTHREE"] { assert heard_as(data, c, "C1:17.1:shared", "thread", user, .Some(work_event(user, "C1")))? is .Nobody }
+        assert heard_as(data, c, "C1:17.1:shared", "thread", "UMATE", .None)? is .Nobody && heard_as(data, c, "C1:17.1:shared", "thread", "UMATE", .Some(work_event("UTWO", "C1")))? is .Nobody
+        assert heard_as(data, c, "C1:17.1:shared", "thread", "UMATE", .Some(work_event("UMATE", "C2")))? is .Nobody
         for user in ["UMATE", "UOWNER"] {
-            assert heard_as("C2:17.1:shared", "thread", user, .Some(work_event(user, "C2")))? is .Nobody && heard_as("C1:shared", "channel", user, .Some(work_event(user, "C1")))? is .Nobody
+            assert heard_as(data, c, "C2:17.1:shared", "thread", user, .Some(work_event(user, "C2")))? is .Nobody && heard_as(data, c, "C1:shared", "channel", user, .Some(work_event(user, "C1")))? is .Nobody
         }
-        nako_agent.db.set_kv("config:default", json_with(c.root, "slack", json_with(c.slack(), "shared_threads", json_str("all"))).encode())?
-        assert heard_as("C2:17.1:shared", "thread", "UMATE", .Some(work_event("UMATE", "C2")))? is .Team { .. }
+        c.root = json_with(c.root, "slack", json_with(c.slack(), "shared_threads", json_str("all")))
+        assert heard_as(data, c, "C2:17.1:shared", "thread", "UMATE", .Some(work_event("UMATE", "C2")))? is .Team { .. }
     }
 }
 
 test "work started from a shared thread is the owner's only after their own turn started some" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_shared()?
-        let session = shared_task("UOWNER", "t1", "hi")?.session
-        let ctx = nako_agent.tools.ToolContext { session: session.clone(), root_home: "/home", cwd: "/", platform: "slack", chat_id: "C1:17.1:shared", turn: "k" }
-        assert !is_trusted(session)
-        assert !marks_work(nako_agent.tools.ToolContext { coworker: true, ..ctx.clone() })
-        assert !is_trusted(session)
-        mark_owner_work(ctx)?
-        assert_trusted_origin(session, .Work)?
+    provide { AccessRows.Memory, OriginRows.Memory } {
+        let data = sample_access(sample_shared()?)
+        let row = sample_row("UOWNER", "C1:17.1:shared", "thread")
+        data.sessions = [row.clone()]
+        let ctx = nako_agent.tools.ToolContext { session: row.id.clone(), root_home: "/home", cwd: "/", platform: "slack", chat_id: "C1:17.1:shared", turn: "k" }
+        assert origin_refusal(data, row.id, .Work)? != ""
+        assert (try owner_work_mark(nako_agent.tools.ToolContext { coworker: true, ..ctx.clone() })).is_err()
+        let key = owner_work_mark(ctx)? ?? fail Refused { why: "no work mark" }
+        data.values.insert(key, "1")
+        trusted_from(data, row.id, .Work)?
     }
 }
 
 test "a shared thread keeps the order things were said in, and a Slack Connect channel keeps a chat per person" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let r = play([
-            .Share, mate("101.1", "CFREE", "SLOW first?", "100.1"), mate("101.2", "CFREE", "second", "100.1"), mate("101.3", "CFREE", "<@UBOT> third", "100.1"),
-            .Tasks { n: 3 }, .Answer { text: "all three" }, .Posts { n: 1 }, .Cleared { n: 3 },
-            .Say { ts: "102.1", user: "UOWNER", channel: "CSHARED", text: "<@UBOT> hello", thread: "100.1" }, .Tasks { n: 1 },
-        ], false)?
-        assert r.stuck == ""
-        assert in_order(r.log, ["101.1 turn", "101.2 joined turn", "101.3 joined turn", "101.1 replied"])
-        assert r.w.posts == ["CFREE/100.1: all three"]
-        assert r.w.tasks.len() == 1 && r.w.tasks[0].chat == "CSHARED:100.1:owner-channel:UOWNER"
-    }
+    let r = play([
+        .Share, mate("101.1", "CFREE", "SLOW first?", "100.1"), mate("101.2", "CFREE", "second", "100.1"), mate("101.3", "CFREE", "<@UBOT> third", "100.1"),
+        .Tasks { n: 3 }, .Answer { text: "all three" }, .Posts { n: 1 }, .Cleared { n: 3 },
+        .Say { ts: "102.1", user: "UOWNER", channel: "CSHARED", text: "<@UBOT> hello", thread: "100.1" }, .Tasks { n: 1 },
+    ], false)?
+    assert r.stuck == ""
+    assert in_order(r.log, ["101.1 turn", "101.2 joined turn", "101.3 joined turn", "101.1 replied"])
+    assert r.w.posts == ["CFREE/100.1: all three"]
+    assert r.w.tasks.len() == 1 && r.w.tasks[0].chat == "CSHARED:100.1:owner-channel:UOWNER"
 }
 
 test "in a shared thread only the requester or the owner can cancel, and someone else's cancel joins" {
-    provide { std.sys.Fs = std.sys.SystemFs, nako_sqlite.C, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let r = play([
-            .Share, .Allow { users: ["UNEW"] }, mate("101.1", "C1", "<@UBOT> pull november", "100.1"), .Tasks { n: 1 },
-            .Say { ts: "101.2", user: "UNEW", channel: "C1", text: "<@UBOT> cancel that", thread: "100.1" }, .Tasks { n: 2 },
-            mate("101.3", "C1", "cancel that", "100.1"), .Decided { what: "101.3 stopped turn" },
-        ], false)?
-        assert r.stuck == "" && r.log.contains("101.2 joined turn") && !r.log.contains("101.2 stopped")
-        assert r.w.tasks.len() == 0
-    }
+    let r = play([
+        .Share, .Allow { users: ["UNEW"] }, mate("101.1", "C1", "<@UBOT> pull november", "100.1"), .Tasks { n: 1 },
+        .Say { ts: "101.2", user: "UNEW", channel: "C1", text: "<@UBOT> cancel that", thread: "100.1" }, .Tasks { n: 2 },
+        mate("101.3", "C1", "cancel that", "100.1"), .Decided { what: "101.3 stopped turn" },
+    ], false)?
+    assert r.stuck == "" && r.log.contains("101.2 joined turn") && !r.log.contains("101.2 stopped")
+    assert r.w.tasks.len() == 0
 }

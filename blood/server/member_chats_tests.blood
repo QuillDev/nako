@@ -1,84 +1,80 @@
 /// Which chats a member's requests and windows can reach.
 namespace nako_server
 
-priv fn member_made(account: str, user: str, chat: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
-    nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some(user.clone()), account_id: account.clone() })?.id
-}
-
-test "a member reaches only their own chats, and only while their role stands" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        let mine = member_made("ann", "member", "topic")?
-        let owners = member_made("default", "owner", "topic")?
-        let others: Vec<str> = [owners.clone(), member_made("bob", "member", "topic")?, member_made("ann", "owner", "x")?, member_made("ann", "member", "inbox")?, member_made("default", "member", "y")?]
-        let ann = SocketLogin { login: "l", credential: [1], account: "ann", role: "user" }
-        assert member_chat(mine, "ann")?.is_some() && may_see(ann, mine)?
-        for id in others { assert member_chat(id, "ann")? is .None && !may_see(ann, id)? }
-        assert member_chat(owners, "default")? is .None && member_chat(owners, "")? is .None
-
-        let owner = SocketLogin { login: "o", credential: [2], account: "default", role: "owner" }
-        assert may_see(owner, owners)? && !may_see(owner, mine)?
-        nako_agent.db.set_kv("portal:role:ann", "revoked")?
-        assert !may_see(ann, mine)?
+priv fn portal_row(id: str, account: str, user: str, chat: str) -> nako_agent.db.Session {
+    nako_agent.db.Session {
+        id: id.clone(), source: "portal", user_id: .Some(user.clone()), chat_id: .Some(chat.clone()), chat_type: .None, thread_id: .None, display_name: .None, model: .None, provider: .None, system_prompt: .None,
+        parent_session_id: .None, started_at: 0.0, ended_at: .None, end_reason: .None, message_count: 0, tool_call_count: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        reasoning_tokens: 0, cwd: .None, title: .None, last_activity_at: .None, last_activity_description: .None, git_branch: .None, account_id: account.clone(), archived: 0, auto_archived: 0, pinned: 0, hidden: 0,
+        temporary: 0, snoozed_until: .None, woke_at: .None,
     }
 }
 
-priv fn watched(realm: std.sync.Shared<std.sync.Mutex<Realm>>, client: u64, id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    hear(realm, Received { client, text: "{\"watch\":\"$id\",\"looking\":true}" })?
-    realm.with_mutex { mut r => (r.hub.viewers.lookup(client) ?? Viewer {}).watching.clone() }
+priv fn ann_window() -> SocketLogin { SocketLogin { login: "l", credential: [1], account: "ann", role: "user" } }
+priv fn my_topic() -> nako_agent.db.Session { portal_row("mine", "ann", "member", "topic") }
+priv fn other_topics() -> Vec<nako_agent.db.Session> { [portal_row("owners", "default", "owner", "topic"), portal_row("other", "bob", "member", "topic")] }
+
+test "a member reaches only their own chats, and only while their role stands" {
+    let mine = my_topic()
+    let others = other_topics()
+    others.push(portal_row("wrong", "ann", "owner", "x"))
+    others.push(portal_row("inbox", "ann", "member", "inbox"))
+    others.push(portal_row("member", "default", "member", "y"))
+    others.push(nako_agent.db.Session { hidden: 1, ..my_topic() })
+    others.push(nako_agent.db.Session { source: "slack", ..my_topic() })
+    assert window_access(ann_window(), .Some("user"), mine)
+    for row in others { assert !window_access(ann_window(), .Some("user"), row) }
+    assert !is_member_chat(others[0], "default") && !is_member_chat(others[0], "")
+    let owner = SocketLogin { login: "o", credential: [2], account: "default", role: "owner" }
+    assert window_access(owner, .None, others[0]) && !window_access(owner, .None, mine)
+    assert !window_access(ann_window(), .Some("revoked"), mine)
+
+    others.push(mine)
+    others.push(portal_row("second", "ann", "member", "other-topic"))
+    assert [r.id.clone() for r in visible_chats(others.clone(), .Some("ann"))] == ["mine", "second"]
+    assert [r.id.clone() for r in visible_chats(others.clone(), .Some("bob"))] == ["other"]
+    assert visible_chats(others.clone(), .Some("default")).is_empty()
+    assert [r.id.clone() for r in visible_chats(move others, .None)] == ["owners"]
+}
+
+priv fn watched(mut hub: Hub, client: u64, row: nako_agent.db.Session, role: str) -> Option<str> {
+    hub.watch(client, watched_chat(row.id, window_access(ann_window(), .Some(role.clone()), row)))
+    hub.look(client, true)
+    (hub.viewers.lookup(client) ?? Viewer {}).watching.clone()
 }
 
 test "a member's window can't watch someone else's chat or clear its unread dot" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        let mine = member_made("ann", "member", "topic")?
-        let others: Vec<str> = [member_made("default", "owner", "plan")?, member_made("bob", "member", "topic")?]
-        let realm = std.sync.Shared.new_mutex(Realm.new())
-        defer std.sync.Shared.release_mutex(move realm)
-        let by = SocketLogin { login: "l", credential: [1], account: "ann", role: "user" }
-        let client = realm.with_mutex { mut r => r.hub.join() }
-        realm.with_mutex { mut r => r.sockets.push(Socket { client, by: by.clone(), fd: -1, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() }) }
-        for id in others {
-            realm.with_mutex { mut r => r.hub.set_status(id, DONE, false) }
-            assert watched(realm, client, mine)? == .Some(mine.clone())
-            assert watched(realm, client, id)? is .None
-            assert realm.with_mutex({ mut r => r.hub.unread.contains(id) })
-        }
+    let hub = Hub.new()
+    let client = hub.join()
+    for row in other_topics() {
+        hub.set_status(row.id, DONE, false)
+        assert watched(mut hub, client, my_topic(), "user") == .Some("mine")
+        assert watched(mut hub, client, row, "user").is_none()
+        assert hub.unread.contains(row.id)
     }
 }
 
-/// What one turn in a chat sends to a member's window, by the server's own delivery rules.
-priv fn heard_from(realm: std.sync.Shared<std.sync.Mutex<Realm>>, client: u64, id: str) -> str needs { sql.Db } fails { sql.Error } {
-    let _ = take_owed(realm)?
-    realm.with_mutex { mut r => r.hub.turn_started("chat-$id", id); r.hub.turn_finished("chat-$id", .Some(id.clone()), "success", false) }
-    let out: Vec<str> = []
-    for o in take_owed(realm)? { if o.client == client && o.frame.contains(id) { out.push(o.frame.clone()) } }
-    std.text.join(out, "\n")
+priv fn heard_from(mut hub: Hub, client: u64, row: nako_agent.db.Session, role: str) -> str {
+    let by = ann_window()
+    let known: Map<(str, str), bool> = Map.new()
+    known.insert((by.account.clone(), row.id.clone()), window_access(by, .Some(role.clone()), row))
+    hub.owed = []
+    hub.turn_started("chat-${row.id}", row.id)
+    hub.turn_finished("chat-${row.id}", .Some(row.id.clone()), "success", false)
+    std.text.join([o.frame.clone() for o in hub.owed if o.client == client && o.frame.contains(row.id) && may_deliver(known, by, o)], "\n")
 }
 
 test "a member's open window hears only their own chats, and nothing once they are revoked" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        let mine = member_made("ann", "member", "topic")?
-        let others: Vec<str> = [member_made("default", "owner", "plan")?, member_made("bob", "member", "topic")?]
-        let realm = std.sync.Shared.new_mutex(Realm.new())
-        defer std.sync.Shared.release_mutex(move realm)
-        let client = realm.with_mutex { mut r => r.hub.join() }
-        realm.with_mutex { mut r => r.sockets.push(Socket { client, by: SocketLogin { login: "l", credential: [1], account: "ann", role: "user" }, fd: -1, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() }) }
-        for id in others {
-            let _ = watched(realm, client, id)?
-            assert heard_from(realm, client, id)? == ""
-        }
-        assert watched(realm, client, mine)? == .Some(mine.clone())
-        let heard = heard_from(realm, client, mine)?
-        assert heard.contains("\"message.start\"") && heard.contains("\"status\"")
-
-        // Revoked by another server, which can't close this window itself.
-        nako_agent.db.set_kv("portal:role:ann", "revoked")?
-        assert heard_from(realm, client, mine)? == ""
-        assert watched(realm, client, mine)? is .None
+    let hub = Hub.new()
+    let client = hub.join()
+    for row in other_topics() {
+        let _ = watched(mut hub, client, row, "user")
+        assert heard_from(mut hub, client, row, "user") == ""
     }
+    let mine = my_topic()
+    assert watched(mut hub, client, mine, "user") == .Some("mine")
+    let heard = heard_from(mut hub, client, mine, "user")
+    assert heard.contains("\"message.start\"") && heard.contains("\"status\"")
+    assert heard_from(mut hub, client, mine, "revoked") == ""
+    assert watched(mut hub, client, mine, "revoked").is_none()
 }

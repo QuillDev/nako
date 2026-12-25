@@ -16,28 +16,13 @@ test "a signature's numbers keep their place when DER drops or adds a zero" {
 }
 
 test "an alert is queued for a subscribed browser, but not on a read-only server, with https off, or for a member's chat" {
-    let site = Site {
-        background: false, db: "", server: "", peer_token: "", read_only: false, origin: "", home: "", user_home: "", own_host: "", preview_host: "",
-        rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: "", speech: SpeechRules.compile()?, doc_store: "", doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?,
-        environments: .None, reach: nako_agent.model.Reach { home: "", secure: nako_agent.model.Secure { on: true } }, hex: .None, proxies: nako_gateway.ConnectorProxies {},
-    }
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
-        nako_agent.db.migrate()?
-        create_portal_tables()?
-        let mine = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("mine") })?.id
-        let theirs = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("theirs"), user_id: .Some("member"), account_id: "ann" })?.id
-        provide { PortalStore.Sqlite(false) } {
-            PortalStore.add_push("https://push.test/made-up", "{}", 1.0)?
-            let off = Site { reach: nako_agent.model.Reach { home: "" }, ..site.clone() }
-            let cases: Vec<(Site, str, u64)> = [(site.clone(), mine.clone(), 1), (Site { read_only: true, ..site.clone() }, mine.clone(), 0), (off, mine.clone(), 0), (site.clone(), theirs.clone(), 0)]
-            for (at, session, want) in cases {
-                realm.with_mutex { mut r => r.hub.notify(session, "made up") }
-                tick_wake(realm, at)
-                assert realm.with_mutex({ mut r => std.mem.replace(mut r.alarm.web.due, []).len() }) == want
-            }
-            assert PortalStore.pushes()?.len() == 1
-        }
-    }
+    let mine = portal_row("mine", "default", "owner", "one")
+    assert alert_owner(.Some(mine)) && !alert_owner(.Some(my_topic())) && !alert_owner(.None)
+    assert web_push_on(false, true) && !web_push_on(true, true) && !web_push_on(false, false)
+    let rows: Vec<PushRow> = [PushRow { endpoint: "https://push.test/made-up", keys_json: "{}" }]
+    let due = browser_alerts(rows, "mine", "alert", "made up")
+    assert due.len() == 1 && due[0].to.endpoint == "https://push.test/made-up"
+    let sent = std.json.Value.parse(due[0].payload)?
+    assert text_field(sent, "session") == "mine" && text_field(sent, "body") == "made up"
+    assert browser_alerts([], "mine", "alert", "made up").len() == 0
 }

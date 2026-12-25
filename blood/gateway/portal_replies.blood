@@ -39,6 +39,21 @@ pub fn work_replies(work: std.sync.Channel<ReplyWork>, checks: std.sync.Channel<
     }
 }
 
+priv fn replies_due(mut s: PortalReplies, now: u64) -> bool {
+    if s.held && now >= s.checked + HELD_AGAIN { s.due = true }
+    if !s.due && now < s.checked + 60_000_000_000 { return false }
+    s.due = false
+    s.checked = now
+    s.held = false
+    true
+}
+
+priv fn can_compose(mut s: PortalReplies, id: str, busy: Vec<str>, claimed: () -> Result<bool, sql.Error> from { claimed }) -> bool fails { sql.Error } {
+    if busy.contains(id) || s.writing.contains(id) { return false }
+    match claimed() { .Ok(true) => { s.held = true; return false }, .Err(e) => fail e, _ => {} }
+    true
+}
+
 /// Does all the ready work for Portal replies on the database thread. Never blocks. `busy` names the sessions with a running turn.
 pub fn pump_replies(mut s: PortalReplies, reach: nako_agent.model.Reach, busy: Vec<str>, work: std.sync.Channel<ReplyWork>, checks: std.sync.Channel<ReplyCheck>, done: std.sync.Channel<ReplyWritten>)
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error }
@@ -58,18 +73,12 @@ pub fn pump_replies(mut s: PortalReplies, reach: nako_agent.model.Reach, busy: V
         s.due = true
         let _ = finish_reply(reach.home, w.draft, w.text, .None)?
     }
-    let now = std.sys.Clock.now()
-    if s.held && now >= s.checked + HELD_AGAIN { s.due = true }
-    if !s.due && now < s.checked + 60_000_000_000 { return }
-    s.due = false
-    s.checked = now
-    s.held = false
+    if !replies_due(mut s, std.sys.Clock.now()) { return }
     settle_requests()?
     for job in due_replies("portal", .None)? {
         let row = request_row(job.id)? ?? continue
         let live = request_destination(row.session_id, job.origin)? ?? continue
-        if busy.contains(live.id) || s.writing.contains(live.id) { continue }
-        if nako_agent.db.is_claimed(live)? { s.held = true; continue }
+        if !can_compose(mut s, live.id, busy, { => try nako_agent.db.is_claimed(live) })? { continue }
         if start_reply(reach, job.id, .None)? is .Some(w) {
             s.writing.insert(live.id.clone())
             let _ = work.send(w.clone())

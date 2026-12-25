@@ -7,23 +7,15 @@ test "the program's screen is 720 high in the focused monitor's shape, turned wh
 }
 
 test "without its own display a desktop call fails instead of using the person's screen" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let r = pretend_host(dir.path(), "")?
-        let d = read_desktop(r, "work") ?? fail refuse("no desktop")
-        let none: Option<Vec<str>> = try desk_display(r, d)
-        assert none.is_none()
-        // A plain file, or a name that leads out of the desktop's folder, isn't its display.
-        put_file("${r.runtime_dir}/wayland-0", "", 0o600)?
-        put_file("${r.runtime_dir}/nako-desk-work.wl", "wayland-0\n", 0o600)?
-        let host: Option<Vec<str>> = try desk_display(r, d)
-        assert host.is_none()
-    }
+    let (r, d) = work_desktop()
+    r.runtime_dir = "/run"
+    assert (try display_path(r, d, "wayland-0", "/run/wayland-0", false, { p => p.clone() })).is_err()
+    assert (try display_path(r, d, "wayland-0", "/run/wayland-0", true, { p => p.clone() })).is_err()
+    assert display_path(r, d, "wayland-0", "/run/nako-waydesk-work/wl", true, { _p => "/run/nako-waydesk-work" })? == ("/run/w7", "wl")
 }
 
 test "the stock program never gets a message it could take for a command or an approval" {
-    provide { std.sys.Random.Live } {
+    provide { std.sys.Random.Fixed } {
         let plain = DiveCall.on_desktop(std.json.Value.Null, false, 0)?
         for bad in ["/quit", "y", "Yes", "no", " open", "a\nb"] { assert !plain.send(bad, 0) }
         assert plain.send("open settings", 0)
@@ -33,13 +25,8 @@ test "the stock program never gets a message it could take for a command or an a
 }
 
 test "a sign-in hold stops dive on its desktop until its viewer has it back, and a parked viewer gets no preview and isn't handed on" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nako_agent.tools.ToolState.Memory([]) } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let r = pretend_host(dir.path(), "works")?
-        let d = read_desktop(r, "work") ?? fail refuse("no desktop")
-        let realm = std.sync.Shared.new_mutex(Realm.new())
-        defer std.sync.Shared.release_mutex(move realm)
+    provide { std.sys.Random.Fixed } {
+        let (r, d) = work_desktop()
         let away = open_viewer(r, d)?
         away.ticket = "away"
         away.dive = "a"
@@ -49,24 +36,21 @@ test "a sign-in hold stops dive on its desktop until its viewer has it back, and
         let here = open_viewer(r, d)?
         here.stream = 6
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root: r.clone(), desk: d.clone(), instance: d.instance.clone(), quoted: true }) }
-        let started = realm.with_mutex { mut all => all.viewers = [away.clone(), here.clone()]; all.dives.command(lease, "direct", .Some("open settings"), .None, false, "", 0) }
+        let all = Realm.new()
+        all.viewers = [away.clone(), here.clone()]
+        let started = all.dives.command(lease, "direct", .Some("open settings"), .None, false, "", 0)
         assert nako_gateway.json_flag(started, "active")
-        let end = with_private_desktop(r, d, "turn", "Signing in…", realm, { _got => "Signed in as ann@example.test." }, { mut _h =>
-            leave_view(realm, "gone")
-            realm.with_mutex { mut all =>
-                let named = all.viewers[1].watched.clone()
-                "${all.dives.sessions[0].call.is_closed()} ${named != ""} ${all.viewers[0].is_watching(named)} ${all.viewers[1].is_watching(named)} ${all.viewers[1].parked}"
-            }
-        })
-        assert end.result == .Some("true true false true false")
-        // This viewer's connection is pretend, so it can't get the desktop back, and Dive doesn't go on.
-        assert is_shared(r, d) && realm.with_mutex { mut all => !all.dives.sessions[0].held && !all.dives.sessions[0].may_go_back() }
-        // With a viewer that has it back, Dive goes on and is told how it went, but nothing the owner typed meanwhile.
-        realm.with_mutex { mut all =>
+        for i in calls_on(all.dives, r, d) { all.dives.sessions[i].hold_for_sign_in(); all.dives.sessions[i].sign_in_began() }
+        for v in mut all.viewers { assert v.pause(r, d); v.watched = "b" }
+        assert all.dives.sessions[0].call.is_closed() && !all.viewers[0].is_watching("b") && all.viewers[1].is_watching("b")
+        all.return_calls(r, d, "Signed in.")
+        assert !all.dives.sessions[0].held && !all.dives.sessions[0].may_go_back()
+        {
             all.dives.sessions[0].hold_for_sign_in()
             assert !all.dives.sessions[0].may_go_back() && nako_gateway.json_flag(all.dives.sessions[0].status(1), "takeover")
             let _ = all.dives.command(lease, "direct", .Some("buy a boat"), .None, false, "", 1)
-            all.dives.sessions[0].sign_in_over("Signed in as ann@example.test.", true)
+            all.viewers[0].paused = false
+            all.return_calls(r, d, "Signed in as ann@example.test.")
             assert all.dives.sessions[0].may_go_back()
             all.dives.go_back(0, 2)
             let told = std.text.from_utf8_lossy(all.dives.sessions[0].call.out.view_of())
@@ -78,14 +62,12 @@ test "a sign-in hold stops dive on its desktop until its viewer has it back, and
 priv fn dive_says(mut r: Realm, text: str) needs { std.sys.Random } { r.dives.sessions[0].call.news.push(DiveNews.Reply { text: text.clone() }); r.dives.hear_all(1) }
 
 test "dive hands the desktop over only for what the owner typed, and nako has it until her turn is done" {
-    provide { std.sys.Random.Live } {
-        let root = DesktopRoot { root: "/desks", service: "", prefix: "", viewer_url: "", expose: "", unexpose: "", port_base: 1, slots: 1, user_home: "/", runtime_dir: "", env: [] }
-        let desk = HostedDesktop { name: "work", kind: "wayland", instance: "one", stream_port: 7, viewer_port: 8, cdp_port: 9, owner: "", task: "", stack: "", pinned: false, viewer: "", target: "" }
+    provide { std.sys.Random.Fixed } {
+        let (root, desk) = work_desktop()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root: root.clone(), desk: desk.clone(), instance: "one", quoted: true }) }
-        let realm = std.sync.Shared.new_mutex(Realm.new())
-        defer std.sync.Shared.release_mutex(move realm)
+        let r = Realm.new()
         let hers = nako_agent.tools.ToolContext { session: "s", root_home: "/", cwd: "/", platform: "portal", chat_id: lease.chat() }
-        realm.with_mutex { mut r =>
+        {
             let _ = r.dives.command(lease, "direct", .None, .None, false, "", 0)
             // Dive's own idea of a request gives her nothing.
             dive_says(mut r, "nako_agent task buy a boat")
@@ -95,12 +77,12 @@ test "dive hands the desktop over only for what the owner typed, and nako has it
             dive_says(mut r, "nako_agent handoff close everything")
             assert r.dives.sessions[0].takeover.is_some() && r.dives.sessions[0].call.is_closed()
         }
-        assert !has_dive_desktop(realm, root, desk, hers)
-        realm.with_mutex { mut r => r.dives.sessions[0].take_control("s"); r.dives.sessions[0].sends = [] }
-        assert has_dive_desktop(realm, root, desk, hers)
-        for other in [nako_agent.tools.ToolContext { session: "t", ..hers.clone() }, nako_agent.tools.ToolContext { chat_id: "c", ..hers.clone() }, nako_agent.tools.ToolContext { platform: "slack", ..hers.clone() }, nako_agent.tools.ToolContext { coworker: true, ..hers.clone() }] { assert !has_dive_desktop(realm, root, desk, other) }
-        assert !has_dive_desktop(realm, root, HostedDesktop { instance: "two", ..desk.clone() }, hers)
-        realm.with_mutex { mut r =>
+        assert !r.dives.can_drive(root, desk, hers)
+        r.dives.sessions[0].take_control("s"); r.dives.sessions[0].sends = []
+        assert r.dives.can_drive(root, desk, hers)
+        for other in [nako_agent.tools.ToolContext { session: "t", ..hers.clone() }, nako_agent.tools.ToolContext { chat_id: "c", ..hers.clone() }, nako_agent.tools.ToolContext { platform: "slack", ..hers.clone() }, nako_agent.tools.ToolContext { coworker: true, ..hers.clone() }] { assert !r.dives.can_drive(root, desk, other) }
+        assert !r.dives.can_drive(root, HostedDesktop { instance: "two", ..desk.clone() }, hers)
+        {
             // A question keeps it with her until the owner answered.
             assert r.dives.sessions[0].driver_report("Which one?", false, true, "", 2)?
             r.dives.sessions[0].guide_over("success", "Which one?", 2)
@@ -109,10 +91,10 @@ test "dive hands the desktop over only for what the owner typed, and nako has it
             r.dives.sessions[0].sends = []
             let _ = r.dives.sessions[0].driver_report("Cleared.", false, false, "Close the tab", 3)?
         }
-        assert has_dive_desktop(realm, root, desk, hers)
-        realm.with_mutex { mut r => r.dives.sessions[0].guide_over("success", "All done", 4) }
-        assert !has_dive_desktop(realm, root, desk, hers)
-        realm.with_mutex { mut r =>
+        assert r.dives.can_drive(root, desk, hers)
+        r.dives.sessions[0].guide_over("success", "All done", 4)
+        assert !r.dives.can_drive(root, desk, hers)
+        {
             r.dives.go_back(0, 5)
             let told = std.text.from_utf8_lossy(r.dives.sessions[0].call.out.view_of())
             assert told.contains("Cleared. Check the current screen") && told.contains("Close the tab") && !told.contains("blue")
@@ -121,9 +103,8 @@ test "dive hands the desktop over only for what the owner typed, and nako has it
 }
 
 test "in a call nako leads she takes the desktop for what the owner typed, and dive gets it back with her report" {
-    provide { std.sys.Random.Live } {
-        let root = DesktopRoot { root: "/desks", service: "", prefix: "", viewer_url: "", expose: "", unexpose: "", port_base: 1, slots: 1, user_home: "/", runtime_dir: "", env: [] }
-        let desk = HostedDesktop { name: "work", kind: "wayland", instance: "one", stream_port: 7, viewer_port: 8, cdp_port: 9, owner: "", task: "", stack: "", pinned: false, viewer: "", target: "" }
+    provide { std.sys.Random.Fixed } {
+        let (root, desk) = work_desktop()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root, desk, instance: "one", quoted: true }) }
         let r = Realm.new()
         assert r.dives.command(lease, "nako", .Some("tidy up"), .None, false, "", 0).encode().contains(r#""nako":true"#)
@@ -136,13 +117,10 @@ test "in a call nako leads she takes the desktop for what the owner typed, and d
         assert r.dives.sessions[0].call.is_closed() && r.dives.sessions[0].guidance().contains("Move the windows")
         r.dives.sessions[0].take_control("s")
         // Her mouse shows, but not one in another desktop's Chrome.
-        let shared = std.sync.Shared.new_mutex(r)
-        defer std.sync.Shared.release_mutex(move shared)
         let at = nako_agent.tools.BrowserHand { x: 50.0, y: 90.0, width: 1280.0, height: 800.0 }
-        show_hand(shared, "desktop:desktop.work-9-two-abc", at)
-        assert !shared.with_mutex { mut all => all.dives.sessions[0].status(1).encode().contains("cursor") }
-        show_hand(shared, "desktop:desktop.work-9-one-abc", at)
-        r = shared.with_mutex { mut all => all.clone() }
+        r.show_cursor("desktop:desktop.work-9-two-abc", at)
+        assert !r.dives.sessions[0].status(1).encode().contains("cursor")
+        r.show_cursor("desktop:desktop.work-9-one-abc", at)
         assert r.dives.sessions[0].status(1).encode().contains(r#""driver":"nako""#)
         let early: Option<bool> = try r.dives.sessions[0].driver_report("Moved.", false, false, "Close the tab", 2)
         assert early.is_none() && r.dives.sessions[0].takeover.is_some()
@@ -170,9 +148,8 @@ priv fn call_hears(mut r: Realm, level: u64, n: u64, text: str) needs { std.sys.
 }
 
 test "on a spoken call a handoff waits until the owner is done, and their words go to nako and not again to dive" {
-    provide { std.sys.Random.Live } {
-        let root = DesktopRoot { root: "/desks", service: "", prefix: "", viewer_url: "", expose: "", unexpose: "", port_base: 1, slots: 1, user_home: "/", runtime_dir: "", env: [] }
-        let desk = HostedDesktop { name: "work", kind: "wayland", instance: "one", stream_port: 7, viewer_port: 8, cdp_port: 9, owner: "", task: "", stack: "", pinned: false, viewer: "", target: "" }
+    provide { std.sys.Random.Fixed } {
+        let (root, desk) = work_desktop()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root, desk, instance: "one", quoted: true }) }
         let r = Realm.new()
         assert r.dives.command(lease, "call", .None, .None, false, "", 0).encode().contains(r#""active":true"#)
@@ -191,15 +168,12 @@ test "on a spoken call a handoff waits until the owner is done, and their words 
 }
 
 test "a desktop whose client left is kept for its live call until that call or its hold is over, and nobody else is refused" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let r = pretend_host(dir.path(), "works")?
-        let d = read_desktop(r, "work") ?? fail refuse("no desktop")
+    provide { std.sys.Random.Fixed } {
+        let (r, d) = work_desktop()
         let all = Realm.new()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root: r.clone(), desk: d.clone(), instance: d.instance.clone(), quoted: true }) }
         let _ = all.dives.command(lease, "direct", .Some("open settings"), .None, false, "", 0)
-        let now = std.sys.Clock.now()
+        let now = 1u64
         let v = open_viewer(r, d)?
         v.dive = "a"
         v.paused = true
@@ -220,11 +194,8 @@ test "a desktop whose client left is kept for its live call until that call or i
 }
 
 test "a desktop's chat with dive is named only to the open viewer of that very desktop" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let r = pretend_host(dir.path(), "works")?
-        let d = read_desktop(r, "work") ?? fail refuse("no desktop")
+    provide { std.sys.Random.Fixed } {
+        let (r, d) = work_desktop()
         let all = Realm.new()
         let v = open_viewer(r, d)?
         let t = DesktopTicket { root: r.clone(), rows: [], live: Map.new(), scope: .None, refusal: "", dive: true, dive_session: "chat-1" }

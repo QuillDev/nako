@@ -38,11 +38,15 @@ priv fn may_reap(d: HostedDesktop) -> bool { d.owner != "" && d.task == "" && !d
 
 /// Whether a pass is due and a spare thread was taken for it. Only on a server that doesn't load Nakopass, whose own thread does this.
 pub fn may_run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, mut due: u64) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
-    let now = std.sys.Clock.now()
-    if !does_background(site) || loads_nakopass(site) || now < due { return false }
-    let got = !realm.with_mutex({ mut r => r.nakopass.reaping }) && nako_agent.tools.ToolState.take_thread()
-    due = now + (if got { REAP_NS } else { REAP_AGAIN_NS })
+    let got = schedule_pass(mut due, std.sys.Clock.now(), does_background(site), loads_nakopass(site), { => realm.with_mutex({ mut r => r.nakopass.reaping }) }, { => nako_agent.tools.ToolState.take_thread() })
     if got { realm.with_mutex { mut r => r.nakopass.reaping = true } }
+    got
+}
+
+priv fn schedule_pass(mut due: u64, now: u64, background: bool, extension: bool, running: || -> bool, reserve: || -> bool) -> bool {
+    if !background || extension || now < due { return false }
+    let got = !running() && reserve()
+    due = now + (if got { REAP_NS } else { REAP_AGAIN_NS })
     got
 }
 
@@ -99,8 +103,11 @@ pub fn purge_finished(r: DesktopRoot, seen: HostedDesktop, site: Site, realm: st
     let lock = lock_slots(r)?
     defer { let _ = (try std.sys.Fs.remove(lock)).ok() }
     let d = read_desktop(r, seen.name) ?? return false
-    if !may_reap(d) || d.owner != seen.owner || d.instance != seen.instance { return false }
-    if !(look_up_owner(site, d.owner) is .Some(.Finished)) { return false }
+    if !still_finished(seen, d, { => look_up_owner(site, d.owner) }) { return false }
     remove_desktop(r, d, realm)?
     true
+}
+
+priv fn still_finished(seen: HostedDesktop, d: HostedDesktop, owner: || -> Option<OwnerChat>) -> bool {
+    may_reap(d) && d.owner == seen.owner && d.instance == seen.instance && owner() is .Some(.Finished)
 }

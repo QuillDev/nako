@@ -40,8 +40,10 @@ priv fn member_may_go_on(m: MemberTurn) -> bool needs { sql.Db, std.sys.Fs, std.
 /// Whether a workspace turn whose settings changed may be prepared again: its chat and the member's permissions are still the ones it started under.
 priv fn still_admitted(m: MemberTurn, session: str) -> bool needs { sql.Db } {
     if m.route == "" { return false }
-    try { nako_gateway.work_place(m.route, if m.private { session.clone() } else { "" }, "")?.row.id == session } catch { _ => false }
+    try { same_work_chat(session, nako_gateway.work_place(m.route, if m.private { session.clone() } else { "" }, "")?.row) } catch { _ => false }
 }
+
+priv fn same_work_chat(session: str, live: nako_agent.db.Session) -> bool { live.id == session }
 
 /// Prepares turns again whose settings changed, so they go on under the current ones. The member is told when theirs can't.
 priv fn switch_members(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup)
@@ -54,28 +56,47 @@ priv fn switch_members(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sy
         let member = live.with.member.clone()
         let (key, account, chat) = (live.turn.options.key.clone(), live.with.account.clone(), live.with.chat.clone())
         defer let_go(desk, claim)
-        let outcome = try {
+        let taken = try {
             if claim.is_none() { switch_member(desk, jobs, setup, session, move live)? } else {
                 sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { switch_member(desk, jobs, setup, session, move live)? } }?
             }
             continue
         } catch {
-            nako_agent.db.ClaimLost { .. } => { std.sys.Stdio.eprintln("agent: a member's turn stopped because another server took over its chat"); "cancelled" }
-            nako_agent.db.NoSession { .. } => { std.sys.Stdio.eprintln("agent: a member's turn stopped because its chat is gone"); "failure" }
-            err => { std.sys.Stdio.eprintln("agent: a member's turn stopped because the database failed: ${std.text.show(err)}"); "failure" }
+            nako_agent.db.ClaimLost { .. } => { std.sys.Stdio.eprintln("agent: a member's turn stopped because another server took over its chat"); true }
+            nako_agent.db.NoSession { .. } => { std.sys.Stdio.eprintln("agent: a member's turn stopped because its chat is gone"); false }
+            err => { std.sys.Stdio.eprintln("agent: a member's turn stopped because the database failed: ${std.text.show(err)}"); false }
         }
         // The new turn may have started before its writes failed.
         if take_turn(desk, session) is .Some(next) { nako_agent.tools.ToolState.stop(next.turn.options.key) }
         nako_agent.tools.ToolState.stop(key)
         unsaved_sends(desk, key)
-        if member is .Some(m) && m.private {
-            // Nobody watches a private worker, but the chat that asked waits for it. A server that took the worker over answers for it.
-            if outcome == "failure" { return_findings(desk, session, m.route, outcome, MEMBER_FAILED) }
-            continue
+        let private = match member { .Some(m) => m.private, .None => false }
+        match switch_failure(taken, private, chat) {
+            .Notify { event } => {
+                name_from_reply(desk, jobs, account, chat, "")
+                desk.with_mutex { mut d => d.news.push(event.clone()) }
+            }
+            .Report { text } => if member is .Some(m) { return_findings(desk, session, m.route, "failure", text) },
+            .Silent => {}
         }
-        name_from_reply(desk, jobs, account, chat, "")
-        desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat: chat.clone(), outcome }) }
     }
+}
+
+priv enum SwitchFailure { Notify { event: AgentEvent }, Report { text: str }, Silent }
+
+/// Nobody watches a private worker. A server that took it over answers for it.
+priv fn switch_failure(taken: bool, private: bool, chat: str) -> SwitchFailure {
+    if !private { return .Notify { event: .TurnFinished { chat: chat.clone(), outcome: if taken { "cancelled" } else { "failure" } } } }
+    if taken { .Silent } else { .Report { text: MEMBER_FAILED.clone() } }
+}
+
+priv fn member_failure(lost: bool, route: str) -> str {
+    if lost && route != "" { nako_gateway.ACCESS_CHANGED.clone() } else { MEMBER_FAILED.clone() }
+}
+
+priv fn update_member_turn(mut turn: nako_agent.turn.Turn, current: bool) {
+    turn.stale = !current
+    turn.changed = turn.stale
 }
 
 priv fn switch_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, session: str, move live: nako_gateway.Run<Live>)
@@ -84,7 +105,7 @@ priv fn switch_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
     let gone = nako_agent.db.NoSession { id: session.clone() }
     let m = live.with.member.clone() ?? fail gone
     if live.with.claim is .Some(c) { nako_agent.db.check_claim(c)? }
-    live.turn.save_waiting()?
+    provide { nako_agent.turn.TurnStore.Db } { live.turn.save_waiting()? }
     // Commands it left running belong to the old settings.
     if !nako_gateway.member_still_works(m.plan) { nako_agent.tools.stop_session_jobs(session) }
     let row = nako_agent.db.get_session(session)? ?? fail gone
@@ -94,7 +115,7 @@ priv fn switch_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
         if !still_admitted(m, session) { fail nako_gateway.Refused { why: "Chat unavailable" } }
         let start = plan_member(setup, row, "", 0, .Some(work.clone()), .None, mut said)?
         start.turn.trace = live.turn.trace.clone()
-        start.turn.begin()?
+        provide { nako_agent.turn.TurnStore.Db } { start.turn.begin()? }
         if !m.private { desk.with_mutex { mut d => d.news.push(AgentEvent.TurnStarted { chat: live.with.chat.clone() }) } }
         let _ = settle(desk, jobs, session, nako_gateway.Run { session: session.clone(), turn: start.turn.clone(), with: Live { account: live.with.account.clone(), chat: live.with.chat.clone(), reply_id: new_id(), sender: live.with.sender.clone(), claim: live.with.claim.clone(), member: .Some(start.member.clone()), files: live.with.files, file_bytes: live.with.file_bytes } })?
         return
@@ -173,8 +194,13 @@ priv fn tell_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, row: nako_agent
 /// Queues what a private worker found for the chat that asked.
 priv fn return_findings(desk: std.sync.Shared<std.sync.Mutex<Desk>>, worker: str, route: str, outcome: str, text: str) needs { sql.Db } {
     if text == "" { return }
-    let o = nako_gateway.read_request_origin(route) ?? return
-    queue_work(desk, MemberWork { session: nako_gateway.json_text(o.json, "session") ?? "", route: route.clone(), text: nako_gateway.findings_text(worker, outcome, text), sender: nako_agent.db.Sender { kind: "thread", id: .Some(worker.clone()) } })
+    let message = worker_report(worker, route, nako_gateway.findings_text(worker, outcome, text)) ?? return
+    queue_work(desk, message)
+}
+
+priv fn worker_report(worker: str, route: str, text: str) -> Option<MemberWork> {
+    let o = nako_gateway.read_request_origin(route) ?? return .None
+    .Some(MemberWork { session: nako_gateway.json_text(o.json, "session") ?? "", route: route.clone(), text: text.clone(), sender: nako_agent.db.Sender { kind: "thread", id: .Some(worker.clone()) } })
 }
 
 /// Answers the `spawn_thread` calls of members' turns. A turn that ended meanwhile starts nothing.
@@ -204,16 +230,19 @@ priv fn open_workers(desk: std.sync.Shared<std.sync.Mutex<Desk>>, posts: std.syn
     }
 }
 
+priv fn reserve_chat(mut taken: Set<str>, row: nako_agent.db.Session) -> bool { taken.insert(row.id.clone()) }
+
+priv fn take_member_work(mut waiting: Vec<MemberWork>) -> Vec<MemberWork> { std.mem.take(mut waiting) }
+
 /// Starts queued work whose chat is free here and on the other server, one at a time in each chat and in the order it came.
 priv fn start_member_work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup)
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
 {
     let taken: Set<str> = Set.new()
-    for w in desk.with_mutex({ mut d => std.mem.take(mut d.work) }) {
+    for w in desk.with_mutex({ mut d => take_member_work(mut d.work) }) {
         try {
             let at = nako_gateway.work_place(w.route, if w.private { w.session.clone() } else { "" }, w.job)?
-            let busy = taken.contains(at.row.id) || desk.with_mutex({ mut d => d.runner.live.contains(at.row.id) }) || (setup.server != "" && nako_agent.db.claim_holder(at.row, setup.server)?.is_some())
-            let _ = taken.insert(at.row.id.clone())
+            let busy = !reserve_chat(mut taken, at.row) || desk.with_mutex({ mut d => d.runner.live.contains(at.row.id) }) || (setup.server != "" && nako_agent.db.claim_holder(at.row, setup.server)?.is_some())
             if busy { queue_work(desk, w); continue }
             let claim = claim_chat(setup, at.row)?
             defer let_go(desk, claim)
@@ -312,12 +341,16 @@ priv fn plan_workspace(setup: AgentSetup, row: nako_agent.db.Session, base: Memb
 priv fn begin_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, text: str, files: SavedUploads, work: Option<MemberWork>, claim: Option<nako_agent.db.Claim>, seat: Option<MachineSeat> = .None) -> nako_agent.db.Message
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error }
 {
-    let own = work.is_none()
     let sender = match work { .Some(w) => w.sender.clone(), .None => nako_agent.db.Sender { kind: "user", id: .Some("member") } }
-    let kind: Option<str> = if own { .None } else { .Some(nako_agent.turn.HANDOFF_HIDDEN.clone()) }
-    let saved = try { nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(files.body.clone()), prompt_images: files.images.clone(), display_kind: kind, sender: .Some(sender.clone()) })? } catch { err => { drop_uploads(files); fail err } }
+    let message = member_message(row, files, sender, work.is_some())
+    let saved = try { nako_agent.db.append_message(message)? } catch { err => { drop_uploads(files); fail err } }
     run_member(desk, jobs, setup, row, text, files, work, claim, seat, saved.id, sender)?
     saved
+}
+
+priv fn member_message(row: nako_agent.db.Session, files: SavedUploads, sender: nako_agent.db.Sender, hidden: bool) -> nako_agent.db.NewMessage {
+    let kind: Option<str> = if hidden { .Some(nako_agent.turn.HANDOFF_HIDDEN.clone()) } else { .None }
+    nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(files.body.clone()), prompt_images: files.images.clone(), display_kind: kind, sender: .Some(sender.clone()) }
 }
 
 /// Starts a turn on what is already saved in the chat. `message` is the member's own message behind it, which only counts without `work`.
@@ -334,7 +367,7 @@ priv fn run_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.C
         start.member.sent.inputs = files.inputs.clone()
         if own && !start.member.guest && seat.is_none() { load_named_skills(setup.home, row.id, text)? }
         start.turn.trace = nako_agent.turn.TurnTrace.new(row.id, if resumed { "resume" } else if own { "message" } else { "process" })
-        start.turn.begin()?
+        provide { nako_agent.turn.TurnStore.Db } { start.turn.begin()? }
         let _ = settle(desk, jobs, row.id, nako_gateway.Run { session: row.id.clone(), turn: start.turn.clone(), with: Live { account: row.account_id.clone(), chat: key.clone(), reply_id: new_id(), sender: sender.clone(), claim: claim.clone(), member: .Some(start.member.clone()), files: files.count, file_bytes: files.bytes, seat: seat.clone() } })?
         return
     } catch {

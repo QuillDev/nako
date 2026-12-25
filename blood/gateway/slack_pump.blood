@@ -56,17 +56,32 @@ priv fn answer_next(mut s: SlackState, calls: std.sync.Channel<SlackCall>) -> bo
     }
 }
 
+/// Record connection state and event order before dispatching work.
+priv fn slack_news(mut s: SlackState, item: SlackNews) -> Option<SlackWork> {
+    match item {
+        .Event { team, event } => {
+            note_arrival(mut s, event)
+            s.handling += 1
+            return .Some(.Event { team: team.clone(), event: event.clone() })
+        }
+        .Ready => { s.accepted = true; s.heard_all = false }
+        .Refused { .. } => s.accepted = false,
+        .Down { .. } => {}
+        .Ended => s.heard_all = true,
+    }
+    .None
+}
+
 /// Does all the Slack work that is ready on the database thread. Never blocks.
 pub fn pump_slack(mut s: SlackState, news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<SlackCall>, work: std.sync.Channel<SlackWork>)
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, SlackAgent }
 {
     while news.try_recv() is .Ok(item) {
+        if slack_news(mut s, item) is .Some(job) { let _ = work.send(job.clone()) }
         match item {
-            .Event { team, event } => { note_arrival(mut s, event); s.handling += 1; let _ = work.send(SlackWork.Event { team: team.clone(), event: event.clone() }) }
-            .Ready => { s.accepted = true; s.heard_all = false; std.sys.Stdio.eprintln("slack: connected") }
-            .Down { why } => std.sys.Stdio.eprintln("slack: $why"),
-            .Refused { why } => { s.accepted = false; std.sys.Stdio.eprintln("slack: $why") }
-            .Ended => s.heard_all = true,
+            .Ready => std.sys.Stdio.eprintln("slack: connected"),
+            .Down { why } | .Refused { why } => std.sys.Stdio.eprintln("slack: $why"),
+            _ => {}
         }
     }
     while answer_next(mut s, calls) {}

@@ -113,25 +113,33 @@ pub fn hand_off(from_id: str, scope: HandoffScope) -> Option<Session>
     match next { .Some(id) => get_session(id)?, .None => .None }
 }
 
+/// The session that goes on with the chat of `from`.
+priv fn next_session(from: Session) -> NewSession {
+    NewSession {
+        source: from.source.clone(), chat_id: from.chat_id.clone(), chat_type: from.chat_type.clone() ?? "dm", user_id: from.user_id.clone(),
+        display_name: from.display_name.clone(), title: from.title.clone(), model: from.model.clone(), provider: from.provider.clone(),
+        cwd: from.cwd.clone(), account_id: from.account_id.clone(), parent_session_id: .Some(from.id.clone()),
+        archived: from.archived != 0, hidden: from.hidden != 0, temporary: from.temporary != 0,
+    }
+}
+
+/// The settings that go along. A new work scope leaves the old one's behind.
+priv fn carried_keys(scope: HandoffScope) -> Vec<str> {
+    let out: Vec<str> = [k.clone() for k in CARRIED]
+    if scope is .Keep { for key in CARRIED_SCOPE { out.push(key.clone()) } }
+    out
+}
+
 priv fn continue_session(from: Session, scope: HandoffScope) -> Option<str>
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, NoSession }
 {
     let at = now()
     let ended = sql"UPDATE sessions SET ended_at = $at, end_reason = 'handoff' WHERE id = ${from.id} AND ended_at IS NULL".exec()?
     if ended == 0 { return .None }
-    let created = create_session(NewSession {
-        source: from.source.clone(), chat_id: from.chat_id.clone(), chat_type: from.chat_type.clone() ?? "dm", user_id: from.user_id.clone(),
-        display_name: from.display_name.clone(), title: from.title.clone(), model: from.model.clone(), provider: from.provider.clone(),
-        cwd: from.cwd.clone(), account_id: from.account_id.clone(), parent_session_id: .Some(from.id.clone()),
-        archived: from.archived != 0, hidden: from.hidden != 0, temporary: from.temporary != 0,
-    })?
+    let created = create_session(next_session(from))?
     let _ = sql"UPDATE sessions SET pinned = ${from.pinned}, snoozed_until = ${from.snoozed_until}, woke_at = ${from.woke_at} WHERE id = ${created.id}".exec()?
-    for key in CARRIED { carry_setting(key, from.id, created.id)? }
-    match scope {
-        .Keep => for key in CARRIED_SCOPE { carry_setting(key, from.id, created.id)? },
-        .Set { scope: .Some(value) } if value != "" => set_kv("portal:work-scope:${created.id}", value)?,
-        .Set { .. } => {}
-    }
+    for key in carried_keys(scope) { carry_setting(key, from.id, created.id)? }
+    if scope is .Set { scope: .Some(value) } && value != "" { set_kv("portal:work-scope:${created.id}", value)? }
     .Some(created.id.clone())
 }
 
@@ -150,13 +158,16 @@ pub fn find_by_chat(source: str, chat: str, account: str) -> Option<Session> nee
 
 priv fn is_member(user: Option<str>) -> bool { user is .Some(name) && name == "member" }
 
+/// Whether another session goes on with this one's chat. A Portal row whose account and member mark disagree is never followed.
+priv fn was_continued(row: Session) -> bool {
+    row.ended_at.is_some() && (row.end_reason ?? "") == "handoff" && (row.chat_id ?? "") != "" && !(row.source == "portal" && is_member(row.user_id) != (row.account_id != "default"))
+}
+
 /// Follows a handed-off session to the live one continuing its chat.
 pub fn live_session(id: str) -> Option<Session> needs { sql.Db } fails { sql.Error } {
     let .Some(row) = get_session(id)? else { return .None }
-    if row.ended_at is .None || (row.end_reason ?? "") != "handoff" { return .Some(row) }
-    let chat = row.chat_id.clone() ?? ""
-    if chat == "" || (row.source == "portal" && is_member(row.user_id) != (row.account_id != "default")) { return .Some(row) }
-    match find_by_chat(row.source, chat, row.account_id)? { .Some(live) => .Some(live), .None => .Some(row) }
+    if !was_continued(row) { return .Some(row) }
+    match find_by_chat(row.source, row.chat_id ?? "", row.account_id)? { .Some(live) => .Some(live), .None => .Some(row) }
 }
 
 @derive(sql.Row)
@@ -285,13 +296,15 @@ pub fn next_snooze_at(account: str) -> Option<f64> needs { sql.Db } fails { sql.
 /// for the same ones, so only those this call woke are returned.
 pub fn wake_due_snoozes(at: f64, account: str) -> Vec<Session> needs { sql.Db } fails { sql.Error } {
     let due = sql"SELECT * FROM sessions WHERE ${sql.frag(SNOOZING)} AND snoozed_until <= $at AND ${in_account(account)} ORDER BY snoozed_until ASC".query_as<Session>()?
-    let woken: Vec<Session> = []
+    let changed: Vec<i64> = []
     for row in due {
-        let mine = sql"UPDATE sessions SET snoozed_until = NULL, last_activity_at = $at, woke_at = $at WHERE id = ${row.id} AND ${sql.frag(SNOOZING)} AND snoozed_until <= $at AND ${in_account(account)}".exec()? == 1
-        if mine { woken.push(row.clone()) }
+        changed.push(sql"UPDATE sessions SET snoozed_until = NULL, last_activity_at = $at, woke_at = $at WHERE id = ${row.id} AND ${sql.frag(SNOOZING)} AND snoozed_until <= $at AND ${in_account(account)}".exec()?)
     }
-    woken
+    ended_here(due, changed)
 }
+
+/// The ones whose own update changed a row. Another server woke the rest.
+priv fn ended_here(due: Vec<Session>, changed: Vec<i64>) -> Vec<Session> { [due[i].clone() for i in 0..due.len() if changed[i] == 1] }
 
 /// Every thread of a chat, including the ones handoffs ended.
 pub fn threads_of_chat(session: Session) -> Vec<str> needs { sql.Db } fails { sql.Error } {

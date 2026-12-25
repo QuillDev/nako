@@ -70,12 +70,17 @@ pub fn turn_photo(art: image.Image, how: u64) -> image.Image {
 }
 
 /// The picture as the model gets it, in base64. "" for a file that isn't one.
-priv fn team_photo(f: Upload) -> str fails { Refused } {
+priv fn needs_photo(f: Upload) -> bool fails { Refused } {
     if nako_agent.tools.sniff_image(f.data) == "" {
         // The name decides, not the type the sender claims.
         if looks_like_image(Upload { content_type: "", ..f.clone() }) { fail bad_uploads() }
-        return ""
+        return false
     }
+    true
+}
+
+priv fn team_photo(f: Upload) -> str fails { Refused } {
+    if !needs_photo(f)? { return "" }
     let art = image.decode(f.data, image.Caps { max_pixels: MAX_PHOTO_PIXELS }) ?? fail bad_uploads()
     let (w, h) = fit_inside(art.w, art.h, MAX_PHOTO_SIDE)
     if w != art.w || h != art.h { art = image.resize(art, w, h) ?? fail bad_uploads() }

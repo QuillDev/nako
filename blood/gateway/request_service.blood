@@ -21,13 +21,14 @@ pub layer OwnerRequests.Local(home: str, sends: bool): OwnerRequests needs { sql
 /// Holds open request ids in memory, for testing routes. Each can be answered once, by the same rules about the words.
 pub layer OwnerRequests.Memory(open: std.sync.Shared<std.sync.Mutex<Vec<str>>>): OwnerRequests {
     fn answer(id: str, answer: OwnerAnswer, files: Vec<AnswerFile>, model: Option<std.json.Value>) -> Option<str> fails { Refused, sql.Error } {
-        let _ = check_answer(answer, files.len(), model is .Some(m) && !m.is_null())?
-        let found = open.with_mutex { mut ids =>
-            let had = ids.contains(id)
-            ids.retain { other => other != id }
-            had
-        }
-        if !found { fail Refused { why: "This request has already been answered or expired." } }
-        if answer.decision == "reply" { .Some("chat-$id") } else { .None }
+        let accepted = open.with_mutex { mut ids => try memory_answer(mut ids, id, answer, files.len(), model is .Some(m) && !m.is_null()) }
+        accepted?
     }
+}
+
+priv fn memory_answer(mut ids: Vec<str>, id: str, answer: OwnerAnswer, files: u64, has_model: bool) -> Option<str> fails { Refused } {
+    let _ = check_answer(answer, files, has_model)?
+    if !ids.contains(id) { fail Refused { why: ANSWER_CLOSED } }
+    ids.retain { other => other != id }
+    if answer.decision == "reply" { .Some("chat-$id") } else { .None }
 }

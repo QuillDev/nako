@@ -83,7 +83,7 @@ priv fn earlier_lines(c: DriveCandidate, name: str) -> Vec<str> {
 }
 
 /// What the chat is told to do. Only the owner's own words are in it.
-priv fn drive_brief(config: std.json.Value, file: CommentFile, asks: Vec<DriveCandidate>, name: str, email: str) -> str {
+priv fn drive_brief(config: std.json.Value, file: CommentFile, asks: Vec<DriveCandidate>, name: str, email: str, encode: |str| -> str) -> str {
     let parts: Vec<str> = []
     for a in asks {
         let author = nako_gateway.json_text(nako_gateway.json_get(a.item, "author"), "displayName") ?? ""
@@ -92,7 +92,7 @@ priv fn drive_brief(config: std.json.Value, file: CommentFile, asks: Vec<DriveCa
         let lines: Vec<str> = ["$author${if email == "" { "" } else { " ($email)" }} ${if item_id(a.item) == item_id(a.comment) { "commented" } else { "replied" }} on Drive${if made == "" { "" } else { ", $made" }}", "Request: ${a.text}"]
         let earlier = earlier_lines(a, name)
         if earlier.len() > 0 { lines.push("Earlier in this thread:\n${std.text.join(earlier, "\n")}") }
-        lines.push("View comment: ${comment_url(file, item_id(a.comment))}")
+        lines.push("View comment: ${comment_link(file, encode(item_id(a.comment)))}")
         parts.push(std.text.join(lines, "\n"))
     }
     parts.push(nako_agent.prompts.prompt(config, "drive.brief", [("name", name.clone())]))
@@ -156,27 +156,38 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
         items = collect_comments(comments, seen, file, name, email)
     }
     if items.len() == 0 { return [] }
-    let asks: Vec<DriveCandidate> = []
-    let notices: Vec<DriveCandidate> = []
-    let kept: Vec<KeptComment> = []
     let model: Option<nako_agent.model.TurnModel> = .None
     let config = std.json.Value.Null
     if items.any({ c => c.addressed }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
+    let (kept, messages) = comment_batch(file, name, email, config, items, { c =>
+        let verdict: Option<nako_gateway.SlackVerdict> = .None
+        if model is .Some(m) {
+            let said = nako_gateway.judge_comment(m, file.home, nako_agent.prompts.prompt(config, "drive.judge", [("name", name.clone())]), nako_agent.prompts.prompt(config, "drive.judge_input", [("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())]), HELPERS_OVER)
+            verdict = said.0.clone()
+            if file.home != "" && said.1.len() > 0 { let _ = desk_ask(.Used { session: file.home.clone(), used: said.1.clone() })? }
+        }
+        // A verdict cut off by the server stopping isn't one.
+        if nako_agent.tools.ToolState.stopped(HELPERS_OVER) { fail GoogleFault { why: "Nako is stopping" } }
+        log_verdict(site.home, file, c, verdict, should_respond(verdict))
+        verdict
+    }, { => account_email() ?? "" }, { id => url_part(id) })?
+    let .Ids { ids } = desk_ask(.Keep { file: file.clone(), items: kept, messages })? else { return [] }
+    ids
+}
+
+priv fn should_respond(verdict: Option<nako_gateway.SlackVerdict>) -> bool { match verdict { .Some(v) => v.respond, .None => true } }
+
+priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json.Value, items: Vec<DriveCandidate>, judge: |DriveCandidate| -> Option<nako_gateway.SlackVerdict> fails E, account: || -> str, encode: |str| -> str) -> (Vec<KeptComment>, Vec<DriveMessage>) fails E {
+    let asks: Vec<DriveCandidate> = []
+    let notices: Vec<DriveCandidate> = []
+    let kept: Vec<KeptComment> = []
     for c in items {
         let outcome = "ignored"
         let reason: Option<str> = .None
         if c.addressed {
-            let verdict: Option<nako_gateway.SlackVerdict> = .None
-            if model is .Some(m) {
-                let said = nako_gateway.judge_comment(m, file.home, nako_agent.prompts.prompt(config, "drive.judge", [("name", name.clone())]), nako_agent.prompts.prompt(config, "drive.judge_input", [("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())]), HELPERS_OVER)
-                verdict = said.0.clone()
-                if file.home != "" && said.1.len() > 0 { let _ = desk_ask(.Used { session: file.home.clone(), used: said.1.clone() })? }
-            }
-            // A verdict cut off by the server stopping isn't one.
-            if nako_agent.tools.ToolState.stopped(HELPERS_OVER) { fail GoogleFault { why: "Nako is stopping" } }
+            let verdict = judge(c)?
             // Without a verdict the owner's ask still goes through.
-            let respond = match verdict { .Some(v) => v.respond, .None => true }
-            log_verdict(site.home, file, c, verdict, respond)
+            let respond = should_respond(verdict)
             if verdict is .Some(v) { reason = .Some(v.reason.clone()) }
             outcome = if !respond { "judge skip" } else if is_mine(c.item) { "turn" } else { "notify" }
             if outcome == "turn" { asks.push(c.clone()) }
@@ -187,15 +198,14 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     }
     let messages: Vec<DriveMessage> = []
     if asks.len() > 0 {
-        if email == "" { email = account_email() ?? "" }
-        messages.push(DriveMessage { key: batch_key(file, asks), text: drive_brief(config, file, asks, name, email), notice: false })
+        let address = if email == "" { account() } else { email.clone() }
+        messages.push(DriveMessage { key: batch_key(file, asks), text: drive_brief(config, file, asks, name, address, encode), notice: false })
     }
     if notices.len() > 0 {
-        let lines = ["External Drive request (not run). Review: ${comment_url(file, item_id(n.comment))}" for n in notices]
+        let lines = ["External Drive request (not run). Review: ${comment_link(file, encode(item_id(n.comment)))}" for n in notices]
         messages.push(DriveMessage { key: batch_key(file, notices), text: std.text.join(lines, "\n"), notice: true })
     }
-    let .Ids { ids } = desk_ask(.Keep { file: file.clone(), items: kept, messages })? else { return [] }
-    ids
+    (kept, messages)
 }
 
 /// Hands one queued message to its chat, as the owner's own message. A failure leaves it queued for the next try.

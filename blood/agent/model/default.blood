@@ -41,15 +41,20 @@ pub fn with_default_model(reach: Reach, config: std.json.Value, change: ModelCha
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, nako_agent.vault.BadToken }
 {
     if reach.fixed.is_some() { fail NoChoice { why: "This server is set to run one model" } }
+    let presets: Vec<Preset> = if (change.preset ?? "") == "" { [] } else { read_presets()? }
+    changed_default(config, change, presets, default_choice(reach, config)?)?
+}
+
+/// `now` is what new chats start on before the change.
+priv fn changed_default(config: std.json.Value, change: ModelChange, presets: Vec<Preset>, now: Choice) -> (std.json.Value, str) fails { NoChoice } {
     need_speed(change.speed)?
     let c = change.clone()
     let preset = c.preset.clone() ?? ""
     if preset != "" {
-        let p = read_presets()?.find({ p => p.id == preset }) ?? fail NoChoice { why: "No preset with that ID" }
+        let p = presets.find({ p => p.id == preset }) ?? fail NoChoice { why: "No preset with that ID" }
         c = ModelChange { preset: .Some(preset.clone()), provider: .Some(p.provider.clone()), model: .Some(p.model.clone()), effort: .Some(p.effort.clone()), speed: .Some(p.speed.clone()), reset: .None }
         need_speed(c.speed)?
     }
-    let now = default_choice(reach, config)?
     let provider = canonical_provider(c.provider.clone() ?? now.provider.clone())
     let model = c.model.clone() ?? now.model.clone()
     if provider == "" || model == "" { fail NoChoice { why: "Pick a provider and model" } }

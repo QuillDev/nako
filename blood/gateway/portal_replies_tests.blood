@@ -1,83 +1,48 @@
 namespace nako_gateway
 
-/// Ann's accepted request from her Portal chat, with findings handed back. Returns her session.
-priv fn member_request() -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, Refused, std.os.Errno, regex.Refused, nako_agent.db.UnknownMember, nako_agent.db.NoSession, std.sys.IoError } {
-    seed_agent()?
-    nako_agent.db.set_kv("portal:role:ann", "user")?
-    let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("thread"), user_id: .Some("member"), account_id: "ann" })?.id
-    nako_agent.db.set_kv("portal:work-scope:$session", portal_scope(get_config()?, "ann", true, work_accounts("ann")?) ?? "")?
-    let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created, decision, answered, handback, delivery) VALUES('r1', $session, '{\"source\":\"portal\",\"chat\":\"thread\",\"user\":\"member\",\"account\":\"ann\",\"generation\":null,\"message\":1,\"thread\":null,\"external\":null}', 'Ann', 'Portal', 'check the proof', 1, 'accept', 2, '{\"message\":\"print approved\"}', 'compose')".exec()?
-    session
-}
-
-priv fn shown_lines(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<str> = []
-    for m in nako_agent.db.get_messages(session, false)? { if m.role == "assistant" { out.push((m.content ?? "").clone()) } }
-    out
-}
-
-/// Pumps with one worker until the request settles, or for a short while when it never does.
-priv fn pump_until(mut s: PortalReplies, busy: Vec<str>, end: str, tries: u64) -> str
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState, ReplyModel } fails { sql.Error }
-{
-    let work: std.sync.Channel<ReplyWork> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move work)
-    let checks: std.sync.Channel<ReplyCheck> = std.sync.Channel.unbounded()
-    defer close_checks(move checks)
-    let done: std.sync.Channel<ReplyWritten> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move done)
-    scope {
-        let crew = fork { work_replies(work, checks, done) }
-        for _ in 0..tries {
-            let _ = try pump_replies(mut s, shared_setup().reach, busy, work, checks, done)
-            if (delivery_of("r1") ?? "") == end { break }
-            std.sys.Clock.sleep(std.time.millis(2))
-        }
-        work.close()
-        checks.close()
-        crew.join_ok()
+priv fn poster_result() -> OwnerRequestRow {
+    OwnerRequestRow {
+        id: "r1", session_id: "one", origin: r#"{"source":"portal","chat":"thread","user":"member","account":"ann","generation":null,"message":1,"thread":null,"external":null}"#,
+        requester: "Ann", place: "Portal", ask: "check the proof", expires: .None, decision: .Some("accept"), response: .Some("Your poster is ready."),
+        answered: .Some(2.0), handback: .Some(r#"{"message":"print approved"}"#), delivery: .Some("result"),
     }
-    delivery_of("r1")?
+}
+
+priv fn poster_lines(row: OwnerRequestRow, role: str) -> Vec<str> fails { sql.Error, Refused } {
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        data.values.insert("portal:role:ann", role.clone())
+        let live = request_recipient(ann_chat(), read_request_origin(row.origin)?, member_from(data, "ann")?, .None)
+        let lines: Vec<str> = []
+        for m in member_messages(config_from(data)?, row, live, true) {
+            if m.role == "assistant" && m.session_id == "one" { lines.push((m.content ?? "").clone()) }
+        }
+        lines
+    }
 }
 
 test "a member's findings wait for their running turn, then arrive once in their chat" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks, ReplyModel.Says([said_attempt("Your poster is ready.")]) } {
-        let session = member_request()?
-        let s = PortalReplies {}
-        assert pump_until(mut s, [session.clone()], "sent", 20)? == "compose" && shown_lines(session)?.len() == 0
-        s.due = true
-        assert pump_until(mut s, [], "sent", 2500)? == "sent" && s.writing.len() == 0
-        s.due = true
-        let _ = pump_until(mut s, [], "none", 20)?
-        assert shown_lines(session)? == ["Your poster is ready."]
-    }
+    let s = PortalReplies {}
+    let row = poster_result()
+    assert !can_compose(mut s, row.session_id, ["one"], { => .Err(.Busy) })?
+    assert can_compose(mut s, row.session_id, [], { => .Ok(false) })?
+    s.writing.insert(row.session_id.clone())
+    assert !can_compose(mut s, row.session_id, [], { => .Err(.Busy) })?
+    assert still_due(row, "result") && poster_lines(row, "user")? == ["Your poster is ready."]
+    assert !still_due(OwnerRequestRow { delivery: .Some("sent"), ..row }, "result")
 }
 
 test "a former member gets no reply" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks, ReplyModel.Says([said_attempt("Your poster is ready.")]) } {
-        let session = member_request()?
-        nako_agent.db.set_kv("portal:role:ann", "former")?
-        let s = PortalReplies {}
-        assert pump_until(mut s, [], "blocked", 2500)? == "blocked" && shown_lines(session)?.len() == 0
-    }
+    assert poster_lines(poster_result(), "former")?.len() == 0
 }
 
 test "a member's findings wait while another server works in their chat, and a result already written waits too" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks, ReplyModel.Says([said_attempt("Your poster is ready.")]) } {
-        let session = member_request()?
-        let row = nako_agent.db.get_session(session)? ?? fail Refused { why: "no chat" }
-        let first = nako_agent.db.take_claim(row, "other", "t1")? ?? fail Refused { why: "not free" }
-        let s = PortalReplies {}
-        assert pump_until(mut s, [], "sent", 20)? == "compose" && s.held
-        nako_agent.db.release_claim(first)?
-        // Written by now, but the other server took the chat again before it was saved.
-        let _ = sql"UPDATE owner_requests SET delivery = 'result', response = 'Your poster is ready.'".exec()?
-        let second = nako_agent.db.take_claim(row, "other", "t2")? ?? fail Refused { why: "not free" }
-        s.due = true
-        assert pump_until(mut s, [], "sent", 20)? == "result" && s.held && shown_lines(session)?.len() == 0
-        nako_agent.db.release_claim(second)?
-        s.due = true
-        assert pump_until(mut s, [], "sent", 2500)? == "sent" && !s.held
-        assert shown_lines(session)? == ["Your poster is ready."]
-    }
+    let row = poster_result()
+    let s = PortalReplies {}
+    assert replies_due(mut s, 0)
+    assert !can_compose(mut s, row.session_id, [], { => .Ok(true) })?
+    assert !replies_due(mut s, 1_000_000_000) && replies_due(mut s, 2_000_000_000)
+    assert can_compose(mut s, row.session_id, [], { => .Ok(false) })?
+    assert waits_for_turn(row, true) && !waits_for_turn(row, false)
+    assert poster_lines(row, "user")? == ["Your poster is ready."]
 }

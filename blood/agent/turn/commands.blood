@@ -45,7 +45,7 @@ pub fn read_command(reach: nako_agent.model.Reach, config: std.json.Value, row: 
     }
 }
 
-priv fn start_command(mut t: Turn, command: Command) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn start_command(mut t: Turn, command: Command) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     match command {
         .Say { text, failed } => end_command(mut t, text, failed)?,
         .Status { model, messages } => {
@@ -54,7 +54,7 @@ priv fn start_command(mut t: Turn, command: Command) needs { sql.Db, std.sys.Clo
             queue(mut t, .CountServers)
         }
         .Compact { routes, window } => {
-            let rows = nako_agent.db.get_messages(t.options.session, true)?
+            let rows = TurnStore.rows(t.saved, t.options.session, true)?
             if split_rows(rows).talk.len() < 4 { end_command(mut t, "conversation is already short; nothing to compact.", false)?; return }
             let found = plan_compaction(t.options.prompts, t.options.session, rows, t.options.system, window, CompactionOptions { keep: 0.25 }, 0, true)
             let .Some(plan) = found else { end_command(mut t, "nothing needed compaction.", false)?; return }
@@ -62,7 +62,7 @@ priv fn start_command(mut t: Turn, command: Command) needs { sql.Db, std.sys.Clo
             t.answered = .None
             t.step += 1
             let asked = routes.clone()
-            nako_agent.model.recall_claude(mut asked, t.options.session)?
+            TurnStore.recall(t.saved, mut asked, t.options.session)?
             t.asked = asked.clone()
             queue(mut t, .Reply { routes: asked, request: plan.request.clone(), preset: "" })
             t.compacting = true
@@ -71,19 +71,19 @@ priv fn start_command(mut t: Turn, command: Command) needs { sql.Db, std.sys.Clo
     }
 }
 
-priv fn compact_ended(mut t: Turn, plan: Plan, error: Option<nako_agent.model.ModelError>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn compact_ended(mut t: Turn, plan: Plan, error: Option<nako_agent.model.ModelError>) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     t.compacting = false
     if error is .Some(e) { if e.kind == .Interrupted { finish(mut t, "interrupted") } else { give_up(mut t, e.message) }; return }
     let summary = nako_agent.text.trim(t.heard.text)
     if summary == "" { give_up(mut t, "Compaction produced an empty summary"); return }
-    nako_agent.db.mark_messages_compacted(t.options.session, plan.through, summary, plan.keep, plan.folded)?
-    nako_agent.db.delete_kv(measured_key(t.options.session))?
+    TurnStore.compact(mut t.saved, t.options.session, plan, summary)?
+    TurnStore.drop_key(mut t.saved, measured_key(t.options.session))?
     t.notices.push(.Compacted { summary })
     end_command(mut t, "compacted older turns into a summary.", false)?
 }
 
 /// Saves the command's answer. Messages that came in meanwhile get an ordinary reply.
-priv fn end_command(mut t: Turn, text: str, failed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn end_command(mut t: Turn, text: str, failed: bool) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let _ = save_row(mut t, nako_agent.db.NewMessage {
         session_id: t.options.session.clone(), role: "assistant", content: .Some(text.clone()), finish_reason: .Some(if failed { "failure" } else { "stop" }),
     })?

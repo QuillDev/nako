@@ -107,7 +107,7 @@ pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) need
     for (session, title, body) in realm.with_mutex({ mut r => std.mem.replace(mut r.hub.phone_alerts, []) }) {
         // The server that took over tells people now.
         if realm.with_mutex({ mut r => r.handover.moved > 0 }) { continue }
-        let mine = try { match owner_session(session)? { .Some(row) => row.source == "portal", .None => false } } catch { _ => false }
+        let mine = alert_owner((try nako_agent.db.get_session(session)).ok() ?? .None)
         if !mine { continue }
         queue_push(realm, site, session, title, body)
         let now = nearest(nako_agent.db.now() * 1000.0).to_i64()
@@ -178,4 +178,8 @@ pub fn ring_wake(route: Route, req: http.Request, request: u64, realm: std.sync.
     let .Status { status, gave_up } = ask_wake(realm, request, if trial { .GiveUp { id } } else { .Status })? else { fail Refused { status: 500, message: "" } }
     if gave_up { fail Refused { status: 503, message: "No phone answered the test alarm" } }
     if trial { ok_reply() } else { json_reply(status) }
+}
+
+priv fn alert_owner(row: Option<nako_agent.db.Session>) -> bool {
+    row is .Some(r) && is_owner_session(r) && r.source == "portal"
 }

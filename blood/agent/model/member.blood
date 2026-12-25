@@ -43,14 +43,15 @@ priv fn read_own(path: str) -> std.json.Value needs { std.sys.Fs } fails { BadSi
 }
 
 /// None when not connected, and "" when the login needs connecting again. The same goes for the two below.
-priv fn own_codex(home: str) -> Option<str> needs { std.sys.Fs } fails { BadSignIns } {
-    let auth = read_own("$home/auth.json")?
+priv fn own_codex(home: str) -> Option<str> needs { std.sys.Fs } fails { BadSignIns } { codex_identity(read_own("$home/auth.json")?, home)? }
+
+priv fn codex_identity(auth: std.json.Value, home: str) -> Option<str> fails { BadSignIns } {
     let pool = section(section(auth, "credential_pool"), "openai-codex")
     if !pool.is_null() && !pool.is_array() { fail BadSignIns {} }
     let found = text_at(section(section(section(auth, "providers"), "openai-codex"), "tokens"), "access_token") != ""
     for i in 0..pool.len() { if text_at(pool.at(i) ?? std.json.Value.Null, "access_token") != "" { found = true } }
     if !found { return .None }
-    let login = codex_login(home) ?? return .Some("")
+    let login = codex_login_in(auth, home) ?? return .Some("")
     .Some(std.json.encode(if login.account != "" { login.account } else { login.key }))
 }
 
@@ -96,22 +97,28 @@ priv fn own_custom(home: str) -> Vec<CustomProvider> needs { std.sys.Fs } fails 
 priv fn value_of(keys: Vec<nako_agent.vault.Secret>, name: str) -> str { match keys.find({ k => k.name == name }) { .Some(k) => k.value.clone(), .None => "" } }
 
 priv fn own_logins(home: str) -> Vec<MemberLogin> needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { BadSignIns, nako_agent.vault.BadToken } {
-    let keys = nako_agent.vault.read_values(home)?
+    logins_from(home, OwnSignIns { keys: nako_agent.vault.read_values(home)?, codex: own_codex(home)?, claude: own_claude(home)?, agy: own_agy(home)?, custom: own_custom(home)? })
+}
+
+/// What a member's folder holds: their keys, their own custom providers, and who each command is signed in as.
+priv struct OwnSignIns { keys: Vec<nako_agent.vault.Secret> = [], codex: Option<str> = .None, claude: Option<str> = .None, agy: Option<str> = .None, custom: Vec<CustomProvider> = [] }
+
+priv fn logins_from(home: str, move own: OwnSignIns) -> Vec<MemberLogin> {
     let out: Vec<MemberLogin> = []
     for p in all_providers() {
         let who: Option<str> = match p.id {
-            "openai-codex" => own_codex(home)?, "claude-subscription" => own_claude(home)?, "antigravity" => own_agy(home)?,
+            "openai-codex" => std.mem.take(mut own.codex), "claude-subscription" => std.mem.take(mut own.claude), "antigravity" => std.mem.take(mut own.agy),
             _ => {
                 let key = ""
-                for name in key_names(p.id) { if key == "" { key = value_of(keys, name) } }
+                for name in key_names(p.id) { if key == "" { key = value_of(own.keys, name) } }
                 if key == "" { .None } else { .Some(std.json.encode(key)) }
             }
         }
         let id = who ?? continue
         out.push(MemberLogin { id: p.id.clone(), label: p.label.clone(), icon: .None, seed: if id == "" { "" } else { "[[\"member\",${std.json.encode(home)}],$id]" }, typed: [] })
     }
-    for p in own_custom(home)? {
-        let parts: Vec<str> = [home.clone(), p.base_url.clone(), if p.key_id == "" { "" } else { value_of(keys, custom_key_name(p)) }]
+    for p in own.custom {
+        let parts: Vec<str> = [home.clone(), p.base_url.clone(), if p.key_id == "" { "" } else { value_of(own.keys, custom_key_name(p)) }]
         out.push(MemberLogin { id: p.slug.clone(), label: p.label.clone(), icon: .Some(p.icon.clone()), seed: std.json.encode(parts), typed: p.models.clone() })
     }
     out
@@ -158,11 +165,11 @@ priv fn saved_pick(account: str, session: Option<str>) -> Option<MemberPick> nee
 }
 
 /// The pick a change asks for, or none for a reset.
-priv fn changed_pick(account: str, c: ModelChange, now: MemberPick, all: Vec<ModelProvider>) -> Option<MemberPick> needs { sql.Db } fails { sql.Error, NoChoice } {
+priv fn changed_pick(c: ModelChange, now: MemberPick, all: Vec<ModelProvider>, presets: Vec<Preset>) -> Option<MemberPick> fails { NoChoice } {
     if c.speed is .Some(s) && !["", "normal", "fast", "ultrafast"].any({ k => k == s }) { fail NoChoice { why: "Invalid model choice" } }
     if c.reset ?? false { return .None }
     if c.preset is .Some(id) {
-        let p = presets_at("member:$account:portal:model_presets")?.find({ p => p.id == id }) ?? fail NoChoice { why: "Preset not found" }
+        let p = presets.find({ p => p.id == id }) ?? fail NoChoice { why: "Preset not found" }
         return .Some(MemberPick { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone(), speed: p.speed.clone(), preset: .Some(p.id.clone()) })
     }
     let provider = c.provider.clone() ?? now.provider.clone()
@@ -171,6 +178,29 @@ priv fn changed_pick(account: str, c: ModelChange, now: MemberPick, all: Vec<Mod
     if model == "" { fail NoChoice { why: "Choose a model" } }
     let kept = if provider == now.provider && model == now.model && offered_row(all, now).is_some() { now.clone() } else { MemberPick {} }
     .Some(MemberPick { provider, model, effort: c.effort.clone() ?? kept.effort.clone(), speed: c.speed.clone() ?? kept.speed.clone() })
+}
+
+/// What a chat uses: its own choice, else the member's usual one, else the first model they have.
+priv fn standard_pick(usual: Option<MemberPick>, all: Vec<ModelProvider>) -> MemberPick {
+    usual.clone() ?? if all.len() > 0 { MemberPick { provider: all[0].provider.clone(), model: all[0].models[0].clone() } } else { MemberPick {} }
+}
+
+/// Saved choices and marks about one chat, or about the member's default without one.
+priv struct OwnChoice { in_chat: bool, choice: Option<MemberPick> = .None, usual: Option<MemberPick> = .None, personal: bool = false }
+
+/// The model as Portal shows it, and whether the owner's shared one answers instead.
+priv fn member_view(c: OwnChoice, connected: bool, all: Vec<ModelProvider>) -> (ModelView, bool) {
+    let shares = c.choice.is_none() && c.usual.is_none() && !connected && !c.personal
+    let pick = c.choice.clone() ?? standard_pick(c.usual, all)
+    let row = offered_row(all, pick)
+    if row.is_none() { pick = MemberPick {} }
+    let found = row ?? CatalogModel { id: "", name: "", context_window: context_window_for(""), efforts: [], speeds: [] }
+    let out = ModelView {
+        provider: pick.provider.clone(), model: pick.model.clone(), preset: pick.preset.clone(), effort: unless_blank(pick.effort), speed: pick.speed.clone(),
+        efforts: found.efforts.clone(), speeds: found.speeds.clone(), context_window: found.context_window, cache_rates: [],
+        overridden: if c.in_chat { .Some(c.choice.is_some()) } else { .None }, providers: if c.in_chat { .None } else { .Some(all.clone()) },
+    }
+    (out, shares)
 }
 
 /// The member's model for one of their chats, or their default without one, after saving `change` when there is one.
@@ -182,26 +212,16 @@ pub fn member_model(home: str, account: str, session: Option<str>, change: Optio
     let all = own_models(logins)?
     let usual: Option<MemberPick> = if session.is_some() { saved_pick(account, .None)? } else { .None }
     let choice = saved_pick(account, session)?
-    let standard = usual.clone() ?? if all.len() > 0 { MemberPick { provider: all[0].provider.clone(), model: all[0].models[0].clone() } } else { MemberPick {} }
     if change is .Some(c) {
-        choice = changed_pick(account, c, choice.clone() ?? standard.clone(), all)?
+        let presets: Vec<Preset> = if c.preset.is_some() { presets_at("member:$account:portal:model_presets")? } else { [] }
+        choice = changed_pick(c, choice.clone() ?? standard_pick(usual, all), all, presets)?
         if choice is .Some(p) {
             let _ = need_offered(all, p)?
             nako_agent.db.set_kv(pick_key(account, session), std.json.encode(p))?
         } else { nako_agent.db.delete_kv(pick_key(account, session))? }
     }
     let personal = match session { .Some(id) => nako_agent.db.get_kv("member_personal_chat:$id")?.is_some(), .None => false }
-    let shares = choice.is_none() && usual.is_none() && logins.len() == 0 && !personal
-    let pick = choice.clone() ?? standard
-    let row = offered_row(all, pick)
-    if row.is_none() { pick = MemberPick {} }
-    let found = row ?? CatalogModel { id: "", name: "", context_window: context_window_for(""), efforts: [], speeds: [] }
-    let out = ModelView {
-        provider: pick.provider.clone(), model: pick.model.clone(), preset: pick.preset.clone(), effort: unless_blank(pick.effort), speed: pick.speed.clone(),
-        efforts: found.efforts.clone(), speeds: found.speeds.clone(), context_window: found.context_window, cache_rates: [],
-        overridden: if session.is_some() { .Some(choice.is_some()) } else { .None }, providers: if session.is_some() { .None } else { .Some(all) },
-    }
-    (out, shares)
+    member_view(OwnChoice { in_chat: session.is_some(), choice, usual, personal }, logins.len() > 0, all)
 }
 
 /// A member's custom provider. It is always dialed directly, as in the TypeScript: a proxy would look its name up again, unchecked.
@@ -267,7 +287,7 @@ pub fn member_turn_model(reach: Reach, home: str, account: str, session: str) ->
     nako_agent.db.set_kv(marker, "1")?
     if saved is .Some(p) { logins.retain { l => l.id == p.provider } }
     let all = own_models(logins)?
-    let pick = saved.clone() ?? if all.len() > 0 { MemberPick { provider: all[0].provider.clone(), model: all[0].models[0].clone() } } else { MemberPick {} }
+    let pick = standard_pick(saved, all)
     let row = need_offered(all, pick)?
     if saved.is_none() {
         let (key, value) = (pick_key(account, .None), std.json.encode(pick))

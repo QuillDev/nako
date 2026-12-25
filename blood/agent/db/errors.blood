@@ -51,7 +51,10 @@ priv fn command_of(row: ErrorRow) -> str needs { sql.Db } fails { sql.Error } {
     let tool = row.tool_name.clone() ?? ""
     let id = row.tool_call_id.clone() ?? ""
     if id == "" || (tool != "terminal" && tool != "agy_execute") { return "" }
-    let .Some(call) = tool_call_before(row.session_id, row.id, id)? else { return "" }
+    match tool_call_before(row.session_id, row.id, id)? { .Some(call) => command_in(call), .None => "" }
+}
+
+priv fn command_in(call: ToolCall) -> str {
     for key in ["command", "CommandLine", "title"] {
         if call.arguments.get_view(key) is .Some(raw) && !raw.is_null() {
             let first = nako_agent.text.trim(nako_agent.text.trim(raw.as_str() ?? "").split("\n")[0])
@@ -61,9 +64,23 @@ priv fn command_of(row: ErrorRow) -> str needs { sql.Db } fails { sql.Error } {
     ""
 }
 
+priv const ERRORS: u64 = 50
+
+/// Adds a row to the page. False when the page is full, and the row then starts the next one.
+priv fn add_error(mut page: ErrorPage, row: ErrorRow, detail: str, command: str) -> bool {
+    if page.errors.len() == ERRORS { page.before = .Some(page.errors[ERRORS - 1].id); return false }
+    let shown = if command == "" { detail.clone() } else { "$$ $command\n$detail" }
+    page.errors.push(AgentError {
+        id: row.id, session: row.session_id.clone(), title: row.title.clone(), source: row.source.clone(), at: row.timestamp,
+        tool: row.tool_name.clone(), kind: if row.role == "system" { "Provider retry" } else { "Agent turn" },
+        detail: nako_agent.text.head(shown, 1200),
+    })
+    true
+}
+
 /// Fifty errors at a time, newest first.
 pub fn agent_errors(account: str, before: Option<i64>, shell_exits: bool) -> ErrorPage needs { sql.Db } fails { sql.Error } {
-    let errors: Vec<AgentError> = []
+    let page = ErrorPage { errors: [], before: .None }
     let cursor = before ?? std.i64.MAX
     // Old transcripts predate tool_error, so likely rows are read and their results checked.
     while true {
@@ -71,16 +88,9 @@ pub fn agent_errors(account: str, before: Option<i64>, shell_exits: bool) -> Err
         for row in rows {
             cursor = row.id
             let .Some(detail) = detail_of(row, shell_exits) else { continue }
-            if errors.len() == 50 { let last = errors[49].id; return ErrorPage { errors: move errors, before: .Some(last) } }
-            let command = command_of(row)?
-            let shown = if command == "" { detail } else { "$$ $command\n$detail" }
-            errors.push(AgentError {
-                id: row.id, session: row.session_id.clone(), title: row.title.clone(), source: row.source.clone(), at: row.timestamp,
-                tool: row.tool_name.clone(), kind: if row.role == "system" { "Provider retry" } else { "Agent turn" },
-                detail: nako_agent.text.head(shown, 1200),
-            })
+            if !add_error(mut page, row, detail, command_of(row)?) { return page }
         }
         if rows.len() < 64 { break }
     }
-    ErrorPage { errors: move errors, before: .None }
+    page
 }

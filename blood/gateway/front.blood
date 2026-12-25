@@ -21,28 +21,32 @@ priv fn FrontLine.hold(mut l: FrontLine, item: std.json.Value) { l.last += 1; l.
 
 /// Takes over what Slack's connection said so far.
 pub fn FrontLine.gather_slack(mut l: FrontLine, news: std.sync.Channel<SlackNews>) {
-    while news.try_recv() is .Ok(item) {
-        match item {
-            .Ready => { l.ready = true; l.refused = 0; l.why = "" }
-            .Event { team, event } => l.hold(json_object(["team", "event"], [json_str(team), event.clone()])),
-            .Down { why } => { l.ready = false; l.why = why.clone() }
-            .Refused { why } => { l.ready = false; l.refused = 1; l.why = why.clone() }
-            .Ended => {}
-        }
+    while news.try_recv() is .Ok(item) { take_slack(mut l, item) }
+}
+
+priv fn take_slack(mut l: FrontLine, item: SlackNews) {
+    match item {
+        .Ready => { l.ready = true; l.refused = 0; l.why = "" }
+        .Event { team, event } => l.hold(json_object(["team", "event"], [json_str(team), event.clone()])),
+        .Down { why } => { l.ready = false; l.why = why.clone() }
+        .Refused { why } => { l.ready = false; l.refused = 1; l.why = why.clone() }
+        .Ended => {}
     }
 }
 
 /// The same for Discord. An item without a `kind` is a message.
 pub fn FrontLine.gather_discord(mut l: FrontLine, news: std.sync.Channel<DiscordNews>) {
-    while news.try_recv() is .Ok(item) {
-        match item {
-            .Ready { bot } => { l.ready = true; l.refused = 0; l.why = ""; l.bot = bot.clone() }
-            .Event { event, edit } => l.hold(json_object(["event", "edit"], [event.clone(), .Bool { value: edit }])),
-            .Change { kind, event } => l.hold(json_object(["event", "kind"], [event.clone(), json_str(kind)])),
-            .Down { why } => { l.ready = false; l.why = why.clone() }
-            .Refused { code } => { l.ready = false; l.refused = code.to_i64() }
-            .Ended => {}
-        }
+    while news.try_recv() is .Ok(item) { take_discord(mut l, item) }
+}
+
+priv fn take_discord(mut l: FrontLine, item: DiscordNews) {
+    match item {
+        .Ready { bot } => { l.ready = true; l.refused = 0; l.why = ""; l.bot = bot.clone() }
+        .Event { event, edit } => l.hold(json_object(["event", "edit"], [event.clone(), .Bool { value: edit }])),
+        .Change { kind, event } => l.hold(json_object(["event", "kind"], [event.clone(), json_str(kind)])),
+        .Down { why } => { l.ready = false; l.why = why.clone() }
+        .Refused { code } => { l.ready = false; l.refused = code.to_i64() }
+        .Ended => {}
     }
 }
 
@@ -121,23 +125,29 @@ priv fn ask_front(door: FrontDoor, path: str) -> Option<std.json.Value> needs { 
 /// Tells the front that a platform was turned off.
 pub fn leave_front(door: FrontDoor, platform: str) needs { ChatWire } { let _ = ask_front(door, "$platform/off") }
 
+priv struct FrontCursor { took: u64 = 0, batch: Vec<std.json.Value> = [], was: str = "" }
+
+/// Only a numbered answer confirms the previous batch. Return true to confirm a new batch immediately.
+priv fn receive_front(mut cursor: FrontCursor, said: std.json.Value, state: std.json.Value -> () from { state }, each: std.json.Value -> () from { each }) -> bool {
+    let now = "${json_flag(said, "ready")} ${json_text(said, "bot") ?? ""} ${json_text(said, "why") ?? ""} ${json_get(said, "refused").as_i64() ?? 0}"
+    if now != cursor.was { state(said); cursor.was = now }
+    if json_get(said, "last").as_i64() is .Some(last) {
+        for item in std.mem.take(mut cursor.batch) { each(item) }
+        cursor.took = last.to_u64()
+        let items = json_get(said, "items")
+        for i in 0..items.len() { cursor.batch.push(items.at(i) ?? std.json.Value.Null) }
+        return cursor.batch.len() > 0
+    }
+    false
+}
+
 /// Passes on what the front holds until `stop`. A batch is confirmed before `each` gets it, so no message is ever acted on twice.
 /// One that wasn't confirmed yet stays with the front for the next Nako. `state` gets the front's answer whenever the connection changed.
 priv fn follow_front(door: FrontDoor, platform: str, stop: std.tasks.CancelToken, state: std.json.Value -> () from { state }, each: std.json.Value -> () from { each }) needs { ChatWire, std.tasks.Tasks } {
-    let took: u64 = 0
-    let batch: Vec<std.json.Value> = []
-    let was: str = ""
+    let cursor = FrontCursor {}
     while !stop.is_cancelled() {
-        let said = ask_front(door, "$platform/$took") ?? json_object(["why"], [json_str("The front isn't answering")])
-        let now = "${json_flag(said, "ready")} ${json_text(said, "bot") ?? ""} ${json_text(said, "why") ?? ""} ${json_get(said, "refused").as_i64() ?? 0}"
-        if now != was { state(said); was = now }
-        if json_get(said, "last").as_i64() is .Some(last) {
-            for item in std.mem.take(mut batch) { each(item) }
-            took = last.to_u64()
-            let items = json_get(said, "items")
-            for i in 0..items.len() { batch.push(items.at(i) ?? std.json.Value.Null) }
-            if batch.len() > 0 { continue }
-        }
+        let said = ask_front(door, "$platform/${cursor.took}") ?? json_object(["why"], [json_str("The front isn't answering")])
+        if receive_front(mut cursor, said, state, each) { continue }
         if stop.wait_timeout(FRONT_REST_NS) { break }
     }
 }
@@ -160,9 +170,11 @@ pub fn follow_discord(door: FrontDoor, news: std.sync.Channel<DiscordNews>, stop
         if json_flag(said, "ready") { let _ = news.send(DiscordNews.Ready { bot: json_text(said, "bot") ?? "" }) }
         else if refused != 0 { let _ = news.send(DiscordNews.Refused { code: refused.to_u16() }) }
         else if why != "" { let _ = news.send(DiscordNews.Down { why }) }
-    }, { item =>
-        let event = json_get(item, "event")
-        if json_text(item, "kind") is .Some(kind) { let _ = news.send(DiscordNews.Change { kind, event }) }
-        else { let _ = news.send(DiscordNews.Event { event, edit: json_flag(item, "edit") }) }
-    })
+    }, { item => let _ = news.send(front_discord_item(item)) })
+}
+
+priv fn front_discord_item(item: std.json.Value) -> DiscordNews {
+    let event = json_get(item, "event")
+    if json_text(item, "kind") is .Some(kind) { .Change { kind, event } }
+    else { .Event { event, edit: json_flag(item, "edit") } }
 }

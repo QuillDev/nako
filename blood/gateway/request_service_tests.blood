@@ -1,45 +1,27 @@
 namespace nako_gateway
 
-/// Keeps the chats it was asked to start.
-priv layer RequestChats.Kept(started: std.sync.Shared<std.sync.Mutex<Vec<str>>>): RequestChats {
-    fn save_files(text: str, _files: Vec<AnswerFile>) -> OwnerMessage fails { Refused } { OwnerMessage { text: text.clone(), images: .None } }
-    fn start(session: str) { started.with_mutex { mut s => s.push(session.clone()) } }
-}
+priv const ANN_REQUEST: str = r#"{"source":"portal","chat":"thread","user":"member","account":"ann","generation":null,"message":1,"thread":null,"external":null}"#
 
-test "a member reads a decline at once, and an instruction opens and starts one private chat" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
-        seed_outbox()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("thread"), user_id: .Some("member"), account_id: "ann" })?.id
-        let asked = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("blue posters?"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("member") }) })?.id
-        for id in ["p1", "p2"] {
-            let origin = "{\"source\":\"portal\",\"chat\":\"thread\",\"user\":\"member\",\"account\":\"ann\",\"generation\":null,\"message\":$asked,\"thread\":null,\"external\":null}"
-            let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created) VALUES($id, $session, $origin, 'Ann', 'Portal', 'blue posters?', 1)".exec()?
-        }
-        let started: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
-        defer std.sync.Shared.release_mutex(move started)
-        provide { RequestChats.Kept(started) } {
-            provide { ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/srv/nako", true) } {
-                assert OwnerRequests.answer("p1", OwnerAnswer { decision: "decline", text: "" }, [], .None)? is .None
-                let rows = nako_agent.db.get_messages(session, false)?
-                assert rows[rows.len() - 1].content == Option<str>.Some("Owner response: Declined.")
-                let chat = OwnerRequests.answer("p2", OwnerAnswer { decision: "reply", text: "tell her yes", instruction: true }, [], .None)? ?? fail Refused { why: "no chat" }
-                assert started.with_mutex({ mut s => s.clone() }) == [chat.clone()]
-                assert nako_agent.db.get_messages(chat, false)?.len() == 2
-                let again: str = try { let _ = OwnerRequests.answer("p2", OwnerAnswer { decision: "accept", text: "" }, [], .None)?; "answered twice" } catch { Refused { why } => why, e => fail e }
-                assert again == "This request has already been answered or expired."
-            }
-        }
-    }
+test "a member reads a decline at once, and an instruction opens one private chat" {
+    let c = read_config(TEST_CONFIG)?
+    let row = OwnerRequestRow { requester: "Ann", place: "Portal", ask: "blue posters?", ..open_row(ANN_REQUEST) }
+    let decline = answered_request(row, OwnerAnswer { decision: "decline", text: "" }, 0, false, 1.0)?
+    assert !opens_request_chat(decline) && decline.delivery == .Some("queued")
+    let messages = member_messages(c, decline, .Some(request_session(read_request_origin(ANN_REQUEST)?)), true)
+    assert messages.len() == 1 && messages[0].content == .Some("Owner response: Declined.")
+    let a = OwnerAnswer { decision: "reply", text: "tell her yes", instruction: true }
+    let private = answered_request(row, a, 0, false, 2.0)?
+    assert opens_request_chat(private) && private.delivery == .Some("private")
+    let quote = request_quote(row, read_request_origin(row.origin)?, true, [], [])
+    let first = answer_messages("work", false, a.instruction, OwnerMessage { text: private.response.clone() ?? "", images: .None }, quote, .None)
+    assert first.len() == 2 && (first[0].content ?? "").contains("> blue posters?") && first[1].content == .Some("tell her yes")
+    assert (try answered_request(private, OwnerAnswer { decision: "accept", text: "" }, 0, false, 3.0)) is .Err(_)
 }
 
 test "the in-memory service answers each open request once" {
-    let open: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(["r1"])
-    defer std.sync.Shared.release_mutex(move open)
-    provide { OwnerRequests.Memory(open) } {
-        let said = OwnerAnswer { decision: "reply", text: "yes" }
-        assert OwnerRequests.answer("r1", said, [], .None)? == Option<str>.Some("chat-r1")
-        let again: str = try { let _ = OwnerRequests.answer("r1", said, [], .None)?; "answered twice" } catch { Refused { why } => why, e => fail e }
-        assert again == "This request has already been answered or expired."
-    }
+    let ids: Vec<str> = ["r1"]
+    let said = OwnerAnswer { decision: "reply", text: "yes" }
+    assert memory_answer(mut ids, "r1", said, 0, false)? == .Some("chat-r1")
+    let again: str = try { let _ = memory_answer(mut ids, "r1", said, 0, false)?; "answered twice" } catch { Refused { why } => why }
+    assert again == "This request has already been answered or expired."
 }

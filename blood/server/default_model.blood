@@ -53,13 +53,18 @@ priv fn save_judge(slack: bool, raw: std.json.Value) needs { sql.Db } fails { sq
         try { nako_gateway.set_slack_names(names)? } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }
         return
     }
+    let (key, value) = judge_setting(slack, raw, [p.id.clone() for p in nako_agent.model.read_presets()?])?
+    nako_agent.db.set_kv(key, value)?
+}
+
+priv fn judge_setting(slack: bool, raw: std.json.Value, presets: Vec<str>) -> (str, str) fails { Refused } {
     let change = read_model_change(raw, "Invalid request body")?
     if change.speed is .Some(s) && !["", "normal", "fast", "ultrafast"].any({ k => k == s }) { fail refuse("Unknown speed") }
     let reset = change.reset ?? false
     let preset = change.preset ?? ""
     if !reset && preset == "" { fail refuse("Pick a preset for the judge") }
-    if preset != "" && !nako_agent.model.read_presets()?.any({ p => p.id == preset }) { fail refuse("No preset with that ID") }
-    nako_agent.db.set_kv(judge_key(slack), if reset { "" } else { preset })?
+    if preset != "" && !presets.contains(preset) { fail refuse("No preset with that ID") }
+    (judge_key(slack), if reset { "" } else { preset })
 }
 
 pub fn answer_default_model(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response

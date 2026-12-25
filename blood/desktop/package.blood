@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     entry: "nako_desktop.main"
     deps: [
+        Dep { name: "nako_desktop.core" }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

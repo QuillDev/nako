@@ -3,27 +3,34 @@ namespace nako_agent.tools
 
 priv fn is_meta(name: str) -> bool { name == "tool_search" || name == "tool_describe" || name == "tool_call" }
 
-/// The built-in tools, and those of connected servers where the chat may use them, without the sources in `replaced`. A built-in name always wins.
-priv fn own_specs(connected: bool, replaced: Vec<str>) -> Vec<ToolSpec> needs { ToolState } {
+/// The tools a turn can have beside the built-in ones: the host's, those of connected servers, and those of the sender's own ERP login.
+pub struct Shelf { host: Vec<ToolSpec> = [], pub servers: Vec<ToolSpec> = [], work: Vec<ToolSpec> = [] }
+
+/// Without the ERP's, which are slow to ask for.
+priv fn shelf_of(connected: bool) -> Shelf needs { ToolState, HostTools } { Shelf { host: HostTools.specs(), servers: if connected { ToolState.connected_specs() } else { [] } } }
+
+/// The built-in tools and those of `servers`, without the sources in `replaced`. A built-in name always wins.
+priv fn own_specs(servers: Vec<ToolSpec>, replaced: Vec<str>) -> Vec<ToolSpec> {
     let all = builtin_specs()
-    if !connected { return all }
-    for spec in ToolState.connected_specs() { if !replaced.contains(spec.source) && !all.any({ s => s.name == spec.name }) { all.push(spec.clone()) } }
+    for spec in servers { if !replaced.contains(spec.source) && !all.any({ s => s.name == spec.name }) { all.push(spec.clone()) } }
     all
 }
 
 /// Those and the host's, which come before a connected server's of the same name. `owner` includes the ones only the owner's turns have.
-priv fn all_specs(connected: bool, owner: bool, replaced: Vec<str>) -> Vec<ToolSpec> needs { ToolState, HostTools } {
+priv fn all_specs(on: Shelf, owner: bool, replaced: Vec<str>) -> Vec<ToolSpec> {
     let all = builtin_specs()
-    for spec in HostTools.specs() { if (owner || !spec.owner_only) && !all.any({ s => s.name == spec.name }) { all.push(ToolSpec { deferred: true, source: "", ..spec.clone() }) } }
-    for spec in own_specs(connected, replaced) { if !all.any({ s => s.name == spec.name }) { all.push(spec.clone()) } }
+    for spec in on.host { if (owner || !spec.owner_only) && !all.any({ s => s.name == spec.name }) { all.push(ToolSpec { deferred: true, source: "", ..spec.clone() }) } }
+    for spec in own_specs(on.servers, replaced) { if !all.any({ s => s.name == spec.name }) { all.push(spec.clone()) } }
     all
 }
 
 /// What is sent to the model: every eager tool by name, then the three that find and call the rest.
-pub fn request_specs(connected: bool, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState } {
+pub fn request_specs(connected: bool, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState } { sent_specs(if connected { ToolState.connected_specs() } else { [] }, replaced) }
+
+priv fn sent_specs(servers: Vec<ToolSpec>, replaced: Vec<str>) -> Vec<ToolSpec> {
     let eager: Vec<ToolSpec> = []
     let meta: Vec<ToolSpec> = []
-    for spec in own_specs(connected, replaced) {
+    for spec in own_specs(servers, replaced) {
         if is_meta(spec.name) { meta.push(spec.clone()) } else if !spec.deferred { eager.push(spec.clone()) }
     }
     eager.sort_by { a, b => std.text.cmp(a.name, b.name) }
@@ -42,19 +49,16 @@ pub const LOCAL_TOOLS: [str; 11] = ["read_file", "write_file", "patch", "search_
 
 /// `specs` without the local ones. The three that find deferred tools go too when none are left to find.
 pub fn without_local(specs: Vec<ToolSpec>, connected: bool, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState, HostTools } {
-    let deferred = all_specs(connected, false, replaced).any({ s => s.deferred && !LOCAL_TOOLS.any({ n => n == s.name }) })
+    let deferred = all_specs(shelf_of(connected), false, replaced).any({ s => s.deferred && !LOCAL_TOOLS.any({ n => n == s.name }) })
     let out = specs.clone()
     out.retain { s => !LOCAL_TOOLS.any({ n => n == s.name }) && (deferred || !is_meta(s.name)) }
     out
 }
 
-priv fn find_spec(name: str, connected: bool, owner: bool, replaced: Vec<str>) -> Option<ToolSpec> needs { ToolState, HostTools } {
-    for spec in all_specs(connected, owner, replaced) { if spec.name == name { return .Some(spec.clone()) } }
-    .None
-}
-
-priv fn find_erp(ctx: ToolContext, name: str) -> Option<ToolSpec> needs { HostTools } {
-    for spec in HostTools.work_specs(ctx) { if spec.name == name { return .Some(spec.clone()) } }
+/// What `name` stands for in this turn, or none when it may not know of it.
+priv fn find_spec(name: str, on: Shelf, ctx: ToolContext) -> Option<ToolSpec> {
+    let among = if erp_tool(ctx, name) != "" { on.work.clone() } else { all_specs(on, is_owner_turn(ctx), ctx.replaced) }
+    for spec in among { if spec.name == name { return .Some(spec.clone()) } }
     .None
 }
 
@@ -67,14 +71,14 @@ priv fn spaced(name: str) -> str {
 priv struct Scored { spec: ToolSpec, score: u64 }
 
 /// Deferred tools matching the most words. Name hits count double, and matching every word outranks any partial match.
-/// `more` are tools only this chat has.
-pub fn search_tools(query: str, limit: u64, connected: bool, disabled: Vec<str>, more: Vec<ToolSpec> = [], owner: bool = false, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState, HostTools } {
+priv fn search_tools(query: str, limit: u64, on: Shelf, ctx: ToolContext) -> Vec<ToolSpec> {
     let words = nako_agent.text.words(spaced(query))
     let found: Vec<Scored> = []
-    let all_tools = all_specs(connected, owner, replaced)
-    all_tools.append_cloned(more)
+    let all_tools = all_specs(on, is_owner_turn(ctx), ctx.replaced)
+    all_tools.append_cloned(on.work)
+    all_tools.append_cloned(ctx.added)
     for spec in all_tools {
-        if !spec.deferred || disabled.contains(spec.name) { continue }
+        if !spec.deferred || ctx.disabled.contains(spec.name) { continue }
         let name = spaced(spec.name)
         let all = "$name ${std.text.lower(spec.description)} ${if spec.source == "" { "builtin" } else { std.text.lower(spec.source) }}"
         let hits: u64 = 0
@@ -95,15 +99,13 @@ priv fn first_line(body: str) -> str {
     if nako_agent.text.units(line) > 80 { "${nako_agent.text.head(line, 79)}…" } else { line }
 }
 
-priv fn tool_search(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { ToolState, HostTools } {
+priv fn tool_search(args: std.json.Value, on: Shelf, ctx: ToolContext) -> std.json.Value {
     let results: buf<std.json.Value> = std.buf.new()
     let queries = args.get("queries") ?? std.json.Value.Null
-    let more = HostTools.work_specs(ctx)
-    more.append_cloned(ctx.added)
     for i in 0..queries.len() {
         let query = (queries.at(i) ?? std.json.Value.Null).as_str() ?? ""
         let tools: buf<std.json.Value> = std.buf.new()
-        for spec in search_tools(query, arg_int(args, "limit").to_u64(), ctx.connected, ctx.disabled, more, is_owner_turn(ctx), ctx.replaced) {
+        for spec in search_tools(query, arg_int(args, "limit").to_u64(), on, ctx) {
             let t = std.json.object()
             t.push("name", text(spec.name))
             t.push("description", text(first_line(spec.description)))
@@ -119,17 +121,22 @@ priv fn tool_search(args: std.json.Value, ctx: ToolContext) -> std.json.Value ne
     o.finish()
 }
 
-priv fn tool_describe(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { ToolState, HostTools } {
+/// The names a tool_describe call asks about.
+priv fn asked_names(args: std.json.Value) -> Vec<str> {
     let names: Vec<str> = []
     if args.get_view("names") is .Some(given) {
         if given.as_str() is .Some(one) { names.push(one.clone()) }
         if given.is_array() { for i in 0..given.len() { names.push((given.at(i) ?? std.json.Value.Null).as_str() ?? "") } }
     }
+    names
+}
+
+pub fn tool_describe(args: std.json.Value, on: Shelf, ctx: ToolContext) -> std.json.Value {
     let tools: buf<std.json.Value> = std.buf.new()
-    for name in names {
+    for name in asked_names(args) {
         let o = std.json.object()
         o.push("name", text(name))
-        match if ctx.disabled.contains(name) { Option<ToolSpec>.None } else if erp_tool(ctx, name) != "" { find_erp(ctx, name) } else if ctx.added.find({ s => s.name == name }) is .Some(mine) { Option<ToolSpec>.Some(mine.clone()) } else { find_spec(name, ctx.connected, is_owner_turn(ctx), ctx.replaced) } {
+        match if ctx.disabled.contains(name) { Option<ToolSpec>.None } else if erp_tool(ctx, name) == "" && ctx.added.find({ s => s.name == name }) is .Some(mine) { Option<ToolSpec>.Some(mine.clone()) } else { find_spec(name, on, ctx) } {
             .Some(spec) => {
                 o.push("description", text(spec.description))
                 o.push("inputSchema", std.json.Value.parse(spec.schema) ?? std.json.Value.Null)
@@ -224,33 +231,49 @@ priv fn join_results(results: Vec<std.json.Value>) -> std.json.Value {
     o.finish()
 }
 
+/// Who runs a call, with the arguments as they are read, or what the model hears instead.
+priv enum CallPlan { Refused { why: str }, Host { args: std.json.Value }, Server { args: std.json.Value }, Here { args: std.json.Value } }
+
+/// Arguments whose own server checks them. Ones sent as text are still read by its schema.
+priv fn loose_args(name: str, args: std.json.Value, spec: Option<ToolSpec>) -> Checked {
+    let given = if args.is_null() { std.json.object().finish() } else { args.clone() }
+    if !given.is_object() { let kind = kind_name(.Some(given.clone())); return Checked { value: given, problem: .Some("Invalid arguments for $name: ✖ Invalid input: expected record, received $kind") } }
+    Checked { value: if spec is .Some(s) { coerce_args(given, std.json.Value.parse(s.schema) ?? std.json.Value.Null) } else { given }, problem: .None }
+}
+
+priv fn plan_call(name: str, args: std.json.Value, on: Shelf, ctx: ToolContext, is_url: (str) -> bool from { is_url }) -> CallPlan {
+    if ctx.disabled.contains(name) { return .Refused { why: "Unknown tool \"$name\"" } }
+    if erp_tool(ctx, name) != "" {
+        let read = loose_args(name, args, find_spec(name, on, ctx))
+        return if read.problem is .Some(why) { .Refused { why: why.clone() } } else { .Host { args: read.value.clone() } }
+    }
+    let usual = builtin_specs().any({ s => s.name == name })
+    // A turn that may run only a few tools can have built-in ones among them.
+    if ctx.own.find({ s => s.name == name }) is .Some(mine) && !usual {
+        let read = read_args(name, args, std.json.Value.parse(mine.schema) ?? std.json.Value.Null, is_url)
+        return if read.problem is .Some(why) { .Refused { why: why.clone() } } else { .Host { args: read.value.clone() } }
+    }
+    // The host checks these arguments itself, next to the message they came with.
+    if ctx.added.any({ s => s.name == name }) { return .Host { args: args.clone() } }
+    let .Some(spec) = find_spec(name, on, ctx) else { return .Refused { why: "Unknown tool \"$name\"" } }
+    let read = if spec.source != "" { loose_args(name, args, .Some(spec.clone())) } else { read_args(name, args, std.json.Value.parse(spec.schema) ?? std.json.Value.Null, is_url) }
+    if read.problem is .Some(why) { return .Refused { why: why.clone() } }
+    if spec.source != "" { .Server { args: read.value.clone() } } else if usual { .Here { args: read.value.clone() } } else { .Host { args: read.value.clone() } }
+}
+
 pub fn call_tool(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.Value
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolState, CodeWorkers, Servers, HostTools }
 {
     if ctx.disabled.contains(name) { return error("Unknown tool \"$name\"") }
-    if erp_tool(ctx, name) != "" {
-        let given = if args.is_null() { std.json.object().finish() } else { args.clone() }
-        if !given.is_object() { return error("Invalid arguments for $name: ✖ Invalid input: expected record, received ${kind_name(.Some(given))}") }
-        for s in HostTools.work_specs(ctx) { if s.name == name { given = coerce_args(given, std.json.Value.parse(s.schema) ?? std.json.Value.Null) } }
-        return HostTools.call(name, given, ctx)
+    let on = shelf_of(ctx.connected)
+    if erp_tool(ctx, name) != "" { on.work = HostTools.work_specs(ctx) }
+    let ready: std.json.Value = .Null
+    match plan_call(name, args, on, ctx, { s => is_address(s) }) {
+        .Refused { why } => return error(why),
+        .Host { args: given } => return HostTools.call(name, given, ctx),
+        .Server { args: given } => return Servers.call(name, given, ctx.turn),
+        .Here { args: given } => ready = given.clone(),
     }
-    // A turn that may run only a few tools can have built-in ones among them.
-    if ctx.own.find({ s => s.name == name }) is .Some(mine) && !builtin_specs().any({ s => s.name == name }) {
-        let read = check_args(name, args, std.json.Value.parse(mine.schema) ?? std.json.Value.Null)
-        return if read.problem is .Some(problem) { error(problem) } else { HostTools.call(name, read.value, ctx) }
-    }
-    // The host checks these arguments itself, next to the message they came with.
-    if ctx.added.any({ s => s.name == name }) { return HostTools.call(name, args, ctx) }
-    let .Some(spec) = find_spec(name, ctx.connected, is_owner_turn(ctx), ctx.replaced) else { return error("Unknown tool \"$name\"") }
-    // A server checks its own arguments. Ones sent as text are still read by its schema.
-    if spec.source != "" {
-        let given = if args.is_null() { std.json.object().finish() } else { args.clone() }
-        if !given.is_object() { return error("Invalid arguments for $name: ✖ Invalid input: expected record, received ${kind_name(.Some(given))}") }
-        return Servers.call(name, coerce_args(given, std.json.Value.parse(spec.schema) ?? std.json.Value.Null), ctx.turn)
-    }
-    let checked = check_args(name, args, std.json.Value.parse(spec.schema) ?? std.json.Value.Null)
-    if checked.problem is .Some(problem) { return error(problem) }
-    let ready = checked.value.clone()
     if name == "tool_call" {
         let results: Vec<std.json.Value> = []
         let calls = ready.get("calls") ?? std.json.Value.Null
@@ -286,8 +309,11 @@ pub fn call_tool(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.
             "web_extract" => web_extract(ready, ctx)?,
             "secret_request" => secret_request(ready, ctx)?,
             "secret_share" => secret_share(ready, ctx)?,
-            "tool_search" => tool_search(ready, ctx),
-            "tool_describe" => tool_describe(ready, ctx),
+            "tool_search" => { on.work = HostTools.work_specs(ctx); tool_search(ready, on, ctx) }
+            "tool_describe" => {
+                if asked_names(ready).any({ n => !ctx.disabled.contains(n) && erp_tool(ctx, n) != "" }) { on.work = HostTools.work_specs(ctx) }
+                tool_describe(ready, on, ctx)
+            }
             _ => HostTools.call(name, ready, ctx),
         }
     } catch {

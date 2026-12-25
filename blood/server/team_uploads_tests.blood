@@ -17,8 +17,9 @@ test "an uploaded name can't leave its folder" {
 
 test "files with nothing in them, too many or too large are refused" {
     let one = Upload { filename: "a.txt", content_type: "text/plain", data: [65] }
-    assert (try prepare_uploads([Upload { data: [], ..one.clone() }])) is .Err(_)
-    assert (try prepare_uploads([one.clone() for _ in 0..11])) is .Err(_)
-    assert (try prepare_uploads([Upload { filename: "a.png", ..one.clone() }])) is .Err(_)
-    assert prepare_uploads([one])?[0].photo == .Some("")
+    assert (try check_uploads([Upload { data: [], ..one.clone() }], 0, 0)) is .Err(_)
+    assert (try check_uploads([one.clone() for _ in 0..11], 0, 0)) is .Err(_)
+    assert (try check_uploads([one.clone()], 0, MAX_TEAM_BYTES)) is .Err(_)
+    assert (try needs_photo(Upload { filename: "a.png", ..one.clone() })) is .Err(_)
+    assert !needs_photo(one)?
 }

@@ -1,0 +1,61 @@
+/// What the desktop accepts from a module and its program.
+namespace nako_desktop
+
+@derive(std.Json, Copy, std.Eq)
+pub struct Corner { pub x: i64, pub y: i64 }
+
+pub enum ProgramNews {
+    Clicked,
+    Moved(Corner),
+    /// It couldn't start, or closed by itself.
+    Ended(str),
+}
+
+/// A plain name, so nothing the server sends leads out of the module's folder.
+pub fn is_plain_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 || name.starts_with(".") || name.ends_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// Programs run as the owner, so they come only over https or from this machine.
+pub fn may_install_from(parsed: Option<std.url.Url>) -> bool {
+    let at = parsed ?? return false
+    at.scheme == "https" || (at.scheme == "http" && (at.host == "localhost" || at.host == "127.0.0.1" || at.host == "[::1]"))
+}
+
+/// What a line says. `.None` for one this app doesn't know.
+pub fn read_program_line(line: str) -> Option<ProgramNews> {
+    if line == "click" { return .Some(.Clicked) }
+    let words = line.split(" ")
+    if words.len() != 3 || words[0] != "at" { return .None }
+    let x = std.num.parse_i64(words[1]) ?? return .None
+    let y = std.num.parse_i64(words[2]) ?? return .None
+    .Some(.Moved(Corner { x, y }))
+}
+
+test "a program's lines are read, and ones from a newer program are skipped" {
+    assert read_program_line("click") is .Some(.Clicked)
+    assert read_program_line("at -12 340") is .Some(.Moved(at)) && at == Corner { x: -12, y: 340 }
+    for line in ["", "at 1", "at a b", "at 1 2 3", "dance"] { assert read_program_line(line) is .None }
+}
+
+priv fn program_site(scheme: str, host: str, port: Option<u16> = .None) -> Option<std.url.Url> {
+    let suffix = if port is .Some(n) { ":$n" } else { "" }
+    .Some(std.url.Url { text: "$scheme://$host$suffix/", scheme: scheme.clone(), host: host.clone(), port, userinfo: "", path: "/", query: .None, fragment: .None })
+}
+
+test "only plain names are installed, over https or from this machine" {
+    for name in ["nako.exe", "model.vrm", "a-b_c.1"] { assert is_plain_name(name) }
+    for name in ["", ".", "..", "../x", "a/b", "a\\b", "c:x", "x.", "a b"] { assert !is_plain_name(name) }
+    assert may_install_from(program_site("https", "portal.example.test"))
+    assert may_install_from(program_site("http", "127.0.0.1", .Some(8080)))
+    assert may_install_from(program_site("http", "localhost", .Some(1)))
+    assert may_install_from(program_site("http", "[::1]"))
+    for host in ["portal.example.test", "127.0.0.1.example.test", "localhost.example.test"] { assert !may_install_from(program_site("http", host)) }
+    assert !may_install_from(program_site("ftp", "localhost"))
+    assert !may_install_from(.None)
+}

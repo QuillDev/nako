@@ -38,16 +38,22 @@ pub fn MachineDesk.is_given(d: MachineDesk, id: str) -> bool {
 
 /// What lets a message into a private desktop chat, or none for any other chat. `direct` when a signed-in person sent it themselves.
 pub fn desktop_seat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, chat: str, text: str, files: bool, direct: bool) -> Option<MachineSeat> needs { std.sys.Clock } fails { Refused } {
+    let now = std.sys.Clock.now()
+    let result = realm.with_mutex { mut r => try r.machines.seat(session, chat, text, files, direct, now) }
+    match result { .Ok(seat) => seat.clone(), .Err(e) => fail e.clone() }
+}
+
+pub fn MachineDesk.seat(d: MachineDesk, session: str, chat: str, text: str, files: bool, direct: bool, now: u64) -> Option<MachineSeat> fails { Refused } {
     if !nako_gateway.is_machine_chat(chat) { return .None }
     let said = nako_agent.text.trim(text)
     if !direct || files || said == "" || (is_member_command(said) && said != "/stop") { fail refuse("Use direct text only") }
     if said == "/stop" { return .Some(MachineSeat { terminal: false }) }
-    let now = std.sys.Clock.now()
-    let terminal: Option<bool> = realm.with_mutex { mut r =>
-        let id = r.machines.given_to(session, chat, now) ?? return .None
-        match r.machines.live.lookup(id) { .Some(p) => (match p.grant { .Some(g) => Option<bool>.Some(g.terminal), .None => Option<bool>.None }), .None => Option<bool>.None }
-    }
-    .Some(MachineSeat { terminal: terminal ?? fail refuse(NOT_SHARED) })
+    .Some(MachineSeat { terminal: d.terminal_for(session, chat, now) ?? fail refuse(NOT_SHARED) })
+}
+
+priv fn MachineDesk.terminal_for(d: MachineDesk, session: str, chat: str, now: u64) -> Option<bool> {
+    let id = d.given_to(session, chat, now) ?? return .None
+    match d.live.lookup(id) { .Some(p) => (match p.grant { .Some(g) => Option<bool>.Some(g.terminal), .None => Option<bool>.None }), .None => Option<bool>.None }
 }
 
 // The tools

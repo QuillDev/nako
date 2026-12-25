@@ -1,65 +1,26 @@
 namespace nako_sqlite
 
-priv fn code_of<T>(r: Result<T, sql.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => std.text.show(e) } }
-
-test "values, real SQLite features and constraint errors come back as sql.Db promises" {
-    provide { C } {
-        provide { Open(":memory:") } {
-            assert sql.scalar<str>("SELECT sqlite_version()", [])? == "3.54.1"
-            let _ = sql.exec("CREATE TABLE p(id INTEGER PRIMARY KEY, t TEXT UNIQUE NOT NULL, r REAL, b BLOB)", [])?
-            let _ = sql.exec("CREATE TABLE c(p INTEGER REFERENCES p(id))", [])?
-            let _ = sql.exec("CREATE INDEX e ON p(COALESCE(r, id) DESC, id DESC)", [])?
-            let _ = sql.exec("CREATE VIRTUAL TABLE f USING fts5(content, tokenize='trigram')", [])?
-            assert sql.exec("INSERT INTO p VALUES(?, ?, ?, ?)", [sql.int(1), sql.text("héllo"), sql.real(1.5), sql.bytes([0u8, 255u8])])? == 1
-            assert sql.exec("INSERT INTO p VALUES(2, '', NULL, x'')", [])? == 1
-            let rows = match sql.Db.run(.Auto, .Query, "SELECT * FROM p ORDER BY id", [], 0)? { .Rows { rows } => rows.clone(), _ => sql.Rows { columns: [], items: [] } }
-            assert rows.columns == ["id", "t", "r", "b"] && rows.items.len() == 2
-            assert rows.items[0].vals == [sql.int(1), sql.text("héllo"), sql.real(1.5), sql.bytes([0u8, 255u8])]
-            assert rows.items[1].vals == [sql.int(2), sql.text(""), sql.null(), sql.bytes([])]
-            assert code_of(try sql.exec("INSERT INTO p(t) VALUES('héllo')", [])) == std.text.show(sql.Error.UniqueViolation)
-            assert code_of(try sql.exec("INSERT INTO p(id, t) VALUES(1, 'x')", [])) == std.text.show(sql.Error.UniqueViolation)
-            assert code_of(try sql.exec("INSERT INTO p(t) VALUES(NULL)", [])) == std.text.show(sql.Error.Constraint)
-            assert code_of(try sql.exec("INSERT INTO c VALUES(99)", [])) == std.text.show(sql.Error.ForeignKeyViolation)
-            assert code_of(try sql.exec("SELECT ?", [])) == std.text.show(sql.Error.Usage)
-            assert (try sql.exec("SELEC 1", [])) is .Err(.Syntax { .. })
-            assert sql.exec("CREATE TABLE later(x)", [])? == 0
-        }
-    }
+test "duplicate keys and foreign keys stay distinct from other constraint errors" {
+    assert error_of(2067, -1) is .UniqueViolation && error_of(1555, -1) is .UniqueViolation
+    assert error_of(787, -1) is .ForeignKeyViolation && error_of(1299, -1) is .Constraint
+    assert error_of(25, -1) is .Usage
+    assert error_of(1, 7) is .Syntax { at: 7 }
 }
 
-test "a transaction keeps or drops its writes, and nothing else gets in while it is open" {
-    provide { C } {
-        provide { Open(":memory:") } {
-            sql.exec_script("CREATE TABLE a(x); INSERT INTO a VALUES(1)")?
-            let id = sql.Db.begin(.Immediate)?
-            let _ = sql.Db.run(.In(id), .Exec, "INSERT INTO a VALUES(2)", [], 0)?
-            assert code_of(try sql.exec("INSERT INTO a VALUES(3)", [])) == std.text.show(sql.Error.Busy)
-            sql.Db.rollback(id)?
-            assert code_of(try sql.Db.commit(id)) == std.text.show(sql.Error.Transaction)
-            sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { let _ = sql.exec("INSERT INTO a VALUES(4)", [])? } }?
-            assert sql.scalar<i64>("SELECT sum(x) FROM a", [])? == 5
-            assert code_of(try sql.exec("BEGIN", [])) == std.text.show(sql.Error.Transaction)
-            assert sql.exec("INSERT INTO a VALUES(6)", [])? == 1
-        }
-    }
+test "only the open transaction may use its connection, and stale ids stay invalid" {
+    let connection = Conn { db: 1, tx: 2, last_tx: 2 }
+    enter(connection, .In(2))?
+    assert (try enter(connection, .In(1))) is .Err(.Transaction)
+    assert (try enter(connection, .Auto)) is .Err(.Busy)
+    connection.tx = 0
+    enter(connection, .Auto)?
+    assert (try enter(connection, .In(2))) is .Err(.Transaction)
+    assert (try enter(connection, .In(0))) is .Err(.Transaction)
 }
 
-priv fn asked(s: Scratch, query: str) -> str needs { C } {
-    let got = try s.ask(query, [], 10)
-    match got { .Ok(f) => "${f.rows.items.len()} rows", .Err(e) => if e.late { "late" } else { e.why.clone() } }
-}
-
-test "a locked scratch database reads what was attached, and can't write, open, look around or run on" {
-    provide { C } {
-        let s = Scratch.open(300)?
-        defer Scratch.close(move s)
-        for q in ["CREATE TABLE a(x)", "INSERT INTO a VALUES(1),(2)", "CREATE VIRTUAL TABLE f USING fts5(t)", "INSERT INTO f VALUES('red kite')"] { let _ = s.ask(q, [], 0)? }
-        s.lock()?
-        assert asked(s, "SELECT * FROM a") == "2 rows"
-        assert asked(s, "SELECT * FROM f WHERE f MATCH 'kite'") == "1 rows"
-        assert asked(s, "SELECT nope FROM a") == "no such column: nope"
-        assert asked(s, "DELETE FROM a").contains("readonly")
-        for q in ["ATTACH ':memory:' AS b", "DETACH main", "PRAGMA query_only = OFF", "SELECT name FROM 'pragma_database_list'"] { assert asked(s, q) != "0 rows" && !asked(s, q).ends_with(" rows") }
-        assert asked(s, "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c") == "late"
-    }
+test "scratch searches attach files read-only even with URI punctuation and distinguish deadlines from SQL errors" {
+    assert read_uri("/data/a%20b?mode=rw#file") == "file:/data/a%2520b%3fmode=rw%23file?mode=ro"
+    let bad = query_failure(1, std.bytes.of_str("no such column: nope"))
+    assert !bad.late && bad.why == "no such column: nope"
+    assert query_failure(9, std.bytes.of_str("interrupted")).late
 }

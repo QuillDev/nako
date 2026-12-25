@@ -45,16 +45,16 @@ priv fn claude_error(why: str) -> ModelError { ModelError { kind: .Other, messag
 priv fn stopped_error() -> ModelError { ModelError { kind: .Interrupted, message: "Interrupted" } }
 
 /// Only the search path is shared with a member's program, never the owner's keys, proxies or settings.
-priv fn member_env(login: ClaudeLogin) -> Vec<str> needs { nako_agent.tools.ToolState } {
+priv fn member_env(login: ClaudeLogin, all: Vec<str>) -> Vec<str> {
     let folder = std.path.parent(login.source) ?? "/"
-    let env = nako_agent.tools.ToolState.env()
+    let env = all.clone()
     env.retain { entry => entry.starts_with("PATH=") }
     for entry in ["HOME=$folder", "TMPDIR=$folder", "CLAUDE_CODE_SAFE_MODE=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"] { env.push(entry.clone()) }
     env
 }
 
-priv fn login_env(login: ClaudeLogin, max_tokens: Option<i64>) -> Vec<str> needs { nako_agent.tools.ToolState } {
-    let env = if login.member { member_env(login) } else { nako_agent.tools.ToolState.env() }
+priv fn login_env(login: ClaudeLogin, all: Vec<str>, max_tokens: Option<i64>) -> Vec<str> {
+    let env = if login.member { member_env(login, all) } else { all.clone() }
     let dropped = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "ENABLE_TOOL_SEARCH", "DISABLE_AUTO_COMPACT"]
     env.retain { entry => !dropped.any({ key => entry.starts_with("$key=") }) }
@@ -138,7 +138,7 @@ priv fn ask_claude(login: ClaudeLogin, id: str, question: str, cancel: std.tasks
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let args: Vec<str> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
-    let child = start_claude(args, login_env(login, .None), if login.member { std.path.parent(login.source) ?? "/" } else { temp_root() }) ?? return .Null
+    let child = start_claude(args, login_env(login, nako_agent.tools.ToolState.env(), .None), if login.member { std.path.parent(login.source) ?? "/" } else { temp_root() }) ?? return .Null
     let lines = Lines { raw: std.bytes.Bytes.new() }
     let deadline = std.sys.Clock.now() + 5_000_000_000
     let _ = (try send_line(mut child, mut lines, "{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":$question}\n", cancel)).ok()
@@ -349,7 +349,7 @@ priv fn ask_login(route: Route, plan: ClaudePlan, r: Request, login: ClaudeLogin
 {
     let history = to_anthropic(r.messages)
     if history.messages.len() == 0 || history.messages[history.messages.len() - 1].role != "user" { fail claude_error("Claude needs a user message or a tool result") }
-    let env = login_env(login, r.max_tokens)
+    let env = login_env(login, nako_agent.tools.ToolState.env(), r.max_tokens)
     // The first request lets Claude Code cache the shared tools and instructions. Later ones keep the cache for the chat.
     if history.messages.len() > 1 { env.retain { e => !e.starts_with("DISABLE_PROMPT_CACHING=") }; env.push("DISABLE_PROMPT_CACHING=1"); mark_cache(mut history.messages, life) }
     // Locked mode still attaches files under the working folder, so shared chats get an empty one. Its path is in the prompt, so it stays the same.

@@ -71,14 +71,22 @@ priv fn by_ts(a: str, b: str) -> Ordering {
 
 /// Whether this person's messages may be shown, by Slack's answer about them and the access lists now.
 pub fn slack_admits(c: Config, me: SlackSelf, user: str, person: Option<SlackPerson>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { admits_from(AccessData {}, c, me, user, person)? }
+}
+
+priv fn admits_from(data: AccessData, c: Config, me: SlackSelf, user: str, person: Option<SlackPerson>) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     if person is .None { return false }
-    let who = slack_identity(c, me, user, "")?
-    slack_allowed(c, user, who)?
+    let who = identity_from(data, c, me, user, "")?
+    allowed_from(data, c, user, who)?
 }
 
 pub fn mentions_link(v: std.json.Value) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { mentions_link_from(AccessData {}, v)? }
+}
+
+priv fn mentions_link_from(data: AccessData, v: std.json.Value) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let m = regex.compile_pcre_with(r"!link(?![A-Za-z0-9_])", regex.PcreOptions { case_insensitive: true }) ?? return true
-    m.is_match(v.encode()) || contains_link_code(v)?
+    m.is_match(v.encode()) || contains_link_code_from(data, v)?
 }
 
 /// Which earlier messages count. `dm` limits a direct chat to these admitted message ids.
@@ -87,6 +95,12 @@ pub struct PastRules { pub limit: u64 = 15, pub until: str, pub thread: Option<s
 /// The messages that may be shown, newest first. `people` holds Slack's answer about each author; a missing one hides them.
 pub fn visible_past(c: Config, me: SlackSelf, bot_id: str, all: Vec<SlackPast>, people: Map<str, SlackPerson>, r: PastRules) -> Vec<SlackPast>
     needs { sql.Db } fails { sql.Error, Refused }
+{
+    provide { AccessRows.Db } { visible_from(AccessData {}, c, me, bot_id, all, people, r)? }
+}
+
+priv fn visible_from(data: AccessData, c: Config, me: SlackSelf, bot_id: str, all: Vec<SlackPast>, people: Map<str, SlackPerson>, r: PastRules) -> Vec<SlackPast>
+    needs { AccessRows } fails { sql.Error, Refused }
 {
     let sorted = all.clone()
     sorted.sort_by { a, b => by_ts(b.ts, a.ts) }
@@ -100,11 +114,11 @@ pub fn visible_past(c: Config, me: SlackSelf, bot_id: str, all: Vec<SlackPast>, 
             if root.len() > 0 && m.ts != root && (m.thread ?? "") != root { continue }
         }
         if out.len() >= r.limit && m.ts != root { continue }
-        if ts_value(m.ts) >= ts_value(r.until) || mentions_link(m.raw)? { continue }
+        if ts_value(m.ts) >= ts_value(r.until) || mentions_link_from(data, m.raw)? { continue }
         let feedback = r.feedback_bot.len() > 0 && m.bot == r.feedback_bot && m.ts == root
         if !feedback && (!ours || (m.bot.len() > 0 && m.bot != bot_id)) {
             if m.user.len() == 0 || !is_from_person(me, m.raw) { continue }
-            if !admitted.contains(m.user) { admitted.insert(m.user.clone(), (r.dm is .Some(_) && m.user == r.dm_user) || slack_admits(c, me, m.user, people.lookup(m.user))?) }
+            if !admitted.contains(m.user) { admitted.insert(m.user.clone(), (r.dm is .Some(_) && m.user == r.dm_user) || admits_from(data, c, me, m.user, people.lookup(m.user))?) }
             if !(admitted.lookup(m.user) ?? false) { continue }
         }
         if out.len() == r.limit { out.truncate(r.limit - 1) }
@@ -123,13 +137,12 @@ priv fn earlier_entry(author: str, name: str, sent: str, text: str) -> str {
     "${if shown.len() > 0 { "$shown " } else { "" }}<@${if author.len() > 0 { author.clone() } else { "unknown" }}>, $sent:\n${std.text.join(said, "\n")}".replace("/skill:", "\\/skill:")
 }
 
-/// The messages oldest first, with times in the reader's `zone`, and the ids of those that fit. The thread's root and the newest are kept when space runs out.
-pub fn format_past(me: SlackSelf, messages: Vec<SlackPast>, names: Map<str, str>, zone: str, root: str, full: bool) -> (str, Vec<str>) needs { std.sys.Fs } {
+/// The messages oldest first, with times on the reader's clock, and the ids of those that fit. The thread's root and the newest are kept when space runs out.
+priv fn format_with_clock(me: SlackSelf, messages: Vec<SlackPast>, names: Map<str, str>, clock: SlackClock, root: str, full: bool) -> (str, Vec<str>) {
     let sorted = messages.clone()
     sorted.sort_by { a, b =>
         if (a.ts == root) != (b.ts == root) { if a.ts == root { .Less } else { .Greater } } else { by_ts(b.ts, a.ts) }
     }
-    let clock = slack_clock(zone)
     let kept: Vec<(str, str)> = []
     let room: u64 = 48_000
     for m in sorted {

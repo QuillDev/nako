@@ -20,17 +20,31 @@ priv fn PrivateHold.intact(mut h: PrivateHold) -> bool needs { std.sys.Fs } {
     let gone: Option<std.sys.Exit> = h.child[0].try_wait() ?? return false
     if gone is .Some(_) { return false }
     let state = (seat_privacy(h.root, now) ?? return false) ?? return false
-    now.instance == h.desk.instance && !state.shared && state.blocked && state.generation == h.generation
+    held_desktop(state, now.instance, h.desk.instance, h.generation)
+}
+
+priv fn held_desktop(state: SeatPrivacy, instance: str, expected: str, generation: str) -> bool {
+    instance == expected && !state.shared && state.blocked && state.generation == generation
 }
 
 /// Whether the work may go on. Asked right before every use of a secret.
-pub fn PrivateHold.is_good(mut h: PrivateHold) -> bool needs { std.sys.Fs, nako_agent.tools.ToolState } { !nako_agent.tools.ToolState.stopped(h.turn) && h.intact() }
+pub fn PrivateHold.is_good(mut h: PrivateHold) -> bool needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    if nako_agent.tools.ToolState.stopped(h.turn) { return false }
+    h.intact()
+}
 
 priv fn cleanup_mark(r: DesktopRoot, d: HostedDesktop) -> str { "${r.runtime_dir}/nako-waydesk-${d.name}/nako-cleanup" }
 
 priv fn drop_private(move h: PrivateHold) needs { std.sys.Process } {
     let PrivateHold { child, root: _, desk: _, generation: _, turn: _ } = move h
     Vec.drain_with(move child, { move c => std.sys.IoChild.abort(move c) })
+}
+
+priv fn may_sign_in(before: str, stopped: bool) -> bool { before != "" && !stopped }
+
+priv fn private_generation(said: str, state: SeatPrivacy, before: str) -> str fails { Refused } {
+    if said != "private\n" || state.shared || state.blocked || state.generation == before { fail refuse(PRIVACY_LOST) }
+    state.generation.clone()
 }
 
 /// Waits until the helper says the desktop is private, then checks that itself. Until this returns no secret has been used.
@@ -53,10 +67,8 @@ priv fn take_private(r: DesktopRoot, d: HostedDesktop, before: str, turn: str) -
         let open = try { h.child[0].read_stdout_within(mut said, 100_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
         if !open { fail refuse(PRIVACY_LOST) }
     }
-    if std.text.from_utf8_lossy(said.view_of()) != "private\n" { fail refuse(PRIVACY_LOST) }
     let state = seat_privacy(r, d)? ?? fail refuse(PRIVACY_LOST)
-    if state.shared || state.blocked || state.generation == before { fail refuse(PRIVACY_LOST) }
-    h.generation = state.generation.clone()
+    h.generation = private_generation(std.text.from_utf8_lossy(said.view_of()), state, before)?
     // If this server dies now, both servers keep refusing the desktop, since a form may be half filled in.
     std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cleanup_mark(r, d)), .CreateNew, 0o600)?)
     if !h.intact() { fail refuse(PRIVACY_LOST) }
@@ -69,12 +81,20 @@ priv fn end_private(move h: PrivateHold) -> bool needs { std.sys.Fs, std.sys.Pro
     h.child[0].close_stdin()
     let exit: Option<std.sys.Exit> = h.child[0].wait_within(HOLD_END_NS) ?? .None
     drop_private(move h)
+    can_resume(clean, exit)
+}
+
+priv fn can_resume(clean: bool, exit: Option<std.sys.Exit>) -> bool {
     clean && exit is .Some(.Code { code: 0 })
+}
+
+priv fn can_share(state: SeatPrivacy, generation: str) -> bool {
+    !state.shared && !state.blocked && state.generation == generation
 }
 
 priv fn share_again(r: DesktopRoot, d: HostedDesktop, generation: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
     let state = seat_privacy(r, d)? ?? fail refuse(PRIVACY_LOST)
-    if state.shared || state.blocked || state.generation != generation { fail refuse(PRIVACY_LOST) }
+    if !can_share(state, generation) { fail refuse(PRIVACY_LOST) }
     resume_sharing(r, d, realm)?
 }
 
@@ -88,7 +108,7 @@ pub fn with_private_desktop<R>(r: DesktopRoot, d: HostedDesktop, turn: str, labe
     let seat = lock_seat(r, d) ?? return PrivateEnd { result: .None, problem: "Desktop busy or changed. Try again." }
     defer SeatLock.release(move seat)
     let before = shared_generation(r, d) ?? ""
-    if before == "" || nako_agent.tools.ToolState.stopped(turn) { return PrivateEnd { result: .None, problem: "Desktop is unavailable." } }
+    if !may_sign_in(before, nako_agent.tools.ToolState.stopped(turn)) { return PrivateEnd { result: .None, problem: "Desktop is unavailable." } }
     pause_viewers(realm, r, d)
     let result: Option<R> = .None
     let shared = false
@@ -119,15 +139,20 @@ pub fn with_plain_desktop<R>(r: DesktopRoot, d: HostedDesktop, turn: str, work: 
 
 pub fn DeskViewer.shows(v: DeskViewer, r: DesktopRoot, d: HostedDesktop) -> bool { v.is_open() && v.root.root == r.root && v.name == d.name && v.desk_id == d.instance }
 
+pub fn DeskViewer.pause(mut v: DeskViewer, r: DesktopRoot, d: HostedDesktop) -> bool {
+    if !v.shows(r, d) || v.paused { return false }
+    v.paused = true
+    v.revision += 1
+    true
+}
+
 /// Lets go of the mouse, keyboard and picture of every open viewer. They keep their tickets and send nothing. A Dive call there stops now,
 /// not at the next tick, so even a short hold stops it.
 priv fn pause_viewers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop) needs { std.sys.Net, std.sys.Random } {
     realm.with_mutex { mut all =>
         for i in calls_on(all.dives, r, d) { all.dives.sessions[i].hold_for_sign_in() }
         for v in mut all.viewers {
-            if !v.shows(r, d) || v.paused { continue }
-            v.paused = true
-            v.revision += 1
+            if !v.pause(r, d) { continue }
             drop_video(mut v)
             let _ = send_event(mut v, .Release)
             DeskWire.say(mut v.control, "release")
@@ -146,12 +171,14 @@ priv fn name_pause(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot
 
 /// Lets the calls there go on, where their viewer got the desktop back.
 priv fn free_dives(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop, notice: str) {
-    realm.with_mutex { mut all =>
-        for i in calls_on(all.dives, r, d) {
-            let lease = all.dives.sessions[i].lease.id.clone()
-            let back = all.viewers.any({ v => v.dive == lease && v.is_open() && !v.paused })
-            all.dives.sessions[i].sign_in_over(notice, back)
-        }
+    realm.with_mutex { mut all => all.return_calls(r, d, notice) }
+}
+
+pub fn Realm.return_calls(mut all: Realm, r: DesktopRoot, d: HostedDesktop, notice: str) {
+    for i in calls_on(all.dives, r, d) {
+        let lease = all.dives.sessions[i].lease.id.clone()
+        let back = all.viewers.any({ v => v.dive == lease && v.is_open() && !v.paused })
+        all.dives.sessions[i].sign_in_over(notice, back)
     }
 }
 

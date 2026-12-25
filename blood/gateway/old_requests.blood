@@ -5,10 +5,14 @@ namespace nako_gateway
 @derive(sql.Row)
 priv struct OldEvent { message_id: Option<str>, thread_id: Option<str>, text: Option<str> }
 
+priv fn old_events(s: nako_agent.db.Session, channel: str, at: f64) -> Vec<OldEvent> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT m.message_id, m.thread_id, m.text FROM platform_events m WHERE m.profile = 'default' AND m.platform = 'slack' AND m.channel = $channel AND m.kind = 'message' AND m.user_id = ${s.user_id} AND m.backfilled = 0 AND m.at >= ${at - 90.0} AND m.at <= $at AND EXISTS (SELECT 1 FROM platform_events d WHERE d.profile = 'default' AND d.platform = 'slack' AND d.channel = $channel AND d.kind = 'decision' AND d.session_id = ${s.id} AND d.target_id = m.message_id)".query_as<OldEvent>()?
+}
+
 /// The one logged Slack message with these words that this chat answered. None when it isn't certain.
-priv fn old_slack_event(s: nako_agent.db.Session, channel: str, at: f64, said: str) -> Option<OldEvent> needs { sql.Db } fails { sql.Error } {
+priv fn old_slack_event(events: Vec<OldEvent>, said: str) -> Option<OldEvent> {
     let found: Option<OldEvent> = .None
-    for e in sql"SELECT m.message_id, m.thread_id, m.text FROM platform_events m WHERE m.profile = 'default' AND m.platform = 'slack' AND m.channel = $channel AND m.kind = 'message' AND m.user_id = ${s.user_id} AND m.backfilled = 0 AND m.at >= ${at - 90.0} AND m.at <= $at AND EXISTS (SELECT 1 FROM platform_events d WHERE d.profile = 'default' AND d.platform = 'slack' AND d.channel = $channel AND d.kind = 'decision' AND d.session_id = ${s.id} AND d.target_id = m.message_id)".query_as<OldEvent>()? {
+    for e in events {
         let text = e.text ?? ""
         if text == "" || (plain_words(text) != said && plain_words(replace_matches(text, r"\A<@[UW][A-Z0-9]+>\s*", regex.PcreOptions {}, { _ => "" })) != said) { continue }
         if found is .Some(_) { return .None }
@@ -24,6 +28,16 @@ priv fn old_snapshot(s: nako_agent.db.Session, actor: str, message: i64) -> Opti
     let chat: str = (s.chat_id ?? "").clone()
     if user == "" || chat == "" || s.hidden != 0 || (s.ended_at is .Some(_) && (s.end_reason ?? "") != "handoff") { return .None }
     let rows = sql"SELECT id, timestamp, content, sender_id FROM messages WHERE session_id = ${s.id} AND id <= $message AND ${sql.frag(SPOKEN)} AND role = 'user' AND sender_type = 'user' AND sender_id = $user ORDER BY id DESC LIMIT 2".query_as<SaidRow>()?
+    let ids: Vec<i64> = if s.source == "portal" { sql.column<i64>(sql"SELECT id FROM messages WHERE session_id = ${s.id} AND id < $message AND active = 1 AND ${sql.frag(SPOKEN)} AND (role = 'assistant' OR (role = 'user' AND sender_type = 'user' AND sender_id = $user)) ORDER BY id DESC LIMIT 6")? } else { [] }
+    let events: Vec<Vec<OldEvent>> = []
+    if s.source == "slack" { for r in rows { events.push(old_events(s, chat_channel(chat).clone(), r.timestamp)?) } }
+    let name = if is_shared_key(s.source, chat) { last_name(user)? } else { "" }
+    provide { AccessRows.Db } { old_request_from(AccessData {}, s, actor, message, rows, ids, events, name)? }
+}
+
+priv fn old_request_from(data: AccessData, s: nako_agent.db.Session, actor: str, message: i64, rows: Vec<SaidRow>, context: Vec<i64>, events: Vec<Vec<OldEvent>>, name: str) -> Option<Snapshot> needs { AccessRows } fails { sql.Error, Refused } {
+    let user = s.user_id ?? ""
+    let chat = s.chat_id ?? ""
     if rows.len() == 0 || rows[0].id != message { return .None }
     let current = spoken_body(s.source, rows[0].content ?? "")
     let before = if rows.len() > 1 { spoken_body(s.source, rows[1].content ?? "") } else { "" }
@@ -35,31 +49,31 @@ priv fn old_snapshot(s: nako_agent.db.Session, actor: str, message: i64) -> Opti
         let account = s.account_id.clone()
         if actor != "portal:$account" || account == "default" || user != "member" || chat == "inbox" || chat.starts_with("legacy-inbox-") { return .None }
         // A receipt names no sign-in, so one from before a new sign-in can't be trusted.
-        if (nako_agent.db.get_kv("portal:credential-generation:$account")? ?? "") != "" { return .None }
-        let role = nako_agent.db.get_kv("portal:role:$account")? ?? ""
+        if (AccessRows.get(data, "portal:credential-generation:$account")? ?? "") != "" { return .None }
+        let role = AccessRows.get(data, "portal:role:$account")? ?? ""
         if role != "user" && role != "admin" { return .None }
-        requester = one_line(nako_agent.db.get_kv("portal:name:$account")? ?? "")
+        requester = one_line(AccessRows.get(data, "portal:name:$account")? ?? "")
         if requester == "" { requester = "Portal member" }
-        origin = json_with(origin, "profile", json_opt(nako_agent.db.get_kv("portal:work-scope:${s.id}")?))
-        if nako_agent.db.get_kv("portal:google-history:$account:$chat")? is .Some(_) {
+        origin = json_with(origin, "profile", json_opt(AccessRows.get(data, "portal:work-scope:${s.id}")?))
+        if AccessRows.get(data, "portal:google-history:$account:$chat")? is .Some(_) {
             origin = json_with(origin, "currentOnly", .Bool { value: true })
             before = ""
         } else {
             let ids: Vec<std.json.Value> = []
-            for id in sql.column<i64>(sql"SELECT id FROM messages WHERE session_id = ${s.id} AND id < $message AND active = 1 AND ${sql.frag(SPOKEN)} AND (role = 'assistant' OR (role = 'user' AND sender_type = 'user' AND sender_id = $user)) ORDER BY id DESC LIMIT 6")? { ids.push(std.json.Value.from_i64(id)) }
+            for id in context { ids.push(std.json.Value.from_i64(id)) }
             origin = json_with(origin, "contextIds", json_list(ids))
         }
     } else {
         if (s.source != "slack" && s.source != "discord") || s.account_id != "default" { return .None }
-        let from = request_sender(s, actor)? ?? return .None
+        let from = request_sender_from(data, s, actor, name)? ?? return .None
         requester = from.0.clone()
         place = from.1.clone()
     }
     if s.source == "slack" {
-        let channel: str = chat_channel(chat).clone()
+        if events.len() < rows.len() { return .None }
         let dm = (s.chat_type ?? "") == "dm"
         let thread: Option<str> = .None
-        if current != "" && old_slack_event(s, channel, rows[0].timestamp, current)? is .Some(e) && is_timestamp(e.message_id ?? "", 12, 6) {
+        if current != "" && old_slack_event(events[0], current) is .Some(e) && is_timestamp(e.message_id ?? "", 12, 6) {
             let id: str = (e.message_id ?? "").clone()
             origin = json_with(origin, "external", json_object(["id", "bot", "workspace"], [json_str(id), .Null, .Null]))
             thread = if e.thread_id is .Some(_) { e.thread_id.clone() } else if dm { .None } else { .Some(id) }
@@ -67,7 +81,7 @@ priv fn old_snapshot(s: nako_agent.db.Session, actor: str, message: i64) -> Opti
         if thread is .Some(t) && !is_timestamp(t, 12, 6) { return .None }
         // The message before counts only when it was said in the same thread.
         if before != "" {
-            let same = match old_slack_event(s, channel, rows[1].timestamp, before)? { .Some(e) => (if e.thread_id is .Some(_) || dm { e.thread_id.clone() } else { e.message_id.clone() }) == thread, .None => false }
+            let same = match old_slack_event(events[1], before) { .Some(e) => (if e.thread_id is .Some(_) || dm { e.thread_id.clone() } else { e.message_id.clone() }) == thread, .None => false }
             if !same { before = "" }
         }
         origin = json_with(origin, "thread", json_opt(thread))
@@ -76,25 +90,32 @@ priv fn old_snapshot(s: nako_agent.db.Session, actor: str, message: i64) -> Opti
     .Some(Snapshot { origin, requester, place, ask: if ask == "" { "See the original conversation for this request." } else { ask } })
 }
 
+priv struct OldReceipt { id: str, actor: str, kind: str, session: str, message: i64, created: f64 }
+
+priv fn parse_old_receipt(key: str, value: str) -> Option<OldReceipt> {
+    let v = std.json.Value.parse(value) ?? return .None
+    let a = json_get(v, "action")
+    let id = json_text(v, "id") ?? return .None
+    let actor = json_text(v, "requester") ?? return .None
+    let expires = time_ms(json_text(v, "expires") ?? "") ?? return .None
+    let kind = json_text(a, "kind") ?? return .None
+    let from = json_text(a, "session") ?? return .None
+    let message = json_get(a, "message").as_i64() ?? return .None
+    if !text_matches("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", id) || !json_get(v, "posted").is_bool() || !text_matches(IDENTIFIER, from) || message < 1 || !only_keys(a, ["kind", "session", "message"]) { return .None }
+    let action = json_object(["kind", "session", "message"], [json_str(kind), json_str(from), std.json.Value.from_i64(message)])
+    if key != approval_key(actor, action) { return .None }
+    .Some(OldReceipt { id, actor, kind, session: from, message, created: expires.to_f64() / 1000.0 - 86_400.0 })
+}
+
 /// Saves every old help receipt that is still intact. One that is already in the inbox stays as it is.
 pub fn import_old_requests() needs { sql.Db } fails { sql.Error, Refused } {
     for row in nako_agent.db.kv_with_prefix("approval:")? {
-        let v = std.json.Value.parse(row.value) ?? continue
-        let a = json_get(v, "action")
-        let id = json_text(v, "id") ?? continue
-        let actor = json_text(v, "requester") ?? continue
-        let expires = time_ms(json_text(v, "expires") ?? "") ?? continue
-        let kind = json_text(a, "kind") ?? continue
-        let from = json_text(a, "session") ?? continue
-        let message = json_get(a, "message").as_i64() ?? continue
-        if !text_matches("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", id) || !json_get(v, "posted").is_bool() || !text_matches(IDENTIFIER, from) || message < 1 || !only_keys(a, ["kind", "session", "message"]) { continue }
-        let action = json_object(["kind", "session", "message"], [json_str(kind), json_str(from), std.json.Value.from_i64(message)])
-        if row.key != "approval:${sha256_hex(json_list([json_str(actor), action]).encode())}" { continue }
+        let receipt = parse_old_receipt(row.key, row.value) ?? continue
+        let id = receipt.id.clone()
         if sql"SELECT id FROM owner_requests WHERE id = $id".scalar_opt<str>()? is .Some(_) { continue }
-        let s = nako_agent.db.get_session(from)? ?? continue
-        if kind != "review_${s.source}_request" { continue }
-        let shot = old_snapshot(s, actor, message)? ?? continue
-        let created = expires.to_f64() / 1000.0 - 86_400.0
-        let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created) VALUES($id, ${s.id}, ${shot.origin.encode()}, ${shot.requester}, ${shot.place}, ${shot.ask}, $created) ON CONFLICT(id) DO NOTHING".exec()?
+        let s = nako_agent.db.get_session(receipt.session)? ?? continue
+        if receipt.kind != "review_${s.source}_request" { continue }
+        let shot = old_snapshot(s, receipt.actor, receipt.message)? ?? continue
+        let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created) VALUES($id, ${s.id}, ${shot.origin.encode()}, ${shot.requester}, ${shot.place}, ${shot.ask}, ${receipt.created}) ON CONFLICT(id) DO NOTHING".exec()?
     }
 }

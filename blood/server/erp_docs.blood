@@ -42,10 +42,9 @@ priv fn list_erp_docs(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<std.
     loop {
         if is_closing(realm) { fail StoreFault { why: "Nako is stopping" } }
         let said = ErpWeb.read("/erp-context?search=&page=$page&limit=$ERP_PAGE")?
-        let rows = if said.is_array() { said.clone() } else { nako_gateway.json_get(said, "data") }
-        if !rows.is_array() { fail StoreFault { why: "The ERP's list of documents can't be read" } }
-        out.append_move(json_items(rows))
-        if !nako_gateway.json_flag(nako_gateway.json_get(said, "pageInfo"), "hasNextPage") { return out }
+        let (items, more) = erp_doc_page(said)?
+        out.append_move(move items)
+        if !more { return out }
         page += 1
     }
 }
@@ -81,7 +80,7 @@ priv fn ErpSync.take(mut y: ErpSync, s: DocStore, id: str, item: std.json.Value)
     if is_linked_elsewhere(id)? { y.skipped += 1; y.settled(id); return }
     let name = nako_gateway.json_text(item, "title") ?? ""
     if !y.failed.contains(id) && !y.dirty.contains(id) && stored_doc(erp_doc_id(id))? is .Some(d) {
-        if d.trashed == 0 && d.version == cell_text(nako_gateway.json_get(item, "revision")) && d.modified_time == (nako_gateway.json_text(item, "updatedAt") ?? "") && d.name == name { y.skipped += 1; return }
+        if erp_unchanged(d, item, name) { y.skipped += 1; return }
     }
     let why = try { pull_erp_doc(s, id, y.rules, y.web)?; "" } catch {
         DirtyDoc { id: doc, dir, files } => { y.note_dirty(id, DirtyDoc { id: doc, dir, files }); return }
@@ -101,8 +100,8 @@ priv struct ErpStored { doc_id: str, remote_id: str }
 priv fn ErpSync.drop_missing(mut y: ErpSync, s: DocStore, listed: Set<str>)
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error }
 {
-    for d in sql"SELECT doc_id, remote_id FROM docs WHERE source = 'erp_context' AND trashed = 0".query_as<ErpStored>()? {
-        if listed.contains(d.remote_id) { continue }
+    let stored = sql"SELECT doc_id, remote_id FROM docs WHERE source = 'erp_context' AND trashed = 0".query_as<ErpStored>()?
+    for d in missing_erp(stored, listed) {
         try { s.trash(d.doc_id, "Removed from ERP Context")? } catch {
             DirtyDoc { id, dir, files } => { y.note_dirty(d.remote_id, DirtyDoc { id, dir, files }); continue }
             StoreFault { why } => fail StoreFault { why },
@@ -142,4 +141,18 @@ pub fn ErpSync.report(y: ErpSync, ms: i64) -> std.json.Value {
         ("source", js_text(ERP_SOURCE)), ("listed", std.json.Value.from_i64(y.listed)), ("pulled", std.json.Value.from_i64(y.pulled)), ("removed", std.json.Value.from_i64(y.removed)), ("skipped", std.json.Value.from_i64(y.skipped)),
         ("dirty_skipped", nako_gateway.json_list(y.left_alone)), ("pending_retries", std.json.Value.from_i64(y.failed.len().to_i64())), ("errors", nako_gateway.json_list(y.errors)), ("duration_ms", std.json.Value.from_i64(ms)),
     ])
+}
+
+priv fn missing_erp(stored: Vec<ErpStored>, listed: Set<str>) -> Vec<ErpStored> {
+    [d.clone() for d in stored if !listed.contains(d.remote_id)]
+}
+
+priv fn erp_unchanged(d: StoredDoc, item: std.json.Value, name: str) -> bool {
+    d.trashed == 0 && d.version == cell_text(nako_gateway.json_get(item, "revision")) && d.modified_time == (nako_gateway.json_text(item, "updatedAt") ?? "") && d.name == name
+}
+
+priv fn erp_doc_page(said: std.json.Value) -> (Vec<std.json.Value>, bool) fails { StoreFault } {
+    let rows = if said.is_array() { said.clone() } else { nako_gateway.json_get(said, "data") }
+    if !rows.is_array() { fail StoreFault { why: "The ERP's list of documents can't be read" } }
+    (json_items(rows), nako_gateway.json_flag(nako_gateway.json_get(said, "pageInfo"), "hasNextPage"))
 }

@@ -1,5 +1,4 @@
-/// Keeps a member's login folder in place while another server on a shared home runs a program with it. The TypeScript
-/// locks the same bytes of the same file, `<login folder>.lock`, in agent/src/providers/member-cli.ts.
+/// Keeps a member's login folder in place while another server on a shared home runs a program with it.
 namespace nako_agent.model
 
 /// The system lets go of it when this process dies. The empty file stays, since two servers could otherwise lock different files.
@@ -12,20 +11,27 @@ pub fn LoginLock.release(move l: LoginLock) needs { std.sys.Fs } {
 
 pub struct LoginInUse {}
 
+/// The bytes of the lock file a program holds while it uses the login, and those a removal needs: where they start and how many.
+priv const USE_BYTES: (u64, u64) = (0x40000002, 510)
+priv const REMOVAL_BYTES: (u64, u64) = (0x40000000, 512)
+
+/// The file two servers lock, or none when nothing else can use the login.
+priv fn lock_file(folder: str, shared: bool) -> Option<str> { if shared { .Some("$folder.lock") } else { .None } }
+
 priv const LOCK_WAIT_NS: u64 = 250_000_000
 
-priv fn open_login_lock(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder.lock"), .ReadWriteCreate, 0o644)?
+priv fn open_login_lock(file: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .ReadWriteCreate, 0o644)?
 }
 
 /// Takes it for a program about to use the login. Check that the login exists after this, not before. A refused removal
 /// holds the file for a moment, so this waits a little. Without a shared home it touches no file.
 pub fn lock_login_use(folder: str, shared: bool) -> LoginLock needs { std.sys.Fs, std.sys.Clock } fails { LoginInUse, std.sys.IoError } {
-    if !shared { return LoginLock { fd: .None } }
-    let fd = open_login_lock(folder)?
+    let .Some(file) = lock_file(folder, shared) else { return LoginLock { fd: .None } }
+    let fd = open_login_lock(file)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let deadline = std.sys.Clock.now() + LOCK_WAIT_NS
-    while (try std.sys.Fs.lock(fd, .RangeShared { start: 0x40000002u64, len: 510u64 })).is_err() {
+    while (try std.sys.Fs.lock(fd, .RangeShared { start: USE_BYTES.0, len: USE_BYTES.1 })).is_err() {
         if std.sys.Clock.now() >= deadline { fail LoginInUse {} }
         std.sys.Clock.sleep(std.time.millis(5))
     }
@@ -34,10 +40,10 @@ pub fn lock_login_use(folder: str, shared: bool) -> LoginLock needs { std.sys.Fs
 
 /// Takes it to remove the login, without waiting.
 pub fn lock_login_removal(folder: str, shared: bool) -> LoginLock needs { std.sys.Fs } fails { LoginInUse, std.sys.IoError } {
-    if !shared { return LoginLock { fd: .None } }
-    let fd = open_login_lock(folder)?
+    let .Some(file) = lock_file(folder, shared) else { return LoginLock { fd: .None } }
+    let fd = open_login_lock(file)?
     errdefer std.sys.Fs.close_quiet(move fd)
-    if (try std.sys.Fs.lock(fd, .RangeExclusive { start: 0x40000000u64, len: 512u64 })).is_err() { fail LoginInUse {} }
+    if (try std.sys.Fs.lock(fd, .RangeExclusive { start: REMOVAL_BYTES.0, len: REMOVAL_BYTES.1 })).is_err() { fail LoginInUse {} }
     LoginLock { fd: .Some(move fd) }
 }
 

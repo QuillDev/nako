@@ -81,12 +81,12 @@ pub fn project(rows: Vec<nako_agent.db.ShownRow>, results: bool) -> Vec<Entry> {
 }
 
 /// Names tools whose call sits before the window that was read.
-priv fn fill_tools(session: str, mut rows: Vec<Entry>) needs { sql.Db } fails { sql.Error } {
+priv fn fill_tools(k: Kept, session: str, mut rows: Vec<Entry>) needs { ChatRows } fails { sql.Error } {
     for e in mut rows {
         if e.role != "tool" || (e.context ?? "") != "" { continue }
         let id = e.tool_call_id.clone() ?? ""
         if id == "" { continue }
-        if nako_agent.db.tool_call_before(session, e.row_id, id)? is .Some(call) {
+        if ChatRows.call_before(k, session, e.row_id, id)? is .Some(call) {
             if call.name != "" { e.name = .Some(call.name.clone()) }
             e.context = .Some(tool_context(call.arguments))
         }
@@ -94,12 +94,12 @@ priv fn fill_tools(session: str, mut rows: Vec<Entry>) needs { sql.Db } fails { 
 }
 
 /// The prompts before a window that decide whether its silence markers and restatements show.
-priv fn prompt_context(session: str, first: i64, projected: Vec<Entry>) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+priv fn prompt_context(k: Kept, session: str, first: i64, projected: Vec<Entry>) -> Vec<Entry> needs { ChatRows } fails { sql.Error } {
     let latest: Option<Entry> = .None
     let before = first
     while true {
-        let batch = if latest.is_none() { nako_agent.db.message_window(session, .Before { id: before }, 1, .Prompt)? }
-            else { nako_agent.db.message_window(session, .Before { id: before }, 8, .PublishedPrompt)? }
+        let batch = if latest.is_none() { ChatRows.window(k, session, .Before { id: before }, 1, .Prompt)? }
+            else { ChatRows.window(k, session, .Before { id: before }, 8, .PublishedPrompt)? }
         let i = batch.rows.len()
         while i > 0 {
             i -= 1
@@ -128,13 +128,13 @@ priv fn prompt_context(session: str, first: i64, projected: Vec<Entry>) -> Vec<E
 }
 
 /// The rows after a window that decide whether its last reply ended the turn.
-priv fn following_context(session: str, after: i64, before: Vec<Entry>) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+priv fn following_context(k: Kept, session: str, after: i64, before: Vec<Entry>) -> Vec<Entry> needs { ChatRows } fails { sql.Error } {
     let private = false
     for e in before { if e.role == "user" { private = !published(e.display_kind) } }
     let out: Vec<Entry> = []
     let next = after
     while true {
-        let batch = nako_agent.db.message_window(session, .From { id: next }, 1, .Projected)?
+        let batch = ChatRows.window(k, session, .From { id: next }, 1, .Projected)?
         let one = project(batch.rows, false)
         if one.len() == 0 { break }
         let loud = !private || one[0].role != "assistant" || !is_silence_marker(one[0].text ?? "")
@@ -146,7 +146,7 @@ priv fn following_context(session: str, after: i64, before: Vec<Entry>) -> Vec<E
     out
 }
 
-priv fn visible_window(session: nako_agent.db.Session, rows: Vec<nako_agent.db.ShownRow>, has_before: bool, has_after: bool) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+priv fn visible_window(k: Kept, session: nako_agent.db.Session, rows: Vec<nako_agent.db.ShownRow>, has_before: bool, has_after: bool) -> Vec<Entry> needs { ChatRows } fails { sql.Error } {
     if rows.len() == 0 { return [] }
     let first = rows[0].id
     let last = rows[rows.len() - 1].id
@@ -156,14 +156,14 @@ priv fn visible_window(session: nako_agent.db.Session, rows: Vec<nako_agent.db.S
     for row in rows { if !member || truthy(row.tool_calls) is .None { source.push(row.clone()) } }
     let projected = project(source, false)
     if member { for e in mut projected { e.reasoning = .None } }
-    let context: Vec<Entry> = if has_before { prompt_context(session.id, first, projected)? } else { [] }
+    let context: Vec<Entry> = if has_before { prompt_context(k, session.id, first, projected)? } else { [] }
     let known = context.clone()
     known.append_cloned(projected)
-    let following: Vec<Entry> = if has_after { following_context(session.id, last + 1, known)? } else { [] }
+    let following: Vec<Entry> = if has_after { following_context(k, session.id, last + 1, known)? } else { [] }
     let current = move projected
     current.append_move(move following)
     if session.source == "portal" && (session.chat_id ?? "") == "inbox" {
-        let open = if context.len() > 0 { nako_agent.db.post_turn_open(session.id, context[context.len() - 1].row_id, first)? } else { false }
+        let open = if context.len() > 0 { ChatRows.post_open(k, session.id, context[context.len() - 1].row_id, first)? } else { false }
         mark_posts(mut current, open)
     }
     let all = move context
@@ -174,10 +174,10 @@ priv fn visible_window(session: nako_agent.db.Session, rows: Vec<nako_agent.db.S
 }
 
 /// The thread this one was handed off from, whose rows read as the same chat above it.
-priv fn handed_from(session: nako_agent.db.Session) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+priv fn handed_from(k: Kept, session: nako_agent.db.Session) -> Option<nako_agent.db.Session> needs { ChatRows } fails { sql.Error } {
     let parent_id = session.parent_session_id ?? ""
     if parent_id == "" || (session.chat_id ?? "") == "" || session.account_id == "" { return .None }
-    let .Some(parent) = nako_agent.db.get_session(parent_id)? else { return .None }
+    let .Some(parent) = ChatRows.session(k, parent_id)? else { return .None }
     if (parent.end_reason ?? "") != "handoff" || parent.chat_id != session.chat_id || parent.source != session.source || parent.account_id != session.account_id { return .None }
     let member = session.account_id != "default"
     if member && session.source != "portal" { return .None }
@@ -188,26 +188,30 @@ priv fn handed_from(session: nako_agent.db.Session) -> Option<nako_agent.db.Sess
 /// One page: the newest, the one before a row, or everything from a row on. Row ids grow across
 /// sessions, so the same cursor reads on in the thread this one came from.
 pub fn read_page(session: nako_agent.db.Session, before: Option<i64>, since: Option<i64>) -> Page needs { sql.Db } fails { sql.Error } {
+    provide { ChatRows.Db } { page_of(Kept {}, session, before, since)? }
+}
+
+priv fn page_of(k: Kept, session: nako_agent.db.Session, before: Option<i64>, since: Option<i64>) -> Page needs { ChatRows } fails { sql.Error } {
     let from = since ?? 0
     let forward = from > 0
-    let parent = handed_from(session)?
+    let parent = handed_from(k, session)?
     if forward && parent is .Some(older_thread) {
-        let start = nako_agent.db.message_window(session.id, .From { id: 1 }, 1, .All)?
+        let start = ChatRows.window(k, session.id, .From { id: 1 }, 1, .All)?
         if start.rows.len() > 0 && from < start.rows[0].id {
-            let older = read_page(older_thread, .None, since)?
+            let older = page_of(k, older_thread, .None, since)?
             if older.next.is_none() { older.next = .Some(start.rows[0].id) }
             return older
         }
     }
     let edge: nako_agent.db.WindowEdge = if forward { .From { id: from } } else { match before { .Some(id) => .Before { id }, .None => .Newest } }
-    let batch = nako_agent.db.message_window(session.id, edge, RAW_PAGE, .All)?
-    if parent is .Some(older_thread) && before.is_some() && batch.rows.len() == 0 { return read_page(older_thread, before, .None)? }
+    let batch = ChatRows.window(k, session.id, edge, RAW_PAGE, .All)?
+    if parent is .Some(older_thread) && before.is_some() && batch.rows.len() == 0 { return page_of(k, older_thread, before, .None)? }
     let first: i64 = if batch.rows.len() > 0 { batch.rows[0].id } else { from }
-    let own = own_page(session, batch, before, since, parent.is_some())?
+    let own = own_page(k, session, batch, before, since, parent.is_some())?
     // A thread that just started shows the end of the one before it too, so it opens as one chat.
     let whole = own.cursor == (if batch.rows.len() > 0 { first } else { 0 })
     if parent is .Some(older_thread) && before.is_none() && !forward && own.messages.len() < PAGE_MESSAGES && whole {
-        let older = read_page(older_thread, if own.cursor > 0 { .Some(own.cursor) } else { .None }, .None)?
+        let older = page_of(k, older_thread, if own.cursor > 0 { .Some(own.cursor) } else { .None }, .None)?
         own.cursor = older.cursor
         let messages = older.messages.clone()
         messages.append_cloned(own.messages)
@@ -216,45 +220,49 @@ pub fn read_page(session: nako_agent.db.Session, before: Option<i64>, since: Opt
     own
 }
 
-priv fn own_page(session: nako_agent.db.Session, batch: nako_agent.db.Window, before: Option<i64>, since: Option<i64>, continues: bool) -> Page needs { sql.Db } fails { sql.Error } {
+priv fn own_page(k: Kept, session: nako_agent.db.Session, batch: nako_agent.db.Window, before: Option<i64>, since: Option<i64>, continues: bool) -> Page needs { ChatRows } fails { sql.Error } {
     let from = since ?? 0
     let forward = from > 0
     let count = batch.rows.len()
-    let eligible = visible_window(session, batch.rows, forward || batch.more, if forward { batch.more } else { before.is_some() })?
+    let eligible = visible_window(k, session, batch.rows, forward || batch.more, if forward { batch.more } else { before.is_some() })?
     let first = if count > 0 { batch.rows[0].id } else { from }
     let last: Option<i64> = if count > 0 { .Some(batch.rows[count - 1].id) } else { .None }
-    let more_before = if forward { nako_agent.db.has_rows_before(session.id, first)? } else { batch.more }
+    let more_before = if forward { ChatRows.any_before(k, session.id, first)? } else { batch.more }
     let start = if forward { 0 } else { page_start(eligible) }
     let messages = eligible.slice(start, eligible.len())
-    if session.source == "slack" { readable_slack(mut messages)? }
-    if session.account_id == "default" { fill_tools(session.id, mut messages)? }
+    if session.source == "slack" { readable_slack(k, mut messages)? }
+    if session.account_id == "default" { fill_tools(k, session.id, mut messages)? }
     Page {
-        title: nako_agent.db.display_title(session)?, source: session.source.clone(),
+        title: ChatRows.title(k, session)?, source: session.source.clone(),
         cursor: if start > 0 { messages[0].row_id } else if more_before || continues { first } else { 0 },
         next: if forward && batch.more { .Some((last ?? 0) + 1) } else { .None },
         refresh_from: if messages.len() > 0 { .Some(messages[messages.len() - 1].row_id) } else { last },
-        last_active: nako_agent.db.last_shown_timestamp(session.id)?,
+        last_active: ChatRows.last_time(k, session.id)?,
         messages: move messages,
     }
 }
 
-priv fn answers_private_notice(session: str, e: Entry) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn answers_private_notice(k: Kept, session: str, e: Entry) -> bool needs { ChatRows } fails { sql.Error } {
     if e.role != "assistant" || !is_silence_marker(e.text ?? "") { return false }
-    let prompt = nako_agent.db.message_window(session, .Before { id: e.row_id }, 1, .Prompt)?
+    let prompt = ChatRows.window(k, session, .Before { id: e.row_id }, 1, .Prompt)?
     prompt.rows.len() > 0 && !published(prompt.rows[0].display_kind)
 }
 
 /// The last spoken messages, and the last tool calls among them.
 pub fn read_status(session: nako_agent.db.Session, last: i64, tools: i64) -> Status needs { sql.Db } fails { sql.Error } {
+    provide { ChatRows.Db } { status_of(Kept {}, session, last, tools)? }
+}
+
+priv fn status_of(k: Kept, session: nako_agent.db.Session, last: i64, tools: i64) -> Status needs { ChatRows } fails { sql.Error } {
     let before: nako_agent.db.WindowEdge = .Newest
     let spoken: Vec<Entry> = []
     while spoken.len() < last.to_u64() {
-        let batch = nako_agent.db.message_window(session.id, before, last, .Spoken)?
+        let batch = ChatRows.window(k, session.id, before, last, .Spoken)?
         if batch.rows.len() == 0 { break }
         let first = batch.rows[0].id
         let projected = project(batch.rows, true)
-        for e in mut projected { if answers_private_notice(session.id, e)? { e.display_kind = .Some("hidden") } }
-        let all: Vec<Entry> = if batch.more { prompt_context(session.id, first, projected)? } else { [] }
+        for e in mut projected { if answers_private_notice(k, session.id, e)? { e.display_kind = .Some("hidden") } }
+        let all: Vec<Entry> = if batch.more { prompt_context(k, session.id, first, projected)? } else { [] }
         all.append_move(move projected)
         let older: Vec<Entry> = []
         for e in opened_messages(all) { if e.row_id >= first && has_text(e) { older.push(e.clone()) } }
@@ -267,10 +275,10 @@ pub fn read_status(session: nako_agent.db.Session, last: i64, tools: i64) -> Sta
     let messages = spoken.slice(skip, spoken.len())
     if tools > 0 {
         let from = if messages.len() > 0 { messages[0].row_id } else { 0 }
-        let calls = project(nako_agent.db.recent_tools(session.id, from, tools)?, true)
-        fill_tools(session.id, mut calls)?
+        let calls = project(ChatRows.recent_tools(k, session.id, from, tools)?, true)
+        fill_tools(k, session.id, mut calls)?
         messages.append_move(move calls)
         messages.sort_by { a, b => a.row_id.cmp(b.row_id) }
     }
-    Status { title: nako_agent.db.display_title(session)?, source: session.source.clone(), last_active: nako_agent.db.last_shown_timestamp(session.id)?, messages: move messages }
+    Status { title: ChatRows.title(k, session)?, source: session.source.clone(), last_active: ChatRows.last_time(k, session.id)?, messages: move messages }
 }

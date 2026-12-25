@@ -74,8 +74,11 @@ pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0
 
 pub fn owner_session(id: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
     let .Some(row) = nako_agent.db.get_session(id)? else { return .None }
-    let member = row.source == "portal" && (row.user_id ?? "") == "member"
-    if row.account_id != "default" || member { .None } else { .Some(row) }
+    if is_owner_session(row) { .Some(row) } else { .None }
+}
+
+priv fn is_owner_session(row: nako_agent.db.Session) -> bool {
+    row.account_id == "default" && !(row.source == "portal" && (row.user_id ?? "") == "member")
 }
 
 /// The chat behind a session the owner has in the Portal.
@@ -109,13 +112,27 @@ priv fn listed_start(row: nako_agent.db.Session) -> f64 {
     if woke > row.started_at { woke } else { row.started_at }
 }
 
+/// None means the owner. A member with the default account must never inherit the owner's chats.
+priv fn visible_chats(move rows: Vec<nako_agent.db.Session>, member: Option<str>) -> Vec<nako_agent.db.Session> {
+    rows.retain { row => match member {
+        .Some(account) => is_member_chat(row, account),
+        .None => row.source == "portal" && row.hidden == 0 && is_owner_session(row),
+    } }
+    rows
+}
+
+priv fn portal_chat_rows(member: Option<str>, archived: bool = false, snoozed: bool = false) -> Vec<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+    let filter = nako_agent.db.SessionFilter { source: "portal", account_id: member.clone() ?? "default", archived, snoozed, limit: 300 }
+    visible_chats(nako_agent.db.list_sessions(filter)?, member)
+}
+
 pub fn list_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> Vec<SessionRow>
     needs { sql.Db, PortalStore, std.sys.Clock } fails { sql.Error }
 {
     let out: Vec<SessionRow> = []
     let members = chat_groups()?
     let notes = thread_notes()?
-    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", limit: 300 })? {
+    for row in portal_chat_rows(.None)? {
         let first = nako_agent.db.first_message(row)?
         let title = listed(row, first.preview)
         let inbox = (row.chat_id ?? "") == INBOX
@@ -138,7 +155,7 @@ pub fn list_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> 
 
 pub fn archived_chats() -> Vec<ArchivedSession> needs { sql.Db } fails { sql.Error } {
     let out: Vec<ArchivedSession> = []
-    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", archived: true, limit: 300 })? {
+    for row in portal_chat_rows(.None, true)? {
         out.push(ArchivedSession { id: row.id.clone(), title: listed(row, nako_agent.db.first_message(row)?.preview), started_at: listed_start(row) })
     }
     out
@@ -146,7 +163,7 @@ pub fn archived_chats() -> Vec<ArchivedSession> needs { sql.Db } fails { sql.Err
 
 pub fn snoozed_chats() -> Vec<SnoozedSession> needs { sql.Db } fails { sql.Error } {
     let out: Vec<SnoozedSession> = []
-    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", snoozed: true, limit: 300 })? {
+    for row in portal_chat_rows(.None, false, true)? {
         out.push(SnoozedSession { id: row.id.clone(), title: listed(row, nako_agent.db.first_message(row)?.preview), started_at: listed_start(row), snoozed_until: row.snoozed_until ?? 0.0 })
     }
     out
@@ -357,13 +374,27 @@ priv fn idle_since() -> f64 needs { std.sys.Clock } { nako_agent.db.now() - 86_4
 priv fn delete_idle(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.db.Session, home: str, server: str)
     needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error }
 {
-    if Gateway.is_running(row.id) || nako_agent.db.is_claimed(row)? { return }
-    if server == "" { return delete_live(realm, row, home)? }
+    let busy = Gateway.is_running(row.id)
+    match idle_action(server, busy, !busy && nako_agent.db.is_claimed(row)?) {
+        .Keep => return,
+        .Delete => return delete_live(realm, row, home)?,
+        .Claim => {}
+    }
     // Held while deleting, so another server can't start a turn in the chat meanwhile.
     let claim = nako_agent.db.take_claim(row, server, nako_gateway.random_hex(16) ?? return)? ?? return
     defer { let _ = (try nako_agent.db.release_claim(claim)).ok() }
     // Another server may have used, pinned or snoozed it since the list was read.
-    if nako_agent.db.idle_temporary_chats(idle_since())?.any({ r => r.id == row.id }) { delete_live(realm, row, home)? }
+    if nako_agent.db.get_session(row.id)? is .Some(current) && still_idle(current, idle_since()) { delete_live(realm, row, home)? }
+}
+
+priv enum IdleAction { Keep, Delete, Claim }
+
+priv fn idle_action(server: str, busy: bool, claimed: bool) -> IdleAction {
+    if busy || claimed { .Keep } else if server == "" { .Delete } else { .Claim }
+}
+
+priv fn still_idle(row: nako_agent.db.Session, cutoff: f64) -> bool {
+    row.temporary == 1 && row.ended_at.is_none() && row.pinned == 0 && row.snoozed_until.is_none() && row.last_activity_at is .Some(at) && at < cutoff
 }
 
 /// What a chat is told and who said it: the owner, or the thread `from`.

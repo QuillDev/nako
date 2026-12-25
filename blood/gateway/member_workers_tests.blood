@@ -1,42 +1,43 @@
-/// Which private workers a member's Portal chat reaches, and when their access ends.
 namespace nako_gateway
 
-/// Ann's open chat under her current work scope, and where it answers.
-priv fn member_place(chat: str) -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
-    let s = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("member"), account_id: "ann" })?
-    let scope = portal_scope(get_config()?, "ann", true, work_accounts("ann")?) ?? ""
-    nako_agent.db.set_kv("portal:work-scope:${s.id}", scope)?
-    (s.id.clone(), json_object(["source", "chat", "user", "account", "generation", "message", "external", "thread", "profile", "session"],
-        [json_str("portal"), json_str(chat), json_str("member"), json_str("ann"), .Null, std.json.Value.from_i64(1), .Null, .Null, json_str(scope), json_str(s.id)]).encode())
+priv fn ann_chat() -> nako_agent.db.Session {
+    nako_agent.db.Session { account_id: "ann", ..tool_session("one", "portal", "thread", "member") }
 }
 
-priv fn may_open(route: str, args: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    try { let _ = open_worker(route, parse_json(args)?)?; "opened" } catch { Refused { why } => why, e => fail e }
+priv fn check_worker(data: AccessData, row: nako_agent.db.Session, o: RequestOrigin) -> nako_agent.db.Session needs { AccessRows } fails { sql.Error, Refused } {
+    let live = request_recipient(row, o, member_from(data, o.account)?, AccessRows.get(data, "portal:credential-generation:ann")?)
+    worker_parent(data, config_from(data)?, o, live)?
 }
 
 test "a member's worker acts only for the chat that opened it, and only while that chat keeps its access" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        seed_agent()?
-        nako_agent.db.set_kv("portal:role:ann", "user")?
-        let (mine, route) = member_place("one")?
-        let (_, other) = member_place("two")?
-        let made = open_worker(route, parse_json("{\"brief\":\"count them\"}")?)?
-        let worker = nako_agent.db.get_session(made.id)? ?? fail Refused { why: "no worker" }
-        assert worker.hidden != 0 && made.parent == mine && work_place(route, made.id, "")?.parent.id == mine
-        assert may_open(route, "{\"brief\":\"again\",\"to\":\"${made.id}\"}")? == "opened"
-        assert may_open(other, "{\"brief\":\"again\",\"to\":\"${made.id}\"}")? == "Worker unavailable" && may_open(route, "{\"brief\":\"again\",\"to\":\"$mine\"}")? == "Worker unavailable"
-        assert may_open(route, "{\"brief\":\" /stop\"}")?.starts_with("Use a text brief") && may_open(route, "{\"brief\":\"x\",\"reply_to\":\"slack:C1:1.0\"}")?.starts_with("Use a text brief")
-        assert member_may_call(worker)
-
-        let config = nako_agent.db.get_kv("config:default")? ?? ""
-        for (key, value) in [("portal:role:ann", "former"), ("portal:credential-generation:ann", "new"), ("portal:work-scope:$mine", "another"), ("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6"), ("config:default", json_with(parse_json(config)?, "slack", json_with(get_config()?.slack(), "coworker_access", .Bool { value: false })).encode())] {
-            let was = nako_agent.db.get_kv(key)?
-            nako_agent.db.set_kv(key, value)?
-            assert !member_may_call(worker) && may_open(route, "{\"brief\":\"more\"}")? == "Chat unavailable"
-            match was { .Some(old) => nako_agent.db.set_kv(key, old)?, .None => nako_agent.db.delete_kv(key)? }
-            assert member_may_call(worker)
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        let c = config_from(data)?
+        let mine = ann_chat()
+        let scope = portal_scope(c, "ann", true, WorkAccounts.none()) ?? fail bad_origin()
+        data.values.insert("portal:role:ann", "user")
+        data.values.insert("portal:work-scope:one", scope.clone())
+        let raw = parse_json(r#"{"source":"portal","chat":"thread","user":"member","account":"ann","generation":null,"message":1,"external":null,"thread":null,"session":"one"}"#)?
+        let o = read_request_origin(json_with(raw, "profile", json_str(scope)).encode())?
+        let parent = check_worker(data, mine, o)?
+        let args = parse_json(r#"{"brief":"count them"}"#)?
+        assert worker_brief(args)? == "count them"
+        let made = worker_session(o, parent, "worker:123", args)
+        assert made.hidden && made.archived && made.account_id == "ann" && made.user_id == .Some("member")
+        let worker = nako_agent.db.Session { hidden: 1, account_id: made.account_id.clone(), user_id: made.user_id.clone(), ..chat_row("w", made.source, made.chat_id ?? "") }
+        assert worker_chat(worker, o) == .Some("worker:123") && worker_belongs_to(parent, "one")
+        assert !worker_belongs_to(parent, "two") && worker_chat(mine, o) is .None
+        assert worker_chat(nako_agent.db.Session { account_id: "other", ..worker.clone() }, o) is .None
+        for bad in [r#"{"brief":" /stop"}"#, r#"{"brief":"x","reply_to":"slack:C1:1.0"}"#] {
+            let invalid = parse_json(bad)?
+            assert (try worker_brief(invalid)) is .Err(Refused { why }) && why.starts_with("Use a text brief")
         }
-        let _ = sql"UPDATE sessions SET ended_at = 5, end_reason = 'closed' WHERE id = $mine".exec()?
-        assert !member_may_call(worker) && may_open(route, "{\"brief\":\"more\"}")? == "Chat unavailable"
+        for (key, value) in [("portal:role:ann", "former"), ("portal:credential-generation:ann", "new"), ("portal:work-scope:one", "another"), ("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6"), ("config:default", json_with(c.root, "slack", json_with(c.slack(), "coworker_access", .Bool { value: false })).encode())] {
+            let changed = data.clone()
+            changed.values.insert(key.clone(), value.clone())
+            assert (try { check_worker(changed, mine, o)?.id } catch { Refused { why } => why, e => fail e }) == "Chat unavailable"
+            assert check_worker(data, mine, o)?.id == "one"
+        }
+        assert (try { check_worker(data, nako_agent.db.Session { ended_at: .Some(5.0), ..mine }, o)?.id } catch { Refused { why } => why, e => fail e }) == "Chat unavailable"
     }
 }

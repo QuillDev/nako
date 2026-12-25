@@ -19,19 +19,19 @@ priv fn number_text(schema: std.json.Value, key: str) -> Option<str> {
     match schema.get_view(key) { .Some(v) => match v { .Number { value } => .Some(value.text.clone()), _ => .None }, .None => .None }
 }
 
-/// The value with defaults filled in. Problems are added to `issues`, and the value is then unused.
-priv fn conform(value: Option<std.json.Value>, schema: std.json.Value, path: str, depth: u64, mut issues: Vec<Issue>) -> std.json.Value {
+/// The value with defaults filled in. `is_url` tells whether some text is a web address. Problems are added to `issues`, and the value is then unused.
+priv fn conform(value: Option<std.json.Value>, schema: std.json.Value, path: str, depth: u64, is_url: (str) -> bool from { is_url }, mut issues: Vec<Issue>) -> std.json.Value {
     let given = value.clone() ?? std.json.Value.Null
     if schema.get_view("anyOf") is .Some(branches) {
         // A value that may also be null has only its own shape's problems.
         if branches.len() == 2 && arg_text(branches.at(1) ?? std.json.Value.Null, "type") == "null" {
-            return if value.is_some() && given.is_null() { given } else { conform(value, branches.at(0) ?? std.json.Value.Null, path, depth, mut issues) }
+            return if value.is_some() && given.is_null() { given } else { conform(value, branches.at(0) ?? std.json.Value.Null, path, depth, is_url, mut issues) }
         }
         let near: Vec<Vec<Issue>> = []
         for i in 0..branches.len() {
             let tried: Vec<Issue> = []
             let branch = branches.at(i) ?? std.json.Value.Null
-            let out = conform(value, branch, path, depth, mut tried)
+            let out = conform(value, branch, path, depth, is_url, mut tried)
             if tried.len() == 0 { return out }
             if tried.all({ t => t.soft }) { near.push(tried) }
         }
@@ -105,7 +105,7 @@ priv fn conform(value: Option<std.json.Value>, schema: std.json.Value, path: str
         }
         if arg_text(schema, "format") == "uri" {
             let url = nako_agent.text.trim(given.as_str() ?? "")
-            if (try std.url.parse(url)).ok() is .Some(_) { return text(url.replace("\t", "").replace("\n", "").replace("\r", "")) }
+            if is_url(url) { return text(url.replace("\t", "").replace("\n", "").replace("\r", "")) }
             issues.push(Issue { depth, path: path.clone(), message: "Invalid URL", soft: true })
         }
         return given
@@ -119,11 +119,11 @@ priv fn conform(value: Option<std.json.Value>, schema: std.json.Value, path: str
                 issues.push(Issue { depth, path: path.clone(), message: "$size${places.len()} items", soft: true })
                 return given
             }
-            for i in 0..given.len() { out.push(conform((try given.at(i)).ok(), places.at(i) ?? std.json.Value.Null, "$path[$i]", depth + 1, mut issues)) }
+            for i in 0..given.len() { out.push(conform((try given.at(i)).ok(), places.at(i) ?? std.json.Value.Null, "$path[$i]", depth + 1, is_url, mut issues)) }
             return .List { items: move out }
         }
         let item = schema.get("items") ?? std.json.object().finish()
-        for i in 0..given.len() { out.push(conform((try given.at(i)).ok(), item, "$path[$i]", depth + 1, mut issues)) }
+        for i in 0..given.len() { out.push(conform((try given.at(i)).ok(), item, "$path[$i]", depth + 1, is_url, mut issues)) }
         if number_text(schema, "minItems") is .Some(least) && given.len() < (std.num.parse_u64(least) ?? 0) {
             issues.push(Issue { depth, path: path.clone(), message: "Too small: expected array to have >=$least items", soft: true })
         }
@@ -148,7 +148,7 @@ priv fn conform(value: Option<std.json.Value>, schema: std.json.Value, path: str
                     if !needed { continue }
                 }
                 let at = if path == "" { key.clone() } else { "$path.$key" }
-                out.push(key, conform(found, rule, at, depth + 1, mut issues))
+                out.push(key, conform(found, rule, at, depth + 1, is_url, mut issues))
             }
         }
         if schema.get_view("additionalProperties") is .Some(more) && more.as_bool() == .Some(false) && given is .Object { keys, .. } {
@@ -163,7 +163,7 @@ priv fn conform(value: Option<std.json.Value>, schema: std.json.Value, path: str
         for i in 0..keys.len() {
             let key = keys.get(i).clone()
             let at = if matches("[^A-Za-z0-9_$$]", key) { "$path[${std.json.encode(key)}]" } else if path == "" { key.clone() } else { "$path.$key" }
-            out.push(key, conform(.Some(values.get(i).clone()), rule.to_owned(), at, depth + 1, mut issues))
+            out.push(key, conform(.Some(values.get(i).clone()), rule.to_owned(), at, depth + 1, is_url, mut issues))
         }
         return out.finish()
     }
@@ -218,9 +218,13 @@ pub fn coerce_args(args: std.json.Value, schema: std.json.Value) -> std.json.Val
     }
 }
 
-pub fn check_args(name: str, args: std.json.Value, schema: std.json.Value) -> Checked {
+priv fn is_address(raw: str) -> bool { (try std.url.parse(raw)).is_ok() }
+
+pub fn check_args(name: str, args: std.json.Value, schema: std.json.Value) -> Checked { read_args(name, args, schema, { s => is_address(s) }) }
+
+priv fn read_args(name: str, args: std.json.Value, schema: std.json.Value, is_url: (str) -> bool from { is_url }) -> Checked {
     let issues: Vec<Issue> = []
-    let value = conform(.Some(coerce_args(args, schema)), schema, "", 0, mut issues)
+    let value = conform(.Some(coerce_args(args, schema)), schema, "", 0, is_url, mut issues)
     if issues.len() == 0 { return Checked { value: move value, problem: .None } }
     issues.sort_by { a, b => a.depth.cmp(b.depth) }
     let lines: Vec<str> = []

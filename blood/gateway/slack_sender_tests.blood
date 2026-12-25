@@ -1,14 +1,14 @@
 namespace nako_gateway
 
 /// Answers from a table keyed by method and the person or channel asked about.
-priv layer SlackWeb.Canned(table: str): SlackWeb {
+priv layer SlackWeb.Canned: SlackWeb {
     fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
     fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
     fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
     fn send(method: str, body: std.json.Value, _as_app: bool) -> SlackReply fails { Refused } {
         let about = json_text(body, "user") ?? json_text(body, "users") ?? json_text(body, "channel") ?? ""
         let cursor = json_text(body, "cursor") ?? ""
-        let found = json_get(parse_json(table)?, if cursor.len() > 0 { "$method $about $cursor" } else { "$method $about" })
+        let found = json_get(parse_json(if method == "users.list" { users_table() } else { slack_table() })?, if cursor.len() > 0 { "$method $about $cursor" } else { "$method $about" })
         if found.is_null() { fail Refused { why: "unexpected $method $about" } }
         SlackReply { status: 200, retry_after: 1, body: found }
     }
@@ -17,6 +17,10 @@ priv layer SlackWeb.Canned(table: str): SlackWeb {
 priv const HUMAN: str = r#""is_bot":false,"deleted":false,"is_restricted":false,"is_ultra_restricted":false"#
 priv const CHANNEL: str = r#""is_channel":true,"is_member":true,"is_im":false,"is_mpim":false,"is_private":true,"is_ext_shared":false"#
 
+priv fn users_table() -> str {
+    r#"{"users.list ":{"ok":true,"members":[{"id":"UMATE","name":"jl","real_name":"Jules Lee","profile":{"display_name":"JJ"}},{"id":"UGONE","real_name":"Jules Gone","deleted":true},{"id":"UBOT2","real_name":"Helper","is_bot":true}],"response_metadata":{"next_cursor":"more"}},"users.list  more":{"ok":true,"members":[{"id":"UOTHER","real_name":"Jules Wong"},{"id":"UMATE","real_name":"Jules Lee"}],"response_metadata":{"next_cursor":""}}}"#
+}
+
 priv fn slack_table() -> str {
     "{\"users.info UMATE\":{\"ok\":true,\"user\":{\"id\":\"UMATE\",\"team_id\":\"TEAM\",$HUMAN}},\"users.info UOUT\":{\"ok\":true,\"user\":{\"id\":\"UOUT\",\"team_id\":\"TOTHER\",$HUMAN}},\"users.info UVAGUE\":{\"ok\":true,\"user\":{\"id\":\"UVAGUE\",\"team_id\":\"TEAM\",\"deleted\":false}},\"users.info UODD\":{\"ok\":true,\"user\":{\"id\":\"UODD\",\"team_id\":\"TEAM\",\"is_stranger\":\"yes\",$HUMAN}},\"users.info UOWNER\":{\"ok\":true,\"user\":{\"id\":\"UOWNER\",\"team_id\":\"TEAM\",$HUMAN}},\"conversations.info C1\":{\"ok\":true,\"channel\":{\"id\":\"C1\",\"is_shared\":false,$CHANNEL}},\"conversations.info C2\":{\"ok\":true,\"channel\":{\"id\":\"C2\",\"is_shared\":true,$CHANNEL}},\"conversations.info C3\":{\"ok\":true,\"channel\":{\"id\":\"C3\",\"is_shared\":false,$CHANNEL}},\"conversations.members C1\":{\"ok\":true,\"members\":[\"UOWNER\"],\"response_metadata\":{\"next_cursor\":\"n\"}},\"conversations.members C1 n\":{\"ok\":true,\"members\":[\"UMATE\",\"UOUT\",\"UVAGUE\",\"UODD\"]},\"conversations.members C3\":{\"ok\":true,\"members\":[\"UOWNER\"]},\"conversations.open UMATE\":{\"ok\":true,\"channel\":{\"id\":\"D7\"}},\"conversations.open UOWNER\":{\"ok\":true,\"channel\":{\"id\":\"D1\"}}}"
 }
@@ -24,34 +28,33 @@ priv fn slack_table() -> str {
 priv fn test_self() -> SlackSelf { SlackSelf { team: "TEAM", bot_user: "UBOT", my_account: "UOWNER" } }
 
 /// The key a teammate gets in a channel right now, or "" when they get none.
-priv fn key_for(user: str, channel: str, base: str) -> str needs { sql.Db, SlackWeb } fails { sql.Error, Refused } {
-    let c = get_config()?
+priv fn key_for(data: AccessData, user: str, channel: str, base: str) -> str needs { AccessRows, SlackWeb } fails { sql.Error, Refused } {
+    let c = config_from(data)?
     let f = slack_facts(test_self(), user, channel)?
-    let who = slack_identity(c, test_self(), user, channel)?
-    if !slack_in_workspace(c, test_self(), who, f)? { return "" }
-    let suffix = slack_suffix(c, test_self(), who, f, .Some(Workspace { channel: .Some(channel.clone()), linked_turn: .None }))? ?? return ""
+    let who = identity_from(data, c, test_self(), user, channel)?
+    if !workspace_from(data, c, test_self(), who, f)? { return "" }
+    let suffix = suffix_from(data, c, test_self(), who, f, .Some(Workspace { channel: .Some(channel.clone()), linked_turn: .None }))? ?? return ""
     "$base$suffix"
 }
 
 test "a teammate gets a chat only where Slack confirms them and the whole audience" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), SlackWeb.Canned(slack_table()) } {
-        seed_access()?
-        let _ = access_add("slack-users", ["UOUT", "UVAGUE", "UODD"])?
-        assert key_for("UMATE", "C1", "C1:17.1")?.starts_with("C1:17.1:guest:p")
-        assert key_for("UMATE", "D7", "D7")?.starts_with("D7:guest:p")
+    provide { AccessRows.Memory, SlackWeb.Canned } {
+        let data = test_access()
+        data.values.insert("access:default:slack-users", r#"["UOWNER", "UMATE", "UOUT", "UVAGUE", "UODD"]"#)
+        assert key_for(data, "UMATE", "C1", "C1:17.1")?.starts_with("C1:17.1:guest:p")
+        assert key_for(data, "UMATE", "D7", "D7")?.starts_with("D7:guest:p")
         // Someone else's DM, a channel shared outside, one they aren't in, another workspace, and an incomplete profile.
-        assert key_for("UMATE", "D1", "D1")? == ""
-        assert key_for("UMATE", "C2", "C2:17.1")? == ""
-        assert key_for("UMATE", "C3", "C3:17.1")? == ""
-        assert key_for("UOUT", "C1", "C1:17.1")? == ""
-        assert key_for("UVAGUE", "C1", "C1:17.1")? == ""
-        assert key_for("UODD", "C1", "C1:17.1")? == ""
+        assert key_for(data, "UMATE", "D1", "D1")? == ""
+        assert key_for(data, "UMATE", "C2", "C2:17.1")? == ""
+        assert key_for(data, "UMATE", "C3", "C3:17.1")? == ""
+        assert key_for(data, "UOUT", "C1", "C1:17.1")? == ""
+        assert key_for(data, "UVAGUE", "C1", "C1:17.1")? == ""
+        assert key_for(data, "UODD", "C1", "C1:17.1")? == ""
     }
 }
 
 test "a name finds a person only when exactly one active person goes by it, across every page" {
-    let table = r#"{"users.list ":{"ok":true,"members":[{"id":"UMATE","name":"jl","real_name":"Jules Lee","profile":{"display_name":"JJ"}},{"id":"UGONE","real_name":"Jules Gone","deleted":true},{"id":"UBOT2","real_name":"Helper","is_bot":true}],"response_metadata":{"next_cursor":"more"}},"users.list  more":{"ok":true,"members":[{"id":"UOTHER","real_name":"Jules Wong"},{"id":"UMATE","real_name":"Jules Lee"}],"response_metadata":{"next_cursor":""}}}"#
-    provide { SlackWeb.Canned(table) } {
+    provide { SlackWeb.Canned } {
         assert slack_recipient("Jules")? is .None
         for name in ["jules lee", "JL", "jj"] { assert slack_recipient(name)? == .Some("UMATE") }
         assert slack_recipient("wong")? is .None && slack_recipient("Jules Wong")? == .Some("UOTHER")
@@ -60,31 +63,31 @@ test "a name finds a person only when exactly one active person goes by it, acro
 }
 
 test "a reply is held once access changes after the question was asked" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), SlackWeb.Canned(slack_table()) } {
-        seed_access()?
+    provide { AccessRows.Memory, SlackWeb.Canned } {
+        let data = test_access()
         let me = test_self()
-        let chat = key_for("UMATE", "C1", "C1:17.1")?
+        let chat = key_for(data, "UMATE", "C1", "C1:17.1")?
         let f = slack_facts(me, "UMATE", "C1")?
-        assert slack_chat_current(me, chat, f, .None)?
-        assert !slack_chat_current(me, chat, slack_facts(me, "UOWNER", "C1")?, .None)?
-        assert !slack_chat_current(me, chat.replace("C1:", "C3:"), slack_facts(me, "UMATE", "C3")?, .None)?
-        let _ = access_add("slack-blocked", ["UMATE"])?
-        assert !slack_chat_current(me, chat, f, .None)?
-        let _ = access_remove("slack-blocked", ["UMATE"])?
-        nako_agent.db.set_kv("config:default", TEST_CONFIG.replace("\"read\"", "\"write\""))?
-        assert !slack_chat_current(me, chat, f, .None)?
+        assert chat_current_from(data, me, chat, f, .None)?
+        assert !chat_current_from(data, me, chat, slack_facts(me, "UOWNER", "C1")?, .None)?
+        assert !chat_current_from(data, me, chat.replace("C1:", "C3:"), slack_facts(me, "UMATE", "C3")?, .None)?
+        data.values.insert("access:default:slack-blocked", r#"["UMATE"]"#)
+        assert !chat_current_from(data, me, chat, f, .None)?
+        let _ = data.values.remove("access:default:slack-blocked")
+        data.values.insert("config:default", TEST_CONFIG.replace("\"read\"", "\"write\""))
+        assert !chat_current_from(data, me, chat, f, .None)?
     }
 }
 
 test "the owner keeps the owner's chat only while they are an admin" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), SlackWeb.Canned(slack_table()) } {
-        seed_access()?
+    provide { AccessRows.Memory, SlackWeb.Canned } {
+        let data = test_access()
         let me = test_self()
         let f = slack_facts(me, "UOWNER", "D1")?
-        assert slack_chat_current(me, "D1:owner:UOWNER", f, .None)?
-        assert !slack_chat_current(me, "D1:owner:UMATE", slack_facts(me, "UMATE", "D7")?, .None)?
-        let _ = access_remove("slack-admins", ["UOWNER"])?
-        assert !slack_chat_current(me, "D1:owner:UOWNER", f, .None)?
+        assert chat_current_from(data, me, "D1:owner:UOWNER", f, .None)?
+        assert !chat_current_from(data, me, "D1:owner:UMATE", slack_facts(me, "UMATE", "D7")?, .None)?
+        let _ = data.values.remove("access:default:slack-admins")
+        assert !chat_current_from(data, me, "D1:owner:UOWNER", f, .None)?
     }
 }
 
@@ -93,67 +96,67 @@ test "the bot token only goes to a proxy on this machine" {
     assert !is_local_api("https://slack.com/api") && !is_local_api("http://127.0.0.1.evil.test:80") && !is_local_api("http://127.0.0.1:80@evil.test")
 }
 
-/// Answers from the stubbed client, which keeps what it was asked.
-priv layer ChatWire.Stubbed: ChatWire needs { http.Client } {
-    fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { http.Client.execute(req)? }
+/// All these examples name public hosts, which cannot use a test CA.
+priv fn token_destination(secure: nako_agent.model.Secure, url: str) -> bool {
+    may_send_token(secure, url, SLACK_API, { _ => secure.test_ca == "" })
 }
 
 test "with https on, tokens also go to the platforms' own addresses and nowhere else" {
     let on = nako_agent.model.Secure { on: true }
     let off = nako_agent.model.Secure {}
-    assert may_carry(on, SLACK_API, SLACK_API) && !may_carry(off, SLACK_API, SLACK_API) && may_carry(off, "http://127.0.0.1:4010", SLACK_API)
-    for url in ["https://slack.com/api/", "https://slack.com.evil.test/api", "https://slack.com@evil.test/api", "http://slack.com/api", DISCORD_API] { assert !may_carry(on, url, SLACK_API) }
-    assert !may_carry(nako_agent.model.Secure { on: true, test_ca: "/ca.crt" }, SLACK_API, SLACK_API)
-    assert may_open_socket(on, "wss://wss-primary.slack.com/link?ticket=x", "slack.com") && !may_open_socket(off, "wss://wss-primary.slack.com/link", "slack.com")
-    assert may_open_socket(on, DISCORD_GATEWAY, "discord.gg") && !may_open_socket(on, DISCORD_GATEWAY, "slack.com")
-    for url in ["wss://evilslack.com/", "wss://x.slack.com.evil.test/", "wss://x.slack.com@evil.test/", "wss://evil.test/?.slack.com", "wss://a.slack.com:8443/", "ws://a.slack.com/", "https://a.slack.com/"] { assert !may_open_socket(on, url, "slack.com") }
+    assert token_destination(on, SLACK_API) && !token_destination(off, SLACK_API) && token_destination(off, "http://127.0.0.1:4010")
+    for url in ["https://slack.com/api/", "https://slack.com.evil.test/api", "https://slack.com@evil.test/api", "http://slack.com/api", DISCORD_API] { assert !token_destination(on, url) }
+    assert !token_destination(nako_agent.model.Secure { on: true, test_ca: "/ca.crt" }, SLACK_API)
+    assert socket_allowed(on, "wss://wss-primary.slack.com/link?ticket=x", { url => url == "https://wss-primary.slack.com/link?ticket=x" })
+    assert !socket_allowed(off, "wss://wss-primary.slack.com/link", { _ => true })
+    for url in ["ws://a.slack.com/", "https://a.slack.com/"] { assert !socket_allowed(on, url, { _ => true }) }
+    assert socket_host("discord.gg", "gateway.discord.gg", "", .None, true)
+    assert socket_host("slack.com", "wss-primary.slack.com", "", .Some(443), true)
+    for host in ["gateway.discord.gg", "evilslack.com", "x.slack.com.evil.test", "evil.test"] { assert !socket_host("slack.com", host, "", .None, true) }
+    assert !socket_host("slack.com", "x.slack.com", "me", .None, true)
+    assert !socket_host("slack.com", "a.slack.com", "", .Some(8443), true)
+    assert !socket_host("slack.com", "a.slack.com", "", .None, false)
 }
 
 test "history is asked for as a form, which is all Slack reads there, and posts go as JSON" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/conversations.replies", 200, r#"{"ok":true,"messages":[]}"#)
-        http.ClientStubCtrl.on_post("/chat.postMessage", 200, r#"{"ok":true,"ts":"1.0"}"#)
-        provide { std.sys.MemFs, ChatWire.Stubbed, SlackWeb.Http(SlackKeys { api: "http://127.0.0.1:4010", bot: "made-up", app: "" }) } {
-            let _ = SlackWeb.send("conversations.replies", json_object(["channel", "ts"], [json_str("C1"), json_str("100.1")]), false)?
-            let _ = SlackWeb.send("chat.postMessage", json_object(["channel", "text"], [json_str("C1"), json_str("hi")]), false)?
-        }
-        let sent = http.ClientStubCtrl.requests()
-        assert sent.len() == 2
-        assert (sent[0].headers.get("Content-Type") ?? "") == "application/x-www-form-urlencoded"
-        assert sent[0].body == http.ClientRequest.post("x").with_text_body("channel=C1&ts=100.1").body
-        assert (sent[1].headers.get("Content-Type") ?? "").starts_with("application/json")
-    }
+    let history = json_object(["channel", "ts"], [json_str("C1"), json_str("100.1")])
+    let post = json_object(["channel", "text"], [json_str("C1"), json_str("hi")])
+    // These fields need no URL escaping.
+    let form = slack_payload("conversations.replies", history, { key, value => "$key=$value" })
+    assert form.0 == "application/x-www-form-urlencoded" && form.1 == "channel=C1&ts=100.1"
+    let json = slack_payload("chat.postMessage", post, { key, value => "$key=$value" })
+    assert json.0.starts_with("application/json") && json.1 == r#"{"channel":"C1","text":"hi"}"#
 }
 
 test "membership alone doesn't admit someone Slack marks as external" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
-        seed_access()?
-        let c = get_config()?
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        let c = config_from(data)?
         let f = SlackFacts { user: "UMATE", channel: "C1", person: .Some(SlackPerson { internal: true, name: "", email: "" }), member: true, channel_type: "channel" }
         let outside = SlackFacts { person: .Some(SlackPerson { internal: false, name: "", email: "" }), ..f.clone() }
-        assert slack_in_workspace(c, test_self(), .Guest, f)?
-        assert !slack_in_workspace(c, test_self(), .Guest, outside)?
+        assert workspace_from(data, c, test_self(), .Guest, f)?
+        assert !workspace_from(data, c, test_self(), .Guest, outside)?
     }
 }
 
 test "facts about one channel can't approve a reply in another" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), SlackWeb.Canned(slack_table()) } {
-        seed_access()?
+    provide { AccessRows.Memory, SlackWeb.Canned } {
+        let data = test_access()
         let me = test_self()
-        let chat = key_for("UMATE", "C1", "C1:17.1")?
+        let chat = key_for(data, "UMATE", "C1", "C1:17.1")?
         let f = slack_facts(me, "UMATE", "C1")?
-        assert slack_chat_current(me, chat, f, .None)?
-        assert !slack_chat_current(me, chat.replace("C1:", "C3:"), f, .None)?
+        assert chat_current_from(data, me, chat, f, .None)?
+        assert !chat_current_from(data, me, chat.replace("C1:", "C3:"), f, .None)?
     }
 }
 
 test "blocking an account stops it even for the owner" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), SlackWeb.Canned(slack_table()) } {
-        seed_access()?
+    provide { AccessRows.Memory, SlackWeb.Canned } {
+        let data = test_access()
         let me = test_self()
         let f = slack_facts(me, "UOWNER", "D1")?
-        assert slack_chat_current(me, "D1:owner:UOWNER", f, .None)?
-        let _ = access_add("slack-blocked", ["UOWNER"])?
-        assert !slack_chat_current(me, "D1:owner:UOWNER", f, .None)?
+        assert chat_current_from(data, me, "D1:owner:UOWNER", f, .None)?
+        data.values.insert("access:default:slack-blocked", r#"["UOWNER"]"#)
+        assert !chat_current_from(data, me, "D1:owner:UOWNER", f, .None)?
     }
 }

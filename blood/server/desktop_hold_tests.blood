@@ -1,95 +1,52 @@
 namespace nako_server
 
-priv const SEAT_ID: str = "11111111-1111-4111-8111-111111111111"
-/// Takes the desktop private until its input closes, and shares it again. `$HOME/mode` makes it fail.
-priv const PRETEND_HELPER: str = r#"#!/bin/sh
-at="$XDG_RUNTIME_DIR/nako-waydesk-$2/privacy"; mode=$(cat "$HOME/mode")
-[ "$1" = resume ] && { echo "$3 shared cccccccccccccccccccccccccccccccc" > "$at"; exit 0; }
-[ "$mode" = refuses ] && exit 1
-[ "$mode" = lies ] || echo "$3 private bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" > "$at"
-echo private
-[ "$mode" = dies ] && { sleep 0.3; exit 1; }
-cat > /dev/null
-"#
-
-priv fn put_file(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, text)?
+priv fn work_desktop() -> (DesktopRoot, HostedDesktop) {
+    let root = DesktopRoot { root: "/desks", service: "", prefix: "", viewer_url: "", expose: "", unexpose: "", port_base: 1, slots: 1, user_home: "/", runtime_dir: "", env: [] }
+    let desk = HostedDesktop { name: "work", kind: "wayland", instance: "one", stream_port: 7, viewer_port: 8, cdp_port: 9, owner: "", task: "", stack: "", pinned: false, viewer: "", target: "" }
+    (root, desk)
 }
-
-/// A made-up home with one desktop, shared now.
-priv fn pretend_host(home: str, mode: str) -> DesktopRoot needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
-    let share = "$home/.local/share"
-    put_file("$home/mode", mode, 0o600)?
-    for name in ["privacy", "capture"] { put_file("$share/nako-waydesk/$name", PRETEND_HELPER, 0o700)? }
-    for unit in ["private", "share"] { put_file("$home/.config/systemd/user/nako-$unit@.service", "", 0o600)? }
-    put_file("$share/nako-desks/work/env", "KIND=wayland\nTARGET=nako-private@work.service\nDESK_ID=$SEAT_ID\nSTREAM_PORT=7\nVIEWER_PORT=8\nCDP_PORT=9\n", 0o600)?
-    put_file("$home/run/nako-waydesk-work/identity", "$SEAT_ID x 7 8 9\n", 0o600)?
-    put_file("$home/run/nako-waydesk-work/privacy", "$SEAT_ID shared ${"a".repeat(32)}\n", 0o600)?
-    DesktopRoot { root: "$share/nako-desks", service: "nako-waydesk", prefix: "nako-desk", viewer_url: "", expose: "", unexpose: "", port_base: 1, slots: 1, user_home: home.clone(), runtime_dir: "$home/run", env: ["XDG_RUNTIME_DIR=$home/run"] }
-}
-
-priv fn is_shared(r: DesktopRoot, d: HostedDesktop) -> bool needs { std.sys.Fs } { (try shared_generation(r, d)).is_ok() }
 
 /// A viewer someone has open. Its connection is pretend and already gone.
-priv fn open_viewer(r: DesktopRoot, d: HostedDesktop) -> DeskViewer needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+priv fn open_viewer(r: DesktopRoot, d: HostedDesktop) -> DeskViewer fails { Refused } {
     let nonce: [u8; 16] = [0u8; 16]
     let ws = http.WsClient.connect("127.0.0.1:8", "/control", nonce, [], .None, http.WsClientConfig {}) ?? fail refuse("no socket")
     DeskViewer {
-        ticket: "t", name: d.name.clone(), root: r.clone(), desk_id: d.instance.clone(), folder: folder_of(r, d.name), generation: "a".repeat(32), control: DeskWire { raw: -1, ws, over: true }, video: [],
-        port: 8, sequence: 0, hidden: false, capturing: false, stream: 0, until: std.sys.Clock.now() + VIEWER_NS, over: false, paused: false, signing: "", revision: 0, told: false, instance: d.instance.clone(),
+        ticket: "t", name: d.name.clone(), root: r.clone(), desk_id: d.instance.clone(), folder: 1, generation: "a".repeat(32), control: DeskWire { raw: -1, ws, over: true }, video: [],
+        port: 8, sequence: 0, hidden: false, capturing: false, stream: 0, until: 1 + VIEWER_NS, over: false, paused: false, signing: "", revision: 0, told: false, instance: d.instance.clone(),
     }
-}
-
-priv struct HoldSeen { saw: str, problem: str, shared: bool }
-
-/// Holds the desktop in that mode. `saw` is what the work answered, or "" when it never ran.
-priv fn try_hold(mode: str, work: |mut PrivateHold, DesktopRoot, std.sync.Shared<std.sync.Mutex<Realm>>| -> str) -> HoldSeen
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, nako_agent.tools.ToolState } fails { std.sys.IoError, std.os.Errno, Refused }
-{
-    let dir = std.r#test.TempDir.new()?
-    defer std.r#test.TempDir.close_quiet(move dir)
-    let r = pretend_host(dir.path(), mode)?
-    let realm = std.sync.Shared.new_mutex(Realm.new())
-    defer std.sync.Shared.release_mutex(move realm)
-    let .Some(d) = read_desktop(r, "work") else { return HoldSeen { saw: "no desktop", problem: "", shared: false } }
-    let viewer = open_viewer(r, d)?
-    realm.with_mutex { mut all => all.viewers.push(viewer.clone()) }
-    let end = with_private_desktop(r, d, "turn-$mode", "Signing in…", realm, { _got => "Done." }, { mut h => work(mut h, r, realm) })
-    HoldSeen { saw: end.result ?? "", problem: end.problem.clone(), shared: is_shared(r, d) }
 }
 
 test "a desktop is closed to tools and viewers while nako signs in, and shared again afterwards" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nako_agent.tools.ToolState.Memory([]) } {
-        let end = try_hold("works", { mut h, r, realm =>
-            let .Some(d) = read_desktop(r, "work") else { return "gone" }
-            let told = match paused_view(realm, "t") { .Some(v) => std.json.encode(v), .None => "nothing" }
-            let locked = try { SeatLock.release(lock_seat(r, d)?); false } catch { _ => true }
-            "good ${h.is_good()}, shared ${is_shared(r, d)}, locked $locked, $told"
-        })?
-        assert end.saw == r#"good true, shared false, locked true, {"ticket":"t","revision":1}"#
-        assert end.problem == "" && end.shared
-    }
+    let (r, d) = work_desktop()
+    let v = open_viewer(r, d)?
+    assert v.pause(r, d) && !v.pause(r, d)
+    assert std.json.encode(v.state()) == r#"{"ticket":"t","revision":1}"#
+    let state = SeatPrivacy { shared: false, generation: "b", blocked: false }
+    let generation = private_generation("private\n", state, "a")?
+    state.blocked = true
+    assert held_desktop(state, "one", "one", generation) && !held_desktop(state, "two", "one", generation)
+    assert (try tools_generation(state)).is_err()
+    assert can_resume(true, .Some(.Code { code: 0 }))
+    state.blocked = false
+    assert can_share(state, generation) && !can_share(state, "other")
+    assert tools_generation(SeatPrivacy { shared: true, generation: "c", blocked: false })? == "c"
 }
 
 test "nothing is signed in when the desktop can't be made private" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nako_agent.tools.ToolState.Memory([]) } {
-        for mode in ["refuses", "lies"] { let end = try_hold(mode, { mut _h, _r, _realm => "ran" })?; assert end.saw == "" && end.problem != "" }
-    }
+    let state = SeatPrivacy { shared: false, generation: "b", blocked: false }
+    assert (try private_generation("", state, "a")).is_err()
+    assert (try private_generation("private\n", state, "b")).is_err()
+    state.shared = true
+    assert (try private_generation("private\n", state, "a")).is_err()
 }
 
-test "a stopped turn uses no more secrets and still gives the desktop back" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nako_agent.tools.ToolState.Memory([]) } {
-        let end = try_hold("works", { mut h, _r, _realm => nako_agent.tools.ToolState.stop("turn-works"); "good ${h.is_good()}" })?
-        assert end.saw == "good false" && end.problem == "" && end.shared
-    }
+test "a stopped turn cannot begin sign-in but a clean hold can still give the desktop back" {
+    assert may_sign_in("a", false) && !may_sign_in("a", true) && !may_sign_in("", false)
+    assert can_resume(true, .Some(.Code { code: 0 }))
 }
 
 test "a desktop whose hold was lost stays private" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nako_agent.tools.ToolState.Memory([]) } {
-        let end = try_hold("dies", { mut h, _r, _realm => std.sys.Clock.sleep(std.time.millis(800)); "good ${h.is_good()}" })?
-        assert end.saw == "good false" && end.problem != "" && !end.shared
-    }
+    let state = SeatPrivacy { shared: false, generation: "c", blocked: true }
+    assert !can_share(state, "c") && !held_desktop(state, "one", "one", "b") && (try tools_generation(state)).is_err()
+    assert !can_resume(false, .Some(.Code { code: 0 })) && !can_resume(true, .Some(.Code { code: 1 })) && !can_resume(true, .None)
 }

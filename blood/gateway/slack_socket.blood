@@ -58,10 +58,19 @@ pub fn is_local_socket(url: str) -> bool { text_matches("ws://(?:127\\.0\\.0\\.1
 
 /// Whether a socket may be opened: through a proxy on this machine, or with https on at a host of the platform's own `domain`.
 pub fn may_open_socket(secure: nako_agent.model.Secure, url: str, domain: str) -> bool {
+    socket_allowed(secure, url, { https =>
+        let at = std.url.parse(https) ?? return false
+        socket_host(domain, at.host, at.userinfo, at.port, nako_agent.model.may_dial(secure, at.href()))
+    })
+}
+
+priv fn socket_allowed(secure: nako_agent.model.Secure, url: str, check: (str) -> bool from { check }) -> bool {
     if is_local_socket(url) { return true }
-    if !secure.on || !url.starts_with("wss://") { return false }
-    let at = std.url.parse("https${url["wss".len()..]}") ?? return false
-    at.host.ends_with(".$domain") && at.userinfo == "" && (at.port ?? 443) == 443 && nako_agent.model.may_dial(secure, at.href())
+    secure.on && url.starts_with("wss://") && check("https${url["wss".len()..]}")
+}
+
+priv fn socket_host(domain: str, host: str, userinfo: str, port: Option<u16>, dialable: bool) -> bool {
+    host.ends_with(".$domain") && userinfo == "" && (port ?? 443) == 443 && dialable
 }
 
 /// Six decimals, like Slack's own message ids.
@@ -81,6 +90,31 @@ priv fn own_dm(user: str, channel: str) -> bool needs { SlackWeb } {
 /// How long to wait for news before looking at `stop` again.
 priv const LISTEN_NS: u64 = 500_000_000
 
+/// None ends the connection. Queue an event before returning its ack so a failed handoff gets replayed.
+priv fn slack_envelope(heard: nako_tls.Heard, now: () -> str from { now }, queue: SlackNews -> bool from { queue }) -> Option<str> needs { SlackWeb } {
+    let raw: str = match heard { .Quiet | .Other => return .Some(""), .Over { .. } => return .None, .Text { text } => text.clone() }
+    let note: str = ""
+    let id: str = match read_slack_frame(raw) {
+        .Bad => return .Some(""),
+        .Goodbye => return .None,
+        .Hello => { let _ = queue(SlackNews.Ready); return .Some("") }
+        .Other { id } => id.clone(),
+        .Event { id, team, event } => {
+            if !queue(SlackNews.Event { team: team.clone(), event: event.clone() }) { return .None }
+            id.clone()
+        }
+        .Command { id, team, channel, user, text } => {
+            if own_dm(user, channel) {
+                let said = json_object(["type", "channel", "channel_type", "user", "ts", "text"],
+                    [json_str("message"), json_str(channel), json_str("im"), json_str(user), json_str(now()), json_str(text)])
+                if !queue(SlackNews.Event { team: team.clone(), event: said }) { return .None }
+            } else { note = "`/model` only works in a DM with me. In a thread, send `!model` instead." }
+            id.clone()
+        }
+    }
+    .Some(if id.len() > 0 { ack_frame(id, note) } else { "" })
+}
+
 /// Reads one connection until it ends. Returns whether Slack had accepted it.
 priv fn read_socket(url: str, news: std.sync.Channel<SlackNews>, stop: std.tasks.CancelToken) -> bool
     needs { SlackWeb, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } fails { nako_tls.Refused }
@@ -89,34 +123,11 @@ priv fn read_socket(url: str, news: std.sync.Channel<SlackNews>, stop: std.tasks
     let conn = nako_tls.Link.open(url)?
     defer nako_tls.Link.leave(move conn, http.WsClose.normal())
     while !stop.is_cancelled() {
-        let raw: str = ""
-        match conn.hear(LISTEN_NS)? {
-            .Quiet | .Other => continue,
-            .Over { .. } => break,
-            .Text { text } => raw = text.clone(),
-        }
-        let id: str = ""
-        let note: str = ""
-        match read_slack_frame(raw) {
-            .Bad => continue,
-            .Goodbye => break,
-            .Hello => { ready = true; let _ = news.send(SlackNews.Ready) }
-            .Other { id: other } => id = other.clone(),
-            .Event { id: own, team, event: body } => {
-                id = own.clone()
-                // Queued before the ack: Slack sends again anything it doesn't hear back about.
-                if news.send(SlackNews.Event { team: team.clone(), event: body.clone() }) is .Err(_) { break }
-            }
-            .Command { id: own, team, channel, user, text } => {
-                id = own.clone()
-                if own_dm(user, channel) {
-                    let said = json_object(["type", "channel", "channel_type", "user", "ts", "text"],
-                        [json_str("message"), json_str(channel), json_str("im"), json_str(user), json_str(slack_ts_now()), json_str(text)])
-                    if news.send(SlackNews.Event { team: team.clone(), event: said }) is .Err(_) { break }
-                } else { note = "`/model` only works in a DM with me. In a thread, send `!model` instead." }
-            }
-        }
-        if id.len() > 0 { conn.say(ack_frame(id, note), 5000)? }
+        let ack = slack_envelope(conn.hear(LISTEN_NS)?, { => slack_ts_now() }, { item =>
+            if item is .Ready { ready = true }
+            news.send(item.clone()) is .Ok(_)
+        }) ?? break
+        if ack.len() > 0 { conn.say(ack, 5000)? }
     }
     ready
 }

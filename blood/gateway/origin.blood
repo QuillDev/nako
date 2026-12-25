@@ -10,7 +10,11 @@ pub fn active_member(account: str, role: Option<str>) -> bool {
 
 /// True for a member's own Portal chat, false for an owner or platform chat. The stored role and the chat's member marker must agree.
 pub fn member_chat(account: str, source: str, user: Option<str>, chat: Option<str>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    let role = nako_agent.db.get_kv("portal:role:$account")?
+    provide { AccessRows.Db } { member_chat_from(AccessData {}, account, source, user, chat)? }
+}
+
+pub fn member_chat_from(data: AccessData, account: str, source: str, user: Option<str>, chat: Option<str>) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    let role = AccessRows.get(data, "portal:role:$account")?
     if account == "default" && role is .None {
         if source == "slack" || source == "discord" { return false }
         if (source == "portal" || source == "cli" || source == "cron") && (user ?? "owner") == "owner" { return false }
@@ -25,7 +29,11 @@ pub fn member_chat(account: str, source: str, user: Option<str>, chat: Option<st
 
 /// The stored record. Older ones hold only a reply address, which can't prove who started the work.
 pub fn read_task_origin(session: str) -> Option<TaskOrigin> needs { sql.Db } fails { sql.Error, Refused } {
-    let .Some(raw) = nako_agent.db.get_kv("task_origin:$session")? else { return .None }
+    provide { AccessRows.Db } { origin_from(AccessData {}, session)? }
+}
+
+priv fn origin_from(data: AccessData, session: str) -> Option<TaskOrigin> needs { AccessRows } fails { sql.Error, Refused } {
+    let .Some(raw) = AccessRows.get(data, "task_origin:$session")? else { return .None }
     let v = parse_json(raw) ?? fail Refused { why: "Unverified thread origin" }
     let reply_to = json_text(v, "replyTo") ?? ""
     let rules = json_text(v, "rules")
@@ -57,16 +65,22 @@ priv fn is_old_slack_origin(raw: str) -> bool fails { Refused } {
 pub fn private_slack_reply(row: nako_agent.db.Session, requester: Option<str>, sender: Option<nako_agent.db.Sender>) -> bool
     needs { sql.Db } fails { sql.Error, Refused }
 {
+    provide { AccessRows.Db } { private_reply_from(AccessData {}, row, requester, sender)? }
+}
+
+pub fn private_reply_from(data: AccessData, row: nako_agent.db.Session, requester: Option<str>, sender: Option<nako_agent.db.Sender>) -> bool
+    needs { AccessRows } fails { sql.Error, Refused }
+{
     let .Some(who) = sender else { return false }
     if (requester ?? "") != "owner" || who.kind != "user" || (who.id ?? "") != "owner" { return false }
     if row.source != "portal" || row.account_id != "default" || (row.user_id ?? "owner") != "owner" || row.ended_at is .Some(_) || row.hidden != 0 { return false }
-    match nako_agent.db.get_kv("task_origin:${row.id}")? { .Some(raw) => is_old_slack_origin(raw)?, .None => false }
+    match AccessRows.get(data, "task_origin:${row.id}")? { .Some(raw) => is_old_slack_origin(raw)?, .None => false }
 }
 
 pub enum Purpose { Work, ReviewNotice }
 
 @derive(sql.Row)
-priv struct SenderRow { sender_type: Option<str>, sender_id: Option<str>, text: Option<str> }
+pub struct SenderRow { pub sender_type: Option<str>, pub sender_id: Option<str>, pub text: Option<str> }
 
 priv fn has_review_mark(text: str) -> bool {
     // "\n\n(review:" + 24 hex digits + ")"
@@ -78,8 +92,7 @@ priv fn has_review_mark(text: str) -> bool {
     is_hex(tail[at..tail.len() - 1], 24)
 }
 
-priv fn check_senders(session: str, user: str, purpose: Purpose) needs { sql.Db } fails { sql.Error, Refused } {
-    let rows = sql"SELECT sender_type, sender_id, CASE WHEN sender_type = 'thread' THEN NULL ELSE content END AS text FROM messages WHERE session_id = $session AND role = 'user' AND ((sender_type = 'user' AND sender_id <> $user) OR (sender_type = 'process' AND sender_id = 'review-followups') OR content LIKE '%(review:________________________)')".query_as<SenderRow>()?
+priv fn check_senders(rows: Vec<SenderRow>, user: str, purpose: Purpose) fails { Refused } {
     for row in rows {
         let kind = row.sender_type ?? ""
         if kind == "user" && row.sender_id is .Some(id) && id != user { fail Refused { why: "Unverified thread origin" } }
@@ -92,47 +105,71 @@ priv fn check_senders(session: str, user: str, purpose: Purpose) needs { sql.Db 
 }
 
 @derive(sql.Row)
-priv struct FirstSender { sender_type: Option<str>, sender_id: Option<str> }
+pub struct FirstSender { pub sender_type: Option<str>, pub sender_id: Option<str> }
 
 /// Set when the owner's own turn in a shared Slack thread starts work. Teammates' turns never set it.
 priv fn owner_work_key(session: str) -> str { "shared-owner-work:$session" }
 
 /// Call only on the owner's own turn. Others may share the thread it runs in.
 priv fn mark_owner_work(ctx: nako_agent.tools.ToolContext) needs { sql.Db } fails { sql.Error, Refused } {
-    if !is_shared_key(ctx.platform, ctx.chat_id) { return }
+    if owner_work_mark(ctx)? is .Some(key) { nako_agent.db.set_kv(key, "1")? }
+}
+
+priv fn owner_work_mark(ctx: nako_agent.tools.ToolContext) -> Option<str> fails { Refused } {
+    if !is_shared_key(ctx.platform, ctx.chat_id) { return .None }
     if ctx.coworker { fail Refused { why: "Owner thread required" } }
-    nako_agent.db.set_kv(owner_work_key(ctx.session), "1")?
+    .Some(owner_work_key(ctx.session))
+}
+
+pub service OriginRows {
+    fn session(data: AccessData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error };
+    fn first(data: AccessData, id: str) -> Option<FirstSender> fails { sql.Error };
+    fn senders(data: AccessData, session: str, user: str) -> Vec<SenderRow> fails { sql.Error };
+}
+
+layer OriginRows.Db: OriginRows needs { sql.Db } {
+    fn session(_data: AccessData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error } { nako_agent.db.get_session(id)? }
+    fn first(_data: AccessData, id: str) -> Option<FirstSender> fails { sql.Error } {
+        sql"SELECT sender_type, sender_id FROM messages WHERE session_id = $id AND role = 'user' ORDER BY id LIMIT 1".query_opt<FirstSender>()?
+    }
+    fn senders(_data: AccessData, session: str, user: str) -> Vec<SenderRow> fails { sql.Error } {
+        sql"SELECT sender_type, sender_id, CASE WHEN sender_type = 'thread' THEN NULL ELSE content END AS text FROM messages WHERE session_id = $session AND role = 'user' AND ((sender_type = 'user' AND sender_id <> $user) OR (sender_type = 'process' AND sender_id = 'review-followups') OR content LIKE '%(review:________________________)')".query_as<SenderRow>()?
+    }
 }
 
 /// Follows handoffs and the thread that started the work. Every one of them must be the owner's.
 pub fn assert_trusted_origin(session: str, purpose: Purpose) needs { sql.Db } fails { sql.Error, Refused } {
-    if nako_agent.db.get_kv("portal:role:default")? is .Some(_) { fail Refused { why: "Not an owner account" } }
+    provide { OriginRows.Db, AccessRows.Db } { trusted_from(AccessData {}, session, purpose)? }
+}
+
+pub fn trusted_from(data: AccessData, session: str, purpose: Purpose) needs { AccessRows, OriginRows } fails { sql.Error, Refused } {
+    if AccessRows.get(data, "portal:role:default")? is .Some(_) { fail Refused { why: "Not an owner account" } }
     let pending: Vec<str> = [session.clone()]
     let at: u64 = 0
     while at < pending.len() {
         let id = pending[at].clone()
         at += 1
-        let row = nako_agent.db.get_session(id)? ?? fail Refused { why: "Unknown thread" }
+        let row = OriginRows.session(data, id)? ?? fail Refused { why: "Unknown thread" }
         if row.account_id != "default" { fail Refused { why: "Unknown thread" } }
         if is_shared_key(row.source, row.chat_id ?? "") {
-            if nako_agent.db.get_kv(owner_work_key(id))? is .None { fail Refused { why: "Not an owner chat" } }
+            if AccessRows.get(data, owner_work_key(id))? is .None { fail Refused { why: "Not an owner chat" } }
             continue
         }
         if row.source == "portal" || row.source == "cli" || row.source == "cron" {
             if (row.user_id ?? "owner") != "owner" { fail Refused { why: "Not an owner thread" } }
-        } else if !is_owner_chat(row)? { fail Refused { why: "Not an owner chat" } }
-        let _ = read_task_origin(id)?
+        } else if !(audience_from(data, config_from(data)?, row.source, row.chat_id, row.chat_type, row.user_id, .None)? is .Owner) { fail Refused { why: "Not an owner chat" } }
+        let _ = origin_from(data, id)?
         let next = row.parent_session_id.clone() ?? ""
         if next.len() == 0 {
             // New relays are checked on arrival. An old reply isn't the origin of this chat.
-            let first = sql"SELECT sender_type, sender_id FROM messages WHERE session_id = $id AND role = 'user' ORDER BY id LIMIT 1".query_opt<FirstSender>()?
+            let first = OriginRows.first(data, id)?
             if first is .Some(f) && (f.sender_type ?? "") == "thread" {
                 next = f.sender_id.clone() ?? ""
                 if next.len() == 0 { fail Refused { why: "Unknown thread" } }
             }
         }
         if next.len() > 0 && !pending.contains(next) { pending.push(next.clone()) }
-        check_senders(id, row.user_id ?? "owner", purpose)?
+        check_senders(OriginRows.senders(data, id, row.user_id ?? "owner")?, row.user_id ?? "owner", purpose)?
     }
 }
 

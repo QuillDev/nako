@@ -1,6 +1,21 @@
 /// The modules Nako ships, and what their settings accept. The checks and their wording match the TypeScript schemas.
 namespace nako_server
 
+priv service ModuleSyntax {
+    fn address(url: str) -> Option<std.url.Url>;
+    fn valid(pattern: str) -> bool;
+    fn finds(pattern: str, s: str) -> bool;
+}
+
+pub layer ModuleSyntax.Live: ModuleSyntax {
+    fn address(url: str) -> Option<std.url.Url> { (try std.url.parse(url)).ok() }
+    fn valid(pattern: str) -> bool { (try regex.Matcher.compile(pattern, regex.CompileOptions { unicode: true, budget: .Runtime })).is_ok() }
+    fn finds(pattern: str, s: str) -> bool {
+        let m = regex.Matcher.compile(pattern, regex.CompileOptions { unicode: true, budget: .Runtime }) ?? return false
+        m.find_bytes_at(s, 0).is_some()
+    }
+}
+
 pub enum FieldRule {
     Text, Flag, Names, Domains, Providers, AgentName, Topic, WebUrl, Origin,
     /// Text that can't be empty. `why` is also what a wrong type says.
@@ -125,8 +140,14 @@ priv fn texts_in(v: Option<std.json.Value>) -> Vec<str> fails { BadValue } {
 }
 
 /// `scheme://host[:port]`, lowercase and without the scheme's own port. "" when it isn't a web address.
-priv fn web_origin_of(url: str) -> str {
-    let u = std.url.parse(url.replace(" ", "%20")) ?? return ""
+priv fn web_origin_of(url: str) -> str { provide { ModuleSyntax.Live } { module_origin(url) } }
+
+priv fn check_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Value fails { BadValue } {
+    provide { ModuleSyntax.Live } { module_value(rule, v)? }
+}
+
+priv fn module_origin(url: str) -> str needs { ModuleSyntax } {
+    let u = ModuleSyntax.address(url.replace(" ", "%20")) ?? return ""
     let scheme = std.text.lower(u.scheme)
     if u.host == "" || (scheme != "https" && scheme != "http") { return "" }
     let own: u16 = if scheme == "https" { 443 } else { 80 }
@@ -136,16 +157,16 @@ priv fn web_origin_of(url: str) -> str {
     match u.port { .Some(p) if p != own => "$scheme://$host:$p", _ => "$scheme://$host" }
 }
 
-priv fn is_api_origin(s: str) -> bool {
-    let origin = web_origin_of(s)
+priv fn is_api_origin(s: str) -> bool needs { ModuleSyntax } {
+    let origin = module_origin(s)
     if origin == "" { return false }
-    let host = (std.url.parse(s) ?? return false).host
+    let host = (ModuleSyntax.address(s) ?? return false).host
     let here = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
     (origin.starts_with("https://") || here) && (if s.ends_with("/") { s[..s.len() - 1].clone() } else { s.clone() }) == origin
 }
 
 /// The value as the module would read it.
-priv fn check_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Value fails { BadValue } {
+priv fn module_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Value needs { ModuleSyntax } fails { BadValue } {
     let given = v.clone() ?? std.json.Value.Null
     match rule {
         .Own { kind, optional, limits } => check_own(kind, optional, limits, v)?,
@@ -202,7 +223,7 @@ priv fn check_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Valu
         }
         .WebUrl => {
             let s = nako_agent.text.trim(given.as_str() ?? fail wrong_type("string", v))
-            if s != "" && !web_origin_of(s).starts_with("https://") { fail BadValue { why: "Invalid URL" } }
+            if s != "" && !module_origin(s).starts_with("https://") { fail BadValue { why: "Invalid URL" } }
             nako_agent.tools.text(s)
         }
         .Origin => {

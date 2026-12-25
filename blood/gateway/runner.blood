@@ -62,11 +62,11 @@ pub fn open_chat(m: Message, title: str) -> Opened needs { sql.Db, std.sys.Clock
 }
 
 /// Starts the turn that answers an opened message. `preparing` is when work on its options began.
-pub fn Runner.start<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.Job>, at: Opened, options: nako_agent.turn.TurnOptions, preparing: u64, move with: W) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn Runner.start<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.Job>, at: Opened, options: nako_agent.turn.TurnOptions, preparing: u64, move with: W) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
     let turn = nako_agent.turn.Turn.new(options)
     turn.trace = at.trace.clone()
     turn.trace.step("build prompt", preparing)
-    turn.start()?
+    provide { nako_agent.turn.TurnStore.Db } { turn.start()? }
     keep_run(mut r, jobs, Run { session: at.row.id.clone(), turn, with })?
 }
 
@@ -106,7 +106,7 @@ pub fn Runner.hear<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.J
     let .Some(run) = r.take_turn(item.turn) else { return true }
     let session = run.session.clone()
     let source = run.turn.options.platform.clone()
-    let saved = try { run.turn.hear(item)?; keep_run(mut r, jobs, move run)?; true } catch { _ => false }
+    let saved = try { provide { nako_agent.turn.TurnStore.Db } { run.turn.hear(item)? }; keep_run(mut r, jobs, move run)?; true } catch { _ => false }
     if !saved {
         std.sys.Stdio.eprintln("$source: a turn stopped because the database failed")
         nako_agent.tools.ToolState.stop(item.turn)
@@ -132,7 +132,7 @@ pub fn Runner.pause_all<W>(mut r: Runner<W>) {
 pub fn Runner.stop_all<W>(mut r: Runner<W>) needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
     for session in r.live.keys() {
         let .Some(run) = r.live.remove(session) else { continue }
-        if (try run.turn.stop()) is .Err(_) { std.sys.Stdio.eprintln("${run.turn.options.platform}: a stopped turn couldn't be saved") }
+        if (try { provide { nako_agent.turn.TurnStore.Db } { run.turn.stop()? } }) is .Err(_) { std.sys.Stdio.eprintln("${run.turn.options.platform}: a stopped turn couldn't be saved") }
         r.traces.push(run.turn.trace_record("cancelled"))
     }
     r.save_timings()

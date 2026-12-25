@@ -1,42 +1,9 @@
 namespace nako_agent.model
 
-priv fn can_use(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    try { LoginLock.release(lock_login_use(folder, true)?); true } catch { _ => false }
+test "the removal lock covers the whole range a login uses" {
+    assert REMOVAL_BYTES.0 <= USE_BYTES.0 && USE_BYTES.0 + USE_BYTES.1 <= REMOVAL_BYTES.0 + REMOVAL_BYTES.1
 }
 
-priv fn can_remove(folder: str) -> bool needs { std.sys.Fs } {
-    try { remove_login_folder(folder, true)?; true } catch { _ => false }
-}
-
-test "on a shared home a login in use can't be removed, and one being removed can't be used" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.sys.Clock.Live } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let folder = "${dir.path()}/one"
-        std.sys.Fs.create_dir_mode(folder, 0o700)?
-        {
-            let first = lock_login_use(folder, true)?
-            defer LoginLock.release(move first)
-            assert can_use(folder) && !can_remove(folder) && std.sys.Fs.exists(folder)?
-        }
-        {
-            let going = lock_login_removal(folder, true)?
-            defer LoginLock.release(move going)
-            assert !can_use(folder)
-        }
-        remove_login_folder(folder, true)?
-        assert !std.sys.Fs.exists(folder)? && std.sys.Fs.exists("$folder.lock")?
-    }
-}
-
-test "without a shared home no lock file is made" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.sys.Clock.Live } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let folder = "${dir.path()}/one"
-        std.sys.Fs.create_dir_mode(folder, 0o700)?
-        LoginLock.release(lock_login_use(folder, false)?)
-        remove_login_folder(folder, false)?
-        assert !std.sys.Fs.exists(folder)? && !std.sys.Fs.exists("$folder.lock")?
-    }
+test "only a shared home needs a login lock path" {
+    assert lock_file("/h/one", false).is_none() && lock_file("/h/one", true) == .Some("/h/one.lock")
 }

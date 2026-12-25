@@ -82,7 +82,11 @@ priv fn reply_for(platform: str, channel: str, message: str, text: str) -> Optio
     let wanted = nako_agent.text.head(plain_text(text), 200)
     if wanted.len() == 0 { return .None }
     let inside = "$channel:%"
-    for row in sql"SELECT m.id AS id, m.session_id AS session_id, m.content AS content FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id = 'default' AND s.source = $platform AND m.role = 'assistant' AND (s.chat_id = $channel OR s.chat_id LIKE $inside) ORDER BY m.id DESC LIMIT 500".query_as<SavedReply>()? {
+    matching_reply(wanted, sql"SELECT m.id AS id, m.session_id AS session_id, m.content AS content FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id = 'default' AND s.source = $platform AND m.role = 'assistant' AND (s.chat_id = $channel OR s.chat_id LIKE $inside) ORDER BY m.id DESC LIMIT 500".query_as<SavedReply>()?)
+}
+
+priv fn matching_reply(wanted: str, replies: Vec<SavedReply>) -> Option<SentReply> {
+    for row in replies {
         if plain_text(row.content ?? "").contains(wanted) { return .Some(SentReply { session_id: row.session_id.clone(), row_id: .Some(row.id) }) }
     }
     .None
@@ -107,6 +111,10 @@ pub fn retract_vote(b: Ballot) needs { sql.Db } fails { sql.Error } {
 
 /// Whether any text inside `message` is a link code this server issued. Checked before a message is logged or shown to a model.
 pub fn contains_link_code(message: std.json.Value) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } { contains_link_code_from(AccessData {}, message)? }
+}
+
+priv fn contains_link_code_from(data: AccessData, message: std.json.Value) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let m = regex.compile_pcre_with(r"(?<![A-Za-z0-9_])[A-HJKMNP-Z2-9]{5}-?[A-HJKMNP-Z2-9]{5}(?![A-Za-z0-9_])", regex.PcreOptions { case_insensitive: true }) ?? fail Refused { why: "Couldn't check for link codes" }
     let found: Vec<str> = []
     let fields: Vec<std.json.Value> = [message.clone()]
@@ -129,7 +137,7 @@ pub fn contains_link_code(message: std.json.Value) -> bool needs { sql.Db } fail
         }
     }
     if found.len() == 0 { return false }
-    let state = link_state()?
+    let state = links_from(data)?
     let hashes: Vec<str> = if json_has(state, "redacted") { string_list(json_get(state, "redacted"))? } else { [] }
     let codes = json_get(state, "codes")
     for i in 0..codes.len() { if codes.at_view(i) is .Some(code) && json_text(code, "hash") is .Some(hash) { hashes.push(hash) } }

@@ -1,18 +1,16 @@
 /// Judge settings, and keeping a typed key out of errors.
 namespace nako_server
 
-priv fn judge_change(body: str, slack: bool) -> bool needs { sql.Db } { (try save_judge(slack, std.json.Value.parse(body) ?? std.json.Value.Null)).ok().is_some() }
+priv fn judge_change(body: str, slack: bool) -> Option<(str, str)> {
+    (try judge_setting(slack, std.json.Value.parse(body) ?? return .None, ["p"])).ok()
+}
 
 test "each judge keeps its own preset, and only a real one" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("portal:model_presets", "[{\"id\":\"p\",\"name\":\"P\",\"pick\":{\"provider\":\"openai\",\"model\":\"m\",\"effort\":\"\",\"speed\":\"\"}}]")?
-        assert judge_change("{\"presetId\":\"p\"}", true)
-        assert nako_agent.db.get_kv(judge_key(true))? == .Some("p") && nako_agent.db.get_kv(judge_key(false))? is .None
-        for bad in ["{\"presetId\":\"gone\"}", "{}", "{\"presetId\":\"p\",\"speed\":\"warp\"}"] { assert !judge_change(bad, true) }
-        assert nako_agent.db.get_kv(judge_key(true))? == .Some("p")
-        assert judge_change("{\"reset\":true}", true) && nako_agent.db.get_kv(judge_key(true))? == .Some("")
-    }
+    let pick = r#"{"presetId":"p"}"#
+    assert judge_change(pick, true) == .Some(("slack_judge_preset:default", "p"))
+    assert judge_change(pick, false) == .Some(("comment_judge_preset:default", "p"))
+    for bad in [r#"{"presetId":"gone"}"#, "{}", r#"{"presetId":"p","speed":"warp"}"#] { assert judge_change(bad, true).is_none() }
+    assert judge_change(r#"{"reset":true}"#, true) == .Some(("slack_judge_preset:default", ""))
 }
 
 test "a typed key never comes back in an error" {

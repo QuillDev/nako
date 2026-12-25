@@ -106,7 +106,11 @@ pub fn replaced_sources(c: Config, a: WorkAccounts) -> Vec<str> {
 /// The shared part of SOUL.md. A file with no private mark is all the owner's, so none of it is used.
 priv fn shared_voice(c: Config, home: str) -> str needs { std.sys.Fs } {
     let soul = std.sys.Fs.read_text("$home/SOUL.md") ?? ""
-    let voice: str = if soul.contains(OWNER_ONLY_MARK) { nako_agent.text.trim(before(soul, OWNER_ONLY_MARK)) } else { "" }
+    voice_from(c, soul)
+}
+
+priv fn voice_from(c: Config, soul: str) -> str {
+    let voice = shared_notes(soul)
     if voice.len() > 0 { voice } else { c.prompt("agent.default_voice") }
 }
 
@@ -171,7 +175,11 @@ pub fn shared_notes(text: str) -> str { if text.contains(OWNER_ONLY_MARK) { nako
 
 /// What applies only to the owner's own requests, from OWNER.md. Only a turn of the owner's own may be given it.
 pub fn owner_layers(config: std.json.Value, home: str) -> Vec<nako_agent.turn.ContextLayer> needs { std.sys.Fs } {
-    let text = nako_agent.text.trim(std.sys.Fs.read_text("$home/OWNER.md") ?? "")
+    owner_notes_from(config, std.sys.Fs.read_text("$home/OWNER.md") ?? "")
+}
+
+priv fn owner_notes_from(config: std.json.Value, notes: str) -> Vec<nako_agent.turn.ContextLayer> {
+    let text = nako_agent.text.trim(notes)
     if text == "" { return [] }
     [nako_agent.turn.ContextLayer { key: "owner", text: nako_agent.prompts.prompt(config, "owner.intro", [("text", text)]) }]
 }
@@ -207,14 +215,19 @@ priv fn sender_context(c: Config, p: Profile, a: WorkAccounts, google: Option<Go
 priv fn live_audience(c: Config, ask: TurnAsk) -> Audience needs { sql.Db } fails { sql.Error, Refused } {
     let s = for_person(ask.session, ask.requester)
     if s.source == "portal" { return .Team { who: portal_member(c, s, ask.requester)? } }
+    provide { AccessRows.Db } { platform_audience(AccessData {}, c, ask)? }
+}
+
+priv fn platform_audience(data: AccessData, c: Config, ask: TurnAsk) -> Audience needs { AccessRows } fails { sql.Error, Refused } {
+    let s = for_person(ask.session, ask.requester)
     if s.source != "slack" && s.source != "discord" { fail Refused { why: "Only Slack, Discord and members' Portal turns have a policy here" } }
     if s.account_id != "default" || (s.user_id ?? "").len() == 0 || (s.user_id ?? "") != ask.requester { fail Refused { why: "Missing chat identity" } }
-    let who = audience(c, s.source, s.chat_id, s.chat_type, s.user_id, ask.event)?
+    let who = audience_from(data, c, s.source, s.chat_id, s.chat_type, s.user_id, ask.event)?
     if who is .Nobody { fail Refused { why: "Chat unavailable" } }
     who
 }
 
-priv fn owner_plan(c: Config, ask: TurnAsk) -> TurnPlan needs { sql.Db } fails { sql.Error, Refused } {
+priv fn owner_plan(data: AccessData, c: Config, ask: TurnAsk) -> TurnPlan needs { AccessRows } fails { sql.Error, Refused } {
     let s = ask.session.clone()
     let chat: str = (s.chat_id ?? "").clone()
     let shared = (s.chat_type ?? "") != "dm"
@@ -225,7 +238,7 @@ priv fn owner_plan(c: Config, ask: TurnAsk) -> TurnPlan needs { sql.Db } fails {
     let disabled: Vec<str> = []
     if s.temporary != 0 { disabled.push("skill_manage") }
     if shared { disabled.push("secret_share") }
-    let task: str = match read_task_origin(s.id)? { .Some(o) => describe_task_origin(c, o), .None => "" }
+    let task: str = match origin_from(data, s.id)? { .Some(o) => describe_task_origin(c, o), .None => "" }
     // Slack's rules go with the messages, so a change reaches chats already open.
     let layers: Vec<nako_agent.turn.ContextLayer> = [nako_agent.turn.ContextLayer { key: "place", text: if s.source == "slack" { slack_rules(c, rules) } else { "" } }, nako_agent.turn.ContextLayer { key: "task", text: task }]
     TurnPlan {
@@ -238,13 +251,17 @@ priv fn owner_plan(c: Config, ask: TurnAsk) -> TurnPlan needs { sql.Db } fails {
 
 /// The rules every teammate's turn opens with. The same for everyone.
 priv fn workspace_instructions(home: str, c: Config) -> str needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
-    hide_secrets(home, join_filled([
+    hide_secrets(home, workspace_rules(c, shared_voice(c, home)))?
+}
+
+priv fn workspace_rules(c: Config, voice: str) -> str {
+    join_filled([
         c.prompt("safety.fixed"), c.prompt("safety.connected_services"), c.prompt("safety.permission_order"),
         c.prompt("team.ordinary_work"), c.prompt("team.allowed_work"), c.prompt("team.blocked_work"), c.prompt("team.prepare_help"), c.prompt("team.consent"),
-        c.prompt("safety.owner_heading"), shared_voice(c, home), json_text(c.slack(), "profile_instructions") ?? "",
+        c.prompt("safety.owner_heading"), voice.clone(), json_text(c.slack(), "profile_instructions") ?? "",
         "${c.prompt("team.tools")}\n${c.prompt("team.deliverables")}", c.prompt("team.audience"), c.prompt("team.google"), c.prompt("team.messaging"),
         "${c.prompt("agent.lookup")} ${c.prompt("team.lookup_limit")}",
-    ], "\n\n"))?
+    ], "\n\n")
 }
 
 priv fn is_slack_ask(ask: TurnAsk, team: str) -> bool {
@@ -259,9 +276,15 @@ priv fn is_discord_ask(ask: TurnAsk, dm: bool) -> bool {
 }
 
 priv fn team_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
-    let source: str = ask.session.source.clone()
     let drafts = draft_access(c, ask, who)? is .Some(_)
     if who.draft_only { return draft_only_plan(c, home, ask, who)? }
+    let google = google_account(home, who.account_id, who.accounts ?? WorkAccounts.none())?
+    let secrets = nako_agent.vault.read_secrets(home) ?? fail Refused { why: "The vault can't be read" }
+    provide { AccessRows.Db } { team_plan_from(AccessData {}, c, ask, who, drafts, shared_voice(c, home), google, secrets)? }
+}
+
+priv fn team_plan_from(data: AccessData, c: Config, ask: TurnAsk, who: Teammate, drafts: bool, voice: str, google: Option<GoogleAccount>, secrets: Vec<nako_agent.vault.Secret>) -> TurnPlan needs { AccessRows } fails { sql.Error, Refused } {
+    let source: str = ask.session.source.clone()
     let p = who.profile ?? fail Refused { why: "Workspace unavailable" }
     if !who.team_workspace { fail Refused { why: "Workspace unavailable" } }
     if !ask.continues && (ask.row <= 0 || !(if source == "discord" { is_discord_ask(ask, who.scope == "dm") } else { is_slack_ask(ask, p.team) })) { fail Refused { why: "Missing verified message" } }
@@ -277,13 +300,13 @@ priv fn team_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan
         if erp_on(c.root) { for tool in nako_agent.tools.ERP_TOOLS { adds.push("${erp_prefix(c)}$tool") } }
     }
     if drafts { adds.push(DRAFT_TOOL.clone()) }
-    let links = may_ask_links(c, ask, who)?
+    let links = may_ask_links(data, c, ask, who)?
     if links { adds.push(LINKS_TOOL.clone()) }
     TurnPlan {
         owner: false, drafts, links, note: if drafts { answered_note(c, ask) } else { "" }, adds, disabled: COWORKER_DISABLED.split(" "), replaced: replaced_sources(c, a), accounts: a.clone(), account_id: who.account_id.clone(), actor,
-        preset: team_preset(c, source), instructions: workspace_instructions(home, c)?, layers: [
-            nako_agent.turn.ContextLayer { key: "place", text: if source == "slack" { hide_secrets(home, slack_rules(c, [shared_notes(platform_notes(c, "slack")), before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()]))? } else { "" } },
-            nako_agent.turn.ContextLayer { key: "person:$user", text: hide_secrets(home, join_filled([sender_context(c, p, a, google_account(home, who.account_id, a)?, user, channel, source == "slack", if source == "slack" { channel.starts_with("D") } else { who.scope == "dm" }, is_shared_key(source, chat)), if drafts { c.prompt("draft.guidance") } else { "" }], "\n\n"))? },
+        preset: team_preset(c, source), instructions: nako_agent.vault.redact(workspace_rules(c, voice), secrets), layers: [
+            nako_agent.turn.ContextLayer { key: "place", text: if source == "slack" { nako_agent.vault.redact(slack_rules(c, [shared_notes(platform_notes(c, "slack")), before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()]), secrets) } else { "" } },
+            nako_agent.turn.ContextLayer { key: "person:$user", text: nako_agent.vault.redact(join_filled([sender_context(c, p, a, google, user, channel, source == "slack", if source == "slack" { channel.starts_with("D") } else { who.scope == "dm" }, is_shared_key(source, chat)), if drafts { c.prompt("draft.guidance") } else { "" }], "\n\n"), secrets) },
         ],
         ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
     }
@@ -297,7 +320,7 @@ pub fn turn_plan(home: str, settings: str, given: TurnAsk) -> TurnPlan needs { s
     if ask.session.source == "portal" { adopt_work_scope(c, ask)? }
     let who = live_audience(c, ask)?
     let plan = match who {
-        .Owner => owner_plan(c, ask)?,
+        .Owner => provide { AccessRows.Db } { owner_plan(AccessData {}, c, ask)? },
         .Team { who: mate } => {
             if work_settings(c) != settings { fail Refused { why: "Settings changed" } }
             if ask.session.source == "portal" { member_plan(c, home, ask, mate)? } else { team_plan(c, home, ask, mate)? }
@@ -345,7 +368,11 @@ priv fn same_sender(p: TurnPlan) -> bool needs { sql.Db } {
 pub fn check_plan_access(p: TurnPlan) needs { sql.Db } fails { sql.Error, Refused } {
     let row = plan_row(p)?
     let c = get_config()?
-    if !p.owner && work_settings(c) != p.settings { fail Refused { why: "Settings changed" } }
+    check_settings(c, p)?
     let now = live_audience(c, TurnAsk { session: row, ..p.ask.clone() })?
     if !same_audience(p.who, now) { fail Refused { why: "Chat unavailable" } }
+}
+
+priv fn check_settings(c: Config, p: TurnPlan) fails { Refused } {
+    if !p.owner && work_settings(c) != p.settings { fail Refused { why: "Settings changed" } }
 }

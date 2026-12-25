@@ -44,14 +44,15 @@ priv fn excerpt(content: str, query: str) -> str {
     "…${nako_agent.text.head(content[start..], 280)}"
 }
 
+/// The search for rows with every word, each taken as it is written. "" without any.
+priv fn match_words(query: str) -> str { std.text.join(["\"${word.replace("\"", "\"\"")}\"" for word in nako_agent.text.words(query)], " ") }
+
 /// Each word must appear. Rows come newest first, and private or temporary chats never do.
 pub fn search_messages(query: str, f: SearchFilter) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
     let out: Vec<SearchHit> = []
-    let quoted: Vec<str> = []
-    for word in nako_agent.text.words(query) { quoted.push("\"${word.replace("\"", "\"\"")}\"") }
-    if quoted.len() == 0 { return out }
+    let match_text = match_words(query)
+    if match_text == "" { return out }
     let limit = std.num.clamp(f.limit, 1, 100)
-    let match_text = std.text.join(quoted, " ")
     let roles = if f.spoken_only { sql.frag("AND m.role IN ('user', 'assistant')") } else { sql.frag("") }
     let machines = if f.exclude_machines { sql.frag("AND (s.source <> 'portal' OR coalesce(s.chat_id, '') NOT LIKE 'machine-%')") } else { sql.frag("") }
     let archived = if f.include_archived { sql.frag("") } else { sql.frag("AND s.archived = 0") }
@@ -66,6 +67,14 @@ pub fn search_messages(query: str, f: SearchFilter) -> Vec<SearchHit> needs { sq
     out
 }
 
+/// The first hit of each chat, under its live thread.
+priv fn newest_per_chat(hits: Vec<SearchHit>, live: Map<str, str>) -> Vec<(str, SearchHit)> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, SearchHit)> = []
+    for hit in hits { if live.lookup(hit.session_id) is .Some(id) && seen.insert(id.clone()) { out.push((id.clone(), hit.clone())) } }
+    out
+}
+
 /// Portal chats that match, each once, on its live thread.
 pub fn search_portal_sessions(query: str, account: str, limit: u64) -> Vec<ChatHit> needs { sql.Db } fails { sql.Error } {
     let trimmed = nako_agent.text.trim(query)
@@ -75,11 +84,8 @@ pub fn search_portal_sessions(query: str, account: str, limit: u64) -> Vec<ChatH
     let ids: Vec<str> = []
     for hit in hits { ids.push(hit.session_id.clone()) }
     let live = live_sessions_of(ids, "portal", account)?
-    let seen: Set<str> = Set.new()
-    for hit in hits {
+    for (id, hit) in newest_per_chat(hits, live) {
         if out.len() == limit { break }
-        let .Some(id) = live.lookup(hit.session_id) else { continue }
-        if !seen.insert(id.clone()) { continue }
         let .Some(s) = get_session(id)? else { continue }
         out.push(ChatHit {
             id: id.clone(), title: display_title(s)?, snippet: nako_agent.text.squash(hit.snippet),

@@ -1,53 +1,42 @@
-/// Where a private worker's findings land.
 namespace nako_server
 
-/// Answers a model call the way a worker thread would. Returns the turn's chat to the desk's own handling.
-priv fn finish_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, job: nako_agent.turn.Job, text: str)
-    needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.db.ClaimLost }
-{
-    let session = desk.with_mutex({ mut d => session_of_turn(d, job.turn) }) ?? return
-    let all: Vec<nako_agent.turn.What> = [
-        .Event { route: 0, event: nako_agent.model.StreamEvent.Text { text: text.clone() } }, .Event { route: 0, event: nako_agent.model.StreamEvent.Done { reason: "stop" } }, .ReplyEnded { error: .None },
-    ]
-    for what in all {
-        let .Some(live) = take_turn(desk, session) else { return }
-        let _ = hear_step(desk, jobs, session, move live, nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: what.clone() })?
-    }
+priv const MEMBER_ROUTE: str = r#"{"source":"portal","account":"ann","chat":"topic","user":"member","session":"mine","message":1,"external":null,"thread":null,"profile":null,"generation":null}"#
+
+priv fn portal_turn(session: str, model: str, team: bool) -> nako_agent.turn.Turn {
+    let route = nako_agent.model.Route { provider: "openai", model: model.clone(), wire: .Chat, base_url: "https://model.test", key: "test" }
+    nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions { session: session.clone(), key: "turn-$model", routes: [route], coworker: team, platform: "portal" })
 }
 
-priv fn heard_findings(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM messages WHERE session_id = $session AND sender_type = 'thread' AND content LIKE '%Seven boxes.%'".scalar_opt<i64>()? ?? 0
+priv fn only_reply(mut turn: nako_agent.turn.Turn) -> nako_agent.turn.Job needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { sql.Error, Refused } {
+    turn.start()?
+    let jobs = turn.take_jobs()
+    if jobs.len() != 1 || !(jobs[0].work is .Reply { .. }) { fail refuse("expected one reply") }
+    jobs[0].clone()
 }
 
-test "findings follow a member's chat that moved to a new thread while its worker ran, and arrive once" {
-    let desk = std.sync.Shared.new_mutex(Desk.new())
-    defer std.sync.Shared.release_mutex(move desk)
-    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    provide { std.sys.MemFs, std.sys.Process.Test } {
-        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
-        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
-        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
-        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
-            seed_team()?
-            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
-            nako_agent.db.set_kv("portal:role:ann", "user")?
-            let old = nako_agent.db.get_session(member_made("ann", "member", "topic")?)? ?? fail Refused { status: 500, message: "no chat" }
-            let _ = member_inbound(desk, jobs, setup, old, Inbound { session: old.id.clone(), chat: "topic", text: "count the boxes", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } })?
-            let .Ok(first) = jobs.try_recv() else { fail Refused { status: 500, message: "no first turn" } }
-            let route = desk.with_mutex({ mut d => match d.runner.live.get_view(old.id) { .Some(l) => match l.with.member { .Some(m) => m.route.clone(), .None => "" }, .None => "" } })
-            let made = nako_gateway.open_worker(route, nako_gateway.parse_json("{\"brief\":\"count them\"}")?)?
-            queue_work(desk, MemberWork { session: made.id.clone(), route, private: true, text: made.text.clone(), sender: nako_agent.db.Sender { kind: "thread", id: .Some(old.id.clone()) } })
-            finish_reply(desk, jobs, first, "Sent a worker.")?
-            start_member_work(desk, jobs, setup)
-            let .Ok(counting) = jobs.try_recv() else { fail Refused { status: 500, message: "no worker turn" } }
-            let next = nako_agent.db.hand_off(old.id, .Keep)? ?? fail Refused { status: 500, message: "the chat didn't move" }
-            finish_reply(desk, jobs, counting, "Seven boxes.")?
-            start_member_work(desk, jobs, setup)
-            start_member_work(desk, jobs, setup)
-            assert heard_findings(next.id)? == 1 && heard_findings(old.id)? == 0
-            let .Ok(answering) = jobs.try_recv() else { fail Refused { status: 500, message: "the findings started no turn" } }
-            assert desk.with_mutex({ mut d => session_of_turn(d, answering.turn) }) == .Some(next.id.clone()) && jobs.try_recv() is .Err(_)
-        }
+priv fn reply_text(job: nako_agent.turn.Job) -> str {
+    let .Reply { request, .. } = job.work else { return "" }
+    std.text.join([m.content.plain() for m in request.messages], "\n")
+}
+
+test "worker findings are hidden in the current thread and reach its next model call" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let old = my_topic()
+        let next = nako_agent.db.Session { id: "next", parent_session_id: .Some(old.id.clone()), ..old.clone() }
+        let found = worker_report("worker", MEMBER_ROUTE, "Seven boxes.") ?? fail refuse("no findings")
+        assert found.session == old.id && worker_report("worker", "{}", "Seven boxes.").is_none()
+        let waiting: Vec<MemberWork> = [found]
+        let batch = take_member_work(mut waiting)
+        assert batch.len() == 1 && take_member_work(mut waiting).len() == 0
+        let taken: Set<str> = Set.new()
+        assert reserve_chat(mut taken, next) && !reserve_chat(mut taken, next)
+        let message = waiting_work(next, batch[0])
+        assert message.session_id == "next" && message.display_kind == .Some(nako_agent.turn.HANDOFF_HIDDEN)
+        assert message.sender is .Some(sender) && sender.kind == "thread" && sender.id == .Some("worker")
+        let turn = portal_turn(next.id, "m", true)
+        let _ = nako_agent.turn.TurnStore.append(mut turn.saved, message)?
+        let job = only_reply(mut turn)?
+        assert job.context.session == "next" && reply_text(job).contains("Seven boxes.")
+        assert nako_agent.turn.TurnStore.rows(turn.saved, old.id, true)?.len() == 0
     }
 }

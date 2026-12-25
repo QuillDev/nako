@@ -53,8 +53,7 @@ priv fn known(provider: str) -> Vec<(str, str, i64)> {
 }
 
 priv fn like(pattern: str, body: str) -> bool {
-    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? return false
-    m.find_bytes_at(body, 0).is_some()
+    (regex.compile_pcre(pattern) ?? return false).is_match(body)
 }
 
 pub fn context_window_for(model: str) -> i64 {
@@ -63,7 +62,7 @@ pub fn context_window_for(model: str) -> i64 {
     for p in all_providers() { for m in known(p.id) { if m.0 == base { return m.2 } } }
     if long { return 1_000_000 }
     if !model.starts_with("claude-") { return 200_000 }
-    if like(r"^claude-(3|(opus|sonnet|haiku)-4(-[015])?(-\d{8})?$)", model) { 200_000 } else { 1_000_000 }
+    if like(r"^claude-(3|(opus|sonnet|haiku)-4(-[015])?(-\d{8})?\z)", model) { 200_000 } else { 1_000_000 }
 }
 
 priv fn default_efforts(provider: str, model: str) -> Vec<str> {

@@ -114,9 +114,14 @@ pub fn message_window(session: str, edge: WindowEdge, limit: i64, kind: WindowKi
         .From { id } => sql"id >= $id ORDER BY id ASC",
     }
     let rows = sql"SELECT id, role, CASE WHEN role = 'tool' THEN NULL ELSE content END AS content, ${sql.frag(SHOWN_FIELDS)} FROM messages WHERE session_id = $session AND role IN ('assistant', 'user', 'tool') AND $only AND $place LIMIT ${limit + 1}".query_as<ShownRow>()?
-    let more = rows.len() > limit.to_u64()
-    if more { rows.truncate(limit.to_u64()) }
-    if !(edge is .From { .. }) { rows.reverse() }
+    window_of(move rows, limit.to_u64(), !(edge is .From { .. }))
+}
+
+/// `rows` holds one more than `limit` when some remain. `newest_first` says they were read backwards.
+priv fn window_of(move rows: Vec<ShownRow>, limit: u64, newest_first: bool) -> Window {
+    let more = rows.len() > limit
+    if more { rows.truncate(limit) }
+    if newest_first { rows.reverse() }
     Window { rows: move rows, more }
 }
 
@@ -154,14 +159,20 @@ pub fn post_turn_open(session: str, prompt: i64, before: i64) -> bool needs { sq
 @derive(sql.Row)
 priv struct CallRow { id: i64, tool_calls: Option<str> }
 
+/// The last call with this id in one row.
+priv fn last_call(saved: Option<str>, id: str) -> Option<ToolCall> {
+    let calls = stored_tool_calls(saved)
+    while (try calls.pop()).ok() is .Some(call) { if call.id == id { return .Some(call) } }
+    .None
+}
+
 /// The saved calls of the last assistant row before `before` that made call `id`.
 pub fn tool_call_before(session: str, before: i64, id: str) -> Option<ToolCall> needs { sql.Db } fails { sql.Error } {
     let below = before
     while true {
         let rows = sql"SELECT id, tool_calls FROM messages WHERE session_id = $session AND role = 'assistant' AND tool_calls IS NOT NULL AND id < $below ORDER BY id DESC LIMIT 64".query_as<CallRow>()?
         for row in rows {
-            let calls = stored_tool_calls(row.tool_calls)
-            while (try calls.pop()).ok() is .Some(call) { if call.id == id { return .Some(call) } }
+            if last_call(row.tool_calls, id) is .Some(call) { return .Some(call.clone()) }
             below = row.id
         }
         if rows.len() < 64 { break }

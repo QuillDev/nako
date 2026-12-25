@@ -47,10 +47,9 @@ priv fn go_on(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, 
     }
     let c = get_config()?
     // A worker's access follows the person's own chat.
-    let ask = TurnAsk { session: if l.with.worker { route_chat(l.with.route)? } else { row.clone() }, requester: l.with.plan.ask.requester.clone(), text: "", row: 0, event: l.with.plan.ask.event.clone(), continues: !l.with.plan.owner }
+    let ask = continue_ask(l.with.plan, if l.with.worker { route_chat(l.with.route)? } else { row.clone() })
     let plan = if l.with.worker { turn_plan(setup.reach.home, work_settings(c), ask)? } else { chat_plan(setup.reach.home, work_settings(c), ask)? }
-    if plan.owner != l.with.plan.owner { fail Refused { why: "Chat unavailable" } }
-    launch(mut all, jobs, setup, c, Launch { task: l.with.task.clone(), row, plan, sent: l.with.sent.clone(), offer: .None, route: l.with.route.clone(), worker: l.with.worker, back: l.with.back.clone(), uploads: l.with.uploads.clone(), first_try: .Some(l.with.first_try ?? l.with.no_proposal), links: l.with.links.clone(), trace: .Some(l.turn.trace.clone()) })?
+    launch(mut all, jobs, setup, c, continue_launch(l, row, plan)?)?
 }
 
 priv fn start_switch(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, given: Run<SlackLive>)
@@ -96,13 +95,8 @@ priv fn move_chat(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Jo
     let old = nako_agent.db.get_session(l.session)? ?? fail Refused { why: "Chat unavailable" }
     let next = nako_agent.db.hand_off(old.id, .Keep)?
     let row = next.clone() ?? nako_agent.db.live_session(old.id)? ?? old.clone()
-    if next.is_some() {
-        let note = nako_agent.turn.handoff_opening(prompt_settings().root, old.id, nako_agent.db.display_title(old)?, m.handoff)
-        carry(row.id, note, .None, nako_agent.db.Sender { kind: "agent", id: .Some(old.id.clone()) }, .Some(if l.with.plan.owner { nako_agent.turn.HANDOFF_KIND } else { nako_agent.turn.HANDOFF_HIDDEN }))?
-        for p in m.handoff.pending { carry(row.id, p.text, p.images, p.sender, .Some(nako_agent.turn.HANDOFF_HIDDEN))? }
-    }
-    let sender = nako_agent.db.Sender { kind: "user", id: .Some(l.with.plan.ask.requester.clone()) }
-    for q in m.handoff.queued { carry(row.id, q.text, q.images, q.sender.clone() ?? sender.clone(), .None)? }
+    let opening = if next.is_some() { Option<str>.Some(nako_agent.turn.handoff_opening(prompt_settings().root, old.id, nako_agent.db.display_title(old)?, m.handoff)) } else { Option<str>.None }
+    provide { nako_agent.turn.TurnStore.Db } { carry_move(mut l.turn.saved, row.id, m, opening)? }
     if next.is_none() {
         // Another turn already continued this chat, and it has the messages now.
         all.runner.traces.push(l.turn.trace_record("success"))
@@ -115,13 +109,34 @@ priv fn move_chat(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Jo
     let c = get_config()?
     // A worker's access follows the person's own chat, which hasn't moved.
     let plan = if l.with.worker { l.with.plan.clone() } else {
-        chat_plan(setup.reach.home, work_settings(c), TurnAsk { session: row.clone(), requester: l.with.plan.ask.requester.clone(), text: "", row: 0, event: l.with.plan.ask.event.clone(), continues: !l.with.plan.owner })?
+        chat_plan(setup.reach.home, work_settings(c), continue_ask(l.with.plan, row.clone()))?
     }
-    if plan.owner != l.with.plan.owner { fail Refused { why: "Chat unavailable" } }
+    let next_turn = continue_launch(l, row, plan)?
+    next_turn.waiting = l.with.waiting.clone()
+    next_turn.trace = .Some(m.handoff.trace.clone())
     watch_jobs(mut all, Run { session: l.session.clone(), turn: l.turn.clone(), with: SlackLive { plan: plan.clone(), ..l.with.clone() } })
-    launch(mut all, jobs, setup, c, Launch { task: l.with.task.clone(), row, plan, sent: l.with.sent.clone(), offer: .None, route: l.with.route.clone(), worker: l.with.worker, back: l.with.back.clone(), uploads: l.with.uploads.clone(), waiting: l.with.waiting.clone(), first_try: .Some(l.with.first_try ?? l.with.no_proposal), links: l.with.links.clone(), trace: .Some(m.handoff.trace.clone()) })?
+    launch(mut all, jobs, setup, c, next_turn)?
 }
 
-priv fn carry(session: str, text: str, images: Option<str>, sender: nako_agent.db.Sender, kind: Option<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(text.clone()), prompt_images: images.clone(), sender: .Some(sender.clone()), display_kind: kind.clone() })?
+priv fn carry_move(mut saved: nako_agent.turn.Saved, session: str, m: SlackMove, opening: Option<str>) needs { nako_agent.turn.TurnStore } fails { sql.Error } {
+    let l = m.live.clone()
+    if opening is .Some(note) {
+        carry(mut saved, session, note, .None, nako_agent.db.Sender { kind: "agent", id: .Some(l.session.clone()) }, .Some(if l.with.plan.owner { nako_agent.turn.HANDOFF_KIND } else { nako_agent.turn.HANDOFF_HIDDEN }))?
+        for p in m.handoff.pending { carry(mut saved, session, p.text, p.images, p.sender, .Some(nako_agent.turn.HANDOFF_HIDDEN))? }
+    }
+    let sender = nako_agent.db.Sender { kind: "user", id: .Some(l.with.plan.ask.requester.clone()) }
+    for q in m.handoff.queued { carry(mut saved, session, q.text, q.images, q.sender.clone() ?? sender.clone(), .None)? }
+}
+
+priv fn carry(mut saved: nako_agent.turn.Saved, session: str, text: str, images: Option<str>, sender: nako_agent.db.Sender, kind: Option<str>) needs { nako_agent.turn.TurnStore } fails { sql.Error } {
+    let _ = nako_agent.turn.TurnStore.append(mut saved, nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(text.clone()), prompt_images: images.clone(), sender: .Some(sender.clone()), display_kind: kind.clone() })?
+}
+
+priv fn continue_ask(plan: TurnPlan, row: nako_agent.db.Session) -> TurnAsk {
+    TurnAsk { session: row.clone(), requester: plan.ask.requester.clone(), text: "", row: 0, event: plan.ask.event.clone(), continues: !plan.owner }
+}
+
+priv fn continue_launch(l: Run<SlackLive>, row: nako_agent.db.Session, plan: TurnPlan) -> Launch fails { Refused } {
+    if plan.owner != l.with.plan.owner { fail Refused { why: "Chat unavailable" } }
+    Launch { task: l.with.task.clone(), row: row.clone(), plan: plan.clone(), sent: l.with.sent.clone(), offer: .None, route: l.with.route.clone(), worker: l.with.worker, back: l.with.back.clone(), uploads: l.with.uploads.clone(), first_try: .Some(l.with.first_try ?? l.with.no_proposal), links: l.with.links.clone(), trace: .Some(l.turn.trace.clone()) }
 }

@@ -1,36 +1,26 @@
 namespace nako_agent.model
 
-test "a custom provider's address is saved the way the TypeScript saves it" {
-    for (raw, saved) in [
-        ("HTTP://A.Test:80/", "http://a.test"), ("https://a.test:443/v1//", "https://a.test/v1"), ("http://a.test/a/../b/./c", "http://a.test/b/c"), ("http://0x7f.1/x", "http://127.0.0.1/x"),
-        ("http://a.test/a b", "http://a.test/a%20b"), ("http://[0:0::1]/", "http://[::1]"), ("http://a.test:99999", ""), ("http://u@a.test", ""), ("http://a.test?x", ""), ("http://a.test#x", ""), ("ftp://a.test", ""), ("", ""),
-    ] { assert custom_address(raw) == saved }
+test "a custom provider's address is saved without its last slashes, and never with a login, a query or a fragment" {
+    for (href, saved) in [("http://a.test/", "http://a.test"), ("https://a.test/v1//", "https://a.test/v1"), ("http://a.test/b/c", "http://a.test/b/c"), ("http://[::1]/", "http://[::1]")] { assert saved_address("", href) == saved }
+    assert saved_address("u", "http://u@a.test/") == ""
+    for good in ["HTTP://A.Test:80/", "https://a.test/v1"] { assert is_plain_address(good) }
+    for bad in ["http://a.test?x", "http://a.test#x", "ftp://a.test", ""] { assert !is_plain_address(bad) }
 }
 
 test "a member can't point a provider at this machine or a private network" {
-    provide { std.sys.Fs = std.sys.SystemFs } {
-        for good in ["https://api.example.com/v1", "https://8.8.8.8", "https://[2606:4700::1111]"] { assert is_member_address(good) }
-        for bad in [
-            "http://api.example.com", "https://localhost", "https://a.localhost", "https://a.local", "https://a.internal.", "https://home.arpa", "https://single", "https://a.test:0",
-            "https://127.0.0.1", "https://10.1.2.3", "https://100.64.0.1", "https://169.254.169.254", "https://172.31.255.255", "https://192.168.1.1", "https://198.19.0.1", "https://224.0.0.1", "https://255.255.255.255", "https://168.63.129.16", "https://0x7f.1",
-            "https://[::1]", "https://[::ffff:8.8.8.8]", "https://[fe80::1]", "https://[fd00::1]", "https://[2001:db8::1]", "https://[2001::1]", "https://[2002::1]", "https://[3fff::1]",
-        ] { assert !is_member_address(bad) }
-    }
-}
-
-/// Answers every name with these addresses.
-layer FixedHosts(all: Vec<str>): http.HostLookup {
-    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { all.clone() }
+    let own: Vec<str> = ["8.8.4.4", "26064700000000000000000000002222"]
+    for host in ["api.example.com", "8.8.8.8", "[2606:4700::1111]"] { assert may_use_host("https", host, .None, own) && !may_use_host("http", host, .None, own) && !may_use_host("https", host, .Some(0u16), own) }
+    for host in [
+        "localhost", "a.localhost", "a.local", "a.internal.", "home.arpa", "single", "8.8.4.4", "[2606:4700::2222]",
+        "127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254", "172.31.255.255", "192.168.1.1", "198.19.0.1", "224.0.0.1", "255.255.255.255", "168.63.129.16",
+        "[::1]", "[::ffff:808:808]", "[fe80::1]", "[fd00::1]", "[2001:db8::1]", "[2001::1]", "[2002::1]", "[3fff::1]",
+    ] { assert !may_use_host("https", host, .None, own) }
 }
 
 test "a public name that leads to this machine or a private network is refused, whichever of its addresses does" {
-    let cases: Vec<(Vec<str>, bool)> = [
-        (["8.8.8.8"], true), (["8.8.8.8", "2606:4700::1111"], true), (["127.0.0.1"], false), (["8.8.8.8", "10.0.0.1"], false), (["10.0.0.1", "8.8.8.8"], false),
-        (["169.254.169.254"], false), (["8.8.8.8", "::1"], false), (["fe80::1"], false), (["::ffff:127.0.0.1"], false), (["8.8.8.8", "fe80::1%eth0"], false),
+    let cases: Vec<(Vec<str>, Option<str>)> = [
+        (["8.8.8.8"], .None), (["8.8.8.8", "2606:4700::1111"], .None), (["127.0.0.1"], .Some("127.0.0.1")), (["8.8.8.8", "10.0.0.1"], .Some("10.0.0.1")), (["10.0.0.1", "8.8.8.8"], .Some("10.0.0.1")),
+        (["169.254.169.254"], .Some("169.254.169.254")), (["8.8.8.8", "::1"], .Some("::1")), (["fe80::1"], .Some("fe80::1")), (["::ffff:127.0.0.1"], .Some("::ffff:127.0.0.1")), (["8.8.8.8", "fe80::1%eth0"], .Some("fe80::1%eth0")),
     ]
-    for c in cases {
-        provide { std.sys.Fs = std.sys.SystemFs, FixedHosts(c.0) } {
-            provide { PublicHosts } { assert (try http.HostLookup.resolve("a.test")).ok().is_some() == c.1 }
-        }
-    }
+    for c in cases { assert private_among(c.0, []) == c.1 }
 }

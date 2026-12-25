@@ -1,0 +1,29 @@
+/// What a transcript page reads. The saved chats are handed in, so a test can keep them as plain data.
+namespace nako_agent.transcript
+
+/// Chats and their rows, when nothing else keeps them. Empty beside a real database.
+pub struct Kept { pub sessions: Vec<nako_agent.db.Session> = [], pub rows: Vec<(str, nako_agent.db.ShownRow)> = [] }
+
+pub service ChatRows {
+    fn session(k: Kept, id: str) -> Option<nako_agent.db.Session> fails { sql.Error };
+    fn title(k: Kept, row: nako_agent.db.Session) -> str fails { sql.Error };
+    fn window(k: Kept, session: str, edge: nako_agent.db.WindowEdge, limit: i64, kind: nako_agent.db.WindowKind) -> nako_agent.db.Window fails { sql.Error };
+    fn any_before(k: Kept, session: str, before: i64) -> bool fails { sql.Error };
+    fn call_before(k: Kept, session: str, before: i64, id: str) -> Option<nako_agent.db.ToolCall> fails { sql.Error };
+    fn recent_tools(k: Kept, session: str, first: i64, limit: i64) -> Vec<nako_agent.db.ShownRow> fails { sql.Error };
+    fn post_open(k: Kept, session: str, prompt: i64, before: i64) -> bool fails { sql.Error };
+    fn last_time(k: Kept, session: str) -> Option<f64> fails { sql.Error };
+    fn names(k: Kept, users: Vec<str>) -> Vec<LoggedName> fails { sql.Error };
+}
+
+pub layer ChatRows.Db: ChatRows needs { sql.Db } {
+    fn session(_k: Kept, id: str) -> Option<nako_agent.db.Session> fails { sql.Error } { nako_agent.db.get_session(id)? }
+    fn title(_k: Kept, row: nako_agent.db.Session) -> str fails { sql.Error } { nako_agent.db.display_title(row)? }
+    fn window(_k: Kept, session: str, edge: nako_agent.db.WindowEdge, limit: i64, kind: nako_agent.db.WindowKind) -> nako_agent.db.Window fails { sql.Error } { nako_agent.db.message_window(session, edge, limit, kind)? }
+    fn any_before(_k: Kept, session: str, before: i64) -> bool fails { sql.Error } { nako_agent.db.has_rows_before(session, before)? }
+    fn call_before(_k: Kept, session: str, before: i64, id: str) -> Option<nako_agent.db.ToolCall> fails { sql.Error } { nako_agent.db.tool_call_before(session, before, id)? }
+    fn recent_tools(_k: Kept, session: str, first: i64, limit: i64) -> Vec<nako_agent.db.ShownRow> fails { sql.Error } { nako_agent.db.recent_tools(session, first, limit)? }
+    fn post_open(_k: Kept, session: str, prompt: i64, before: i64) -> bool fails { sql.Error } { nako_agent.db.post_turn_open(session, prompt, before)? }
+    fn last_time(_k: Kept, session: str) -> Option<f64> fails { sql.Error } { nako_agent.db.last_shown_timestamp(session)? }
+    fn names(_k: Kept, users: Vec<str>) -> Vec<LoggedName> fails { sql.Error } { logged_names(users)? }
+}

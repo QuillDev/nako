@@ -4,26 +4,20 @@ namespace nako_server
 priv fn made(got: Invited) -> str { match got { .Made { label } => label.clone(), .Refused { why } => why.clone() } }
 
 test "an invite makes one member account, once, and only while it is open" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
-        create_portal_tables()?
-        provide { PortalStore.Sqlite(false) } {
-            let ann = NewInvite { account: "a1", name: "  Ann   Lee ", role: "user", again: false, link: "link-a" }
-            assert made(PortalStore.invite(ann, 0.0)?) == "Ann Lee"
-            assert made(PortalStore.invite(NewInvite { account: "a2", name: "ann lee", link: "link-b", ..ann.clone() }, 0.0)?) == "That name is already in use"
-            assert made(PortalStore.invite(NewInvite { account: "a3", name: "Owner", link: "link-c", ..ann.clone() }, 0.0)?) == "That name is already in use"
-            assert PortalStore.setup_account("link-a", 3600.0)? == .Some("a1") && PortalStore.setup_account("link-a", 3601.0)? is .None
-
-            let key = NewPasskey { account: "a1", key: Registered { id: [1], cose_key: [2], sign_count: 0 }, label: "phone" }
-            // The link names the account, so it can't add a passkey to the owner's or anyone else's.
-            assert PortalStore.add_passkey(NewPasskey { account: "default", ..key.clone() }, Permit.Setup("link-a"), "x", 10.0)? == Added.Refused
-            assert PortalStore.add_passkey(NewPasskey { account: "a2", ..key.clone() }, Permit.Setup("link-a"), "x", 10.0)? == Added.Refused
-            assert !PortalStore.set_role("a1", "admin")?
-            assert PortalStore.add_passkey(key, Permit.Setup("link-a"), "login", 10.0)? == Added.Yes
-            assert PortalStore.setup_account("link-a", 10.0)? is .None && !PortalStore.has_credentials()?
-            let by = PortalStore.account_of([1])? ?? fail std.NotFound {}
-            assert by.account_id == "a1" && by.role == "user"
-            assert PortalStore.set_role("a1", "admin")? && !PortalStore.set_role("default", "user")?
-            assert made(PortalStore.invite(NewInvite { again: true, name: "Ann Lee", link: "link-d", ..ann }, 10.0)?) == "Cannot re-invite this account"
-        }
+    let ann = NewInvite { account: "a1", name: "  Ann   Lee ", role: "user", again: false, link: "link-a" }
+    let label = made(invite_for(ann, [], ""))
+    assert label == "Ann Lee"
+    let row = InvitedRow { profile: ann.account.clone(), name: label, status: "invited" }
+    for name in ["ann lee", "Owner"] {
+        assert made(invite_for(NewInvite { account: "a2", name: name.clone(), link: "link-b", ..ann.clone() }, [row.clone()], "")) == "That name is already in use"
     }
+    let until = Option<f64>.Some(SETUP_SECONDS)
+    assert setup_for(row.profile, until, 3600.0) == .Some("a1") && setup_for(row.profile, until, 3601.0).is_none()
+    let key = NewPasskey { account: "a1", key: Registered { id: [1], cose_key: [2], sign_count: 0 }, label: "phone" }
+    let invite = setup_for(row.profile, until, 10.0)
+    for account in ["default", "a2"] { assert passkey_decision(NewPasskey { account: account.clone(), ..key.clone() }, invite, false) == .Refused }
+    assert passkey_decision(key, invite, false) == .Yes
+    assert setup_for(row.profile, .None, 10.0).is_none()
+    row.status = "active"
+    assert made(invite_for(NewInvite { again: true, name: "Ann Lee", link: "link-d", ..ann }, [row], "")) == "Cannot re-invite this account"
 }

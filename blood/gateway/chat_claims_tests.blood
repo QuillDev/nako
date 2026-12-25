@@ -1,32 +1,30 @@
 namespace nako_gateway
 
 test "a message waits while another server works in its chat, and is answered once that one is done" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
-        seed_shared()?
-        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move jobs)
-        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move news)
-        let turns = std.sync.Shared.new_mutex(SlackTurns {})
-        defer std.sync.Shared.release_mutex(move turns)
-        let setup = SlackSetup { server: "new", ..shared_setup() }
-        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, move setup) } {
-            let task = shared_task("UMATE", "t1", "pull november")?
-            let row = nako_agent.db.get_session(task.session)? ?? fail Refused { why: "no chat" }
-            let old = nako_agent.db.take_claim(row, "old", "x")? ?? fail Refused { why: "no claim" }
-            assert SlackAgent.accept(task)? is .Started
-            assert SlackAgent.next_done() is .None && next_job(jobs) is .None
-            assert stop_elsewhere("new", task.session)?
-            nako_agent.db.release_claim(old)?
-            assert SlackAgent.next_done() is .None
-            if SlackAgent.next_check() is .Some(check) { SlackAgent.end_check(check.id, true) }
-            let first = must_job(jobs)?
-            assert nako_agent.db.claim_holder(row, "old")? == Option<str>.Some("new")
-            assert turns.with_mutex({ mut t => stops_asked(t)?.len() }) == 0
-            model_says(news, first, .Text { text: "done" }, "stop")
-            let done = SlackAgent.next_done() ?? fail Refused { why: "no answer" }
-            assert done.id == "t1" && done.text == "done" && SlackAgent.next_done() is .None
-            assert !nako_agent.db.is_claimed(row)?
-        }
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let row = sample_row("UMATE", "C1:17.1:shared", "thread")
+        let sent = SentMessage { id: "18.1", workspace: .Some("TEAM"), bot: .Some("UBOT"), thread: .Some("17.1"), channel_type: .Some("channel"), text: "pull november" }
+        let task = SlackTask { id: "t1", session: row.id.clone(), chat: row.chat_id.clone() ?? "", user: "UMATE", text: sent.text.clone(), owner: false, correction: false, event: work_event("UMATE", "C1"), sent }
+        let all = SlackTurns {}
+        assert wait_for_claim(mut all, task, true)
+        let held = (try all.queue.pop()).ok() ?? fail Refused { why: "message lost" }
+        assert !ready_to_start(mut all, held, true) && all.checks.len() == 0
+        let free = (try all.queue.pop()).ok() ?? fail Refused { why: "message lost" }
+        assert !ready_to_start(mut all, free, false) && all.checks.len() == 1 && all.checks[0].user == "UMATE"
+        let id = all.checks[0].id.clone()
+        let checked = take_queued(mut all, id) ?? fail Refused { why: "no checked message" }
+        assert take_queued(mut all, id).is_none()
+        let message = checked.task ?? fail Refused { why: "no task" }
+        let live = sample_chat(c, row, message.user, message.text, nako_agent.turn.Saved {}, "", .Null, TEAM_PRESETS, .None, .None, message.id)?
+        let claim = ChatClaim { session: row.id.clone(), claim: nako_agent.db.Claim { key: nako_agent.db.claim_key(row), server: "new", token: "new-turn" } }
+        all.runner.live.insert(row.id.clone(), live.clone())
+        assert claim_action(all, claim, true) is .Renew
+        let on = all.runner.live.remove(row.id) ?? fail Refused { why: "no running turn" }
+        let job = sample_job(mut on)?
+        assert call_text(job)?.1.contains("pull november")
+        sample_answer(mut on, job, .Text { text: "done" }, "stop")?
+        let done = sample_done(mut on)?
+        assert done.id == "t1" && done.text == "done" && claim_action(all, claim, true) is .Release
     }
 }

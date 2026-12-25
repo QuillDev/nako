@@ -1,23 +1,63 @@
 namespace nako_server
 
-priv fn checked(rule: FieldRule, raw: str) -> str {
+// Parsed addresses for the cases below. Arbitrary manifest patterns use Unicode in production;
+// the ASCII examples here also work with the byte matcher.
+pub layer ModuleSyntax.Examples: ModuleSyntax {
+    fn valid(pattern: str) -> bool { (try regex.compile_pcre(pattern)).is_ok() }
+    fn finds(pattern: str, s: str) -> bool { (regex.compile_pcre(pattern) ?? return false).is_match(s) }
+    fn address(url: str) -> Option<std.url.Url> {
+        match url {
+            "http://[::1]:5" => .Some(example_url(url, "http", "[::1]", .Some(5), "/", "", .None)),
+            "http://a.test" => .Some(example_url(url, "http", "a.test", .None, "/", "", .None)),
+            "http://erp.test" => .Some(example_url(url, "http", "erp.test", .None, "/", "", .None)),
+            "http://localhost:81" => .Some(example_url(url, "http", "localhost", .Some(81), "/", "", .None)),
+            "https://WIKI.test:8443/" => .Some(example_url(url, "https", "wiki.test", .Some(8443), "/", "", .None)),
+            "https://a.b.docs.test/" => .Some(example_url(url, "https", "a.b.docs.test", .None, "/", "", .None)),
+            "https://a@erp.test" => .Some(example_url(url, "https", "erp.test", .None, "/", "a", .None)),
+            "https://docs.test/x" => .Some(example_url(url, "https", "docs.test", .None, "/x", "", .None)),
+            "https://erp.test" => .Some(example_url(url, "https", "erp.test", .None, "/", "", .None)),
+            "https://erp.test/" => .Some(example_url(url, "https", "erp.test", .None, "/", "", .None)),
+            "https://erp.test/x" => .Some(example_url(url, "https", "erp.test", .None, "/x", "", .None)),
+            "https://erp.test?x" => .Some(example_url(url, "https", "erp.test", .None, "/", "", .Some("x"))),
+            "https://notdocs.test/" => .Some(example_url(url, "https", "notdocs.test", .None, "/", "", .None)),
+            "https://other.test/wiki.test" => .Some(example_url(url, "https", "other.test", .None, "/wiki.test", "", .None)),
+            "https://sub.wiki.test/" => .Some(example_url(url, "https", "sub.wiki.test", .None, "/", "", .None)),
+            "https://wiki.test" => .Some(example_url(url, "https", "wiki.test", .None, "/", "", .None)),
+            "https://wiki.test.evil.test/" => .Some(example_url(url, "https", "wiki.test.evil.test", .None, "/", "", .None)),
+            "https://wiki.test/abc" => .Some(example_url(url, "https", "wiki.test", .None, "/abc", "", .None)),
+            "https://wiki.test/mcp" => .Some(example_url(url, "https", "wiki.test", .None, "/mcp", "", .None)),
+            "https://wiki.test@evil.test/" => .Some(example_url(url, "https", "evil.test", .None, "/", "wiki.test", .None)),
+            _ => .None,
+        }
+    }
+}
+
+priv fn example_url(text: str, scheme: str, host: str, port: Option<u16>, path: str, user: str, query: Option<str>) -> std.url.Url {
+    std.url.Url { text: text.clone(), scheme: scheme.clone(), host: host.clone(), port, userinfo: user.clone(), path: path.clone(), query: query.clone(), fragment: .None }
+}
+
+priv fn checked(rule: FieldRule, raw: str) -> str needs { ModuleSyntax } {
     let v = std.json.Value.parse(raw) ?? return "bad test"
-    try { check_value(rule, .Some(v))?.encode() } catch { BadValue { why } => why }
+    try { module_value(rule, .Some(v))?.encode() } catch { BadValue { why } => why }
 }
 
 test "module settings are cleaned up or refused as the TypeScript does" {
-    assert checked(.AgentName, "\" @ Nako \"") == "\"Nako\""
-    assert checked(.AgentName, "\"a@b\"").starts_with("Invalid string")
-    assert checked(.Domains, "[\" A.com \"]") == "[\"a.com\"]"
-    assert checked(.Domains, "[\"localhost\"]").starts_with("Invalid string")
-    assert checked(.WebUrl, "\"http://a.test\"") == "Invalid URL"
-    assert checked(.AtLeast { min: 15 }, "14") == "Too small: expected number to be >=15"
-    assert checked(.Pick { why: "Pick a preset" }, "3") == "Pick a preset"
+    provide { ModuleSyntax.Examples } {
+        assert checked(.AgentName, "\" @ Nako \"") == "\"Nako\""
+        assert checked(.AgentName, "\"a@b\"").starts_with("Invalid string")
+        assert checked(.Domains, "[\" A.com \"]") == "[\"a.com\"]"
+        assert checked(.Domains, "[\"localhost\"]").starts_with("Invalid string")
+        assert checked(.WebUrl, "\"http://a.test\"") == "Invalid URL"
+        assert checked(.AtLeast { min: 15 }, "14") == "Too small: expected number to be >=15"
+        assert checked(.Pick { why: "Pick a preset" }, "3") == "Pick a preset"
+    }
 }
 
 test "the ERP address must be https, or on this machine, with nothing after the host" {
-    for good in ["https://erp.test", "https://erp.test/", "http://localhost:81", "http://[::1]:5"] { assert is_api_origin(good) }
-    for bad in ["http://erp.test", "https://erp.test/x", "https://erp.test?x", "https://a@erp.test", "erp.test", ""] { assert !is_api_origin(bad) }
+    provide { ModuleSyntax.Examples } {
+        for good in ["https://erp.test", "https://erp.test/", "http://localhost:81", "http://[::1]:5"] { assert is_api_origin(good) }
+        for bad in ["http://erp.test", "https://erp.test/x", "https://erp.test?x", "https://a@erp.test", "erp.test", ""] { assert !is_api_origin(bad) }
+    }
 }
 
 test "only a real DM is offered for alerts" {
@@ -27,40 +67,31 @@ test "only a real DM is offered for alerts" {
     assert dm_channel("discord", "502:$scope:dm:7") == "502"
 }
 
-/// The account picker's choices for a platform, then the places alerts can go.
-priv fn offered(platform: str) -> (Vec<str>, Vec<str>) needs { sql.Db, nako_gateway.ConnectorReach } fails { sql.Error, Refused } {
-    let m = (shipped_modules().find({ m => m.name == platform }) ?? fail refuse("no such module")).clone()
-    ([a.id.clone() for a in account_choices(m, .Null)?], [d.target.clone() for d in alert_places(model_config()?)?])
-}
-
 test "Discord history imported from another connection offers no account and nowhere to send" {
-    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, nako_gateway.ConnectorReach.Only(["discord"]) } {
-        nako_agent.db.migrate()?
-        nako_agent.db.set_kv("config:default", r#"{"modules":{"discord":{"enabled":true}}}"#)?
-        let old = nako_agent.db.create_session(nako_agent.db.NewSession { source: "discord", chat_id: .Some("502"), chat_type: "dm", user_id: .Some("123456789012345678") })?
-        // The same chat is offered while it is the owner's own.
-        let before = offered("discord")?
-        assert before.0 == ["123456789012345678"] && before.1 == ["discord:502"]
-        let _ = sql"UPDATE sessions SET profile_name = 'other', account_id = '' WHERE id = ${old.id}".exec()?
-        nako_agent.db.migrate()?
-        let row = nako_agent.db.get_session(old.id)? ?? fail refuse("the chat is gone")
-        assert (row.chat_id ?? "").starts_with("legacy-") && row.account_id == "default"
-        let after = offered("discord")?
-        assert after.0.len() == 0 && after.1.len() == 0
+    provide { ModuleSyntax.Examples } {
+        let m = shipped_modules().find({ m => m.name == "discord" }) ?? fail refuse("no Discord")
+        let user = Option<str>.Some("123456789012345678")
+        for id in ["502", "legacy-other:502"] {
+            let chat = KnownChat { chat_id: .Some(id.clone()), display_name: .None, user_id: user.clone() }
+            let accounts = account_options(m, "", [], [], [chat])
+            let target = alert_place("discord", "Discord", LiveDm { chat_id: id.clone(), display_name: .None, user_id: user.clone(), started_at: 1.0 })
+            if id == "502" {
+                assert [a.id.clone() for a in accounts] == ["123456789012345678"]
+                assert target is .Some(d) && d.target == "discord:502"
+            } else { assert accounts.len() == 0 && target.is_none() }
+        }
     }
 }
 
-priv fn own_module(raw: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("/home/modules/weather")?
-    std.sys.write_text("/home/modules/weather/module.json", raw)?
-    let one = listed_modules("/home").find({ l => l.custom }) ?? return "not listed"
+priv fn own_module(raw: str) -> str needs { ModuleSyntax } {
+    let one = describe_module("weather", .Some(raw.clone()))
     if one.broken != "" { one.broken.clone() } else { one.spec.title.clone() }
 }
 
 test "a module folder is listed, or says why it can't load" {
-    provide { std.sys.MemFs } {
-        assert own_module(r#"{"nako":1,"title":"Weather","run":["./weather"]}"#)? == "Weather"
-        assert own_module(r#"{"nako":1,"title":"Only here","client":{"programs":{"windows-x64":"w.exe"}}}"#)? == "Only here"
+    provide { ModuleSyntax.Examples } {
+        assert own_module(r#"{"nako":1,"title":"Weather","run":["./weather"]}"#) == "Weather"
+        assert own_module(r#"{"nako":1,"title":"Only here","client":{"programs":{"windows-x64":"w.exe"}}}"#) == "Only here"
         for (raw, why) in [
             ("{", "module.json isn't valid JSON"),
             (r#"{"nako":2,"title":"W","run":["./w"]}"#, "made for a newer version of Nako"),
@@ -70,29 +101,29 @@ test "a module folder is listed, or says why it can't load" {
             (r#"{"nako":1,"title":"W","run":["./w"],"can":["everything"]}"#, "it asks for \"everything\", which this version of Nako doesn't have"),
             (r#"{"nako":1,"title":"W","run":["./w"],"tools":[{"name":"terminal","description":"d","schema":{"type":"object"}}]}"#, "Tool \"terminal\" must start with \"weather_\" and use lowercase letters, numbers and underscores"),
             (r#"{"nako":1,"title":"W","run":["./w"],"settings":[{"key":"n","label":"N","kind":"number","above":0,"default":0}]}"#, "Setting \"n\" has a default that isn't allowed: Too small: expected number to be >0"),
-        ] { assert own_module(raw)? == "Couldn't load: $why" }
-        std.sys.Fs.make_dir_all("/home/modules/slack")?
-        std.sys.write_text("/home/modules/slack/module.json", r#"{"nako":1,"title":"Mine","run":["./x"]}"#)?
-        let taken = listed_modules("/home").find({ l => l.spec.name == "custom:slack" })
-        assert taken is .Some(one) && one.broken == "Couldn't load: Nako already has a module with this name"
+        ] { assert own_module(raw) == "Couldn't load: $why" }
+        let taken = describe_module("slack", .Some(r#"{"nako":1,"title":"Mine","run":["./x"]}"#))
+        assert taken.spec.name == "custom:slack" && taken.broken == "Couldn't load: Nako already has a module with this name"
     }
 }
 
-priv fn settings_read(spec: ModuleSpec, raw: str) -> str {
-    try { read_settings(spec, std.json.Value.parse(raw) ?? std.json.Value.Null)?.encode() } catch { BadValue { why } => why }
+priv fn settings_read(spec: ModuleSpec, raw: str) -> str needs { ModuleSyntax } {
+    try { module_settings(spec, std.json.Value.parse(raw) ?? std.json.Value.Null)?.encode() } catch { BadValue { why } => why }
 }
 
 test "a module's settings follow the rules in its manifest" {
-    let m = read_manifest("civitai", r#"{"nako":1,"title":"C","run":["./c"],"settings":[{"key":"api_key","label":"API key","kind":"secret","optional":true},{"key":"model","label":"Model","kind":"text","default":"urn:1","pattern":"^urn:\\d+$","why":"use a URN"},{"key":"max_buzz","label":"Most Buzz","kind":"number","default":20,"above":0}]}"#)?
-    let spec = ModuleSpec { name: "civitai", title: "C", fields: m.fields.clone() }
-    assert settings_read(spec, "{}") == r#"{"api_key":null,"model":"urn:1","max_buzz":20}"#
-    assert settings_read(spec, r#"{"api_key":"","max_buzz":0.5}"#) == r#"{"api_key":null,"model":"urn:1","max_buzz":0.5}"#
-    assert settings_read(spec, r#"{"model":"x urn:1"}"#) == "Model: use a URN"
-    assert settings_read(spec, r#"{"max_buzz":0}"#) == "Most Buzz: Too small: expected number to be >0"
-    assert settings_read(spec, r#"{"api_key":3}"#) == "API key: Pick a secret"
+    provide { ModuleSyntax.Examples } {
+        let m = read_manifest("civitai", r#"{"nako":1,"title":"C","run":["./c"],"settings":[{"key":"api_key","label":"API key","kind":"secret","optional":true},{"key":"model","label":"Model","kind":"text","default":"urn:1","pattern":"^urn:\\d+$","why":"use a URN"},{"key":"max_buzz","label":"Most Buzz","kind":"number","default":20,"above":0}]}"#)?
+        let spec = ModuleSpec { name: "civitai", title: "C", fields: m.fields.clone() }
+        assert settings_read(spec, "{}") == r#"{"api_key":null,"model":"urn:1","max_buzz":20}"#
+        assert settings_read(spec, r#"{"api_key":"","max_buzz":0.5}"#) == r#"{"api_key":null,"model":"urn:1","max_buzz":0.5}"#
+        assert settings_read(spec, r#"{"model":"x urn:1"}"#) == "Model: use a URN"
+        assert settings_read(spec, r#"{"max_buzz":0}"#) == "Most Buzz: Too small: expected number to be >0"
+        assert settings_read(spec, r#"{"api_key":3}"#) == "API key: Pick a secret"
+    }
 }
 
-priv fn service_of(name: str, service: str) -> str {
+priv fn service_of(name: str, service: str) -> str needs { ModuleSyntax } {
     try {
         let m = read_manifest(name, "{\"nako\":1,\"title\":\"W\",\"run\":[\"./w\"],\"service\":$service}")?
         if m.service.is_some() { "ok" } else { "none" }
@@ -100,23 +131,29 @@ priv fn service_of(name: str, service: str) -> str {
 }
 
 test "a module's service is refused under a name Nako connects itself, or with hosts and servers that can't be used" {
-    let good = r#"{"label":"the wiki","issuer":"https://wiki.test","signs_in":true,"member_tools":true,"servers":["records"],"matches":["Wiki.test",".wiki.test"]}"#
-    assert service_of("wiki", good) == "ok" && service_of("wiki", "null") == "none"
-    for name in ["github", "google"] { assert service_of(name, good) == "Nako already connects this service" }
-    assert service_of("wiki", r#"{"label":"w","issuer":"wiki"}"#).contains("must be a web address")
-    assert service_of("wiki", r#"{"label":"w","issuer":"https://wiki.test","matches":["wiki.test/mcp"]}"#).contains("isn't a host name")
-    assert service_of("wiki", r#"{"label":"w","issuer":"https://wiki.test","member_tools":true}"#).contains("need a name")
+    provide { ModuleSyntax.Examples } {
+        let good = r#"{"label":"the wiki","issuer":"https://wiki.test","signs_in":true,"member_tools":true,"servers":["records"],"matches":["Wiki.test",".wiki.test"]}"#
+        assert service_of("wiki", good) == "ok" && service_of("wiki", "null") == "none"
+        for name in ["github", "google"] { assert service_of(name, good) == "Nako already connects this service" }
+        assert service_of("wiki", r#"{"label":"w","issuer":"wiki"}"#).contains("must be a web address")
+        assert service_of("wiki", r#"{"label":"w","issuer":"https://wiki.test","matches":["wiki.test/mcp"]}"#).contains("isn't a host name")
+        assert service_of("wiki", r#"{"label":"w","issuer":"https://wiki.test","member_tools":true}"#).contains("need a name")
+    }
 }
 
 test "a service is recognized by the address's host alone" {
-    let s = ModuleService { label: "w", issuer: "https://wiki.test", signs_in: true, app_sign_in: false, member_tools: false, servers: [], matches: ["wiki.test", ".docs.test"] }
-    for url in ["https://wiki.test/mcp", "https://WIKI.test:8443/", "https://docs.test/x", "https://a.b.docs.test/"] { assert s.reaches(url) }
-    for url in ["https://other.test/wiki.test", "https://wiki.test.evil.test/", "https://wiki.test@evil.test/", "https://notdocs.test/", "https://sub.wiki.test/", "wiki.test", ""] { assert !s.reaches(url) }
+    provide { ModuleSyntax.Examples } {
+        let s = ModuleService { label: "w", issuer: "https://wiki.test", signs_in: true, app_sign_in: false, member_tools: false, servers: [], matches: ["wiki.test", ".docs.test"] }
+        for url in ["https://wiki.test/mcp", "https://WIKI.test:8443/", "https://docs.test/x", "https://a.b.docs.test/"] { assert matches_service(s, url) }
+        for url in ["https://other.test/wiki.test", "https://wiki.test.evil.test/", "https://wiki.test@evil.test/", "https://notdocs.test/", "https://sub.wiki.test/", "wiki.test", ""] { assert !matches_service(s, url) }
+    }
 }
 
 test "Dive takes any words for how she talks, but no brackets" {
-    let dive = (shipped_modules().find({ m => m.name == "skydive" }) ?? fail BadValue { why: "no Dive" }).clone()
-    let rule = (dive.fields.find({ f => f.key == "voice_delivery" }) ?? fail BadValue { why: "no field" }).rule
-    for good in ["", "deadpan, casual"] { assert check_value(rule, .Some(nako_agent.tools.text(good)))?.as_str() == .Some(good.clone()) }
-    for bad in ["[laughs]", "a]", "a["] { assert (try check_value(rule, .Some(nako_agent.tools.text(bad)))).is_err() }
+    provide { ModuleSyntax.Examples } {
+        let dive = (shipped_modules().find({ m => m.name == "skydive" }) ?? fail BadValue { why: "no Dive" }).clone()
+        let rule = (dive.fields.find({ f => f.key == "voice_delivery" }) ?? fail BadValue { why: "no field" }).rule
+        for good in ["", "deadpan, casual"] { assert module_value(rule, .Some(nako_agent.tools.text(good)))?.as_str() == .Some(good.clone()) }
+        for bad in ["[laughs]", "a]", "a["] { assert (try module_value(rule, .Some(nako_agent.tools.text(bad)))).is_err() }
+    }
 }

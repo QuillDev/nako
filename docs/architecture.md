@@ -73,8 +73,8 @@ If it seems to need two layers, split it so each does its own part. If a platfor
 Load what a decision needs, decide in a pure function, then save the result. A decision doesn't read the database partway through.
 
 - Test decisions with plain data, or a mock where the code must call something.
-- Trust the database. A basic insert or select gets no test.
-- Raw SQL that could be wrong in a way you wouldn't see by reading it gets one test on a real database.
+- Trust the database. Test what the app does with rows, not the database itself.
+- Keep tests off the network, filesystem and database. Supply realistic responses to the same decisions the live code uses.
 
 Blood skips a pure test when nothing it uses has changed.
 
@@ -85,6 +85,6 @@ Blood skips a pure test when nothing it uses has changed.
 - The installer does this only on a machine set up with two slots (`release/systemd-pair`). Anywhere else an update still waits for running work and replaces the one server, while messages wait in the proxy.
 - One runner type holds the running turns of scheduled jobs, Slack, Discord, Portal and members' chats. Each platform keeps its own details beside a turn.
 - The runner decides whether a message starts a turn, joins the running one or waits. Only scheduled jobs use the common message and let it start and finish their turns. The others still check permissions, start, finish and save turns in their own code.
-- Many decisions still read the database, and so do their tests.
+- Some decisions still read the database through services that tests replace with plain data.
 
 Next: those steps into the runner. Update this list in the change that finishes each part.

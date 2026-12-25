@@ -36,8 +36,12 @@ priv fn made_name(statement: str) -> str {
 
 /// What of `statements` the open database lacks, for a server that may not add it.
 pub fn missing_parts(statements: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    absent_parts(statements, sql.column<str>(sql"SELECT name FROM sqlite_master")?)
+}
+
+priv fn absent_parts(statements: [str], present: Vec<str>) -> Vec<str> {
     let names: Set<str> = Set.new()
-    for name in sql.column<str>(sql"SELECT name FROM sqlite_master")? { let _ = names.insert(name.clone()) }
+    for name in present { let _ = names.insert(name.clone()) }
     [made_name(s) for s in statements if !names.contains(made_name(s))]
 }
 
@@ -77,15 +81,27 @@ pub fn migrate_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, Un
     }?
 }
 
+/// Everyone whose old chats are a member's, by role or by mark.
+priv fn old_members(roles: Vec<str>, marked: Vec<Option<str>>) -> Vec<str> fails { UnknownMember } {
+    let all: Vec<str> = roles.clone()
+    for name in marked { all.push(name.clone() ?? "") }
+    // A missing role must not turn a member's old chats into owner data.
+    for name in all { if name == "" || name == "default" { fail UnknownMember { name: name.clone() } } }
+    unique(all)
+}
+
+/// The chat id an old profile's chat gets as the owner's. `holder` is the profile that already has a chat with its id there.
+/// None when that is the same profile, so nothing moves.
+priv fn owner_chat(old: OldChat, holder: Option<str>, id: str) -> Option<str> {
+    if holder is .Some(h) && h == (old.profile_name ?? "") { return .None }
+    if old.source == "portal" && old.chat_id == "inbox" { return .Some("legacy-inbox-$id") }
+    .Some(if old.source == "slack" || old.source == "discord" || holder.is_some() { "legacy-$id" } else { old.chat_id.clone() })
+}
+
 priv fn assign_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, UnknownMember, std.os.Errno } {
     let roles = sql.column<str>(sql"SELECT substr(key, length('portal:role:') + 1) AS name FROM kv WHERE key LIKE 'portal:role:%'")?
     let marked = sql.column<Option<str>>(sql"SELECT DISTINCT profile_name FROM sessions WHERE source = 'portal' AND user_id = 'member'")?
-    let members: Set<str> = Set.new()
-    for name in roles { let _ = members.insert(name.clone()) }
-    for name in marked { let _ = members.insert(name.clone() ?? "") }
-    for name in members.items_view() {
-        // A missing role must not turn a member's old chats into owner data.
-        if name == "" || name == "default" { fail UnknownMember { name: name.clone() } }
+    for name in old_members(roles, marked)? {
         let _ = sql"UPDATE sessions SET account_id = $name WHERE account_id = '' AND profile_name = $name".exec()?
     }
     let _ = sql"UPDATE sessions SET account_id = 'default' WHERE account_id = '' AND coalesce(profile_name, 'default') = 'default'".exec()?
@@ -95,10 +111,7 @@ priv fn assign_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, Un
         let name = old.profile_name ?? ""
         if old.chat_id == "" || name == "" { continue }
         let holder = sql"SELECT coalesce(profile_name, '') FROM sessions WHERE account_id = 'default' AND source = ${old.source} AND chat_id = ${old.chat_id} LIMIT 1".scalar_opt<str>()?
-        if holder is .Some(h) && h == name { continue }
-        let next = old.chat_id.clone()
-        if old.source == "portal" && old.chat_id == "inbox" { next = "legacy-inbox-${random_id()?}" }
-        else if old.source == "slack" || old.source == "discord" || holder.is_some() { next = "legacy-${random_id()?}" }
+        let next = owner_chat(old, holder, random_id()?) ?? continue
         let _ = sql"UPDATE sessions SET account_id = 'default', chat_id = $next WHERE account_id = '' AND source = ${old.source} AND profile_name = $name AND chat_id = ${old.chat_id}".exec()?
     }
     let _ = sql"UPDATE sessions SET account_id = 'default' WHERE account_id = ''".exec()?

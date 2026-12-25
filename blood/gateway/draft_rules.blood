@@ -53,9 +53,14 @@ priv fn draft_only_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> Tu
     let actor = "slack:${ask.requester}"
     let rules = std.text.join([shared_voice(c, home), c.prompt("slack.sender"), slack_reply(c), c.prompt("team.guest_intro")], "\n\n")
     let work = c.prompt("team.guest_limits", [("actor", actor.clone())])
+    let instructions = hide_secrets(home, join_filled([rules, work, answered_note(c, ask), c.prompt("draft.guidance")], "\n"))?
+    guest_plan(c, ask, who, preset, instructions)
+}
+
+priv fn guest_plan(c: Config, ask: TurnAsk, who: Teammate, preset: str, instructions: str) -> TurnPlan {
     TurnPlan {
-        owner: false, isolated: true, drafts: true, adds: [DRAFT_TOOL.clone()], disabled: COWORKER_DISABLED.split(" "), replaced: [], accounts: WorkAccounts.none(), account_id: .None, actor,
-        preset: .Some(preset), instructions: hide_secrets(home, join_filled([rules, work, answered_note(c, ask), c.prompt("draft.guidance")], "\n"))?, layers: [],
+        owner: false, isolated: true, drafts: true, adds: [DRAFT_TOOL.clone()], disabled: COWORKER_DISABLED.split(" "), replaced: [], accounts: WorkAccounts.none(), account_id: .None, actor: "slack:${ask.requester}",
+        preset: .Some(preset.clone()), instructions: instructions.clone(), layers: [],
         ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
     }
 }

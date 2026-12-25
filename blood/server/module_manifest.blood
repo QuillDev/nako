@@ -67,7 +67,7 @@ priv fn read_choices(v: std.json.Value) -> Option<Vec<PickedAccount>> { if v.is_
 /// One of a setting's rules, as its manifest has it.
 priv fn own_limit(f: FieldSpec, key: str) -> std.json.Value { if f.rule is .Own { limits, .. } { nako_gateway.json_get(limits, key) } else { .Null } }
 
-priv fn read_setting(v: std.json.Value) -> FieldSpec fails { BadManifest } {
+priv fn read_setting(v: std.json.Value) -> FieldSpec needs { ModuleSyntax } fails { BadManifest } {
     let key = filled_text(v, "key", "A setting")?
     let at = "Setting \"$key\""
     if !nako_gateway.text_matches("[a-z][a-z0-9_]*", key) { fail bad_manifest("$at: use lowercase letters, numbers and underscores") }
@@ -80,11 +80,11 @@ priv fn read_setting(v: std.json.Value) -> FieldSpec fails { BadManifest } {
         if choices.as_str() != .Some("ask") && read_choices(choices) is .None { fail bad_manifest("$at: \"choices\" must be \"ask\" or a list of objects with \"id\" and \"label\"") }
     }
     let pattern = nako_gateway.json_get(v, "pattern")
-    if !pattern.is_null() && (try regex.Matcher.compile(pattern.as_str() ?? "(", regex.CompileOptions { unicode: true, budget: .Runtime })).is_err() { fail bad_manifest("$at has a pattern that can't be used") }
+    if !pattern.is_null() && !ModuleSyntax.valid(pattern.as_str() ?? "(") { fail bad_manifest("$at has a pattern that can't be used") }
     let rule = FieldRule.Own { kind: kind.clone(), optional: nako_gateway.json_flag(v, "optional"), limits: v.clone() }
     let fallback = if nako_gateway.json_has(v, "default") { nako_gateway.json_get(v, "default").encode() } else { "" }
     if kind == "secret" && fallback != "" { fail bad_manifest("$at is a secret and can't have a default") }
-    if fallback != "" { try { let _ = check_value(rule, .Some(nako_gateway.json_get(v, "default")))? } catch { BadValue { why } => fail bad_manifest("$at has a default that isn't allowed: $why") } }
+    if fallback != "" { try { let _ = module_value(rule, .Some(nako_gateway.json_get(v, "default")))? } catch { BadValue { why } => fail bad_manifest("$at has a default that isn't allowed: $why") } }
     FieldSpec { key, label: filled_text(v, "label", at)?, kind, rule, fallback }
 }
 
@@ -109,11 +109,11 @@ priv fn read_timer(v: std.json.Value) -> ModuleTimer fails { BadManifest } {
     ModuleTimer { name, every_ms: (seconds * 1000.0).to_u64() }
 }
 
-priv fn read_module_service(module: str, v: std.json.Value) -> ModuleService fails { BadManifest } {
+priv fn read_module_service(module: str, v: std.json.Value) -> ModuleService needs { ModuleSyntax } fails { BadManifest } {
     if module == "github" || module == "google" { fail bad_manifest("Nako already connects this service") }
     if !v.is_object() { fail bad_manifest("\"service\" must be an object") }
     let issuer = filled_text(v, "issuer", "\"service\"")?
-    if web_origin_of(issuer) == "" { fail bad_manifest("\"service\": \"issuer\" must be a web address") }
+    if module_origin(issuer) == "" { fail bad_manifest("\"service\": \"issuer\" must be a web address") }
     let servers = words_of(v, "servers")?
     for name in servers { if !nako_gateway.text_matches("[A-Za-z0-9_.-]+", name) { fail bad_manifest("\"service\": \"$name\" isn't an MCP server's name") } }
     let matches = [std.text.lower(host) for host in words_of(v, "matches")?]
@@ -143,7 +143,7 @@ priv fn no_twins(names: Vec<str>, what: str) fails { BadManifest } {
 }
 
 /// `name` is the module's folder.
-pub fn read_manifest(name: str, raw: str) -> Manifest fails { BadManifest } {
+priv fn read_manifest(name: str, raw: str) -> Manifest needs { ModuleSyntax } fails { BadManifest } {
     if !nako_gateway.text_matches("[a-z][a-z0-9_]*", name) { fail bad_manifest("the folder name can only use lowercase letters, numbers and underscores") }
     let v = std.json.Value.parse(raw) ?? fail bad_manifest("module.json isn't valid JSON")
     if !v.is_object() { fail bad_manifest("module.json must hold an object") }
@@ -171,23 +171,17 @@ pub fn read_manifest(name: str, raw: str) -> Manifest fails { BadManifest } {
     Manifest { client, service, name: name.clone(), title: filled_text(v, "title", "module.json")?, version: nako_gateway.json_text(v, "version") ?? "", run, can, fields, tools, timers }
 }
 
-/// Whether `pattern` is found anywhere in `s`, as in JavaScript.
-priv fn finds(pattern: str, s: str) -> bool {
-    let m = regex.Matcher.compile(pattern, regex.CompileOptions { unicode: true, budget: .Runtime }) ?? return false
-    m.find_bytes_at(s, 0).is_some()
-}
-
 /// A setting of the owner's own module, as the module would read it. An empty optional one is null.
-priv fn check_own(kind: str, optional: bool, limits: std.json.Value, v: Option<std.json.Value>) -> std.json.Value fails { BadValue } {
+priv fn check_own(kind: str, optional: bool, limits: std.json.Value, v: Option<std.json.Value>) -> std.json.Value needs { ModuleSyntax } fails { BadValue } {
     let given = v.clone() ?? std.json.Value.Null
     let empty = given.is_null() || given.as_str() == .Some("")
     if optional && empty { return .Null }
     let read = match kind {
-        "switch" => check_value(.Flag, v)?,
-        "list" => check_value(.Names, v)?,
+        "switch" => module_value(.Flag, v)?,
+        "list" => module_value(.Names, v)?,
         "number" => { if given.as_f64().is_none() { fail wrong_type("number", v) }; given }
-        "secret" | "preset" => check_value(.Pick { why: "Pick a $kind" }, v)?,
-        _ => check_value(.Text, v)?,
+        "secret" | "preset" => module_value(.Pick { why: "Pick a $kind" }, v)?,
+        _ => module_value(.Text, v)?,
     }
     let why = nako_gateway.json_text(limits, "why")
     if kind == "list" && read_choices(nako_gateway.json_get(limits, "choices")) is .Some(all) {
@@ -199,7 +193,7 @@ priv fn check_own(kind: str, optional: bool, limits: std.json.Value, v: Option<s
         if nako_gateway.json_get(limits, "most").as_f64() is .Some(high) && n > high { fail BadValue { why: why ?? "Too big: expected number to be <=${nako_gateway.json_get(limits, "most").encode()}" } }
     }
     if read.as_str() is .Some(s) && nako_gateway.json_text(limits, "pattern") is .Some(pattern) {
-        if !finds(pattern, s) { fail BadValue { why: why ?? "Invalid string: must match pattern /$pattern/" } }
+        if !ModuleSyntax.finds(pattern, s) { fail BadValue { why: why ?? "Invalid string: must match pattern /$pattern/" } }
     }
     read
 }

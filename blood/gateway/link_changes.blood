@@ -142,10 +142,10 @@ priv fn forget_links(mut b: LinkBook, account: str, who: Option<ChatUser>) -> bo
 }
 
 /// The answer to one change: none when it is refused, and the new code for `Issue`.
-priv fn apply_change(mut b: LinkBook, change: LinkChange, now: f64) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+priv fn apply_change(data: AccessData, mut b: LinkBook, change: LinkChange, now: f64) -> Option<str> needs { AccessRows, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
     match change {
         .Issue { who } => {
-            if !may_link(get_config()?, who) { return .None }
+            if !may_link(config_from(data)?, who) { return .None }
             if b.links.any({ l => same_user(who, l.platform, l.user_id) }) || b.codes.any({ k => k.who == who && now - k.issued < MINUTE_MS }) { return .None }
             let code = new_code()?
             let hash = code_hash(code)
@@ -158,16 +158,16 @@ priv fn apply_change(mut b: LinkBook, change: LinkChange, now: f64) -> Option<st
         .Claim { account, code, platform } => {
             let tries: u64 = 0
             for f in b.failures { if f.account_id == account { tries += 1 } }
-            if !is_member(account)? || tries >= 5 { return .None }
+            if !member_from(data, account)? || tries >= 5 { return .None }
             let hash = code_hash(code)
             if b.codes.find_index({ k => k.hash == hash }) is .Some(i) {
                 let who = b.codes[i].who.clone()
-                if (platform is .None || platform == Option<str>.Some(who.platform.clone())) && bind(mut b, get_config()?, account, who)? { return .Some("") }
+                if (platform is .None || platform == Option<str>.Some(who.platform.clone())) && bind(mut b, config_from(data)?, account, who)? { return .Some("") }
             }
             b.failures.push(LinkFailure { account_id: account.clone(), at: now })
             .None
         }
-        .Assign { account, who } => if is_member(account)? && bind(mut b, get_config()?, account, who)? { .Some("") } else { .None },
+        .Assign { account, who } => if member_from(data, account)? && bind(mut b, config_from(data)?, account, who)? { .Some("") } else { .None },
         .Unlink { account, who } => if forget_links(mut b, account, .Some(who.clone())) { .Some("") } else { .None },
         .Clear { account } => {
             let _ = forget_links(mut b, account, .None)
@@ -188,7 +188,7 @@ pub fn change_links(change: LinkChange) -> Option<str> needs { sql.Db, std.sys.C
         if b.redacted.len() > 2048 { b.redacted = b.redacted.slice(b.redacted.len() - 2048, b.redacted.len()) }
         b.codes.retain { c => now - c.issued < 10.0 * MINUTE_MS }
         b.failures.retain { f => now - f.at < MINUTE_MS }
-        let answer = apply_change(mut b, change, now)?
+        let answer = provide { AccessRows.Db } { apply_change(AccessData {}, mut b, change, now)? }
         // Clearing always writes, so a change decided while the account still had its role can't land after it.
         if !(change is .Clear { .. }) && raw == Option<str>.Some(write_book(b)) { return answer }
         b.revision += 1
@@ -198,8 +198,12 @@ pub fn change_links(change: LinkChange) -> Option<str> needs { sql.Db, std.sys.C
 }
 
 pub fn connections(account: Option<str>) -> Vec<Connection> needs { sql.Db } fails { sql.Error, Refused } {
+    connections_in(link_state()?, account)?
+}
+
+priv fn connections_in(state: std.json.Value, account: Option<str>) -> Vec<Connection> fails { Refused } {
     let out: Vec<Connection> = []
-    for l in read_links(link_state()?, "links", true)? {
+    for l in read_links(state, "links", true)? {
         if account is .None || account == Option<str>.Some(l.account_id.clone()) { out.push(Connection { account_id: l.account_id.clone(), platform: l.platform.clone(), user_id: l.user_id.clone() }) }
     }
     out

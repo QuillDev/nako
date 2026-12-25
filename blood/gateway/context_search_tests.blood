@@ -1,21 +1,52 @@
 namespace nako_gateway
 
-test "quoting a name in SQL doesn't open the shared ERP docs or the list of databases" {
-    provide { nako_sqlite.C, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, nako_agent.tools.ToolState.Memory(["TZ=UTC"]) } {
-        let tmp = std.r#test.TempDir.with_prefix("nako-context")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = tmp.path().clone()
-        provide { nako_sqlite.Open("$home/nako.db") } { nako_agent.db.migrate()? }
-        provide { nako_sqlite.Open("$home/index.sqlite") } {
-            sql.exec_script("CREATE TABLE docs(doc_id, source, name, modified_time, last_modifying_user, web_view_link, doc_type, folder_path, trashed); CREATE TABLE chunks(id INTEGER PRIMARY KEY, doc_id, location, deep_link, content); CREATE VIRTUAL TABLE chunks_fts USING fts5(title, folder_path, location, content); INSERT INTO docs VALUES('erp:1', 'erp_context', 'Ledger', '', '', '', '', '', 0); INSERT INTO chunks VALUES(1, 'erp:1', '', '', 'ledger secret')")?
-        }
-        for own in [false, true] {
-            for q in ["SELECT content FROM 'docs'.'chunks'", "SELECT content FROM \"docs\".\"chunks\"", "SELECT name FROM 'pragma_database_list'"] {
-                let args = json_object(["sql", "channels", "limit"], [json_str(q), json_strings(["doc"]), std.json.Value.from_i64(5)])
-                let got = search_context(args, "$home/nako.db", home, "", ContextReader { members: true, erp: own })?.encode()
-                assert got.contains("ledger secret") == (!own && q.contains("chunks"))
-                assert !q.contains("pragma") || got.contains("\"error\"")
-            }
+priv fn doc_parts(id: sql.Val) -> Result<(i64, sql.Rows), nako_sqlite.SqlFailed> {
+    let text = match id {
+        .Text("erp:1") => "ledger secret",
+        .Text("guide") => "how to pack a box",
+        _ => return .Err(nako_sqlite.SqlFailed { why: "missing document" }),
+    }
+    .Ok((1, sql.Rows { columns: ["content"], items: [sql.Record { vals: [sql.text(text)] }] }))
+}
+
+test "a shared document cannot be read by remote id with a separate ERP login or an ambiguous account" {
+    let private = sql.Record { vals: [sql.text("erp:1"), sql.text("Ledger"), sql.text("erp_context"), sql.text("1")] }
+    let guide = sql.Record { vals: [sql.text("guide"), sql.text("Packing"), sql.text("drive"), sql.text("1")] }
+    let found = sql.Rows { columns: ["doc_id", "name", "source", "remote_id"], items: [private.clone()] }
+    let shared = cached_document("store", "1", false, found, doc_parts)?
+    assert shared.encode().contains("ledger secret")
+    let denied = cached_document("store", "1", true, found, doc_parts)?
+    assert json_has(denied, "error") && !denied.encode().contains("Ledger") && !denied.encode().contains("ledger secret")
+    found.items = [guide, private]
+    let ambiguous = cached_document("store", "1", false, found, doc_parts)?
+    assert json_has(ambiguous, "error") && !json_has(ambiguous, "chunks")
+    found.items[1] = sql.Record { vals: [sql.text("erp:1"), sql.text("Ledger"), sql.text("erp_context"), sql.text("guide")] }
+    let exact = cached_document("store", "guide", true, found, doc_parts)?.encode()
+    assert exact.contains("how to pack a box") && !exact.contains("ledger secret")
+}
+
+test "search keeps restricted databases private and refuses to run a query without a read lock" {
+    for own in [false, true] {
+        let s = search_scope(ContextReader { members: true, erp: own }, "", "a123", true)
+        assert s.db != s.docs && s.db != "main"
+        if own { assert s.docs != search_scope(s.reader, "", "b234", true).docs && s.docs != "docs" }
+        let quoted = sql_request(.Null, "SELECT content FROM \"docs\".\"chunks\"", s, 5)
+        assert quoted.is_none() == own
+        assert sql_request(.Null, "SELECT name FROM \"pragma_database_list\"", s, 5) is .None
+        let request = sql_request(.Null, "SELECT content FROM 'docs'.'chunks'", s, 5) ?? { assert own; continue }
+        let (_, rows) = doc_parts(sql.text("erp:1"))?
+        let got = try locked_read(.Null, request, { => .Ok(()) }, { _ =>
+            if s.docs != "docs" { return .Err(nako_sqlite.SqlFailed { why: "no such table: docs.chunks" }) }
+            .Ok(nako_sqlite.Found { rows: rows.clone(), more: false })
+        })
+        if own { assert got.is_err() } else { assert got is .Ok(value) && value.encode().contains("ledger secret") }
+        let exposed: Vec<str> = []
+        let refused = try locked_read(.Null, request, { => .Err(nako_sqlite.SqlFailed { why: "lock failed" }) },
+            { r => exposed.push(r.script.clone()); .Ok(nako_sqlite.Found { rows: rows.clone(), more: false }) })
+        assert refused.is_err() && exposed.is_empty()
+        if sql_request(.Null, "SELECT name FROM 'pragma_database_list'", s, 5) is .Some(pragma) {
+            let denied = try locked_read(.Null, pragma, { => .Ok(()) }, { _ => .Err(nako_sqlite.SqlFailed { why: "not authorized" }) })
+            assert denied.is_err()
         }
     }
 }

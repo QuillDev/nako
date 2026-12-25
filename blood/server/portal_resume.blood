@@ -8,24 +8,37 @@ priv struct LastWords { id: i64, role: str, sender_type: Option<str>, sender_id:
 priv fn keep_portal_turn(session: str, live: nako_gateway.Run<Live>) needs { sql.Db } fails { sql.Error } {
     if live.turn.options.command is .Some(_) { return }
     let row = nako_agent.db.get_session(session)? ?? return
+    let route = match live.with.member { .Some(m) => m.route.clone(), .None => "" }
+    nako_agent.db.set_kv("${nako_gateway.RESUME}$session", portal_record(row, route).encode())?
+}
+
+priv fn portal_record(row: nako_agent.db.Session, route: str) -> std.json.Value {
     let names: Vec<str> = ["accountId", "platform", "chatId", "userId"]
     let values: Vec<std.json.Value> = [nako_gateway.json_str(row.account_id), nako_gateway.json_str(row.source), nako_gateway.json_opt(row.chat_id), nako_gateway.json_str(row.user_id ?? "owner")]
-    if live.with.member is .Some(m) && m.route != "" { names.push("continuation"); values.push(nako_gateway.json_str(m.route)) }
-    nako_agent.db.set_kv("${nako_gateway.RESUME}$session", nako_gateway.json_object(names, values).encode())?
+    if route != "" { names.push("continuation"); values.push(nako_gateway.json_str(route)) }
+    nako_gateway.json_object(names, values)
 }
 
 /// Keeps an ended command of the owner's for their own chat, shown there as it is while the server runs.
 priv fn keep_owner_note(row: nako_agent.db.Session, note: nako_agent.tools.JobNotice) needs { sql.Db, std.sys.Clock } fails { sql.Error, nako_gateway.Refused } {
-    if (row.user_id ?? "") == "member" || row.hidden != 0 || row.ended_at.is_some() || row.source != "portal" || row.source != note.platform || (row.chat_id ?? "") != note.chat_id { fail nako_gateway.Refused { why: "Chat unavailable" } }
-    let told = nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(note.text.clone()), sender: .Some(nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) }) }
+    let told = owner_notice(row, note)?
     nako_gateway.save_waiting(row, .Some(told), row.user_id ?? "owner", .None, .None, "")?
+}
+
+priv fn owner_notice(row: nako_agent.db.Session, note: nako_agent.tools.JobNotice) -> nako_agent.db.NewMessage fails { nako_gateway.Refused } {
+    if (row.user_id ?? "") == "member" || row.hidden != 0 || row.ended_at.is_some() || row.source != "portal" || row.source != note.platform || (row.chat_id ?? "") != note.chat_id { fail nako_gateway.Refused { why: "Chat unavailable" } }
+    nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(note.text.clone()), sender: .Some(nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) }) }
 }
 
 /// Keeps a member's brief, findings or ended command, hidden, in the chat it runs in.
 priv fn keep_member_work(w: MemberWork) needs { sql.Db, std.sys.Clock } fails { sql.Error, nako_gateway.Refused } {
     let row = nako_gateway.work_place(w.route, if w.private { w.session.clone() } else { "" }, w.job)?.row.clone()
-    let told = nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(w.text.clone()), display_kind: .Some(nako_agent.turn.HANDOFF_HIDDEN), sender: .Some(w.sender.clone()) }
+    let told = waiting_work(row, w)
     nako_gateway.save_waiting(row, .Some(told), row.user_id ?? "", .None, .None, w.route)?
+}
+
+priv fn waiting_work(row: nako_agent.db.Session, w: MemberWork) -> nako_agent.db.NewMessage {
+    member_message(row, SavedUploads { body: w.text.clone() }, w.sender, true)
 }
 
 /// Saves everything that waited in Portal chats, after the running turns and before the commands are stopped.
@@ -40,7 +53,7 @@ priv fn keep_portal_work(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sq
             if row.account_id != "default" { tell_member(desk, row, note)? } else { keep_owner_note(row, note)? }
         } catch { _ => std.sys.Stdio.eprintln("agent: the news that ${note.job} ended couldn't be saved for after the restart") }
     }
-    for w in desk.with_mutex({ mut d => std.mem.take(mut d.work) }) {
+    for w in desk.with_mutex({ mut d => take_member_work(mut d.work) }) {
         try { keep_member_work(w)? } catch {
             nako_gateway.Refused { why } => std.sys.Stdio.eprintln("workers: a member's waiting work was dropped: $why")
             _ => std.sys.Stdio.eprintln("workers: a member's waiting work was dropped because the database failed")
@@ -62,10 +75,37 @@ priv fn check_saved(row: nako_agent.db.Session, saved: std.json.Value) fails { n
 
 /// The member's own message behind a turn that has no route. 0, which refuses the turn, when their access changed and no newer message of theirs is waiting.
 priv fn message_behind(row: nako_agent.db.Session) -> i64 needs { sql.Db } fails { sql.Error, nako_gateway.Refused } {
-    let last = sql"SELECT id, role, sender_type, sender_id FROM messages WHERE session_id = ${row.id} AND active = 1 ORDER BY id DESC LIMIT 1".query_opt<LastWords>()?
+    provide { ResumeHistory.Db } { resume_message(row, ResumeRows {})? }
+}
+
+priv struct ResumeRows { last: Option<LastWords> = .None, changed: bool = false, previous: i64 = 0 }
+
+priv service ResumeHistory {
+    fn last(row: nako_agent.db.Session, rows: ResumeRows) -> Option<LastWords> fails { sql.Error };
+    fn changed(row: nako_agent.db.Session, rows: ResumeRows) -> bool fails { sql.Error, nako_gateway.Refused };
+    fn previous(row: nako_agent.db.Session, rows: ResumeRows) -> i64 fails { sql.Error };
+}
+
+priv layer ResumeHistory.Db: ResumeHistory needs { sql.Db } {
+    fn last(row: nako_agent.db.Session, _rows: ResumeRows) -> Option<LastWords> fails { sql.Error } {
+        sql"SELECT id, role, sender_type, sender_id FROM messages WHERE session_id = ${row.id} AND active = 1 ORDER BY id DESC LIMIT 1".query_opt<LastWords>()?
+    }
+    fn changed(row: nako_agent.db.Session, _rows: ResumeRows) -> bool fails { sql.Error, nako_gateway.Refused } { nako_gateway.scope_changed(row)? }
+    fn previous(row: nako_agent.db.Session, _rows: ResumeRows) -> i64 fails { sql.Error } {
+        sql"SELECT id FROM messages WHERE session_id = ${row.id} AND active = 1 AND role = 'user' AND sender_type = 'user' AND sender_id = 'member' ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+    }
+}
+
+priv fn resume_message(row: nako_agent.db.Session, rows: ResumeRows) -> i64 needs { ResumeHistory } fails { sql.Error, nako_gateway.Refused } {
+    let last = ResumeHistory.last(row, rows)?
     if last is .Some(m) && m.role == "user" && (m.sender_type ?? "") == "user" && (m.sender_id ?? "") == "member" { return m.id }
-    if nako_gateway.scope_changed(row)? { return 0 }
-    sql"SELECT id FROM messages WHERE session_id = ${row.id} AND active = 1 AND role = 'user' AND sender_type = 'user' AND sender_id = 'member' ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+    if ResumeHistory.changed(row, rows)? { return 0 }
+    ResumeHistory.previous(row, rows)?
+}
+
+priv fn check_resume_origin(row: nako_agent.db.Session, to: str) fails { nako_gateway.Refused } {
+    let o = nako_gateway.read_request_origin(to)?
+    if o.source != row.source || o.account != row.account_id || o.user != (row.user_id ?? "") { fail nako_gateway.Refused { why: "Chat unavailable" } }
 }
 
 /// Goes on in a member's chat, or in their private worker, under what they may do now.
@@ -78,9 +118,8 @@ priv fn resume_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
     let work: Option<MemberWork> = .None
     let message: i64 = 0
     if route is .Some(to) {
-        let o = nako_gateway.read_request_origin(to)?
-        if o.source != row.source || o.account != row.account_id || o.user != (row.user_id ?? "") { fail gone }
-        if nako_gateway.work_place(to, if private { row.id.clone() } else { "" }, "")?.row.id != row.id { fail gone }
+        check_resume_origin(row, to)?
+        if !same_work_chat(row.id, nako_gateway.work_place(to, if private { row.id.clone() } else { "" }, "")?.row) { fail gone }
         work = .Some(MemberWork { session: row.id.clone(), route: to.clone(), private, text: "", sender: sender.clone() })
     } else {
         if private || (nako_gateway.is_google_chat(row.chat_id ?? "") && !nako_gateway.google_chat_open(row)?) { fail gone }

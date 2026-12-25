@@ -30,10 +30,40 @@ pub struct PortalPost { pub session: str, pub chat: str, pub text: str }
 
 priv fn is_owner_session(s: nako_agent.db.Session) -> bool { s.account_id == "default" && s.user_id != Option<str>.Some("member") }
 
+/// Supplied rows for a posting decision. Empty when the database holds them.
+priv struct PortalData { sessions: Vec<nako_agent.db.Session> = [], messages: Vec<nako_agent.db.NewMessage> = [] }
+
+priv service PortalRows {
+    fn session(data: PortalData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error };
+    fn live(data: PortalData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error };
+    fn chat(data: PortalData, chat: str) -> Option<nako_agent.db.Session> fails { sql.Error };
+    fn create(mut data: PortalData, new: nako_agent.db.NewSession) -> nako_agent.db.Session fails { Refused };
+    fn append(mut data: PortalData, m: nako_agent.db.NewMessage) fails { sql.Error };
+    fn in_inbox(data: PortalData, text: str) -> bool fails { sql.Error };
+}
+
+layer PortalRows.Db: PortalRows needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn session(_data: PortalData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error } { nako_agent.db.get_session(id)? }
+    fn live(_data: PortalData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error } { nako_agent.db.live_session(id)? }
+    fn chat(_data: PortalData, chat: str) -> Option<nako_agent.db.Session> fails { sql.Error } { nako_agent.db.find_by_chat("portal", chat, "default")? }
+    fn create(mut _data: PortalData, new: nako_agent.db.NewSession) -> nako_agent.db.Session fails { Refused } {
+        nako_agent.db.create_session(new) ?? fail Refused { why: "Couldn't open the chat" }
+    }
+    fn append(mut _data: PortalData, m: nako_agent.db.NewMessage) fails { sql.Error } { let _ = nako_agent.db.append_message(m)? }
+    fn in_inbox(_data: PortalData, text: str) -> bool fails { sql.Error } {
+        sql"SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.source = 'portal' AND s.chat_id = 'inbox' AND s.account_id = 'default' AND m.role = 'assistant' AND m.content = $text LIMIT 1".scalar_opt<i64>()? is .Some(_)
+    }
+}
+
 /// The owner's Portal chat with this key, opened when there is none.
 pub fn open_portal_chat(chat: str, title: str) -> nako_agent.db.Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
-    if nako_agent.db.find_by_chat("portal", chat, "default")? is .Some(found) { return found.clone() }
-    try { nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), title: .Some(title.clone()) })? } catch { _ => fail Refused { why: "Couldn't open the chat" } }
+    let data = PortalData {}
+    provide { PortalRows.Db } { open_portal_chat_from(mut data, chat, title)? }
+}
+
+priv fn open_portal_chat_from(mut data: PortalData, chat: str, title: str) -> nako_agent.db.Session needs { PortalRows } fails { sql.Error, Refused } {
+    if PortalRows.chat(data, chat)? is .Some(found) { return found.clone() }
+    PortalRows.create(mut data, nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), title: .Some(title.clone()) })?
 }
 
 /// The owner's Notifications chat, opened when there is none.
@@ -41,23 +71,28 @@ pub fn open_inbox() -> nako_agent.db.Session needs { sql.Db, std.sys.Clock, std.
 
 /// Adds a message to one of the owner's own Portal chats without starting a turn. `target` is `new`, `inbox`, a chat id or a session id. The model never sees a `display_only` one.
 pub fn post_portal(target: str, text: str, display_only: bool = false) -> PortalPost needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let data = PortalData {}
+    provide { PortalRows.Db } { post_portal_from(mut data, target, text, display_only)? }
+}
+
+priv fn post_portal_from(mut data: PortalData, target: str, text: str, display_only: bool = false) -> PortalPost needs { PortalRows, std.sys.Random } fails { sql.Error, Refused } {
     let gone = Refused { why: "Portal thread not found: $target" }
     let found: Option<nako_agent.db.Session> = .None
     if target == "new" {
         let first = nako_agent.text.trim(text).split("\n")[0].clone()
         let id = random_hex(8) ?? fail Refused { why: "Couldn't open the chat" }
-        found = .Some(open_portal_chat(id, nako_agent.text.head(if first.len() > 0 { first } else { "new thread" }, 80))?)
+        found = .Some(open_portal_chat_from(mut data, id, nako_agent.text.head(if first.len() > 0 { first } else { "new thread" }, 80))?)
     } else if target.len() == 0 || target == "inbox" {
-        found = .Some(open_inbox()?)
-    } else if nako_agent.db.get_session(target)? is .Some(row) {
+        found = .Some(open_portal_chat_from(mut data, "inbox", "Notifications")?)
+    } else if PortalRows.session(data, target)? is .Some(row) {
         if !is_owner_session(row) || row.source != "portal" { fail gone }
-        found = nako_agent.db.live_session(row.id)?
+        found = PortalRows.live(data, row.id)?
         if found is .Some(live) && live.ended_at is .Some(_) { fail gone }
-    } else { found = nako_agent.db.find_by_chat("portal", target, "default")? }
+    } else { found = PortalRows.chat(data, target)? }
     let s = found ?? fail gone
     let chat: str = (s.chat_id ?? "").clone()
     // A machine's chat belongs to the program running there.
     if !is_owner_session(s) || chat.len() == 0 || chat.starts_with("machine-") { fail gone }
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: s.id.clone(), role: "assistant", content: .Some(text.clone()), active: !display_only })?
+    PortalRows.append(mut data, nako_agent.db.NewMessage { session_id: s.id.clone(), role: "assistant", content: .Some(text.clone()), active: !display_only })?
     PortalPost { session: s.id.clone(), chat, text: text.clone() }
 }

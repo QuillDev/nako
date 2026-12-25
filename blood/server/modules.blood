@@ -46,14 +46,19 @@ priv struct Listed { spec: ModuleSpec, custom: bool, broken: str, own: Option<Ma
 
 /// A folder the owner added. One with only an `index.ts` is TypeScript, which this server can't load.
 priv fn list_own(home: str, name: str) -> Listed needs { std.sys.Fs } {
+    let path = "$home/modules/$name/module.json"
+    let raw: Option<str> = if std.sys.Fs.exists(path) ?? false { .Some(std.sys.Fs.read_text(path) ?? "") } else { .None }
+    provide { ModuleSyntax.Live } { describe_module(name, raw) }
+}
+
+priv fn describe_module(name: str, contents: Option<str>) -> Listed needs { ModuleSyntax } {
     let one = Listed { spec: ModuleSpec { name: name.clone(), title: name.clone(), fields: [] }, custom: true, broken: "" }
     if shipped_modules().any({ m => m.name == name }) {
         one.spec.name = "custom:$name"
         one.broken = "Couldn't load: Nako already has a module with this name"
         return one
     }
-    if !(std.sys.Fs.exists("$home/modules/$name/module.json") ?? false) { one.broken = "Only your main Nako can load and change this module"; return one }
-    let raw = std.sys.Fs.read_text("$home/modules/$name/module.json") ?? ""
+    let raw = contents.clone() ?? { one.broken = "Only your main Nako can load and change this module"; return one }
     try {
         let m = read_manifest(name, raw)?
         one.spec = ModuleSpec { name: name.clone(), title: m.title.clone(), fields: m.fields.clone() }
@@ -92,11 +97,15 @@ priv fn given_field(v: std.json.Value, key: str) -> Option<std.json.Value> { (tr
 
 /// The settings as the module would read them.
 priv fn read_settings(m: ModuleSpec, saved: std.json.Value) -> std.json.Value fails { BadValue } {
+    provide { ModuleSyntax.Live } { module_settings(m, saved)? }
+}
+
+priv fn module_settings(m: ModuleSpec, saved: std.json.Value) -> std.json.Value needs { ModuleSyntax } fails { BadValue } {
     let out = std.json.object()
     for f in m.fields {
         let given: Option<std.json.Value> = given_field(saved, f.key)
         if given is .None && f.fallback != "" { out.push(f.key, std.json.Value.parse(f.fallback) ?? std.json.Value.Null); continue }
-        out.push(f.key, try { check_value(f.rule, given)? } catch { BadValue { why } => fail BadValue { why: "${f.label}: $why" } })
+        out.push(f.key, try { module_value(f.rule, given)? } catch { BadValue { why } => fail BadValue { why: "${f.label}: $why" } })
     }
     out.finish()
 }
@@ -198,7 +207,7 @@ priv fn linked_ids(platform: str) -> Vec<str> needs { sql.Db } fails { sql.Error
 
 /// The owner's own chats on a platform, newest first. Imported ones belong to another connection.
 priv fn known_chats(platform: str) -> Vec<KnownChat> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT chat_id, display_name, user_id FROM sessions WHERE account_id = 'default' AND hidden = 0 AND (profile_name IS NULL OR profile_name = 'default') AND (chat_id IS NULL OR chat_id NOT LIKE 'legacy-%') AND source = $platform AND user_id IS NOT NULL ORDER BY started_at DESC".query_as<KnownChat>()?
+    sql"SELECT chat_id, display_name, user_id FROM sessions WHERE account_id = 'default' AND hidden = 0 AND (profile_name IS NULL OR profile_name = 'default') AND source = $platform AND user_id IS NOT NULL ORDER BY started_at DESC".query_as<KnownChat>()?
 }
 
 priv fn account_choices(m: ModuleSpec, current: std.json.Value) -> Vec<PickedAccount> needs { sql.Db } fails { sql.Error, Refused } {
@@ -209,13 +218,22 @@ priv fn account_choices(m: ModuleSpec, current: std.json.Value) -> Vec<PickedAcc
         if (try std.json.decode<PickedAccount>(raw)).ok() is .Some(a) && a.id == now { out.push(a.clone()) }
     }
     let linked = linked_ids(m.name)?
-    for chat in known_chats(m.name)? {
+    let chats = known_chats(m.name)?
+    provide { ModuleSyntax.Live } { account_options(m, now, out, linked, chats) }
+}
+
+priv fn imported_chat(id: str) -> bool { std.text.ascii_lower_str(id).starts_with("legacy-") }
+
+priv fn account_options(m: ModuleSpec, now: str, saved: Vec<PickedAccount>, linked: Vec<str>, chats: Vec<KnownChat>) -> Vec<PickedAccount> needs { ModuleSyntax } {
+    let out = saved.clone()
+    for chat in chats {
+        if imported_chat(chat.chat_id ?? "") { continue }
         let id = chat.user_id.clone() ?? ""
-        if id == "" || out.any({ a => a.id == id }) || linked.contains(id) || (try check_value(m.fields[0].rule, .Some(nako_agent.tools.text(id)))).is_err() { continue }
+        if id == "" || out.any({ a => a.id == id }) || linked.contains(id) || (try module_value(m.fields[0].rule, .Some(nako_agent.tools.text(id)))).is_err() { continue }
         let name = nako_agent.text.trim(chat.display_name ?? "")
         out.push(PickedAccount { label: if name == "" { id.clone() } else { "$name · $id" }, id })
     }
-    if now != "" && !out.any({ a => a.id == now }) { out.push(PickedAccount { id: now.clone(), label: now }) }
+    if now != "" && !out.any({ a => a.id == now }) { out.push(PickedAccount { id: now.clone(), label: now.clone() }) }
     out
 }
 
@@ -227,12 +245,8 @@ priv fn alert_places(config: std.json.Value) -> Vec<Destination> needs { sql.Db,
         if !nako_gateway.ConnectorReach.delivers(platform)? { continue }
         let me = nako_gateway.json_get(nako_gateway.json_get(saved_module(config, platform), "settings"), "my_account")
         if (me.as_str() ?? "") != "" { mine.push(Destination { target: "$platform:me", label: "$title · DM me" }) }
-        for chat in sql"SELECT chat_id, display_name, user_id, started_at FROM sessions WHERE account_id = 'default' AND hidden = 0 AND (profile_name IS NULL OR profile_name = 'default') AND chat_id NOT LIKE 'legacy-%' AND source = $platform AND chat_type = 'dm' AND ended_at IS NULL".query_as<LiveDm>()? {
-            let channel = dm_channel(platform, chat.chat_id)
-            if channel == "" { continue }
-            let name = nako_agent.text.trim(chat.display_name ?? "")
-            if name == "" { name = chat.user_id.clone() ?? "" }
-            found.push((chat.started_at, Destination { target: "$platform:$channel", label: "$title · ${if name == "" { channel } else { name }}" }))
+        for chat in sql"SELECT chat_id, display_name, user_id, started_at FROM sessions WHERE account_id = 'default' AND hidden = 0 AND (profile_name IS NULL OR profile_name = 'default') AND chat_id IS NOT NULL AND source = $platform AND chat_type = 'dm' AND ended_at IS NULL".query_as<LiveDm>()? {
+            if alert_place(platform, title, chat) is .Some(d) { found.push((chat.started_at, d.clone())) }
         }
     }
     found.sort_by { a, b => if b.0 > a.0 { Ordering.Greater } else if b.0 < a.0 { Ordering.Less } else { Ordering.Equal } }
@@ -242,6 +256,15 @@ priv fn alert_places(config: std.json.Value) -> Vec<Destination> needs { sql.Db,
 
 @derive(sql.Row)
 priv struct LiveDm { chat_id: str, display_name: Option<str>, user_id: Option<str>, started_at: f64 }
+
+priv fn alert_place(platform: str, title: str, chat: LiveDm) -> Option<Destination> {
+    if imported_chat(chat.chat_id) { return .None }
+    let channel = dm_channel(platform, chat.chat_id)
+    if channel == "" { return .None }
+    let name = nako_agent.text.trim(chat.display_name ?? "")
+    if name == "" { name = chat.user_id.clone() ?? "" }
+    .Some(Destination { target: "$platform:$channel", label: "$title · ${if name == "" { channel } else { name }}" })
+}
 
 /// The DM channel in a chat's ID, or "" when it isn't one.
 priv fn dm_channel(platform: str, chat: str) -> str {

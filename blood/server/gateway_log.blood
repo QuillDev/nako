@@ -253,15 +253,20 @@ priv fn read_log(f: LogFilter) -> LogPage needs { sql.Db, nako_gateway.Connector
             deleted: about.any({ x => x.kind == "deleted" && x.message_id == r.message_id }), session: session_for(r, about), backfilled: r.backfilled == 1,
         })
     }
-    for p in portal_rows(f)? {
-        let nako = p.role == "assistant"
-        let vote = portal_vote(p.session_id, "${p.id}")?
-        rows.push(LogRow {
-            key: "portal:${p.session_id}:${p.id}", platform: "portal", channel: p.session_id.clone(), channel_name: p.title.clone(), message_id: "${p.id}",
-            user_id: .Some(if nako { "nako" } else { "you" }), user_name: .Some(speaker(p.role)), nako, text: p.content.clone() ?? "", at: p.timestamp, outcome: .None,
-            reactions: match vote { .Some(v) => [v.clone()], .None => [] }, edited: false, deleted: false, session: .Some(p.session_id.clone()), backfilled: false,
-        })
+    for p in portal_rows(f)? { rows.push(portal_log_row(p, portal_vote(p.session_id, "${p.id}")?)) }
+    log_page(move rows)
+}
+
+priv fn portal_log_row(p: SaidRow, vote: Option<str>) -> LogRow {
+    let nako = p.role == "assistant"
+    LogRow {
+        key: "portal:${p.session_id}:${p.id}", platform: "portal", channel: p.session_id.clone(), channel_name: p.title.clone(), message_id: "${p.id}",
+        user_id: .Some(if nako { "nako" } else { "you" }), user_name: .Some(speaker(p.role)), nako, text: p.content.clone() ?? "", at: p.timestamp, outcome: .None,
+        reactions: match vote { .Some(v) => [v.clone()], .None => [] }, edited: false, deleted: false, session: .Some(p.session_id.clone()), backfilled: false,
     }
+}
+
+priv fn log_page(move rows: Vec<LogRow>) -> LogPage {
     rows.sort_by { a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } }
     rows.truncate(LOG_PAGE)
     LogPage { before: if rows.len() == LOG_PAGE { .Some(rows[rows.len() - 1].at) } else { .None }, rows, sources: [] }
@@ -358,6 +363,10 @@ priv fn portal_context(session: str, message: str, dir: str) -> Option<ContextPa
     .Some(ContextPage { rows, older, newer, thread: false })
 }
 
+priv fn conversation_thread(platform: str, message: Option<str>, thread: Option<str>) -> Option<str> {
+    if platform != "drive" && thread == message { .None } else { thread.clone() }
+}
+
 /// The conversation around a message. A Slack thread reply's is its thread, a GitHub row's is its PR, and a Discord channel is one conversation.
 priv fn log_context(platform: str, channel: str, message: str, dir: str) -> Option<ContextPage> needs { sql.Db } fails { sql.Error } {
     if platform == "portal" { return portal_context(channel, message, dir)? }
@@ -365,7 +374,7 @@ priv fn log_context(platform: str, channel: str, message: str, dir: str) -> Opti
     let found = events_where(sql"${here} AND message_id = $message AND kind IN ('message', 'sent')", "id LIMIT 1").query_as<PlatformEvent>()?
     if found.len() == 0 { return .None }
     let anchor = found[0].clone()
-    let thread = if platform != "drive" && anchor.thread_id == anchor.message_id { Option<str>.None } else { anchor.thread_id.clone() }
+    let thread = conversation_thread(platform, anchor.message_id, anchor.thread_id)
     let scope: Vec<sql.Query> = [here.clone(), sql.frag("kind IN ('message', 'sent')")]
     if platform == "slack" || platform == "github" || platform == "drive" {
         scope.push(match some_text(thread) {

@@ -12,6 +12,19 @@ priv fn read_cached_doc(store: str, id: str, limit: i64, erp: bool) -> std.json.
     defer nako_sqlite.Scratch.close(move at)
     at.attach(index, "docs")?
     let found = at.ask("SELECT $DOC_FIELDS FROM docs.docs WHERE doc_id = ? OR remote_id = ? ORDER BY doc_id = ? DESC LIMIT 2", [sql.text(id), sql.text(id), sql.text(id)], 2)?.rows
+    cached_document(store, id, erp, found, { real => try document_parts(at, real, limit) })?
+}
+
+priv fn document_parts(at: nako_sqlite.Scratch, real: sql.Val, limit: i64) -> (i64, sql.Rows) needs { nako_sqlite.C } fails { nako_sqlite.SqlFailed } {
+    let total = real_of(at.ask("SELECT COUNT(*) FROM docs.chunks WHERE doc_id = ?", [real.clone()], 1)?.rows.items[0].vals[0]).to_i64()
+    let parts = at.ask("SELECT chunk_index, location, deep_link, content FROM docs.chunks WHERE doc_id = ? ORDER BY chunk_index LIMIT ?", [real.clone(), sql.int(limit)], std.u64.MAX)?.rows
+    (total, parts)
+}
+
+/// A remote id may match more than one account. Resolve it and check access before reading the text.
+priv fn cached_document(store: str, id: str, erp: bool, found: sql.Rows,
+    read: sql.Val -> Result<(i64, sql.Rows), nako_sqlite.SqlFailed> from { read },
+) -> std.json.Value fails { nako_sqlite.SqlFailed } {
     if found.items.len() == 0 || (found.items.len() > 1 && found.items[0].vals[0] != sql.text(id)) { return tool_error("No cached document $id") }
     let doc = std.json.object()
     let real = found.items[0].vals[0].clone()
@@ -23,8 +36,7 @@ priv fn read_cached_doc(store: str, id: str, limit: i64, erp: bool) -> std.json.
             else if name == "local_path" { json_str(std.path.normalize("$store/repo/${match v { .Text(t) => t.clone(), _ => "" }}")) }
             else { cell_json(v, std.u64.MAX) })
     }
-    let total = real_of(at.ask("SELECT COUNT(*) FROM docs.chunks WHERE doc_id = ?", [real.clone()], 1)?.rows.items[0].vals[0]).to_i64()
-    let parts = at.ask("SELECT chunk_index, location, deep_link, content FROM docs.chunks WHERE doc_id = ? ORDER BY chunk_index LIMIT ?", [real, sql.int(limit)], std.u64.MAX)?.rows
+    let (total, parts) = read(real)?
     let chunks: Vec<std.json.Value> = [json_object(parts.columns, [cell_json(v, std.u64.MAX) for v in row.vals]) for row in parts.items]
     let more = chunks.len().to_i64() < total
     json_object(["doc", "chunks", "total_chunks", "has_more"], [doc.finish(), json_list(chunks), std.json.Value.from_i64(total), .Bool { value: more }])

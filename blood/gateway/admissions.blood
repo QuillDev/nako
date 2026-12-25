@@ -10,36 +10,59 @@ priv fn admission_key(platform: str, user: str) -> str { "$ADMISSION$platform:$u
 
 priv fn may_apply(platform: str, user: str) -> bool { if platform == "slack" { is_platform_id(user, "UW", 1, 63) } else { platform == "discord" && is_discord_user(user) } }
 
-/// Changes the row only if nobody else did since it was read.
-priv fn replace_admission(key: str, was: str, next: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE kv SET value = $next WHERE key = $key AND value = $was".exec()? == 1
+priv service AdmissionRows {
+    fn list(data: AccessData, prefix: str) -> Vec<nako_agent.db.Kv> fails { sql.Error };
+    fn swap(mut data: AccessData, key: str, was: Option<str>, next: str) -> bool fails { sql.Error };
+    fn discard(mut data: AccessData, key: str, claimed: str) fails { sql.Error };
+}
+
+priv layer AdmissionRows.Db: AdmissionRows needs { sql.Db } {
+    fn list(_data: AccessData, prefix: str) -> Vec<nako_agent.db.Kv> fails { sql.Error } { nako_agent.db.kv_with_prefix(prefix)? }
+    fn swap(mut _data: AccessData, key: str, was: Option<str>, next: str) -> bool fails { sql.Error } { swap_kv(key, was, next)? }
+    fn discard(mut _data: AccessData, key: str, claimed: str) fails { sql.Error } {
+        let _ = sql"DELETE FROM kv WHERE key = $key AND value = $claimed".exec()?
+    }
+}
+
+priv fn may_request_from(data: AccessData, platform: str, user: str) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    let c = config_from(data)?
+    if !may_apply(platform, user) || !workspace_enabled(c) || !c.module_enabled(platform) || c.my_account(platform) == Option<str>.Some(user.clone()) { return false }
+    if list_from(data, "$platform-users")?.contains(user) || (platform == "slack" && list_from(data, "slack-blocked")?.contains(user)) { return false }
+    true
 }
 
 /// Saves a request for access. False when they may not ask, or already did. A decline stays quiet; someone removed after being accepted may ask again.
 pub fn request_admission(platform: str, user: str, name: str) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
-    let c = get_config()?
-    if !may_apply(platform, user) || !workspace_enabled(c) || !c.module_enabled(platform) || c.my_account(platform) == Option<str>.Some(user.clone()) { return false }
-    if access_list("$platform-users")?.contains(user) || (platform == "slack" && access_list("slack-blocked")?.contains(user)) { return false }
+    let data = AccessData {}
+    provide { AccessRows.Db, AdmissionRows.Db } { request_admission_from(mut data, platform, user, name)? }
+}
+
+priv fn request_admission_from(mut data: AccessData, platform: str, user: str, name: str) -> bool needs { AccessRows, AdmissionRows, std.sys.Random } fails { sql.Error, Refused } {
+    if !may_request_from(data, platform, user)? { return false }
     let key = admission_key(platform, user)
-    let was = nako_agent.db.get_kv(key)?
+    let was = AccessRows.get(data, key)?
     if was is .Some(raw) && json_text(parse_json(raw)?, "status") != Option<str>.Some("accept") { return false }
     let shown = nako_agent.text.head(replace_matches(name, r"[^\p{L}\p{N} ._-]", regex.PcreOptions {}, { _ => "" }), 64)
     let entry = json_object(["platform", "user", "name", "status", "inbox", "dm", "attempts"],
         [json_str(platform), json_str(user), json_str(shown), json_str("pending"), json_str(new_uuid()?), json_str(new_uuid()?), std.json.Value.from_i64(0)]).encode()
-    if was is .Some(raw) { return replace_admission(key, raw, entry)? }
-    sql"INSERT INTO kv(key, value) VALUES($key, $entry) ON CONFLICT(key) DO NOTHING".exec()? == 1
+    AdmissionRows.swap(mut data, key, was, entry)?
 }
 
 /// Records the owner's decision and replaces a note that hasn't gone out. Use the same transaction as the grant. False when nothing was pending.
 pub fn resolve_admission(platform: str, user: str, accept: bool) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+    let data = AccessData {}
+    provide { AccessRows.Db, AdmissionRows.Db } { resolve_admission_from(mut data, platform, user, accept)? }
+}
+
+priv fn resolve_admission_from(mut data: AccessData, platform: str, user: str, accept: bool) -> bool needs { AccessRows, AdmissionRows, std.sys.Random } fails { sql.Error, Refused } {
     let key = admission_key(platform, user)
-    let raw = nako_agent.db.get_kv(key)? ?? return false
+    let raw = AccessRows.get(data, key)? ?? return false
     let was = parse_json(raw)?
     if json_text(was, "status") != Option<str>.Some("pending") { return false }
     let name = if accept { json_text(was, "name") ?? "" } else { "" }
     let entry = json_object(["platform", "user", "name", "status", "dm", "attempts"],
         [json_str(platform), json_str(user), json_str(name), json_str(if accept { "accept" } else { "decline" }), json_str(new_uuid()?), std.json.Value.from_i64(0)])
-    replace_admission(key, raw, entry.encode())?
+    AdmissionRows.swap(mut data, key, .Some(raw), entry.encode())?
 }
 
 priv fn admission_note(status: str) -> str {
@@ -51,47 +74,56 @@ priv fn admission_note(status: str) -> str {
 }
 
 /// Whether the access lists still agree with this row, and nobody changed it.
-priv fn admission_stands(platform: str, user: str, claimed: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+priv fn admission_stands_from(data: AccessData, platform: str, user: str, claimed: str) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let accepted = json_text(parse_json(claimed)?, "status") == Option<str>.Some("accept")
-    if platform == "slack" && access_list("slack-blocked")?.contains(user) { return false }
-    access_list("$platform-users")?.contains(user) == accepted && nako_agent.db.get_kv(admission_key(platform, user))? == Option<str>.Some(claimed.clone())
+    if platform == "slack" && list_from(data, "slack-blocked")?.contains(user) { return false }
+    list_from(data, "$platform-users")?.contains(user) == accepted && AccessRows.get(data, admission_key(platform, user))? == Option<str>.Some(claimed.clone())
 }
 
 /// Whether the note may still go out. `team` is the Slack workspace the bot is in. Asked right before it is sent.
 pub fn admission_current(job: AdmissionJob, team: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    let c = get_config()?
+    provide { AccessRows.Db } { admission_current_from(AccessData {}, job, team)? }
+}
+
+priv fn admission_current_from(data: AccessData, job: AdmissionJob, team: str) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    let c = config_from(data)?
     if !workspace_enabled(c) || !c.module_enabled(job.platform) || c.my_account(job.platform) == Option<str>.Some(job.user.clone()) { return false }
     if job.platform == "slack" && (team.len() == 0 || (default_team(c) ?? "") != team) { return false }
-    admission_stands(job.platform, job.user, job.claimed)?
+    admission_stands_from(data, job.platform, job.user, job.claimed)?
 }
 
 /// Puts one notice in the owner's Notifications chat. A notice that is already there isn't repeated.
-priv fn tell_owner(platform: str, user: str, inbox: str) -> Option<PortalPost> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+priv fn tell_owner(mut portal: PortalData, platform: str, user: str, inbox: str) -> Option<PortalPost> needs { PortalRows, std.sys.Random } fails { sql.Error, Refused } {
     let text = "access request #${nako_agent.text.head(inbox, 8)} from $platform ID $user. in a private portal chat, ask me to add, link or decline this ID."
-    let told = sql"SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.source = 'portal' AND s.chat_id = 'inbox' AND s.account_id = 'default' AND m.role = 'assistant' AND m.content = $text LIMIT 1".scalar_opt<i64>()?
-    if told is .Some(_) { return .None }
-    .Some(post_portal("inbox", text)?)
+    if PortalRows.in_inbox(portal, text)? { return .None }
+    .Some(post_portal_from(mut portal, "inbox", text)?)
 }
 
 /// Tells the owner about new requests and claims the private notes that are due. An unfinished one is tried again after two minutes.
 pub fn due_admissions(platform: str, mut posted: Vec<PortalPost>) -> Vec<AdmissionJob> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let data = AccessData {}
+    let portal = PortalData {}
+    provide { AccessRows.Db, AdmissionRows.Db, PortalRows.Db } { due_admissions_from(mut data, mut portal, platform, mut posted, now_ms().to_i64())? }
+}
+
+priv fn due_admissions_from(mut data: AccessData, mut portal: PortalData, platform: str, mut posted: Vec<PortalPost>, now: i64) -> Vec<AdmissionJob>
+    needs { AccessRows, AdmissionRows, PortalRows, std.sys.Random } fails { sql.Error, Refused } {
     let out: Vec<AdmissionJob> = []
-    if !workspace_enabled(get_config()?) { return out }
-    let now = now_ms().to_i64()
-    for row in nako_agent.db.kv_with_prefix("$ADMISSION$platform:")? {
+    if !workspace_enabled(config_from(data)?) { return out }
+    for row in AdmissionRows.list(data, "$ADMISSION$platform:")? {
         let entry = std.json.Value.parse(row.value) ?? continue
         let user = json_text(entry, "user") ?? continue
         if !may_apply(platform, user) || row.key != admission_key(platform, user) || (!json_has(entry, "inbox") && !json_has(entry, "dm")) { continue }
         if (json_get(entry, "retryAt").as_f64() ?? 0.0) > now.to_f64() { continue }
         entry = json_with(entry, "retryAt", std.json.Value.from_i64(now + 120_000))
         let claimed = entry.encode()
-        if !replace_admission(row.key, row.value, claimed)? { continue }
-        if !admission_stands(platform, user, claimed)? { let _ = sql"DELETE FROM kv WHERE key = ${row.key} AND value = $claimed".exec()?; continue }
+        if !AdmissionRows.swap(mut data, row.key, .Some(row.value.clone()), claimed)? { continue }
+        if !admission_stands_from(data, platform, user, claimed)? { AdmissionRows.discard(mut data, row.key, claimed)?; continue }
         if json_text(entry, "inbox") is .Some(inbox) {
-            if tell_owner(platform, user, inbox)? is .Some(post) { posted.push(post.clone()) }
+            if tell_owner(mut portal, platform, user, inbox)? is .Some(post) { posted.push(post.clone()) }
             entry = json_without(entry, ["inbox"])
             let next = entry.encode()
-            if !replace_admission(row.key, claimed, next)? { continue }
+            if !AdmissionRows.swap(mut data, row.key, .Some(claimed), next)? { continue }
             claimed = next
         }
         if json_text(entry, "dm") is .Some(id) { out.push(AdmissionJob { platform: platform.clone(), user: user.clone(), text: admission_note(json_text(entry, "status") ?? ""), id: id.clone(), claimed }) }
@@ -101,20 +133,25 @@ pub fn due_admissions(platform: str, mut posted: Vec<PortalPost>) -> Vec<Admissi
 
 /// Ends a note, or sets when to try again: after 2 minutes, then twice as long each time, up to an hour.
 pub fn finish_admission(job: AdmissionJob, sent: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let data = AccessData {}
+    provide { AdmissionRows.Db } { finish_admission_from(mut data, job, sent, now_ms().to_i64())? }
+}
+
+priv fn finish_admission_from(mut data: AccessData, job: AdmissionJob, sent: bool, now: i64) needs { AdmissionRows } fails { sql.Error, Refused } {
     let entry = parse_json(job.claimed)?
     if sent { entry = json_without(entry, ["dm"]) } else {
         let tries = (json_get(entry, "attempts").as_i64() ?? 0) + 1
         let wait: i64 = 60_000
         for _ in 0..std.num.min<i64>(tries, 6) { wait *= 2 }
-        entry = json_with(json_with(entry, "attempts", std.json.Value.from_i64(tries)), "retryAt", std.json.Value.from_i64(now_ms().to_i64() + std.num.min<i64>(wait, 3_600_000)))
+        entry = json_with(json_with(entry, "attempts", std.json.Value.from_i64(tries)), "retryAt", std.json.Value.from_i64(now + std.num.min<i64>(wait, 3_600_000)))
     }
-    let _ = replace_admission(admission_key(job.platform, job.user), job.claimed, entry.encode())?
+    let _ = AdmissionRows.swap(mut data, admission_key(job.platform, job.user), .Some(job.claimed.clone()), entry.encode())?
 }
 
 /// Whether this Slack message may ask for access: a DM, or a tag in a channel Nako works in.
-priv fn may_ask_in(c: Config, me: SlackSelf, team: str, m: SlackMessage) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+priv fn may_ask_in_from(data: AccessData, c: Config, me: SlackSelf, team: str, m: SlackMessage) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     if team.len() == 0 || team != me.team || (default_team(c) ?? "") != team || !real_ids(m) { return false }
-    if access_list("slack-users")?.contains(m.user) { return false }
+    if list_from(data, "slack-users")?.contains(m.user) { return false }
     if m.channel_type == "im" { return true }
     let known = m.channel_type == "channel" || m.channel_type == "group" || (m.kind == "app_mention" && m.channel_type.len() == 0 && m.channel.starts_with("C"))
     let only = json_get(c.slack(), "work_channels")
@@ -129,8 +166,12 @@ priv fn is_link_request(v: std.json.Value) -> bool {
 
 /// Whether this person may link a Portal account from Slack. The owner needs no link.
 priv fn may_get_code(c: Config, me: SlackSelf, user: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    if !c.module_enabled("slack") || user == me.my_account || c.my_account("slack") == Option<str>.Some(user.clone()) || access_list("slack-blocked")?.contains(user) { return false }
-    !json_has(c.slack(), "default_profile") || access_list("slack-users")?.contains(user)
+    provide { AccessRows.Db } { may_get_code_from(AccessData {}, c, me, user)? }
+}
+
+priv fn may_get_code_from(data: AccessData, c: Config, me: SlackSelf, user: str) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    if !c.module_enabled("slack") || user == me.my_account || c.my_account("slack") == Option<str>.Some(user.clone()) || list_from(data, "slack-blocked")?.contains(user) { return false }
+    !json_has(c.slack(), "default_profile") || list_from(data, "slack-users")?.contains(user)
 }
 
 /// Posts a one-time code in the DM Slack opens for this exact person. The code is never logged, even when posting fails.

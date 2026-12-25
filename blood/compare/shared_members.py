@@ -58,7 +58,10 @@ def run(shared):
             class Other(http.server.BaseHTTPRequestHandler):
                 def log_message(self, *a): pass
                 def do_POST(self):
-                    heard.append([self.headers["authorization"], json.loads(self.rfile.read(int(self.headers["content-length"])))]); c = db(); c.execute("delete from kv where key=?", (key,)); c.close()
+                    asked = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                    # Servers also ask each other what runs and what is open, at any moment. Those change nothing.
+                    if asked["method"] in ("turns", "asks"): self.send_response(200); self.send_header("content-length", "2"); self.end_headers(); self.wfile.write(b"[]"); return
+                    heard.append([self.headers["authorization"], asked]); c = db(); c.execute("delete from kv where key=?", (key,)); c.close()
                     said = json.dumps({"delivery": "stopped", "id": "", "timestamp": 1}).encode(); self.send_response(200); self.send_header("content-length", str(len(said))); self.end_headers(); self.wfile.write(said)
             other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other); threading.Thread(target=other.serve_forever, daemon=True).start()
             json.dump({"server": "other", "pid": os.getpid(), "port": other.server_port, "token": "peer", "claims": 1}, open(home + "/servers/other.json", "w"))

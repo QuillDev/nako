@@ -1,6 +1,6 @@
 # Porting Nako to Blood
 
-Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds `develop` and publishes it as `blood-nightly`. The TypeScript and Rust it replaces stay beside it until they are removed.
+Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds `develop` and publishes it as `blood-nightly`. The TypeScript and Rust it replaces stay beside it until they are removed. The [architecture](../docs/architecture.md) says which layer does what, and what is still missing.
 
 - `server/`: the Portal API. `routes.blood` has the HTTP routes, `/ws` and the tick, `chats.blood` reads and edits chats, `hub.blood` holds live state, and `gateway.blood` is what it asks of the gateway. `local_agent.blood` runs turns with `agent/` in this process until the gateway port can.
 - `desktop/`: the native window. `net.blood` talks to the server off the UI thread, `main.blood` holds the state changes, and `view.blood` draws.
@@ -224,6 +224,14 @@ Run `python3 compare/browser.py <server binary>` after changing it. It starts it
 `image_generate` (`agent/model/image.blood`) is offered while the image module is on. ChatGPT is asked through the provider proxy or over https, and Antigravity through its own `agy` command.
 
 - Run `python3 compare/image.py <server binary>` after changing it. It uses a pretend ChatGPT and a pretend `agy`. Keep the real `agy` off the test's PATH, or it runs once the pretend one is removed.
+
+## The proxy
+
+`nako front` is the proxy, run by `nako-front.service`. `NAKO_BLOOD_FRONT_PORT` turns it on for both it and the server. Without it the server holds its own Slack and Discord connections.
+
+- `gateway/front.blood` numbers what arrives. The server asks for what is held, confirms it, and only then acts on it. `server/front.blood` has the routes and passes webhooks on until the server takes them.
+- Updates don't restart it, so a change to it only takes effect when `nako-front.service` is restarted. That loses what it holds.
+- Run `python3 compare/front.py <server binary>` after changing it. It restarts and kills the server while made-up messages arrive.
 
 ## Private local API
 

@@ -69,7 +69,7 @@ priv fn read_proxies(secure: nako_agent.model.Secure) -> nako_gateway.ConnectorP
 }
 
 /// Reads the front's settings, which are the server's own, and runs it.
-priv fn start_front() needs { nako_tls.C, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict } {
+priv fn start_front() needs { nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict } {
     let home = std.path.parent(setting("NAKO_BLOOD_DB")?) ?? "."
     let port = std.num.parse_u64(setting("NAKO_BLOOD_PORT")?) ?? fail Missing { name: "NAKO_BLOOD_PORT" }
     run_front(home, port.to_u16(), setting("NAKO_BLOOD_TOKEN")?, read_proxies(read_reach(home, true)?.secure)?)?

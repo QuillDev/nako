@@ -29,7 +29,7 @@ test "a chat moves to a fresh thread with the same access, and its answer still 
                 assert second.context.session != task.session && second.context.disabled == first.context.disabled && second.context.coworker == first.context.coworker
                 assert said.contains("NOTE") && said.contains("count orders") && second.context.chat_id == task.chat
                 // The old message is no instruction here, so nothing can be approved or asked for with it.
-                let ask = turns.with_mutex { mut t => t.live.get(second.context.session)?.plan.ask.clone() }
+                let ask = turns.with_mutex { mut t => t.runner.live.get(second.context.session)?.with.plan.ask.clone() }
                 assert ask.row == 0 && ask.text == "" && ask.continues == (user == "UMATE")
                 model_says(news, second, .Text { text: "42" }, "stop")
                 let done = SlackAgent.next_done() ?? fail Refused { why: "no answer" }

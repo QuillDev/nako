@@ -243,7 +243,7 @@ test "a teammate's running work ignores unrelated settings, goes on under change
 priv fn change_before_tool(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, job: nako_agent.turn.Job, session: str, mate: str, enabled: bool)
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
 {
-    let live = all.live.remove(session) ?? fail Refused { why: "no running turn" }
+    let live = all.runner.live.remove(session) ?? fail Refused { why: "no running turn" }
     let call = nako_agent.db.ToolCall { id: "a", name: "terminal", arguments: nako_agent.db.parse_object("{\"command\":\"id\"}") }
     for what in [nako_agent.turn.What.Event { route: 0, event: .Call { call } }, nako_agent.turn.What.Event { route: 0, event: .Done { reason: "tool_use" } }, nako_agent.turn.What.ReplyEnded { error: .None }] {
         live.turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: what.clone() })?

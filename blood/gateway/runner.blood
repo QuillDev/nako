@@ -11,7 +11,11 @@ pub struct RunEnd { pub key: str, pub session: str, pub outcome: str, pub text: 
 /// A message saved in its chat, whose turn hasn't started yet.
 pub struct Opened { pub row: nako_agent.db.Session, trace: nako_agent.turn.TurnTrace }
 
-pub struct Runner { live: Vec<nako_agent.turn.Turn> = [], ended: Vec<RunEnd> = [], traces: Vec<nako_agent.db.SavedTrace> = [], build: str = "" }
+/// A running turn, and what its platform keeps beside it.
+pub struct Run<W: Discard> { pub session: str, pub turn: nako_agent.turn.Turn, pub with: W }
+
+/// `live` holds one turn per chat, by its session.
+pub struct Runner<W: Discard> { live: Map<str, Run<W>> = Map.new(), ended: Vec<RunEnd> = [], traces: Vec<nako_agent.db.SavedTrace> = [], build: str = "" }
 
 /// What a finished turn means for its chat.
 priv fn read_end(key: str, session: str, r: nako_agent.turn.TurnResult) -> RunEnd {
@@ -25,7 +29,7 @@ priv fn read_end(key: str, session: str, r: nako_agent.turn.TurnResult) -> RunEn
 }
 
 /// Opens a new chat with this message in it.
-pub fn Runner.open(m: Message, title: str) -> Opened needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
+pub fn open_chat(m: Message, title: str) -> Opened needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
     let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: m.source.clone(), chat_id: .Some(m.chat.clone()), title: .Some(title.clone()) })?
     let trace = nako_agent.turn.TurnTrace.new(row.id, m.source)
     let saving = std.sys.Clock.now()
@@ -35,37 +39,42 @@ pub fn Runner.open(m: Message, title: str) -> Opened needs { sql.Db, std.sys.Clo
 }
 
 /// Starts the turn that answers an opened message. `preparing` is when work on its options began.
-pub fn Runner.start(mut r: Runner, jobs: std.sync.Channel<nako_agent.turn.Job>, at: Opened, options: nako_agent.turn.TurnOptions, preparing: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn Runner.start<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.Job>, at: Opened, options: nako_agent.turn.TurnOptions, preparing: u64, move with: W) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let turn = nako_agent.turn.Turn.new(options)
     turn.trace = at.trace.clone()
     turn.trace.step("build prompt", preparing)
     turn.start()?
-    keep_run(mut r, jobs, move turn)?
+    keep_run(mut r, jobs, Run { session: at.row.id.clone(), turn, with })?
 }
 
 /// Hands out the turn's new work and keeps it until it is over.
-priv fn keep_run(mut r: Runner, jobs: std.sync.Channel<nako_agent.turn.Job>, move turn: nako_agent.turn.Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    for job in turn.take_jobs() { let _ = jobs.send(job.clone()) }
-    for note in turn.take_notices() {
+priv fn keep_run<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.Job>, move run: Run<W>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for job in run.turn.take_jobs() { let _ = jobs.send(job.clone()) }
+    for note in run.turn.take_notices() {
         let .Finished { result } = note else { continue }
-        let end = read_end(turn.options.key, turn.options.session, result)
+        let end = read_end(run.turn.options.key, run.turn.options.session, result)
         if end.outcome == "failure" {
             let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: end.session.clone(), role: "assistant", content: .Some(end.text.clone()), finish_reason: .Some("failure") })?
         }
-        r.traces.push(turn.trace_record(end.outcome))
+        r.traces.push(run.turn.trace_record(end.outcome))
         r.ended.push(end)
     }
-    if !turn.is_over() { r.live.push(move turn) }
+    if !run.turn.is_over() { r.live.insert(run.session.clone(), move run) }
+}
+
+/// Takes out the turn with this key.
+pub fn Runner.take_turn<W>(mut r: Runner<W>, key: str) -> Option<Run<W>> {
+    for session in r.live.keys() { if r.live.get_view(session) is .Some(run) && run.turn.options.key == key { return r.live.remove(session) } }
+    .None
 }
 
 /// Takes one piece of news from the workers. False when there is none.
-pub fn Runner.hear(mut r: Runner, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+pub fn Runner.hear<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
     let .Ok(item) = news.try_recv() else { return false }
-    let at = r.live.find_index({ t => t.options.key == item.turn }) ?? return true
-    let turn = (try r.live.remove(at)).ok() ?? return true
-    let session = turn.options.session.clone()
-    let source = turn.options.platform.clone()
-    let saved = try { turn.hear(item)?; keep_run(mut r, jobs, move turn)?; true } catch { _ => false }
+    let .Some(run) = r.take_turn(item.turn) else { return true }
+    let session = run.session.clone()
+    let source = run.turn.options.platform.clone()
+    let saved = try { run.turn.hear(item)?; keep_run(mut r, jobs, move run)?; true } catch { _ => false }
     if !saved {
         std.sys.Stdio.eprintln("$source: a turn stopped because the database failed")
         nako_agent.tools.ToolState.stop(item.turn)
@@ -74,20 +83,25 @@ pub fn Runner.hear(mut r: Runner, jobs: std.sync.Channel<nako_agent.turn.Job>, n
     true
 }
 
-pub fn Runner.is_running(r: Runner, key: str) -> bool { r.live.any({ t => t.options.key == key }) }
+pub fn Runner.keys<W>(r: Runner<W>) -> Vec<str> { [run.turn.options.key.clone() for run in r.live.values_view()] }
 
-pub fn Runner.keys(r: Runner) -> Vec<str> { [t.options.key.clone() for t in r.live] }
+pub fn Runner.is_running<W>(r: Runner<W>, key: str) -> bool { r.keys().contains(key) }
 
-pub fn Runner.take_ended(mut r: Runner) -> Vec<RunEnd> { std.mem.take(mut r.ended) }
+pub fn Runner.take_ended<W>(mut r: Runner<W>) -> Vec<RunEnd> { std.mem.take(mut r.ended) }
 
-pub fn Runner.save_timings(mut r: Runner) needs { sql.Db, std.sys.Stdio } { nako_agent.db.save_traces(std.mem.take(mut r.traces), r.build) }
+pub fn Runner.save_timings<W>(mut r: Runner<W>) needs { sql.Db, std.sys.Stdio } { nako_agent.db.save_traces(std.mem.take(mut r.traces), r.build) }
+
+/// Lets running tools and replies finish. Each turn then ends as paused.
+pub fn Runner.pause_all<W>(mut r: Runner<W>) {
+    for session in r.live.keys() { let _ = r.live.modify(session) { mut run => run.turn.pause() } }
+}
 
 /// Ends every turn, keeping what was said so far.
-pub fn Runner.stop_all(mut r: Runner) needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
-    for turn in mut r.live {
-        if (try turn.stop()) is .Err(_) { std.sys.Stdio.eprintln("${turn.options.platform}: a stopped turn couldn't be saved") }
-        r.traces.push(turn.trace_record("cancelled"))
+pub fn Runner.stop_all<W>(mut r: Runner<W>) needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+    for session in r.live.keys() {
+        let .Some(run) = r.live.remove(session) else { continue }
+        if (try run.turn.stop()) is .Err(_) { std.sys.Stdio.eprintln("${run.turn.options.platform}: a stopped turn couldn't be saved") }
+        r.traces.push(run.turn.trace_record("cancelled"))
     }
-    r.live = []
     r.save_timings()
 }

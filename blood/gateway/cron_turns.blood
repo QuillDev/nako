@@ -49,7 +49,7 @@ priv fn begin_cron(mut t: CronTurns, jobs: std.sync.Channel<nako_agent.turn.Job>
 {
     let config = get_config()?.root
     let said = Message { source: "cron", chat: "${job_id(job)}:${now_ms().to_i64()}", sender: nako_agent.db.Sender { kind: "cron", id: .Some(job_id(job)) }, text: prompt.clone() }
-    let at = Runner.open(said, job_name(job))?
+    let at = open_chat(said, job_name(job))?
     let preparing = std.sys.Clock.now()
     let m = job_model(setup.reach, config, at.row, job)?
     let cwd = field(job, "workdir")
@@ -63,7 +63,7 @@ priv fn begin_cron(mut t: CronTurns, jobs: std.sync.Channel<nako_agent.turn.Job>
         max_rounds: json_get(json_get(config, "agent"), "max_turns").as_u64() ?? 60,
     }
     t.runner.build = setup.build.clone()
-    t.runner.start(jobs, at, options, preparing)?
+    t.runner.start(jobs, at, options, preparing, CronJob {})?
     note_cron(mut t, news)
     key
 }

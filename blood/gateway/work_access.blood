@@ -99,7 +99,7 @@ priv fn may_work(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.s
 priv fn ask_write(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, turn: str) -> Option<str> {
     turns.with_mutex { mut t =>
         let who: Option<(str, str)> = .None
-        for l in t.live.values_view() { if l.turn.options.key == turn { who = .Some((l.plan.ask.requester.clone(), (l.plan.ask.session.chat_id ?? "").clone())) } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == turn { who = .Some((l.with.plan.ask.requester.clone(), (l.with.plan.ask.session.chat_id ?? "").clone())) } }
         let (user, chat) = who ?? return Option<str>.None
         t.count += 1
         let id = "write-${t.count}"

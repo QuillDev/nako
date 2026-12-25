@@ -21,7 +21,7 @@ pub layer DraftGate.Desk(calls: std.sync.Channel<HostCall>, ctx: nako_agent.tool
 priv fn drafting_turn(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> Option<TurnPlan> {
     turns.with_mutex { mut t =>
         let found: Option<TurnPlan> = .None
-        for l in t.live.values_view() { if l.turn.options.key == key && l.plan.drafts && !l.plan.owner && !l.plan.ask.continues { found = .Some(l.plan.clone()) } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == key && l.with.plan.drafts && !l.with.plan.owner && !l.with.plan.ask.continues { found = .Some(l.with.plan.clone()) } }
         found
     }
 }
@@ -44,7 +44,7 @@ priv fn start_draft(ctx: nako_agent.tools.ToolContext, up: HostUp, turns: std.sy
     let d = e.draft ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
     let (thread, busy, done) = turns.with_mutex { mut t =>
         let found: (str, bool, Option<std.json.Value>) = ("", false, .None)
-        for l in t.live.values_view() { if l.turn.options.key == ctx.turn { found = ((l.sent.thread ?? l.sent.id).clone(), l.drafting, l.drafted.clone()) } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == ctx.turn { found = ((l.with.sent.thread ?? l.with.sent.id).clone(), l.with.drafting, l.with.drafted.clone()) } }
         found
     }
     if thread == "" { return .Done { value: tool_error(DRAFT_FAILED) } }
@@ -53,13 +53,13 @@ priv fn start_draft(ctx: nako_agent.tools.ToolContext, up: HostUp, turns: std.sy
     // Asked twice in one turn, both get the one result.
     if busy { return match done { .Some(said) => .Done { value: said.clone() }, .None => .Wait { platform: "draft", id: ctx.turn.clone() } } }
     let model = team_model(c, up.reach, "slack", json_text(target, "preset"), false)?
-    turns.with_mutex { mut t => for id in t.live.keys() { let _ = t.live.modify(id) { mut l => if l.turn.options.key == ctx.turn { l.drafting = true } } } }
+    turns.with_mutex { mut t => for id in t.runner.live.keys() { let _ = t.runner.live.modify(id) { mut l => if l.turn.options.key == ctx.turn { l.with.drafting = true } } } }
     .Draft { job: DraftJob { rules: c.prompt("draft.author"), key, target, task: d.text.clone(), root: d.root.clone(), clarification: d.clarification.clone(), retry: p.retry.clone(), actor: p.actor.clone(), session: ctx.session.clone(), routes: model.routes.clone(), effort: model.effort.clone() } }
 }
 
 priv fn take_draft(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, turn: str) -> HostAnswer {
     turns.with_mutex { mut t =>
-        for l in t.live.values_view() { if l.turn.options.key == turn { return match l.drafted { .Some(said) => HostAnswer.Done { value: said.clone() }, .None => HostAnswer.Wait { platform: "draft", id: turn.clone() } } } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == turn { return match l.with.drafted { .Some(said) => HostAnswer.Done { value: said.clone() }, .None => HostAnswer.Wait { platform: "draft", id: turn.clone() } } } }
         HostAnswer.Done { value: tool_error(DRAFT_FAILED) }
     }
 }
@@ -76,7 +76,7 @@ priv fn answer_draft_ask(ask: HostAsk, turns: std.sync.Shared<std.sync.Mutex<Sla
             .ClaimDraft { ctx, key, value } => may_draft(ctx, turns) && sql"INSERT INTO kv(key, value) VALUES($key, $value) ON CONFLICT(key) DO NOTHING".exec()? == 1,
             .SaveDraft { key, value } => { nako_agent.db.set_kv(key, value)?; true }
             .EndDraft { ctx, result } => {
-                turns.with_mutex { mut t => for id in t.live.keys() { let _ = t.live.modify(id) { mut l => if l.turn.options.key == ctx.turn { l.drafted = .Some(result.value.clone()); l.no_proposal = result.no_proposal } } } }
+                turns.with_mutex { mut t => for id in t.runner.live.keys() { let _ = t.runner.live.modify(id) { mut l => if l.turn.options.key == ctx.turn { l.with.drafted = .Some(result.value.clone()); l.with.no_proposal = result.no_proposal } } } }
                 true
             }
             _ => false,

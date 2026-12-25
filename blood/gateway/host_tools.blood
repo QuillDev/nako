@@ -88,7 +88,7 @@ pub fn busy_elsewhere(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> Vec<Bu
 priv fn busy_chats(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> Vec<BusyWork> {
     turns.with_mutex { mut t =>
         let out: Vec<BusyWork> = []
-        for key in t.live.keys() { if t.live.get_view(key) is .Some(l) { out.push(BusyWork { session: l.session.clone(), turn: l.turn.options.key.clone(), status: "Running" }) } }
+        for key in t.runner.live.keys() { if t.runner.live.get_view(key) is .Some(l) { out.push(BusyWork { session: l.session.clone(), turn: l.turn.options.key.clone(), status: "Running" }) } }
         for q in t.queue { out.push(BusyWork { session: q.session.clone(), status: "Waiting to start" }) }
         out
     }
@@ -192,7 +192,7 @@ pub layer nako_agent.tools.HostTools.Gateway(calls: std.sync.Channel<HostCall>, 
 priv fn turn_allowed(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> Option<bool> needs { sql.Db } {
     let plan: Option<TurnPlan> = turns.with_mutex { mut t =>
         let found: Option<TurnPlan> = .None
-        for l in t.live.values_view() { if l.turn.options.key == key { found = .Some(l.plan.clone()) } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == key { found = .Some(l.with.plan.clone()) } }
         found
     }
     match plan { .Some(p) => .Some(may_go_on(p)), .None => .None }
@@ -201,7 +201,7 @@ priv fn turn_allowed(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: st
 priv fn owner_turn(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> bool {
     turns.with_mutex { mut t =>
         let found = false
-        for l in t.live.values_view() { if l.turn.options.key == key && l.plan.owner { found = true } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == key && l.with.plan.owner { found = true } }
         found
     }
 }
@@ -233,8 +233,8 @@ priv fn context_reader(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared
 
 priv fn find_reader(t: SlackTurns, key: str) -> ContextReader {
     let found = ContextReader { members: false }
-    for l in t.live.values_view() {
-        if l.turn.options.key == key && !l.plan.owner { found = ContextReader { members: true, erp: l.plan.accounts.erp is .Some(_), github: l.plan.accounts.github is .Some(_) } }
+    for l in t.runner.live.values_view() {
+        if l.turn.options.key == key && !l.with.plan.owner { found = ContextReader { members: true, erp: l.with.plan.accounts.erp is .Some(_), github: l.with.plan.accounts.github is .Some(_) } }
     }
     found
 }

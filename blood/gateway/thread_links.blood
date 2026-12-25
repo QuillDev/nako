@@ -45,7 +45,7 @@ priv fn may_ask_links(c: Config, ask: TurnAsk, who: Teammate) -> bool needs { sq
 priv fn linking_turn(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> Option<EventLinks> needs { sql.Db } {
     let plan: Option<TurnPlan> = turns.with_mutex { mut t =>
         let found: Option<TurnPlan> = .None
-        for l in t.live.values_view() { if l.turn.options.key == key && l.plan.links && !l.plan.owner && !l.plan.ask.continues { found = .Some(l.plan.clone()) } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == key && l.with.plan.links && !l.with.plan.owner && !l.with.plan.ask.continues { found = .Some(l.with.plan.clone()) } }
         found
     }
     let p = plan ?? return .None
@@ -77,7 +77,7 @@ priv fn note_links(mut all: SlackTurns, id: str, value: std.json.Value) {
     let l = all.sends[i].links ?? return
     let turn = all.sends[i].turn.clone()
     if json_get(value, "links").len() == 0 { return }
-    for key in all.live.keys() { let _ = all.live.modify(key) { mut on => if on.turn.options.key == turn { on.links.push(l.clone()) } } }
+    for key in all.runner.live.keys() { let _ = all.runner.live.modify(key) { mut on => if on.turn.options.key == turn { on.with.links.push(l.clone()) } } }
 }
 
 /// The phrase to look for, or none unless the sender's current message says it.

@@ -104,7 +104,7 @@ pub fn open_worker(route: str, args: std.json.Value) -> OpenWorker needs { sql.D
 /// Opens a worker and queues its brief. Answers its session id.
 priv fn spawn_worker(mut all: SlackTurns, turn: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
     let found: Option<(TurnPlan, str)> = .None
-    for l in all.live.values_view() { if l.turn.options.key == turn { found = .Some((l.plan.clone(), if l.route.len() > 0 { l.route.clone() } else { worker_route(l.plan, l.sent) })) } }
+    for l in all.runner.live.values_view() { if l.turn.options.key == turn { found = .Some((l.with.plan.clone(), if l.with.route.len() > 0 { l.with.route.clone() } else { worker_route(l.with.plan, l.with.sent) })) } }
     let (plan, route) = found ?? fail Refused { why: "Chat unavailable" }
     let made = open_worker(route, args)?
     let o = read_request_origin(route)?
@@ -149,12 +149,12 @@ priv fn back_to(route: str) -> Option<SlackBack> {
 }
 
 /// Queues what a worker found for the chat that asked.
-priv fn return_findings(mut all: SlackTurns, live: SlackLive, outcome: str, text: str) needs { sql.Db } {
+priv fn return_findings(mut all: SlackTurns, live: Run<SlackLive>, outcome: str, text: str) needs { sql.Db } {
     if text.len() == 0 { return }
     all.count += 1
     all.queue.push(SlackNext {
-        id: "work-${all.count}", session: live.plan.ask.session.id.clone(), route: live.route.clone(), from: live.session.clone(),
-        user: live.plan.ask.requester.clone(), chat: (live.plan.ask.session.chat_id ?? "").clone(), event: live.plan.ask.event.clone(),
+        id: "work-${all.count}", session: live.with.plan.ask.session.id.clone(), route: live.with.route.clone(), from: live.session.clone(),
+        user: live.with.plan.ask.requester.clone(), chat: (live.with.plan.ask.session.chat_id ?? "").clone(), event: live.with.plan.ask.event.clone(),
         text: findings_text(live.session, outcome, text),
     })
 }
@@ -164,7 +164,7 @@ priv fn return_findings(mut all: SlackTurns, live: SlackLive, outcome: str, text
 priv fn wait_behind(mut all: SlackTurns, task: SlackTask) -> bool {
     // In a shared thread the running turn itself passes on to whoever spoke next.
     if task.owner || task.text == "/stop" || is_shared_key("slack", task.chat) { return false }
-    let on = match all.live.get_view(task.session) { .Some(l) => l.route.len() > 0, .None => false }
+    let on = match all.runner.live.get_view(task.session) { .Some(l) => l.with.route.len() > 0, .None => false }
     if !on && !all.queue.any({ n => n.session == task.session && (n.asked || n.task is .Some(_)) }) { return false }
     all.count += 1
     let event: Option<ChatEvent> = if task.discord is .Some(_) { .None } else { .Some(task.event.clone()) }
@@ -182,7 +182,7 @@ priv fn start_queued(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn
         // The chat may have moved to a fresh thread while this waited.
         n.session = live_id(n.session)
         // One at a time in each chat, in the order they came.
-        if n.asked || all.live.contains(n.session) || taken.contains(n.session) { let _ = taken.insert(n.session.clone()); all.queue.push(n.clone()); continue }
+        if n.asked || all.runner.live.contains(n.session) || taken.contains(n.session) { let _ = taken.insert(n.session.clone()); all.queue.push(n.clone()); continue }
         let _ = taken.insert(n.session.clone())
         if n.event is .None { start_next(mut all, jobs, setup, n); continue }
         all.checks.push(SlackCheck { id: n.id.clone(), user: n.user.clone(), chat: n.chat.clone() })
@@ -198,7 +198,7 @@ priv fn end_queued(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.J
     let n = all.queue[at].clone()
     let _ = (try all.queue.remove(at)).ok()
     // Someone may have spoken in a shared thread while Slack was asked.
-    if allowed && n.task is .None && all.live.contains(live_id(n.session)) { all.queue.push(SlackNext { asked: false, ..n.clone() }) }
+    if allowed && n.task is .None && all.runner.live.contains(live_id(n.session)) { all.queue.push(SlackNext { asked: false, ..n.clone() }) }
     else if allowed { start_next(mut all, jobs, setup, n) }
     else if n.task is .Some(task) { all.done.push(SlackDone { id: task.id.clone(), session: n.session.clone(), outcome: "failure", text: COULD_NOT.clone() }) }
     else if n.resumed { std.sys.Stdio.eprintln("slack: a turn from before the restart couldn't go on") }
@@ -283,9 +283,9 @@ priv fn tell_owner_chat(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.t
     let shared = is_shared_key(note.platform, note.chat_id)
     let sender = nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) }
     // A teammate's turn in a shared thread must not read it as theirs, so it waits.
-    if shared && all.live.get_view(row.id) is .Some(on) && (!on.plan.owner || on.waiting.len() > 0) { all.ended.push(note.clone()); return }
-    if all.live.remove(row.id) is .Some(live) {
-        live.joined = true
+    if shared && all.runner.live.get_view(row.id) is .Some(on) && (!on.with.plan.owner || on.with.waiting.len() > 0) { all.ended.push(note.clone()); return }
+    if all.runner.live.remove(row.id) is .Some(live) {
+        live.with.joined = true
         live.turn.steer(nako_agent.turn.Steer { text: note.text.clone(), timestamp: .Some(nako_agent.db.now()), sender: .Some(sender) })
         keep_turn(mut all, jobs, live)?
         return
@@ -301,7 +301,7 @@ priv fn tell_owner_chat(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.t
 /// Drops the places of turns that are over and have no command left to hear about.
 priv fn forget_places(mut all: SlackTurns) needs { nako_agent.tools.ToolState } {
     let kept: Set<str> = Set.new()
-    for l in all.live.values_view() { let _ = kept.insert(l.turn.options.key.clone()) }
+    for l in all.runner.live.values_view() { let _ = kept.insert(l.turn.options.key.clone()) }
     for j in nako_agent.tools.ToolState.jobs() { if j.notify && !j.told { let _ = kept.insert(j.turn.clone()) } }
     for n in all.ended { let _ = kept.insert(n.turn.clone()) }
     all.places.retain { key, _ => kept.contains(key) }

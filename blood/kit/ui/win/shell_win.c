@@ -201,6 +201,7 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
     wc.lpfnWndProc = blood_win_wndproc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1)); // The program's own icon, when it has one
     wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
     wc.lpszClassName = L"BloodUiWindowClass";
     ATOM a = RegisterClassExW(&wc);

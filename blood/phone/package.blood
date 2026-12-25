@@ -1,0 +1,9 @@
+/// What only a phone has: its browser, file picker, downloads and keyboard. On a computer every call says there is no phone.
+Package {
+    name: "nako_phone"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["nako_phone_*"]
+        linux: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"] }
+    }
+}

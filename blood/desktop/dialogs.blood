@@ -28,6 +28,10 @@ pub fn context_line(mut v: ui.View<Msg>) needs { Theme } {
 @inline
 pub fn overlay(mut v: ui.View<Msg>, key: str, fill: u32, dim: f32, x: f32, y: f32, w: f32, move close: Msg, edge: f32 = 1.0, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
     let cover = v.style(ui.Style { overlay: true, bg: scrim(dim) })
+    // A narrow window may be narrower than the panel, or than where it hangs.
+    let tight = narrow(v.width())
+    let w = if tight { std.num.min(w, v.width() - 16.0) } else { w }
+    let x = if tight { std.num.max(std.num.min(x, v.width() - w - 8.0), 8.0) } else { x }
     v.stack(key, ui.Box { h: .Fill, style: cover }) { mut v =>
         v.key(.Escape, ui.Mods {}, close.clone())
         v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })

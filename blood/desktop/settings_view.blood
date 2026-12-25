@@ -538,7 +538,7 @@ priv fn draw_performance(s: State, mut v: ui.View<Msg>) needs { Theme } {
 }
 
 /// How wide a settings page's content is in a window `w` points wide.
-priv fn page_room(s: State, w: f32) -> f32 { std.num.min(w - side_width(s, w) - 209.0, 576.0) - 48.0 }
+priv fn page_room(s: State, w: f32) -> f32 { std.num.min(w - side_width(s, w) - tabs_width(w), 576.0) - 48.0 }
 
 priv fn window_label(raw: str) -> str {
     let low = lower(raw)
@@ -912,22 +912,25 @@ priv fn draw_tab_row(s: State, mut v: ui.View<Msg>, tab: TabInfo) needs { Theme 
 }
 
 pub fn draw_settings(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let alone = narrow(v.width())
     v.col("settings", ui.Box { h: .Fill }) { mut v =>
         v.row("head", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
             if !side_shown(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
+            if alone && !s.tab_list { icon_button(s, mut v, "list", "chevron_left", "All settings", .TabList) }
             line_in(mut v, "title", "Settings", 14.0, SANS_MEDIUM, TEXT)
             icon_button(s, mut v, "reload", "refresh", "Refresh settings page", .ReloadTab)
             draw_captions(s, mut v)
         }
         drags_window(s, mut v)
         v.row("body", ui.Box { h: .Fill }) { mut v =>
-            v.scroll("tabs", ui.Box { w: .Fixed(207.0), h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 7.0, bottom: 24.0 } }) { mut v =>
+            if !alone || s.tab_list { v.scroll("tabs", ui.Box { w: if alone { .Fill } else { .Fixed(207.0) }, h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 7.0, bottom: 24.0 } }) { mut v =>
                 for group in tab_groups(s) {
                     v.row("group-${group.0}", ui.Box { h: .Fixed(25.0), align: .Center, pad: ui.Insets { left: 8.0, top: 10.0, right: 0.0, bottom: 3.0 } }) { mut v => words_in(mut v, "text", group.0, 11.0, SANS, MUTED) }
                     for tab in group.1 { draw_tab_row(s, mut v, tab) }
                 }
-            }
-            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
+            } }
+            if alone && s.tab_list { return }
+            if !alone { v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) }) }
             v.scroll("page-${s.tab}", ui.Box { h: .Fill }) { mut v =>
                 v.col("content", ui.Box { max_w: if s.tab == "context" { 868.0 } else { 576.0 }, gap: 6.0, pad: ui.Insets { left: 24.0, top: if s.tab == "users" || s.tab == "environments" || s.set.doc.id.len() > 0 { 8.0 } else { 10.0 }, right: 24.0, bottom: 28.0 } }) { mut v =>
                     if s.set.doc.id.len() == 0 && s.tab != "users" { if s.tab == "environments" {

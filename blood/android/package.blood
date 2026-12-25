@@ -1,0 +1,16 @@
+/// The desktop app on Android. `build.sh` makes the APK; `host/` is the window, and `src/` the activity around it.
+Package {
+    name: "nako_android"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "nako_desktop", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "nako_media", allow_ffi: true }
+        Dep { name: "nako_tray", allow_ffi: true }
+        Dep { name: "nako_phone", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // libnako_host.so has every C symbol the app calls.
+    ffi: Ffi { symbols: ["nako_android_*"], common: Link { libs: ["nako_host"], lib_dirs: ["dist/lib"] } }
+}

@@ -106,6 +106,8 @@ struct UiGpu {
     bool                headless;
     uint32_t            width_pt, height_pt;
     uint32_t            px_w, px_h;
+    // The window's own size in pixels, which whole points can miss. Zero where the points decide.
+    uint32_t            fix_w, fix_h;
     float               scale;
     uint32_t            frame_ix;
     UiText             *text;
@@ -312,6 +314,8 @@ static bool configure_targets(UiGpu *g) {
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
     uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fw);
     uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fh);
+    if (g->fix_w) { pw = g->fix_w; ph = g->fix_h; }
+    if (!g->headless && !g->surface) return false;
     if (g->headless) {
         if (g->target_tex && g->px_w == pw && g->px_h == ph) return true;
         if (g->target_view) wgpuTextureViewRelease(g->target_view);
@@ -464,6 +468,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
         WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
+        WGPUSurfaceSourceAndroidNativeWindow droid = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
         if (surf->kind == UI_SURFACE_WAYLAND && surf->display && surf->wl_surface) {
             wl.display = surf->display;
             wl.surface = surf->wl_surface;
@@ -472,6 +477,9 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
             xcb.connection = surf->display;
             xcb.window = surf->xcb_window;
             sd.nextInChain = &xcb.chain;
+        } else if (surf->kind == UI_SURFACE_ANDROID && surf->wl_surface) {
+            droid.window = surf->wl_surface;
+            sd.nextInChain = &droid.chain;
         } else {
             fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
             ui_gpu_destroy(g);
@@ -545,6 +553,26 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
         return NULL;
     }
     return g;
+}
+
+bool ui_gpu_set_window(UiGpu *g, void *window, uint32_t px_w, uint32_t px_h) {
+    if (!g || g->headless) return false;
+    if (g->surface) {
+        wgpuDevicePoll(g->device, true, NULL);
+        if (g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
+        wgpuSurfaceRelease(g->surface);
+        g->surface = NULL;
+    }
+    g->surface_ok = g->surface_configured = false;
+    if (!window) return true;
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    WGPUSurfaceSourceAndroidNativeWindow droid = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+    droid.window = window;
+    sd.nextInChain = &droid.chain;
+    g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
+    g->fix_w = px_w;
+    g->fix_h = px_h;
+    return g->surface && configure_targets(g);
 }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -1038,7 +1066,7 @@ uint64_t ui_gpu_render_scene(
         WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
         wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
     }
-    FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
+    FrameUniforms u = { .viewport_pt = { g->fix_w ? (float)g->fix_w / g->scale : (float)g->width_pt, g->fix_h ? (float)g->fix_h / g->scale : (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
     if (qn) wgpuQueueWriteBuffer(g->queue, g->quad_buf, 0, g->quads, (size_t)qn * sizeof(QuadInst));
     if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));

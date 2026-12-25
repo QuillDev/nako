@@ -9,10 +9,20 @@
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; outline: none; }
   textarea { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; border: 0; padding: 0; opacity: 0; resize: none; pointer-events: none; }
   iframe { position: fixed; left: 0; bottom: 0; width: 100%; border: 0; background: #fff; }
-  p { position: fixed; inset: 0; margin: auto; width: fit-content; height: fit-content; max-width: 360px; padding: 24px; }
+  main { position: fixed; inset: 0; margin: auto; width: fit-content; height: fit-content; max-width: 320px; padding: 24px; z-index: 1; }
+  main img { width: 40px; height: 40px; border-radius: 10px; }
+  main h1 { margin: 14px 0 4px; font-size: 16px; line-height: 24px; font-weight: 500; color: #ececef; }
+  main p { margin: 0; }
+  main .error { margin-top: 12px; color: #f87171; }
+  main div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+  main button { min-height: 40px; padding: 0 18px; border: 0; border-radius: 20px; background: #17171b; color: #ececef; font: inherit; font-weight: 500; cursor: pointer; }
+  main button.main { background: #db2777; color: #fff; }
+  main button:disabled { opacity: .5; }
+  body > p { position: fixed; inset: 0; margin: auto; width: fit-content; height: fit-content; max-width: 360px; padding: 24px; }
 </style>
 <canvas></canvas>
 <textarea aria-label="Keyboard input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+<main hidden></main>
 <p hidden></p>
 <script type="module" src="app.js"></script>
 </html>

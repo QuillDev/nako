@@ -1,11 +1,12 @@
 // Starts the app and carries what it asks for: requests, the live connection, files and what it keeps between visits.
+import { settle } from './auth.js'
 import { createDraw } from './draw.js'
 import { createHost } from './host.js'
 import { canWatch, createScreen } from './screen.js'
 import { createSound } from './sound.js'
 
 const FONTS = ['InstrumentSerif-normal', 'InstrumentSerif-italic', 'Inter-Regular', 'Inter-Medium', 'Inter-SemiBold', 'Inter-Oblique', 'Inter-SemiBoldOblique'], ASSETS = ['nako.png', 'antigravity.png'], KEEP = 'nako-blood:'
-const canvas = document.querySelector('canvas'), typed = document.querySelector('textarea'), note = document.querySelector('p')
+const canvas = document.querySelector('canvas'), typed = document.querySelector('textarea'), note = document.querySelector('body > p')
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const say = text => { note.textContent = text; note.hidden = false; canvas.hidden = true }
 const load = async path => { const r = await fetch(path); if (!r.ok) throw Error(`${path}: ${r.status}`); return r }
@@ -160,6 +161,7 @@ function wake() { if (!frame && !over && app) { if (document.hidden) { timer ||=
 
 let host
 async function start() {
+  await settle()
   const [code, shaders] = await Promise.all([load('nako.wasm').then(r => r.arrayBuffer()), load('shaders.wgsl').then(r => r.text()),
     ...FONTS.map(async name => document.fonts.add(await new FontFace(name, `url(fonts/${name}.ttf)`).load())),
     ...ASSETS.map(async name => assets.set(name, new Uint8Array(await (await load(name)).arrayBuffer())))])

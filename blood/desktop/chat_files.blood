@@ -22,6 +22,9 @@ pub fn show_files(mut s: State, open: bool) {
     find_file(mut s, "")
 }
 
+/// How wide the panel itself is.
+priv fn files_room(s: State, w: f32) -> f32 { if narrow(w) { w } else { files_width(s, w) } }
+
 /// Every part of the panel opens again for a new search.
 pub fn find_file(mut s: State, move text: str) {
     s.file_query = move text
@@ -65,7 +68,7 @@ priv fn draw_section(s: State, mut v: ui.View<Msg>, name: str) -> bool needs { T
 }
 
 priv fn draw_tile(s: State, mut v: ui.View<Msg>, i: u64, f: FileRef, with: Vec<FileRef>) needs { Theme } {
-    let w = ((files_width(s, v.width()) - 1.0 - 32.0 - 12.0) / 3.0).floor()
+    let w = ((files_room(s, v.width()) - 1.0 - 32.0 - 12.0) / 3.0).floor()
     let h = (w * 0.9).round()
     v.col_ix(i, ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
         v.on_click(open_file(s, f, with))
@@ -89,7 +92,7 @@ priv fn draw_grid(s: State, mut v: ui.View<Msg>, name: str, files: Vec<FileRef>)
 
 pub fn draw_chat_files(s: State, mut v: ui.View<Msg>) needs { Theme } {
     v.rect("files-edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
-    v.col("files", ui.Box { w: .Fixed(files_width(s, v.width()) - 1.0), h: .Fill }) { mut v =>
+    v.col("files", ui.Box { w: .Fixed(files_room(s, v.width()) - 1.0), h: .Fill }) { mut v =>
         v.row("head", ui.Box { h: .Fixed(46.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 15.0, top: 1.0, right: 10.0, bottom: 0.0 } }) { mut v =>
             icon_in(s, mut v, "icon", "folder", 17.0, 0.8)
             words_in(mut v, "title", "Chat files", 14.0, SANS_MEDIUM, TEXT)

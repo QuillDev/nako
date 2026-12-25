@@ -31,21 +31,28 @@ priv const MOST_PANEL: f32 = 480.0
 priv const LEAST_CHAT: f32 = 480.0
 /// Below this width the chat list makes way for the files panel.
 pub const BOTH_W: f32 = 1024.0
+/// Below this width the chat list, a chat, its files and the settings list each fill the window.
+priv const NARROW_W: f32 = 600.0
+
+pub fn narrow(w: f32) -> bool { w < NARROW_W }
+
+/// How much room the settings list leaves a page less.
+pub fn tabs_width(w: f32) -> f32 { if narrow(w) { 0.0 } else { 209.0 } }
 
 priv fn between(x: f32, least: f32, most: f32) -> f32 { std.num.max(std.num.min(x, most), least) }
 
 pub fn side_shown(s: State, w: f32) -> bool { s.prefs.side_open && (!files_shown(s) || w >= BOTH_W) }
 
-/// How wide the files panel is in a window `w` points wide, or zero while it's hidden.
+/// How wide the files panel is in a window `w` points wide, or zero while it takes nothing from the chat.
 pub fn files_width(s: State, w: f32) -> f32 {
-    if !files_shown(s) { return 0.0 }
+    if !files_shown(s) || narrow(w) { return 0.0 }
     let chats = if s.prefs.side_open && w >= BOTH_W { LEAST_SIDE } else { 0.0 }
     between(s.prefs.files_width.to_f32(), LEAST_FILES, between(w - chats - LEAST_CHAT, LEAST_FILES, MOST_PANEL))
 }
 
-/// How wide the chat list is, or zero while it's hidden.
+/// How wide the chat list is, or zero while it takes nothing from the chat.
 pub fn side_width(s: State, w: f32) -> f32 {
-    if !side_shown(s, w) { return 0.0 }
+    if !side_shown(s, w) || narrow(w) { return 0.0 }
     between(s.prefs.side_width.to_f32(), LEAST_SIDE, between(w - files_width(s, w) - LEAST_CHAT, LEAST_SIDE, MOST_PANEL))
 }
 
@@ -91,6 +98,7 @@ priv fn draw_divider_at(s: State, mut v: ui.View<Msg>, key: str, which: Divider,
 
 pub fn draw_dividers(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let w = v.width()
+    if narrow(w) { return }
     if side_shown(s, w) { draw_divider_at(s, mut v, "side-divider", .Side, side_width(s, w) - 5.0) }
     if files_shown(s) { draw_divider_at(s, mut v, "files-divider", .Files, w - files_width(s, w) - 6.0) }
 }

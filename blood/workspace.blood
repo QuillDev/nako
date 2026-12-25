@@ -1,6 +1,6 @@
 /// The server, the agent and the desktop build together. `kit` is our copy of Blood's UI kit.
 Workspace {
-    members: ["agent", "compare", "compare_access", "desktop", "gateway", "kit/*", "media", "server", "sqlite", "tls", "tls_check", "tray", "web"]
+    members: ["agent", "android", "compare", "compare_access", "desktop", "gateway", "kit/*", "media", "phone", "server", "sqlite", "tls", "tls_check", "tray", "web"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }

@@ -9,6 +9,7 @@ Package {
         Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "nako_media", allow_ffi: true }
         Dep { name: "nako_tray", allow_ffi: true }
+        Dep { name: "nako_phone", allow_ffi: true }
         Dep { name: "md", source: .Blood }
         Dep { name: "syntax", source: .Blood }
         Dep { name: "svg", source: .Blood }
@@ -16,6 +17,6 @@ Package {
         Dep { name: "xml", source: .Blood }
         Dep { name: "zip", source: .Blood }
     ]
-    // Only to provide nako_tls, nako_media and nako_tray. No C symbols of its own.
+    // Only to provide nako_tls, nako_media, nako_tray and nako_phone. No C symbols of its own.
     ffi: Ffi {}
 }

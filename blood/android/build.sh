@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Builds the Android app into android/dist/nako-blood.apk. VERSION and VERSION_CODE name it.
+# NAKO_RUNE_ANDROID_KEYSTORE and _PASSWORD sign it; without them it gets this machine's debug key.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+BLOOD=${BLOOD:-$HOME/.blood/toolchains/v0.0.20/blood}
+sdk=${ANDROID_HOME:-$HOME/.local/share/android-toolchain/sdk}
+export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-$(ls -1d "$sdk"/ndk/* | sort -V | tail -n 1)}
+deps=${NAKO_ANDROID_DEPS:-$HOME/.cache/nako-android-deps}
+api=29
+version=${VERSION:-0.1.0-dev} code=${VERSION_CODE:-$(($(date +%s) / 60))}
+tools=$(ls -1d "$sdk"/build-tools/* | sort -V | tail -n 1)
+jar=$(ls -1d "$sdk"/platforms/android-* | sort -V | tail -n 1)/android.jar
+bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+cc=("$bin/clang" "--target=aarch64-linux-android$api" -O2 -fPIC -fvisibility=hidden -Wall -Wextra)
+[[ -f $deps/lib/libwgpu_native.a ]] || NAKO_ANDROID_DEPS=$deps bash deps.sh
+
+mkdir -p dist/{obj,lib,apk/lib/arm64-v8a,dex}
+kit=(-std=gnu23 -D_GNU_SOURCE -Wno-sign-compare -Wno-unused-function -Iinc -I../kit/ui -I../kit/ui/linux -I../kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
+"${cc[@]}" "${kit[@]}" -c ../kit/ui/linux/wgpu_linux.c -o dist/obj/wgpu.o
+"${cc[@]}" "${kit[@]}" -c ../kit/ui/linux/text_linux.c -o dist/obj/text.o
+"${cc[@]}" "${kit[@]}" -c ../kit/ui/android/shell_android.c -o dist/obj/shell.o
+"${cc[@]}" -std=gnu23 -c host/bridge.c -o dist/obj/bridge.o
+"${cc[@]}" -std=gnu11 -I"$deps/include" -c ../tls/shim.c -o dist/obj/tls.o
+"${cc[@]}" -std=gnu11 -c ../media/shim.c -o dist/obj/media.o
+"${cc[@]}" -std=gnu11 -c ../media/video.c -o dist/obj/video.o
+"${cc[@]}" -std=gnu11 -c ../tray/shim.c -o dist/obj/tray.o
+# The library shows only what the app calls. It leaves out the desktop libraries the renderer asks Linux for.
+printf '{ global: blood_ui_*; nako_*; JNI_OnLoad; uname; getaddrinfo; freeaddrinfo; posix_spawn_file_actions_addchdir_np; local: *; };\n' > dist/obj/names
+"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/wgpu.o
+"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/text.o
+for f in dist/obj/*.o; do "$bin/llvm-objcopy" --wildcard --set-symbol-visibility 'blood_ui_*=default' --set-symbol-visibility 'nako_*=default' "$f"; done
+"$bin/clang++" "--target=aarch64-linux-android$api" -shared -static-libstdc++ -Wl,-soname,libnako_host.so -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -Wl,-s \
+  -Wl,--version-script=dist/obj/names dist/obj/*.o "$deps"/lib/lib{wgpu_native,harfbuzz,freetype,ssl,crypto}.a -landroid -llog -lvulkan -ldl -lm -lz -o dist/lib/libnako_host.so
+(cd .. && "$BLOOD" build android --target aarch64-linux-android --emit cdylib -o android/dist/lib/libnako_app.so)
+
+rm -rf dist/apk dist/dex && mkdir -p dist/apk/{lib/arm64-v8a,assets/things/fonts} dist/dex
+cp dist/lib/*.so dist/apk/lib/arm64-v8a/
+cp ../desktop/fonts/*.ttf ../desktop/fonts/Inter-LICENSE.txt dist/apk/assets/things/fonts/
+cp ../desktop/{nako,antigravity}.png dist/apk/assets/things/
+kotlinc -cp "$jar" -jvm-target 11 -d dist/classes.jar src/bot/nako/blood/*.kt
+stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
+"$tools/d8" --release --lib "$jar" --min-api $api --output dist/dex dist/classes.jar "$stdlib" 2>dist/d8.log || { cat dist/d8.log; exit 1; }
+"$tools/aapt2" compile --dir ../../clients/android/res -o dist/res.zip
+"$tools/aapt2" link -I "$jar" --manifest AndroidManifest.xml --version-code "$code" --version-name "$version" --auto-add-overlay -o dist/raw.apk dist/res.zip
+cp dist/dex/classes*.dex dist/apk/
+(cd dist/apk && zip -q -r ../raw.apk .)
+"$tools/zipalign" -f -P 16 4 dist/raw.apk dist/aligned.apk
+if [[ -n ${NAKO_RUNE_ANDROID_KEYSTORE:-} ]]; then
+  key=$(mktemp); trap 'rm -f "$key"' EXIT
+  base64 -d <<<"$NAKO_RUNE_ANDROID_KEYSTORE" >"$key"
+  "$tools/apksigner" sign --ks "$key" --ks-key-alias "${NAKO_RUNE_ANDROID_KEY_ALIAS:-nako-rune}" --ks-pass env:NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD --out dist/nako-blood.apk dist/aligned.apk
+else
+  key=$HOME/.android/debug.keystore
+  [[ -f $key ]] || { mkdir -p "$HOME/.android"; keytool -genkeypair -noprompt -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug" 2>/dev/null; }
+  "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out dist/nako-blood.apk dist/aligned.apk
+fi
+echo "built dist/nako-blood.apk ($(stat -c %s dist/nako-blood.apk) bytes)"

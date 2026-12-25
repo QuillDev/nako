@@ -208,6 +208,7 @@ priv fn clear_login(mut s: State) {
     s.origin = old.origin.clone()
     s.test_tls = old.test_tls
     s.in_tab = old.in_tab
+    s.on_phone = old.on_phone
     s.app = old.app.clone()
     s.app_at = old.app_at
     s.updates_on = old.updates_on
@@ -336,7 +337,7 @@ priv fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) n
 
 priv fn draw_sign_in(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
     draw_auth_head(s, mut v, "Sign in to Nako", s.origin)
-    block(mut v, "how", if s.in_tab { "Sign in on the Portal page with your passkey, then come back here." } else { "Approve sign-in in your browser using your passkey. Your session will link back to this app automatically." }, 13.0, MUTED, 20.0, room)
+    block(mut v, "how", if s.in_tab { "Use your passkey." } else { "Approve sign-in in your browser using your passkey. Your session will link back to this app automatically." }, 13.0, MUTED, 20.0, room)
     draw_auth_error(s, mut v, room)
     v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         if s.signing_in {

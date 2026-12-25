@@ -182,11 +182,11 @@ bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, flo
 
 // The surface the renderer presents to: none (headless, an offscreen target), a Wayland
 // wl_surface, or an X11 window.
-typedef enum { UI_SURFACE_HEADLESS = 0, UI_SURFACE_WAYLAND = 1, UI_SURFACE_XCB = 2 } UiSurfaceKind;
+typedef enum { UI_SURFACE_HEADLESS = 0, UI_SURFACE_WAYLAND = 1, UI_SURFACE_XCB = 2, UI_SURFACE_ANDROID = 3 } UiSurfaceKind;
 typedef struct {
     UiSurfaceKind kind;
     void         *display;    // struct wl_display * or xcb_connection_t *
-    void         *wl_surface; // struct wl_surface *
+    void         *wl_surface; // struct wl_surface * or ANativeWindow *
     uint32_t      xcb_window;
 } UiSurface;
 
@@ -201,6 +201,8 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+// Android: moves the renderer to another ANativeWindow of px_w by px_h pixels, or takes it off the screen when NULL.
+bool     ui_gpu_set_window(UiGpu *g, void *window, uint32_t px_w, uint32_t px_h);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.
 uint64_t ui_gpu_render(

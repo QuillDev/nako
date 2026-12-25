@@ -1,0 +1,252 @@
+package bot.nako.blood
+
+import android.content.Context
+import android.icu.text.BreakIterator
+import android.text.InputType
+import android.view.Choreographer
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.widget.OverScroller
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/** The app's window. Turns fingers and the keyboard into the mouse, wheel and keys the app knows. */
+class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
+    /** Whether a one-line field, or a box with more lines, has the keyboard. */
+    var field = false
+    var box = false
+
+    /** Pixels a point. The desktop's sizes are a little small on a phone. */
+    private val scale get() = resources.displayMetrics.density * 1.15f
+
+    init {
+        holder.addCallback(this)
+        isFocusable = true
+        isFocusableInTouchMode = true
+        defaultFocusHighlightEnabled = false
+    }
+
+    override fun surfaceCreated(h: SurfaceHolder) {}
+    override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, height: Int) = Phone.window(h.surface, w, height, scale)
+    override fun surfaceDestroyed(h: SurfaceHolder) = Phone.window(null, 0, 0, 1f)
+
+    // Fingers.
+
+    private enum class Held { None, Down, Scroll, Done }
+
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private val scroller = OverScroller(context)
+    private var speed: VelocityTracker? = null
+    private var held = Held.None
+    private var fromX = 0f
+    private var fromY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var sideways = false
+    private var flungX = 0
+    private var flungY = 0
+    private val press = Runnable {
+        if (held != Held.Down) return@Runnable
+        held = Held.Done
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        click(RIGHT)
+    }
+
+    private fun wire(px: Float) = (px / scale * 16f).roundToInt()
+    private fun point(kind: Int, mods: Int, x: Float, y: Float) = Phone.event(kind, mods, wire(x), wire(y))
+    private fun click(button: Int) { point(Phone.DOWN, button, fromX, fromY); point(Phone.UP, button, fromX, fromY) }
+    private fun scroll(dx: Float, dy: Float) = Phone.event(Phone.SCROLL, PRECISE, if (sideways) wire(dx) else 0, if (sideways) 0 else wire(dy))
+
+    @Suppress("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        speed?.addMovement(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val moving = !scroller.isFinished
+                scroller.forceFinished(true)
+                speed = VelocityTracker.obtain().apply { addMovement(e) }
+                fromX = e.x; fromY = e.y; lastX = e.x; lastY = e.y
+                // A finger that stops a moving list doesn't press what is under it.
+                held = if (moving) Held.Done else Held.Down
+                point(Phone.MOVE, 0, e.x, e.y)
+                postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (held != Held.Scroll && (held == Held.Down || !scroller.isFinished) && maxOf(abs(e.x - fromX), abs(e.y - fromY)) > slop) {
+                    removeCallbacks(press)
+                    held = Held.Scroll
+                    sideways = abs(e.x - fromX) > abs(e.y - fromY)
+                }
+                if (held == Held.Scroll) { scroll(e.x - lastX, e.y - lastY); lastX = e.x; lastY = e.y }
+            }
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(press)
+                if (held == Held.Down) { click(LEFT); tapped() }
+                if (held == Held.Scroll) fling()
+                release()
+            }
+            MotionEvent.ACTION_CANCEL -> { removeCallbacks(press); release() }
+        }
+        return true
+    }
+
+    private fun release() { held = Held.None; speed?.recycle(); speed = null }
+
+    private fun fling() {
+        val v = speed ?: return
+        v.computeCurrentVelocity(1000, ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat())
+        flungX = 0; flungY = 0
+        scroller.fling(0, 0, v.xVelocity.toInt(), v.yVelocity.toInt(), Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE)
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    override fun doFrame(ns: Long) {
+        if (!scroller.computeScrollOffset()) return
+        scroll((scroller.currX - flungX).toFloat(), (scroller.currY - flungY).toFloat())
+        flungX = scroller.currX; flungY = scroller.currY
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    // The keyboard.
+
+    private val keyboard get() = context.getSystemService(InputMethodManager::class.java)
+    private var shown = false
+    private var multi = false
+
+    /** Follows what the app has focused. Moving between two fields lands here twice, so it waits a moment. */
+    fun syncKeyboard() { removeCallbacks(sync); postDelayed(sync, 40) }
+
+    private val sync = Runnable {
+        val want = field || box
+        if (want && (!shown || multi != box)) { multi = box; keyboard.restartInput(this) }
+        if (want && !shown) { requestFocus(); keyboard.showSoftInput(this, 0) }
+        if (!want && shown) keyboard.hideSoftInputFromWindow(windowToken, 0)
+        shown = want
+    }
+
+    /** The caret or the text may have changed under the keyboard, and it may have been put away with Back. */
+    private fun tapped() = postDelayed({ if (shown) { keyboard.restartInput(this); keyboard.showSoftInput(this, 0) } }, 120)
+
+    override fun onCheckIsTextEditor() = true
+
+    override fun onCreateInputConnection(info: EditorInfo): InputConnection {
+        info.inputType = InputType.TYPE_CLASS_TEXT or
+            if (box) InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or if (box) EditorInfo.IME_ACTION_NONE else EditorInfo.IME_ACTION_DONE
+        info.initialSelStart = 0
+        info.initialSelEnd = 0
+        return Typed()
+    }
+
+    private fun key(code: Int, mods: Int = 0) = Phone.event(Phone.KEY, mods, code, 0)
+
+    private fun type(text: String) = text.codePoints().forEach {
+        // Enter starts a line in the message box. The button sends.
+        if (it == 10) key(ENTER, if (box) SHIFT else 0) else if (it >= 32) Phone.event(Phone.TEXT, 0, 0, it)
+    }
+
+    /**
+     * Keeps a copy of what was typed since the last tap, lets Android edit that, and types the difference into the app.
+     * That is what lets the keyboard correct a word it already typed.
+     */
+    private inner class Typed : BaseInputConnection(this, true) {
+        private var was = ""
+        private var caret = 0
+
+        private inline fun edit(change: () -> Boolean): Boolean {
+            val ok = change()
+            val now = editable.toString()
+            var head = was.commonPrefixWith(now).length
+            var tail = was.substring(head).commonSuffixWith(now.substring(head)).length
+            if (head > 0 && was[head - 1].isHighSurrogate()) head--
+            if (tail > 0 && was[was.length - tail].isLowSurrogate()) tail--
+            if (was != now) {
+                walk(caret, was.length - tail)
+                repeat(letters(was.substring(head, was.length - tail))) { key(BACKSPACE) }
+                type(now.substring(head, now.length - tail))
+                caret = now.length - tail
+                was = now
+            }
+            val to = android.text.Selection.getSelectionEnd(editable)
+            if (to >= 0) { walk(caret, to); caret = to }
+            return ok
+        }
+
+        private fun walk(from: Int, to: Int) {
+            val steps = letters(was.substring(minOf(from, to), maxOf(from, to)))
+            repeat(steps) { key(if (to < from) LEFT_KEY else RIGHT_KEY) }
+        }
+
+        private fun letters(text: String): Int {
+            if (text.isEmpty()) return 0
+            val at = BreakIterator.getCharacterInstance().apply { setText(text) }
+            var n = 0
+            while (at.next() != BreakIterator.DONE) n++
+            return n
+        }
+
+        private fun tell() = keyboard.updateSelection(this@BloodView, caret, caret, getComposingSpanStart(editable!!), getComposingSpanEnd(editable!!))
+
+        override fun commitText(text: CharSequence, at: Int) = edit { super.commitText(text, at) }.also { tell() }
+        override fun setComposingText(text: CharSequence, at: Int) = edit { super.setComposingText(text, at) }.also { tell() }
+        override fun setComposingRegion(from: Int, to: Int) = super.setComposingRegion(from, to).also { tell() }
+        override fun finishComposingText() = super.finishComposingText().also { tell() }
+        override fun setSelection(from: Int, to: Int) = edit { super.setSelection(to, to) }.also { tell() }
+
+        override fun deleteSurroundingText(before: Int, after: Int): Boolean {
+            // Text from before the last tap is in the app only.
+            if (before > caret) {
+                val rest = before - caret
+                edit { super.deleteSurroundingText(caret, after) }
+                repeat(rest) { key(BACKSPACE) }
+            } else edit { super.deleteSurroundingText(before, after) }
+            tell()
+            return true
+        }
+
+        override fun performEditorAction(action: Int): Boolean { key(ENTER); return true }
+
+        override fun sendKeyEvent(e: KeyEvent): Boolean {
+            if (e.action == KeyEvent.ACTION_DOWN && e.keyCode == KeyEvent.KEYCODE_DEL) return deleteSurroundingText(1, 0)
+            if (e.keyCode == KeyEvent.KEYCODE_ENTER) { if (e.action == KeyEvent.ACTION_DOWN) commitText("\n", 1); return true }
+            return super.sendKeyEvent(e)
+        }
+    }
+
+    /** A real keyboard. */
+    override fun onKeyDown(code: Int, e: KeyEvent): Boolean {
+        val mods = (if (e.isCtrlPressed) 1 else 0) or (if (e.isShiftPressed) SHIFT else 0) or (if (e.isAltPressed) 4 else 0) or (if (e.repeatCount > 0) 16 else 0)
+        val named = NAMED[code]
+        if (named != null) { key(named, mods); return true }
+        if (e.isCtrlPressed) { val c = e.getUnicodeChar(0); if (c >= 32) { key(c, mods); return true } }
+        val c = e.unicodeChar
+        if (c >= 32) { Phone.event(Phone.TEXT, mods, 0, c); return true }
+        return super.onKeyDown(code, e)
+    }
+
+    private companion object {
+        const val LEFT = 0
+        const val RIGHT = 1 shl 16
+        const val PRECISE = 1 shl 22
+        const val SHIFT = 2
+        const val ENTER = 13
+        const val BACKSPACE = 127
+        const val LEFT_KEY = 0xF702
+        const val RIGHT_KEY = 0xF703
+        val NAMED = mapOf(
+            KeyEvent.KEYCODE_TAB to 9, KeyEvent.KEYCODE_ENTER to ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER to ENTER, KeyEvent.KEYCODE_ESCAPE to 27, KeyEvent.KEYCODE_SPACE to 32,
+            KeyEvent.KEYCODE_DEL to BACKSPACE, KeyEvent.KEYCODE_FORWARD_DEL to 0xF728, KeyEvent.KEYCODE_DPAD_UP to 0xF700, KeyEvent.KEYCODE_DPAD_DOWN to 0xF701,
+            KeyEvent.KEYCODE_DPAD_LEFT to LEFT_KEY, KeyEvent.KEYCODE_DPAD_RIGHT to RIGHT_KEY, KeyEvent.KEYCODE_MOVE_HOME to 0xF729, KeyEvent.KEYCODE_MOVE_END to 0xF72B,
+            KeyEvent.KEYCODE_PAGE_UP to 0xF72C, KeyEvent.KEYCODE_PAGE_DOWN to 0xF72D,
+        )
+    }
+}

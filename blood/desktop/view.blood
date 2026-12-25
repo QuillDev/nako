@@ -317,7 +317,7 @@ priv fn draw_rows(s: State, mut v: ui.View<Msg>) needs { Theme } {
         if depth_at(s.rows, i) == 0 || depth_at(s.rows, i + 1) == 0 { row_gap(mut v, "$i") }
     }
     if !placed { draw_places(s, mut v) }
-    if !s.started { draw_rows_waiting(mut v, side_width(s, v.width()) - 15.0) } else if s.chats.len() == 0 {
+    if !s.started { draw_rows_waiting(mut v, (if narrow(v.width()) { v.width() } else { side_width(s, v.width()) }) - 15.0) } else if s.chats.len() == 0 {
         v.col("none", ui.Box { pad: ui.Insets.xy(8.0, 10.0) }) { mut v => words_in(mut v, "text", "no chats yet", 11.0, SANS, MUTED) }
     }
     if s.snoozed.len() == 0 { return }
@@ -337,7 +337,7 @@ priv fn draw_rows(s: State, mut v: ui.View<Msg>) needs { Theme } {
 priv fn in_settings(s: State) -> bool { s.tab.len() > 0 && s.tab != "requests" && s.tab != "desktops" }
 
 priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    v.col("side", ui.Box { w: .Fixed(side_width(s, v.width())), h: .Fill, gap: 4.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 7.0, bottom: 8.0 } }) { mut v =>
+    v.col("side", ui.Box { w: if narrow(v.width()) { .Fill } else { .Fixed(side_width(s, v.width())) }, h: .Fill, gap: 4.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 7.0, bottom: 8.0 } }) { mut v =>
         v.row("top", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => icon_button(s, mut v, "hide", "panel_left", "Hide chats", .ToggleSide, 1.0, false, .Last) }
         drags_window(s, mut v)
         draw_nav(s, mut v, "new", "plus", "New chat", "", false, .NewChat)
@@ -356,7 +356,7 @@ priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Theme } {
                 draw_side_foot(s, mut v)
                 let on = in_settings(s)
                 v.row("settings", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, bg: if on { veil(0.10) } else { .None }, hover_bg: veil(if on { 0.10 } else { 0.06 }) }) }) { mut v =>
-                    v.on_click(.Tab("general"))
+                    v.on_click(if narrow(v.width()) { .TabList } else { .Tab("general") })
                     v.describe(0, "Settings")
                     icon_in(s, mut v, "icon", "settings", 16.0, 1.0)
                 }
@@ -562,9 +562,10 @@ priv fn draw_pane(s: State, mut v: ui.View<Msg>) needs { Theme } {
         if s.open.len() == 0 && s.loading == false {
             v.spacer("above", .Fill, .Fixed(greeting_top(s, v.height())))
             v.row("greeting", ui.Box { h: .Fixed(GREETING_H), justify: .Center }) { mut v =>
-                words_in(mut v, "good", "good ", 46.0, SERIF, TEXT)
-                words_in(mut v, "part", s.part, 46.0, SERIF_ITALIC, PRIMARY)
-                if s.me.name.len() > 0 { words_in(mut v, "name", ", ${s.me.name}", 46.0, SERIF, TEXT) }
+                let size: f32 = if narrow(v.width()) { 32.0 } else { 46.0 }
+                words_in(mut v, "good", "good ", size, SERIF, TEXT)
+                words_in(mut v, "part", s.part, size, SERIF_ITALIC, PRIMARY)
+                if s.me.name.len() > 0 { words_in(mut v, "name", ", ${s.me.name}", size, SERIF, TEXT) }
             }
         } else {
             v.scroll("transcript", ui.Box { h: .Fill }) { mut v =>
@@ -585,8 +586,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
             if s.tab == "context" { v.on_click(.Context(.Cancel)); v.decorative() }
             if side_shown(s, v.width()) {
                 draw_side(s, mut v)
+                if narrow(v.width()) { return }
                 v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
             }
+            if files_shown(s) && narrow(v.width()) { draw_chat_files(s, mut v); return }
             if s.tab == "requests" { draw_requests(s, mut v) } else if s.tab == "desktops" { draw_desktops(s, mut v) } else if s.tab.len() > 0 { draw_settings(s, mut v) } else { draw_pane(s, mut v) }
             if files_shown(s) { draw_chat_files(s, mut v) }
         }

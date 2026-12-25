@@ -216,6 +216,7 @@ priv const MAX_UPLOAD: u64 = 134_217_728
 priv const RETRY_NS: u64 = 1_000_000_000
 priv const POLL_NS: u64 = 150_000_000
 priv const PING_NS: u64 = 20_000_000_000
+priv const SLEPT_NS: i64 = 10_000_000_000
 priv const DROPPED: str = "The connection dropped"
 
 /// The server on `line`, which every worker shares. Its `turn` changes when the login does.
@@ -582,6 +583,7 @@ priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Serve
     tell(line, server, news, News.Linked { linked: true })
     let heard = std.sys.Clock.now()
     let pinged = heard
+    let seen = std.time.wall_ns()
     while !stop.is_cancelled() && server_on(line).turn == server.turn {
         while watch.try_recv() is .Ok(session) {
             open = session.clone()
@@ -589,6 +591,10 @@ priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Serve
             tell(line, server, news, News.Watched { session: open.clone() })
         }
         let now = std.sys.Clock.now()
+        // Time passed without this running, so the machine slept or the phone put the app away. The connection may be gone: start over.
+        let wall = std.time.wall_ns()
+        if wall - seen > SLEPT_NS { return }
+        seen = wall
         // A dead connection says nothing, so ask: no answer to two pings means reconnect.
         if now - heard > PING_NS * 5 / 2 { return }
         if now - pinged > PING_NS {

@@ -26,7 +26,25 @@ Replies go from the adapter to Slack and Discord directly. Portal's go back over
 | **Runner**, shared by all | Check what the person may do. Find the chat. Start a turn, or add to a running one. Stop it, and save it at shutdown. | Know any platform's format. |
 | **Agent** | Build the context, call the model, run tools and write the reply. | Know how the message arrived, beyond the source it is told. |
 
-A common message has the text, files, verified sender, chat and source. The same format covers edits, reactions, stop requests and messages sent during a turn.
+### The common message
+
+`Message` in `blood/gateway/runner.blood`:
+
+- `source`: the platform. The agent is told it.
+- `chat`: that platform's key for the chat. Only its adapter reads what is inside.
+- `sender`: who the adapter verified, never taken from the text.
+- `text` and `images`: what was said, with other files saved and named in the text.
+
+It will also cover edits, reactions, stop requests and messages sent during a turn. Those are added as each platform moves onto the runner.
+
+The runner answers with a `RunEnd`: the turn, its chat, an outcome of `success`, `cancelled` or `failure`, and the text to post. The adapter posts it.
+
+### What the runner decides
+
+- Whether the sender may do this, checked again before each model call, tool round and reply.
+- Which chat the message belongs to, and whether it starts a turn, joins the running one or waits for it.
+- When a turn stops, and what the chat hears if it fails.
+- What is saved at shutdown, so the next server can go on.
 
 The proxy reads only enough of a raw message to know which chat it belongs to, then forwards it unchanged. Adapters sit behind it because they change often, and a change to the proxy interrupts the part that catches messages.
 
@@ -63,7 +81,8 @@ Blood skips a pure test when nothing it uses has changed.
 
 - The proxy holds Slack and Discord and takes the GitHub and Drive webhooks. Portal still connects to the server directly.
 - One server runs at a time. An update waits for its running work, then replaces it. Messages wait in the proxy meanwhile.
-- There is no shared runner or common message yet. Portal chats, members' chats, scheduled jobs, and Slack with Discord each start and track their own turns.
+- Scheduled jobs use the shared runner. It opens a chat, starts and tracks the turn, reads how it ended and stops it. It doesn't check permissions, add to a running turn or save for a restart yet, because no job needs that.
+- Portal chats, members' chats, and Slack with Discord still start and track their own turns.
 - Many decisions still read the database, and so do their tests.
 
-Next, in order: the runner, starting with scheduled jobs, then Portal through the proxy, then two servers during an update. Update this list in the change that finishes each part.
+Next, in order: Slack, Discord and Portal chats onto the runner, then Portal through the proxy, then two servers during an update. Update this list in the change that finishes each part.

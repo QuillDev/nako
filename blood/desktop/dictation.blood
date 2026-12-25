@@ -52,6 +52,22 @@ pub fn loudness(pcm: [u8], from: u64) -> f32 {
     std.f64.sqrt(std.num.min((10.0 * std.f64.log10(mean) + 50.0) / 40.0, 1.0)).to_f32()
 }
 
+/// What the owner asked for while recording, if anything.
+priv fn told_to_stop(asks: std.sync.Channel<VoiceAsk>) -> Option<Stopped> {
+    match asks.try_recv() {
+        .Ok(ask) => .Some(if ask is .Finish { Stopped.Finished } else { Stopped.Cancelled }),
+        .Err(why) => if why is .Closed { .Some(Stopped.Cancelled) } else { .None },
+    }
+}
+
+/// Shows how long and how loud the recording is. `from` is where the sound not shown yet starts.
+priv fn show_sound(id: u64, mut pcm: std.bytes.Bytes, from: u64, news: std.sync.Channel<News>) -> u64 {
+    // Recording past the limit keeps what came before it.
+    if pcm.len() > MOST_BYTES { pcm.truncate(MOST_BYTES) }
+    let _ = news.send(News.Speaking { id, secs: pcm.len() / (RATE * 2), level: loudness(pcm.view_of(), std.num.min(from, pcm.len())) })
+    pcm.len()
+}
+
 /// Records into `pcm` until told to stop.
 priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Stopped
     needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Refused }
@@ -61,21 +77,34 @@ priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAs
     let told: u64 = 0
     let from: u64 = 0
     loop {
-        match asks.try_recv() {
-            .Ok(ask) => return if ask is .Finish { Stopped.Finished } else { Stopped.Cancelled },
-            .Err(why) => if why is .Closed { return .Cancelled },
-        }
+        if told_to_stop(asks) is .Some(how) { return how }
         let got = try { mic.read_within(mut pcm, TICK_NS)? } catch {
             e => { if !(e.kind is .TimedOut) { fail e }; continue },
         }
         if got == 0 { fail Refused { message: "The microphone stopped" } }
-        // Recording past the limit keeps what came before it.
-        if pcm.len() > MOST_BYTES { pcm.truncate(MOST_BYTES) }
         let now = std.sys.Clock.now()
         if now - told < TICK_NS { continue }
         told = now
-        let _ = news.send(News.Speaking { id, secs: pcm.len() / (RATE * 2), level: loudness(pcm.view_of(), std.num.min(from, pcm.len())) })
-        from = pcm.len()
+        from = show_sound(id, mut pcm, from, news)
+    }
+}
+
+/// Records from the phone's own microphone. Each piece of sound is one tick long.
+priv fn record_on_phone(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Stopped
+    needs { nako_phone.C } fails { Refused }
+{
+    let on = nako_phone.C.microphone(1)
+    if on < 0 { fail Refused { message: "Allow the microphone for Nako in Android's settings" } }
+    if on == 0 { fail Refused { message: "Could not open microphone" } }
+    defer { let _ = nako_phone.C.microphone(0) }
+    let piece: Vec<u8> = Vec.zeroed_u8(8192)
+    let from: u64 = 0
+    loop {
+        if told_to_stop(asks) is .Some(how) { return how }
+        let got = nako_phone.C.hear(mut piece)
+        if got <= 0 { fail Refused { message: "The microphone stopped" } }
+        pcm.push_bytes(piece[0..got.to_u64()])
+        from = show_sound(id, mut pcm, from, news)
     }
 }
 
@@ -112,14 +141,15 @@ pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
 }
 
 pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>)
-    needs { Wire, std.sys.Clock, std.sys.Process }
+    needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process }
 {
     while (try asks.recv()).ok() is .Some(ask) {
         let .Start { id } = ask else { continue }
         let server = server_on(line)
         let pcm = std.bytes.Bytes.new()
         let item = try {
-            if record(id, mut pcm, asks, news)? is .Cancelled { continue }
+            let how = if nako_phone.C.here() == 1 { record_on_phone(id, mut pcm, asks, news)? } else { record(id, mut pcm, asks, news)? }
+            if how is .Cancelled { continue }
             News.Heard { id, text: transcribe(server, pcm)? }
         } catch {
             Refused { message } => News.NotHeard { id, error: message },

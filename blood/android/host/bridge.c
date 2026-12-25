@@ -98,6 +98,13 @@ int nako_phone_here(void) { return 1; }
 int nako_phone_open(const uint8_t *url, size_t n) { return call_bytes("open", url, n, NULL, 0, false); }
 int nako_phone_pick(int picture, uint8_t *out, size_t n) { return (int)fill_from("pick", picture != 0, out, n); }
 int nako_phone_save(const uint8_t *name, size_t name_n, const uint8_t *bytes, size_t n) { return call_bytes("save", name, name_n, bytes, n, true); }
+int nako_phone_microphone(int on) {
+    JNIEnv *env = env_here();
+    if (!env) return 0;
+    jint r = (*env)->CallStaticIntMethod(env, phone, (*env)->GetStaticMethodID(env, phone, "microphone", "(Z)I"), (jboolean)(on != 0));
+    return threw(env) ? 0 : r;
+}
+int nako_phone_hear(uint8_t *out, size_t n) { return (int)fill_from("hear", true, out, n); }
 int nako_phone_typing(int on) { return call_on("onTyping", on != 0); }
 int nako_phone_light(void) { return atomic_load(&light); }
 int nako_phone_leave(void) { return call_on("leave", true); }

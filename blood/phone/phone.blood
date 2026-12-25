@@ -10,6 +10,10 @@ pub shareable extern service C {
     pub fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_phone_pick";
     /// Saves to the phone's downloads. 1 when it did.
     pub fn save(name: [u8], bytes: [u8]) -> i32 = "nako_phone_save";
+    /// Turns the microphone on or off. It asks for permission and waits. 1 when it did, -1 when the owner said no.
+    pub fn microphone(on: i32) -> i32 = "nako_phone_microphone";
+    /// Waits for the next sound from the microphone, as 16 kHz mono s16, and returns its size. 0 once it stopped.
+    pub fn hear(mut out: [u8]) -> i32 = "nako_phone_hear";
     /// Whether a box with more than one line has the keyboard.
     pub fn typing(on: i32) -> i32 = "nako_phone_typing";
     /// 1 when the phone is in its light theme.

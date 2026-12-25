@@ -562,9 +562,10 @@ priv fn draw_pane(s: State, mut v: ui.View<Msg>) needs { Theme } {
         if s.open.len() == 0 && s.loading == false {
             v.spacer("above", .Fill, .Fixed(greeting_top(s, v.height())))
             v.row("greeting", ui.Box { h: .Fixed(GREETING_H), justify: .Center }) { mut v =>
-                words_in(mut v, "good", "good ", 46.0, SERIF, TEXT)
-                words_in(mut v, "part", s.part, 46.0, SERIF_ITALIC, PRIMARY)
-                if s.me.name.len() > 0 { words_in(mut v, "name", ", ${s.me.name}", 46.0, SERIF, TEXT) }
+                let size: f32 = if narrow(v.width()) { 32.0 } else { 46.0 }
+                words_in(mut v, "good", "good ", size, SERIF, TEXT)
+                words_in(mut v, "part", s.part, size, SERIF_ITALIC, PRIMARY)
+                if s.me.name.len() > 0 { words_in(mut v, "name", ", ${s.me.name}", size, SERIF, TEXT) }
             }
         } else {
             v.scroll("transcript", ui.Box { h: .Fill }) { mut v =>

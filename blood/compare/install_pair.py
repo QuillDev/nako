@@ -62,6 +62,10 @@ try:
     r = install(); check("nothing happens when it is up to date", r.returncode == 0 and "already on 2.0" in r.stdout, r)
     publish("3.0", "#!/bin/sh\nexit 1\n"); r = install(); check("a release that can't start leaves the running one alone", r.returncode == 1 and on("b") and not on("a") and current() == "2.0" and health(), [r, logs()])
     publish("4.0"); r = install(); check("the next good release still installs", r.returncode == 0 and on("a") and current() == "4.0" and until(lambda: not on("b")) and health(), [r, logs()])
+    # Started by hand, the other slot takes over, and the old server still lingers when the next update comes.
+    wanted = open(root + "/slots/b.env").read().split("SERVE_PORT=")[1].split()[0]; ctl("start", "nako-server@b.service")
+    until(lambda: open(home + "/servers/serving").read().split()[0] == wanted); both = on("a") and on("b")
+    publish("5.0"); r = install(); check("an update beside two running servers ends the one that no longer serves", both and "stop nako-server@a.service" in open(top + "/calls").read() and r.returncode == 0 and current() == "5.0" and health(), [both, r, logs()])
 finally:
     for f in os.listdir(top + "/run"):
         try: os.kill(int(open(f"{top}/run/{f}").read()), signal.SIGKILL)

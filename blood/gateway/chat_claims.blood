@@ -3,6 +3,8 @@ namespace nako_gateway
 
 priv struct ChatClaim { claim: nako_agent.db.Claim, session: str }
 
+priv const STOP_ASKED: str = "turn-stop:"
+
 /// Whether another server works in this chat now.
 priv fn held_elsewhere(server: str, session: str) -> bool needs { sql.Db, std.sys.Clock } {
     if server == "" { return false }
@@ -13,11 +15,11 @@ priv fn held_elsewhere(server: str, session: str) -> bool needs { sql.Db, std.sy
 priv fn hold_chat(mut all: SlackTurns, server: str, row: nako_agent.db.Session) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
     if server == "" { return }
     let key = nako_agent.db.claim_key(row)
+    // A stop that came too late for the last turn isn't meant for this one.
+    nako_agent.db.delete_kv("$STOP_ASKED$key")?
     let claim = match all.claims.lookup(key) { .Some(mine) => mine.claim.clone(), .None => nako_agent.db.take_claim(row, server, random_hex(16) ?? fail Refused { why: "Couldn't start the turn" })? ?? fail Refused { why: "Another Nako is working in this chat" } }
     all.claims.insert(key, ChatClaim { claim, session: row.id.clone() })
 }
-
-priv const STOP_ASKED: str = "turn-stop:"
 
 /// Asks the server working in this chat to end its turn. False when none is.
 priv fn stop_elsewhere(server: str, session: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {

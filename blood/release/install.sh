@@ -56,10 +56,15 @@ is_on() { systemctl --user -q is-active "nako-server@$1.service"; }
 # The file the server that has the home's work writes its ports to.
 serving() { local db; db=$(sed -n 's/^NAKO_BLOOD_DB=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/nako/server.env" | tail -1 | tr -d "\"'"); cat "$(dirname "$db")/servers/serving" 2>/dev/null || true; }
 update_pair() {
-  local new=a was=b i
-  if is_on a && is_on b; then die "the last update's old server is still finishing its work, try again later"; fi
-  if is_on a; then new=b was=a; elif ! is_on b; then die "no server is running, so there is nothing to update beside"; fi
+  local new=a was=b i sick=0
+  # The last update's old server may still have work, such as a command a chat left running. It saves its turns when stopped.
+  if is_on a && is_on b; then
+    if [[ $(serving) == "$(slot_ports a)" ]]; then was=b; else was=a; fi
+    systemctl --user stop "nako-server@$was.service"
+  fi
+  if is_on a; then new=b was=a; elif is_on b; then new=a was=b; else die "no server is running, so there is nothing to update beside"; fi
   fill_slot "$new" "$dest"
+  if [[ -d $dest/scripts/systemd-pair ]]; then cp "$dest"/scripts/systemd-pair/* "$units/"; systemctl --user daemon-reload; fi
   systemctl --user reset-failed "nako-server@$new.service" 2>/dev/null || true
   systemctl --user start "nako-server@$new.service" || true
   # The old server first finishes a running job or check, which can take a while.
@@ -71,6 +76,8 @@ update_pair() {
       ln -sfn "$dest" "$root/current.new" && mv -T "$root/current.new" "$root/current"
       say "updated ${old##*/} -> $version"; return
     fi
+    # It took over but doesn't answer, so the old one gets the work back.
+    if [[ $(serving) == "$(slot_ports "$new")" ]] && ((++sick > 60)); then break; fi
     sleep 1
   done
   systemctl --user stop "nako-server@$new.service" || true

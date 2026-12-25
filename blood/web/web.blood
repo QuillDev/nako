@@ -130,7 +130,7 @@ priv struct Job { id: u32, turn: u64, work: Work }
 priv linear struct Channels {
     line: std.sync.Shared<std.sync.Mutex<nako_desktop.Server>>,
     signs: std.sync.Channel<nako_desktop.SignAsk>, alerts: std.sync.Channel<nako_desktop.Alert>, asks: std.sync.Channel<nako_desktop.Ask>, pages: std.sync.Channel<nako_desktop.Ask>,
-    news: std.sync.Channel<nako_desktop.News>, watch: std.sync.Channel<str>, links: std.sync.Channel<str>, files: std.sync.Channel<nako_desktop.FileAsk>, tabs: std.sync.Channel<nako_desktop.TabAsk>,
+    news: std.sync.Channel<nako_desktop.News>, watch: std.sync.Channel<nako_desktop.OpenChat>, links: std.sync.Channel<str>, files: std.sync.Channel<nako_desktop.FileAsk>, tabs: std.sync.Channel<nako_desktop.TabAsk>,
     desks: std.sync.Channel<nako_desktop.DeskAsk>, views: std.sync.Channel<nako_desktop.ViewAsk>, voice: std.sync.Channel<nako_desktop.VoiceAsk>, looks: std.sync.Channel<bool>,
     media: std.sync.Channel<nako_desktop.MediaAsk>, updates: std.sync.Channel<nako_desktop.UpdateAsk>, programs: std.sync.Channel<nako_desktop.ProgramAsk>,
 }
@@ -255,7 +255,7 @@ priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_d
     while ch.tabs.try_recv() is .Ok(ask) { take_job(ch, mut m, .Tab(ask.clone())) }
     while ch.desks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Desk(ask.clone())) }
     while ch.signs.try_recv() is .Ok(ask) { match ask { .End { server } => take_job(ch, mut m, .Leave { server: server.clone() }), .Start { .. } => Js.sign_in(), .Cancel => () } }
-    while ch.watch.try_recv() is .Ok(session) { Js.watch(nako_desktop.watch_text(session)); let _ = ch.news.send(nako_desktop.News.Watched { session: session.clone() }) }
+    while ch.watch.try_recv() is .Ok(w) { Js.watch(nako_desktop.watch_text(w)); let _ = ch.news.send(nako_desktop.News.Watched { session: w.session.clone() }) }
     while ch.links.try_recv() is .Ok(url) { if Js.link(url) != 1 { let _ = ch.news.send(nako_desktop.News.NotOpened { url: url.clone() }) } }
     while ch.alerts.try_recv() is .Ok(alert) { Js.alert(alert.session, alert.title, alert.body) }
     poll_view(ch, mut m)

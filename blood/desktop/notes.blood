@@ -1,0 +1,120 @@
+/// The window over a module's figure: a bubble with what just happened in a chat, and how many chats run or wait.
+namespace nako_desktop
+
+pub enum NoteOp { Open(str), Drop, App }
+
+pub struct Notes { pub queue: Vec<ChatNews> = [], pub since: u64 = 0, pub origin: Corner = Corner { x: 0, y: 0 }, pub icons_light: Option<bool> = .None }
+
+priv const NOTE_NS: u64 = 8_000_000_000
+
+/// Whether the owner has the open chat in front of them. A phone and a browser don't say.
+pub fn is_looking(s: State) -> bool { s.focused || s.on_phone || s.in_tab }
+
+/// The running program that hears of chats.
+pub fn teller(s: State) -> Option<str> {
+    for n in s.programs.running { if can_here(s, n, "chats") { return .Some(n.clone()) } }
+    .None
+}
+
+pub fn tally(s: State) -> Tally {
+    let name = teller(s) ?? return Tally {}
+    tally_of(s.chats, program_here(s, name).session, if is_looking(s) { s.open.clone() } else { "" })
+}
+
+/// Whether there is a bubble now. News waits while the figure's panel is open, which would be under it.
+priv fn has_bubble(s: State) -> bool { s.notes.queue.len() > 0 && s.panel.of.len() == 0 }
+
+pub fn note_size(s: State) -> ui.app.Size {
+    let m = 2.0 * panel_margin()
+    if has_bubble(s) { ui.app.Size { w: NOTE_W + m, h: NOTE_H + NOTE_GAP + TALLY_H + m } } else { ui.app.Size { w: TALLY_W + m, h: TALLY_H + m } }
+}
+
+priv fn shows_tally(t: Tally) -> bool { t.needs + t.look + t.working > 0 }
+
+pub fn shows_note(s: State) -> bool { has_bubble(s) || shows_tally(tally(s)) }
+
+pub fn hear_news(mut s: State, session: str, title: str, body: str) {
+    if teller(s) is .None || (s.panel.of.len() > 0 && session == panel_session(s)) { return }
+    let asks = s.chats.any({ c => c.id == session && ((c.status ?? "") == "needs you" || (c.status ?? "") == "failed") })
+    let first = if s.notes.queue.len() > 0 { s.notes.queue[0].session.clone() } else { "" }
+    add_news(mut s.notes.queue, ChatNews { session: session.clone(), title: title.clone(), body: body.clone(), asks })
+    if first == session { s.notes.since = 0 }
+}
+
+pub fn act_note(mut s: State, move op: NoteOp) -> Vec<Ask> needs { std.sys.Clock } {
+    match move op {
+        .Open(id) => {
+            close_panel(mut s)
+            s.notes.queue.retain { n => n.session != id }
+            s.notes.since = 0
+            s.raise = .Some("")
+            return open_target(mut s, .Chat(id))
+        },
+        .Drop => { if s.notes.queue.len() > 0 { let _ = try s.notes.queue.remove(0) }; s.notes.since = 0 },
+        .App => s.raise = .Some(""),
+    }
+    []
+}
+
+/// Takes away news that was read or shown long enough, and keeps the window by the figure. Returns whether anything changed.
+pub fn prepare_note(mut s: State, mut lw: ui.app.WindowSlot<Win, Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let changed = false
+    if s.notes.icons_light != .Some(is_light(s)) { copy_icons(s, mut lw.sh); s.notes.icons_light = .Some(is_light(s)); changed = true }
+    if s.notes.queue.len() > 0 {
+        let now = std.sys.Clock.now()
+        let first = s.notes.queue[0].session.clone()
+        let chats = s.chats.clone()
+        let had = s.notes.queue.len()
+        s.notes.queue.retain { n => is_news(chats, n) }
+        if s.notes.queue.len() != had { changed = true }
+        if s.notes.queue.len() == 0 || s.notes.queue[0].session != first { s.notes.since = 0 }
+        if s.notes.queue.len() > 0 {
+            if s.panel.of.len() > 0 { s.notes.since = 0 } else if s.notes.since == 0 { s.notes.since = now } else if now - s.notes.since > NOTE_NS { let _ = try s.notes.queue.remove(0); s.notes.since = 0; changed = true }
+        }
+    }
+    let area = (lw.sh.window_display() ?? return changed).visible_rect()
+    let at = program_here(s, teller(s) ?? return changed).at ?? Corner { x: (area.x + area.w - 560.0).to_i64(), y: (area.y + area.h - 560.0).to_i64() }
+    let m = panel_margin()
+    let size = note_size(s)
+    let put = place_note(at, (area.x, area.y, area.w, area.h), size.w - 2.0 * m, size.h - 2.0 * m)
+    let origin = Corner { x: put.x - m.to_i64(), y: put.y - m.to_i64() }
+    if origin != s.notes.origin { s.notes.origin = origin; changed = true }
+    changed
+}
+
+priv fn count_in(mut v: ui.View<Msg>, key: str, n: u64, rgb: u32, label: str) needs { Theme } {
+    if n == 0 { return }
+    v.row(key, ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center }) { mut v =>
+        v.describe(0, "$n $label")
+        dot_in(mut v, "dot", rgb, 8.0)
+        words_in(mut v, "count", "$n", 13.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+pub fn draw_note(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let round = panel_margin() > 0.0
+    v.col("note", ui.Box { h: .Fill, gap: NOTE_GAP, align: .Center, pad: ui.Insets.all(panel_margin()) }) { mut v =>
+        if has_bubble(s) {
+            let n = s.notes.queue[0].clone()
+            v.col("bubble", ui.Box { w: .Fixed(NOTE_W), h: .Fixed(NOTE_H), gap: 6.0, style: v.style(ui.Style { bg: ink(BG), hover_bg: ink(CARD), radius: if round { 18.0 } else { 0.0 }, border_w: 1.0, border: edge_on(BG, 0.14), clip_children: true, shadow_blur: 7.0, shadow_dy: 3.0, shadow_alpha: 0.4, pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 } }) }) { mut v =>
+                v.on_click(.Note(.Open(n.session.clone())))
+                v.row("head", ui.Box { h: .Fixed(24.0), gap: 7.0, align: .Center }) { mut v =>
+                    dot_in(mut v, "dot", if n.asks { WARNING } else { SUCCESS }, 7.0)
+                    line_in(mut v, "title", n.title, 13.0, SANS_MEDIUM, TEXT)
+                    if s.notes.queue.len() > 1 { words_in(mut v, "more", "${s.notes.queue.len() - 1} more", 11.0, SANS, MUTED) }
+                    icon_button(s, mut v, "close", "close", "Dismiss", .Note(.Drop), 0.6)
+                }
+                block(mut v, "body", n.body, 13.0, TEXT, 18.0, NOTE_W - 30.0)
+            }
+        }
+        let t = tally(s)
+        if shows_tally(t) {
+            v.row("tally", ui.Box { w: .Hug, h: .Fixed(TALLY_H), gap: 11.0, align: .Center, style: v.style(ui.Style { bg: ink(BG), hover_bg: ink(CARD), radius: if round { TALLY_H / 2.0 } else { 0.0 }, border_w: 1.0, border: edge_on(BG, 0.14), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+                v.on_click(.Note(.App))
+                count_in(mut v, "needs", t.needs, WARNING, "need you")
+                count_in(mut v, "look", t.look, SUCCESS, "to look at")
+                count_in(mut v, "working", t.working, PRIMARY, "running")
+            }
+        }
+    }
+}

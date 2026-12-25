@@ -14,7 +14,7 @@ pub struct SlackSetup {
 priv struct SlackHeld { id: str, step: u64, index: u64, call: nako_agent.db.ToolCall }
 
 /// What Slack and Discord keep beside a running turn. The run's session is the chat it runs in, while a worker's plan names the person's own chat. `route` is set once findings are involved.
-priv struct SlackLive { route: str = "", back: Option<SlackBack> = .None, worker: bool = false, task: str, plan: TurnPlan, home: str, private_chats: bool, sent: SentMessage, offer: Option<HelpOffer> = .None, joined: bool = false, used: bool = false, held: Vec<SlackHeld> = [],
+priv struct SlackLive { route: str = "", back: Option<SlackBack> = .None, worker: bool = false, task: str, plan: TurnPlan, home: str, private_chats: bool, sent: SentMessage, offer: Option<HelpOffer> = .None, used: bool = false, held: Vec<SlackHeld> = [],
     /// Folders of files sent with the message, removed when the turn ends.
     uploads: Vec<str> = [],
     /// Messages in a shared thread that wait for this turn's next step, because someone else sent them.
@@ -145,7 +145,7 @@ priv fn pass_on(mut all: SlackTurns, l: Run<SlackLive>, session: str, mut done: 
 /// Runs a tool that reads or writes requests. These need the database, so no worker sees them.
 priv fn run_own_tool(mut live: Run<SlackLive>, call: nako_agent.db.ToolCall) -> std.json.Value needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, OwnerRequests } {
     if call.name == "owner_requests" {
-        let t = OwnerTurn { ask: live.with.plan.ask.clone(), sent: live.with.sent.clone(), joined: live.with.joined, used: live.with.used, private_chats: live.with.private_chats }
+        let t = OwnerTurn { ask: live.with.plan.ask.clone(), sent: live.with.sent.clone(), joined: live.joined, used: live.with.used, private_chats: live.with.private_chats }
         let said = call_owner_tool(mut t, call.arguments)
         live.with.used = t.used
         return said
@@ -388,6 +388,13 @@ priv fn launch(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>,
     keep_turn(mut all, jobs, Run { session: row.id.clone(), turn, with: SlackLive { route: l.route.clone(), back: l.back.clone(), worker: l.worker, task: l.task.clone(), plan, home: setup.reach.home.clone(), private_chats: setup.private_chats, sent: l.sent.clone(), offer: l.offer.clone(), uploads: l.uploads.clone(), waiting: l.waiting.clone(), first_try: l.first_try, links: l.links.clone() } })?
 }
 
+/// In a shared thread someone else speaks under their own permissions. In any other, a teammate's Slack message carries its own verified
+/// event, so only a correction may join another message's turn.
+priv fn slack_standing(task: SlackTask, on: SlackLive, shared: bool) -> Standing {
+    if shared { return if on.plan.ask.requester != task.user || on.waiting.len() > 0 || on.route.len() > 0 { .Other } else { .Same } }
+    if task.owner || task.discord is .Some(_) || task.correction { .Same } else { .Alone }
+}
+
 priv fn accept_task(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, task: SlackTask) -> SlackAccepted
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
 {
@@ -412,25 +419,25 @@ priv fn accept_task(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.
         all.done.push(SlackDone { id: task.id.clone(), session: task.session.clone(), outcome: "success", text: "handoff is off for this chat." })
         return .Started
     }
-    let shared = is_shared_key(row.source, task.chat)
-    if shared && all.runner.live.get_view(task.session) is .Some(on) && (on.with.plan.ask.requester != task.user || on.with.waiting.len() > 0 || on.with.route.len() > 0) {
-        // Someone else speaks under their own permissions, so their message waits for the turn to stop first.
-        let live = all.runner.live.remove(task.session) ?? return .Later
-        live.with.waiting.push(task.clone())
-        live.turn.next_speaker = true
-        all.runner.live.insert(task.session.clone(), move live)
-        return .Queued
-    }
-    if all.runner.live.contains(task.session) {
-        // A teammate's Slack message carries its own verified event, so only a correction may join another message's turn.
-        if !task.owner && !discord && !task.correction && !shared { return .Later }
-        let saved = save_incoming(setup.reach.home, row.id, task.text, task.files, task.owner, !task.owner && !discord)?
-        let live = all.runner.live.remove(task.session) ?? return .Later
-        live.with.uploads.append_cloned(saved.dirs)
-        live.with.joined = true
-        live.turn.steer(nako_agent.turn.Steer { id: task.id.clone(), text: saved.text.clone(), images: saved.images.clone(), timestamp: .Some(nako_agent.db.now()), sender: .Some(sender) })
-        keep_turn(mut all, jobs, live)?
-        return .Queued
+    let running = all.runner.live.contains(task.session)
+    match next_step(running, match all.runner.live.get_view(task.session) { .Some(on) => slack_standing(task, on.with, is_shared_key(row.source, task.chat)), .None => Standing.Same }) {
+        .Next => {
+            let live = all.runner.live.remove(task.session) ?? return .Later
+            live.with.waiting.push(task.clone())
+            live.turn.next_speaker = true
+            all.runner.live.insert(task.session.clone(), move live)
+            return .Queued
+        }
+        .Later | .Refuse => return .Later,
+        .Join => {
+            let saved = save_incoming(setup.reach.home, row.id, task.text, task.files, task.owner, !task.owner && !discord)?
+            let live = all.runner.live.remove(task.session) ?? return .Later
+            live.with.uploads.append_cloned(saved.dirs)
+            live.join(nako_agent.turn.Steer { id: task.id.clone(), text: saved.text.clone(), images: saved.images.clone(), timestamp: .Some(nako_agent.db.now()), sender: .Some(sender) })
+            keep_turn(mut all, jobs, live)?
+            return .Queued
+        }
+        .Start => {}
     }
     let saved = save_incoming(setup.reach.home, row.id, task.text, task.files, task.owner, !task.owner && !discord)?
     errdefer drop_uploads(saved.dirs)

@@ -15,3 +15,9 @@ test "a finished turn's chat hears the answer, or a plain reason it failed" {
     let down = ended("error", "", "HTTP 503", true)
     assert down.outcome == "failure" && down.text == nako_agent.turn.PROVIDER_DOWN
 }
+
+test "a message starts a turn in a free chat, and in a busy one joins, waits or is refused by who sent it" {
+    for standing in [Standing.Same, Standing.Other, Standing.Alone, Standing.Barred] { assert next_step(false, standing) == NextStep.Start }
+    assert next_step(true, .Same) == NextStep.Join && next_step(true, .Other) == NextStep.Next
+    assert next_step(true, .Alone) == NextStep.Later && next_step(true, .Barred) == NextStep.Refuse
+}

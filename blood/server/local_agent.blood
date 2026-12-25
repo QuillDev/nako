@@ -28,9 +28,8 @@ priv struct Live {
     paused: bool = false,
     /// A member's turn that stopped because a setting changed. It is prepared again at the next tick, and keeps its chat until then.
     switching: bool = false,
-    /// The owner's own message this turn answers, which the access tools check. `joined` once another came in.
+    /// The owner's own message this turn answers, which the access tools check.
     said: Option<nako_gateway.TurnAsk> = .None,
-    joined: bool = false,
     /// An owner's decision was already recorded in this turn.
     used: bool = false,
     /// Files a member sent in this turn, with later messages counted in.
@@ -319,7 +318,7 @@ priv fn send_text(mut live: nako_gateway.Run<Live>, mut news: Vec<AgentEvent>, t
 priv fn change_access(desk: std.sync.Shared<std.sync.Mutex<Desk>>, live: nako_gateway.Run<Live>, name: str, args: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } {
     let .Some(ask) = live.with.said else { return nako_agent.tools.error("Private owner message required.") }
     let sent = nako_gateway.SentMessage { id: "", workspace: .None, bot: .None, thread: .None, channel_type: .None, text: ask.text.clone() }
-    nako_gateway.call_access_tool(nako_gateway.OwnerTurn { ask: ask.clone(), sent, joined: live.with.joined }, name, args, desk.with_mutex({ mut d => d.team.clone() }))
+    nako_gateway.call_access_tool(nako_gateway.OwnerTurn { ask: ask.clone(), sent, joined: live.joined }, name, args, desk.with_mutex({ mut d => d.team.clone() }))
 }
 
 /// Runs a call to one of the turn's own tools that came through a worker, by the same rules as one its model makes directly. None when `owner_requests` answers later.
@@ -606,14 +605,13 @@ priv fn deliver(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chan
     if take_turn(desk, row.id) is .Some(live) {
         // Dive's own words never join a turn that has the owner's tools, whoever started it since.
         let by_dive = match dive { .Some(d) => d.hidden && !d.owner, .None => false }
-        if by_dive && !live.turn.options.isolated {
+        if nako_gateway.next_step(true, if by_dive && !live.turn.options.isolated { .Barred } else { .Same }) is .Refuse {
             desk.with_mutex { mut d => d.runner.live.insert(row.id.clone(), move live) }
             fail nako_gateway.Refused { why: "Nako is busy in this chat" }
         }
         let held = if id == "" { new_id() } else { id.clone() }
         let at = nako_agent.db.now()
-        live.with.joined = true
-        live.turn.steer(nako_agent.turn.Steer { id: held.clone(), text: prompt.text.clone(), images: prompt.images.clone(), timestamp: .Some(at), sender: .Some(sender.clone()), hidden: match dive { .Some(d) => d.hidden, .None => false } })
+        live.join(nako_agent.turn.Steer { id: held.clone(), text: prompt.text.clone(), images: prompt.images.clone(), timestamp: .Some(at), sender: .Some(sender.clone()), hidden: match dive { .Some(d) => d.hidden, .None => false } })
         let _ = settle(desk, jobs, row.id, move live)?
         return Ack.Queued { id: held, text: prompt.text.clone(), timestamp: at }
     }
@@ -995,7 +993,7 @@ pub layer RequestChats.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: 
 pub fn answer_owner_calls(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>) needs { sql.Db, std.sys.Clock, nako_gateway.OwnerRequests } {
     for c in desk.with_mutex({ mut d => std.mem.take(mut d.owner_calls) }) {
         let found: Option<(Option<nako_gateway.TurnAsk>, bool, bool, Option<nako_agent.db.Claim>)> = desk.with_mutex { mut d =>
-            match d.runner.live.get_view(c.session) { .Some(l) if l.turn.options.key == c.turn => .Some((l.with.said.clone(), l.with.joined, l.with.used, l.with.claim.clone())), _ => .None }
+            match d.runner.live.get_view(c.session) { .Some(l) if l.turn.options.key == c.turn => .Some((l.with.said.clone(), l.joined, l.with.used, l.with.claim.clone())), _ => .None }
         }
         let gone = (c.ask.clone(), nako_agent.tools.error("Chat unavailable"))
         let .Some(at) = found else { if c.ask != "" { desk.with_mutex { mut d => d.own_done.push(gone.clone()) } }; continue }

@@ -12,7 +12,30 @@ pub struct RunEnd { pub key: str, pub session: str, pub outcome: str, pub text: 
 pub struct Opened { pub row: nako_agent.db.Session, trace: nako_agent.turn.TurnTrace }
 
 /// A running turn, and what its platform keeps beside it.
-pub struct Run<W: Discard> { pub session: str, pub turn: nako_agent.turn.Turn, pub with: W }
+/// `joined` is set once another message came in, so the turn no longer answers one instruction.
+pub struct Run<W: Discard> { pub session: str, pub turn: nako_agent.turn.Turn, pub with: W, pub joined: bool = false }
+
+/// How a new message stands to the turn running in its chat.
+@derive(Copy)
+pub enum Standing {
+    /// It may be read under that turn's permissions.
+    Same,
+    /// Its sender has permissions of their own, and the running turn passes on to them.
+    Other,
+    /// It needs a turn of its own once the chat is free.
+    Alone,
+    /// It may not wait here either.
+    Barred,
+}
+
+/// What happens to a new message.
+@derive(Copy, Eq)
+pub enum NextStep { Start, Join, Next, Later, Refuse }
+
+pub fn next_step(running: bool, standing: Standing) -> NextStep {
+    if !running { return .Start }
+    match standing { .Same => .Join, .Other => .Next, .Alone => .Later, .Barred => .Refuse }
+}
 
 /// `live` holds one turn per chat, by its session.
 pub struct Runner<W: Discard> { pub live: Map<str, Run<W>> = Map.new(), ended: Vec<RunEnd> = [], pub traces: Vec<nako_agent.db.SavedTrace> = [], pub build: str = "" }
@@ -46,6 +69,9 @@ pub fn Runner.start<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.
     turn.start()?
     keep_run(mut r, jobs, Run { session: at.row.id.clone(), turn, with })?
 }
+
+/// Adds a message to a running turn, which reads it at its next step.
+pub fn Run.join<W>(mut run: Run<W>, message: nako_agent.turn.Steer) { run.joined = true; run.turn.steer(message) }
 
 /// Hands out the turn's new work and keeps it until it is over.
 priv fn keep_run<W>(mut r: Runner<W>, jobs: std.sync.Channel<nako_agent.turn.Job>, move run: Run<W>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {

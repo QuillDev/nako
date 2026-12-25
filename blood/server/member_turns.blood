@@ -384,7 +384,7 @@ priv fn member_inbound(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sy
             let kept = try { save_uploads(setup.home, at, message.text, files, live.with.files, live.with.file_bytes)? } catch { Refused { status, message: why } => { desk.with_mutex { mut d => d.runner.live.insert(at.id.clone(), move live) }; fail Refused { status, message: why } } }
             live.with.files = kept.count
             live.with.file_bytes = kept.bytes
-            live.turn.steer(nako_agent.turn.Steer { id: held.clone(), text: kept.body.clone(), images: kept.images.clone(), timestamp: .Some(now), sender: .Some(message.sender.clone()) })
+            live.join(nako_agent.turn.Steer { id: held.clone(), text: kept.body.clone(), images: kept.images.clone(), timestamp: .Some(now), sender: .Some(message.sender.clone()) })
             let _ = settle(desk, jobs, at.id, move live)?
             return Ack.Queued { id: held, text: kept.body.clone(), timestamp: now }
         }

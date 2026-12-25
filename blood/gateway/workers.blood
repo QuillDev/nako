@@ -285,8 +285,7 @@ priv fn tell_owner_chat(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.t
     // A teammate's turn in a shared thread must not read it as theirs, so it waits.
     if shared && all.runner.live.get_view(row.id) is .Some(on) && (!on.with.plan.owner || on.with.waiting.len() > 0) { all.ended.push(note.clone()); return }
     if all.runner.live.remove(row.id) is .Some(live) {
-        live.with.joined = true
-        live.turn.steer(nako_agent.turn.Steer { text: note.text.clone(), timestamp: .Some(nako_agent.db.now()), sender: .Some(sender) })
+        live.join(nako_agent.turn.Steer { text: note.text.clone(), timestamp: .Some(nako_agent.db.now()), sender: .Some(sender) })
         keep_turn(mut all, jobs, live)?
         return
     }

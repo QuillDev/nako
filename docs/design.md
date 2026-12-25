@@ -1,6 +1,6 @@
 # Designing Nako
 
-Use these six decisions to design and review changes. They describe what to optimize for. The [development guide](development.md) maps them to the current implementation.
+Use these six decisions to design and review changes. They describe what to optimize for. The [architecture](architecture.md) turns them into layers, and the [development guide](development.md) covers the TypeScript code.
 
 ## 1. Put capability first
 
@@ -14,7 +14,7 @@ Test the whole task, including recovery when something goes wrong. If someone ha
 - **Portal** is the application layer. It connects services, supplies integration tools, verifies identity, routes and schedules work, and delivers results. It must work without an open client.
 - **Clients** show state, collect input and handle device features such as notifications. They don't decide how to solve a task.
 
-Ask what should still work if the window closes, or if the next request comes from Slack instead. Put the reasoning in the agent, the Slack connection in Portal and the presentation in the client. Don't build a second agent for a new interface.
+Ask what should still work if the window closes, or if the next request comes from Slack instead. Put the reasoning in the agent, the Slack connection in Portal and the presentation in the client. Don't build a second agent for a new interface: add an [adapter](architecture.md#layers).
 
 ## 3. Make context searchable by default
 

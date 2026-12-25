@@ -35,6 +35,7 @@ On first run, open the one-time link in Chrome or Edge, register a passkey and s
 ## Guides
 
 - [Design principles](docs/design.md): what belongs in the agent, Portal and clients, and how Nako learns.
+- [Architecture](docs/architecture.md): the proxy, adapters, runner and agent, and where a new behavior belongs.
 - [Team access](docs/team.md): invite people, connect accounts and set permissions.
 - [Slack and GitHub](docs/slack-and-github.md): configure draft pull requests, thread links and reviews.
 - [Desktops](docs/desktops.md): run browser tasks, sign in and take control.
@@ -42,7 +43,7 @@ On first run, open the one-time link in Chrome or Edge, register a passkey and s
 
 ## Contributing
 
-Read the [design principles](docs/design.md) and [contributor instructions](AGENTS.md) before making or reviewing changes.
+Read the [design principles](docs/design.md), [architecture](docs/architecture.md) and [contributor instructions](AGENTS.md) before making or reviewing changes.
 
 Never hardcode personal names, email addresses, account IDs or channel details in code, prompts or defaults. Read them from instance or module settings. Use fictional data in tests, demos and examples.
 

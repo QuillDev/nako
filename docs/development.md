@@ -15,6 +15,8 @@ This installs dependencies, then runs static checks and tests for the agent and 
 
 ## Where changes belong
 
+The [architecture](architecture.md) decides the layer. This section and the rest of this guide cover the TypeScript version, which the [Blood version](../blood/PORTING.md) replaces.
+
 - [Agent](../agent/README.md): `agent/src/agent/` runs conversations, calls models and executes tools. The core manages history, memory, context and skills.
 - [Portal](../portal/README.md): `portal/server/gateway/` hosts the agent, verifies senders, supplies tools and context sources, schedules work and handles delivery. The HTTP and WebSocket server in `portal/server/` authenticates clients and talks to the gateway over an authenticated loopback link. Neither needs an open client.
 - [Custom modules](modules.md) add integrations from outside this repository.

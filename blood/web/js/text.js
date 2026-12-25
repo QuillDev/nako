@@ -1,4 +1,4 @@
-// Text for the window: measures runs, and draws their glyphs into one atlas the way kit/ui/linux/text_linux.c lays them out.
+// Text for the window: measures runs, and draws their glyphs into one atlas the way nako-blood-ui/kit/ui/linux/text_linux.c lays them out.
 export const ATLAS = 2048, COLORS = 1024
 const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u
 const MONO = 'ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace'

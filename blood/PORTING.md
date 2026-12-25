@@ -13,11 +13,10 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 - Tests of `tls/` stay on this machine with made-up authorities.
 - The server's main thread owns the database. Slow work runs in other tasks and reports back through channels.
 - Only one server per home runs background work such as Slack, Discord and scheduled jobs. `NAKO_BLOOD_BACKGROUND=1` turns it on. That server holds `gateway-supervisor.lock` until it stops or hands over.
-- `android/` runs `desktop/` on a phone, as `bot.nako.blood`. `android/build.sh` makes the APK. `kit/ui/android/` is its window, `phone/` is what the app asks of the phone. `release/android.sh` publishes it to `blood-android-nightly`, where the app finds its updates. It has dictation, but no notifications, alarms, calls or sound yet.
-- `windows/` is what `desktop/` asks of Windows, and `kit/ui/win/` is its window. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
+- `android/` runs `desktop/` on a phone, as `bot.nako.blood`. `android/build.sh` makes the APK. `nako-blood-ui/kit/ui/android/` is its window, `phone/` is what the app asks of the phone. `release/android.sh` publishes it to `blood-android-nightly`, where the app finds its updates. It has dictation, but no notifications, alarms, calls or sound yet.
+- `windows/` is what `desktop/` asks of Windows, and `blood-ui-windows/host/` is its window. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
 - Pin Blood 0.0.23.
-- Run `blood pkg fetch` once in each checkout, or the build refuses for lack of the `image` package.
-- Run `sqlite/fetch.sh` once in each checkout before building. It downloads the SQLite source, checks its hash and builds the library once.
+- Run `bash scripts/setup.sh` from the repo root in each checkout and when the UI pins change. It checks out both submodules, fetches Blood packages and builds the verified SQLite source.
 - Only `sqlite/`, `tls/`, `media/`, `tray/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
 
 ## TLS
@@ -278,4 +277,4 @@ A Claude subscription runs the `claude` command on PATH with the home's own logi
 
 `compare/server.py` drives a built server with a scripted model and made-up data. Run it after changing turns, tools or `local_agent.blood`.
 
-`desktop/` draws with `kit/`, our copy of Blood's UI kit from 0.0.20. `kit/CHANGES.md` lists what we changed in it. Build it with `blood build nako_desktop.main`.
+`desktop/` uses `nako-blood-ui/ui` for reusable controls and `nako-blood-ui/kit` for layout and drawing. Screens, themes and messages stay in `desktop/`. The Windows host is `blood-ui-windows/host`, not its example kit. Both submodules are pinned workspace members so native host calls are allowed. Build it with `blood build nako_desktop.main`.

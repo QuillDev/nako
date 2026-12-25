@@ -1,4 +1,4 @@
-// Draws a frame with WebGPU, in the order kit/ui/linux/wgpu_linux.c does and with its shaders.
+// Draws a frame with WebGPU, in the order nako-blood-ui/kit/ui/linux/wgpu_linux.c does and with its shaders.
 import { ATLAS, COLORS, createText, half } from './text.js'
 
 const QUAD = 80, TRI = 64, RUN = 64, STROKE = 64, IMAGE = 64, CLIP = 32, GLYPH = 32, NO_CLIP = 0xffffffff

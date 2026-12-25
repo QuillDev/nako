@@ -49,7 +49,7 @@ What the Rust desktop app at `d75c799d:clients/` does, and where the Blood app s
 | Snoozed section | Real server | Desktop app on the TypeScript server |
 | Wake a snoozed chat | Real server | Desktop app on the TypeScript server, with the button in the snoozed section |
 | Rename, snooze again, archive or delete from the snoozed section | Real server | Desktop app on both servers, from the actions menu in Find. Renamed and archived. The snooze dialog was opened on the Blood server only and no time was picked. Delete was not pressed |
-| Right-click menu | Real server | Browser app on the TypeScript server, desktop app on both servers. Chat and group menus. Our copy of the UI kit passes the button on |
+| Right-click menu | Real server | Browser app on the TypeScript server, desktop app on both servers. Chat and group menus. The shared UI kit passes the button on |
 | Find by title | Real server | Desktop app on the TypeScript server |
 | Find in message text | Real server | Browser app on the TypeScript server, desktop app on both servers |
 | Open an archived chat from Find | Real server | Desktop app on the TypeScript server |

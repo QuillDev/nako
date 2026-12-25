@@ -1,36 +1,5 @@
-/// The thin bar at the right edge of a long page. It shows while the page scrolls or the pointer is on it, and can be dragged.
+/// Which pages get scroll bars, and how scrolling a draft differs from scrolling a page.
 namespace nako_desktop
-
-/// How wide the strip that takes presses is, and the bar in it at rest and under the pointer.
-priv const STRIP: f32 = 14.0
-priv const THIN: f32 = 6.0
-priv const WIDE: f32 = 10.0
-/// The bar's gap from the page's edges, and the shortest it gets.
-priv const GAP: f32 = 2.0
-priv const LEAST_BAR: f32 = 24.0
-/// How long it stays after the last scroll, then how long it takes to fade.
-priv const STAYS_NS: u64 = 750_000_000
-priv const FADES_NS: u64 = 300_000_000
-/// How long a press beside the bar waits before moving another page, then how often it does.
-priv const PAGE_WAIT_NS: u64 = 300_000_000
-priv const PAGE_NEXT_NS: u64 = 60_000_000
-
-/// One page's bar: where the page is in the window, how far it is scrolled and how far it can be.
-pub struct Bar { id: ui.Id, rect: ui.Rect, at: f32, most: f32, scrolled_at: u64 = 0, alpha: f32 = 0.0 }
-
-/// The bar being held. `page` is -1 or 1 while a press beside the bar moves by pages, and `grab` is where on the bar it was caught.
-pub struct HeldBar { id: ui.Id, grab: f32, y: f32, page: f32, next_at: u64 }
-
-pub enum BarOp { Press { id: ui.Id, y: f32 }, Move(f32), Release }
-
-/// The bar's top and length on its track.
-priv fn bar_place(b: Bar) -> (f32, f32) {
-    let track = b.rect.h - 2.0 * GAP
-    let long = std.num.min(std.num.max(track * b.rect.h / (b.rect.h + b.most), LEAST_BAR), track)
-    ((track - long) * std.num.clamp(b.at / std.num.max(b.most, 1.0), 0.0, 1.0), long)
-}
-
-priv fn overflows(b: Bar) -> bool { b.most > 0.5 && b.rect.h - 2.0 * GAP >= LEAST_BAR }
 
 /// The pages that have one.
 priv fn barred(s: State) -> Vec<ui.Id> {
@@ -46,39 +15,10 @@ priv fn barred(s: State) -> Vec<ui.Id> {
     out
 }
 
-pub fn act_bar(mut s: State, op: BarOp) needs { std.sys.Clock } {
-    match op {
-        .Press { id, y } => for b in s.bars {
-            if b.id != id { continue }
-            let (top, long) = bar_place(b)
-            let page: f32 = if y < top { -1.0 } else if y > top + long { 1.0 } else { 0.0 }
-            s.bar_held = .Some(HeldBar { id, grab: y - top, y, page, next_at: 0 })
-        },
-        .Move(y) => if s.bar_held is .Some(h) { s.bar_held = .Some(HeldBar { id: h.id, grab: h.grab, y, page: h.page, next_at: h.next_at }) },
-        .Release => s.bar_held = .None,
-    }
-}
-
-/// Where the held bar puts its page. `.None` leaves it.
-priv fn held_to(mut s: State, b: Bar, now: u64) -> Option<f32> {
-    let .Some(h) = s.bar_held else { return .None }
-    if h.id != b.id { return .None }
-    let (top, long) = bar_place(b)
-    if h.page == 0.0 {
-        let room = b.rect.h - 2.0 * GAP - long
-        return if room > 0.0 { .Some(std.num.clamp((h.y - h.grab) / room * b.most, 0.0, b.most)) } else { .None }
-    }
-    if now < h.next_at { return .None }
-    s.bar_held = .Some(HeldBar { id: h.id, grab: h.grab, y: h.y, page: h.page, next_at: now + if h.next_at == 0 { PAGE_WAIT_NS } else { PAGE_NEXT_NS } })
-    // Pages go on until the bar reaches the pointer.
-    if h.page < 0.0 && h.y >= top || h.page > 0.0 && h.y <= top + long { return .None }
-    .Some(std.num.clamp(b.at + h.page * b.rect.h * 0.9, 0.0, b.most))
-}
-
 /// Where a page is now. The message box scrolls by whole lines and keeps its own place.
-priv fn bar_now(s: State, scene: ui.Scene<Msg>, id: ui.Id) -> Option<Bar> {
+priv fn bar_now(s: State, scene: ui.Scene<Msg>, id: ui.Id) -> Option<nako.ui.Bar> {
     let rect = scene.rect_of(id)?
-    if id != draft_id(s) { return .Some(Bar { id, rect, at: scene.eph.scroll_at(id, scene.now_ns).x, most: scene.scroll_range_for(id.bits)?.most }) }
+    if id != draft_id(s) { return .Some(nako.ui.Bar { id, rect, at: scene.eph.scroll_at(id, scene.now_ns).x, most: scene.scroll_range_for(id.bits)?.most }) }
     // A reply's box can be scrolled partly out of its page.
     if s.replying.len() > 0 {
         let page = scene.rect_of(ui.Id.root().child("all").child("root").child("page").child("scroll-requests"))?
@@ -87,70 +27,29 @@ priv fn bar_now(s: State, scene: ui.Scene<Msg>, id: ui.Id) -> Option<Bar> {
     let hidden = s.edit.spans.len() - std.num.min(s.edit.spans.len(), s.edit.lines.len())
     // The bar keeps 3 points further in than the text's edge.
     let inner = ui.Rect.new(rect.x + EDIT_PAD, rect.y + EDIT_PAD, rect.w - 2.0 * EDIT_PAD - 3.0, rect.h - 2.0 * EDIT_PAD)
-    .Some(Bar { id, rect: inner, at: s.edit.top.to_f32() * EDIT_LINE, most: hidden.to_f32() * EDIT_LINE })
+    .Some(nako.ui.Bar { id, rect: inner, at: s.edit.top.to_f32() * EDIT_LINE, most: hidden.to_f32() * EDIT_LINE })
 }
 
-/// Follows every page's scroll and moves the page whose bar is held. Returns whether anything changed.
 pub fn run_bars(mut s: State, mut scene: ui.Scene<Msg>) -> bool needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    let had = std.mem.replace(mut s.bars, [])
-    let out: Vec<Bar> = []
-    let changed = false
-    let holding = false
-    for id in barred(s) {
-        let .Some(b) = bar_now(s, scene, id) else { continue }
-        let known = false
-        for old in had {
-            if old.id != id { continue }
-            known = true
-            b.scrolled_at = old.scrolled_at
-            b.alpha = old.alpha
-            // A page that moved as its length changed was kept in place, not scrolled by anyone.
-            if (b.at - old.at).abs() > 0.01 && b.most == old.most { b.scrolled_at = now }
-            if b.at != old.at || b.most != old.most || b.rect != old.rect { changed = true }
-        }
-        if !known { changed = true }
-        if s.bar_held is .Some(h) && h.id == id { holding = true }
-        if held_to(mut s, b, now) is .Some(to) && (to - b.at).abs() > 0.01 {
-            if id == draft_id(s) {
-                let line = (to / EDIT_LINE).round().to_u64()
-                if line != s.edit.top { s.edit.ops.push(.TopLine(line)); changed = true }
-            } else if scene.eph.scroll_by(id, to - scene.scroll_of(id), b.most, scene.now_ns) { b.at = to; b.scrolled_at = now; changed = true }
-        }
-        let since = now - b.scrolled_at
-        let alpha: f32 = if b.scrolled_at == 0 { 0.0 } else if since < STAYS_NS { 1.0 } else if since < STAYS_NS + FADES_NS { 1.0 - (since - STAYS_NS).to_f32() / FADES_NS.to_f32() } else { 0.0 }
-        if alpha != b.alpha { b.alpha = alpha; changed = true }
-        out.push(b)
+    let pages: Vec<nako.ui.Bar> = []
+    for id in barred(s) { if bar_now(s, scene, id) is .Some(b) { pages.push(b) } }
+    let draft = draft_id(s)
+    let top = s.edit.top
+    let line = top
+    let changed = s.bars.update(move pages, std.sys.Clock.now()) { id, to, most =>
+        if id == draft { line = (to / EDIT_LINE).round().to_u64(); return .None }
+        if scene.eph.scroll_by(id, to - scene.scroll_of(id), most, scene.now_ns) { .Some(to) } else { .None }
     }
-    if had.len() != out.len() { changed = true }
-    if s.bar_held is .Some(_) && !holding { s.bar_held = .None }
-    s.bars = move out
+    if line != top { s.edit.ops.push(.TopLine(line)); return true }
     changed
 }
 
-/// Draws the bars of the window, or with `over` the one in the desktop viewer.
 pub fn draw_bars(s: State, mut v: ui.View<Msg>, over: bool) needs { Theme } {
-    for b in s.bars {
-        if !overflows(b) || (b.id == dive_scroll_id()) != over { continue }
-        let (top, long) = bar_place(b)
-        let id = b.id
-        let key = "bar-${id.bits}"
-        let held = s.bar_held is .Some(h) && h.id == id
-        // The message box is a card, and its lists run under its edge.
-        let listed = id == mini_id() || id == threads_id()
-        let boxed = listed || id == draft_id(s)
-        v.row(key, ui.Box { w: .Hug, pad: ui.Insets { left: b.rect.x + b.rect.w - STRIP + if listed { 1.0 } else { 0.0 }, top: b.rect.y + GAP, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.stack("strip", ui.Box { w: .Fixed(STRIP), h: .Fixed(b.rect.h - 2.0 * GAP), style: v.style(ui.Style { overlay: over }) }) { mut v =>
-                let near = held || v.hover_within(v.scope_id().child("grip"))
-                let wide: f32 = if near { WIDE } else { THIN }
-                if near || b.alpha > 0.0 {
-                    v.col("place", ui.Box { pad: ui.Insets { left: STRIP - GAP - wide, top, right: 0.0, bottom: 0.0 } }) { mut v =>
-                        v.rect("bar", ui.Box { w: .Fixed(wide), h: .Fixed(long), style: v.style(ui.Style { bg: edge_on(if boxed { CARD } else { BG }, if near { 0.14 } else { 0.08 }), radius: wide / 2.0, opacity: if near { 1.0 } else { b.alpha } }) })
-                    }
-                }
-                v.rect("grip", ui.Box { w: .Fixed(STRIP), h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
-                v.on_drag { e => .Some(Msg.Bar(match e.kind { .Start => .Press { id, y: e.y - e.rect.y }, .Move => .Move(e.y - e.rect.y), _ => .Release })) }
-            }
-        }
+    for b in s.bars.items {
+        if (b.id == dive_scroll_id()) != over { continue }
+        let listed = b.id == mini_id() || b.id == threads_id()
+        let fill = if listed || b.id == draft_id(s) { CARD } else { BG }
+        let look = nako.ui.BarLook { ink: edge_on(fill, 0.08), hover: edge_on(fill, 0.14), overlay: over, inset: if listed { -1.0 } else { 0.0 } }
+        s.bars.draw(mut v, b, look, { op => Msg.Bar(op) })
     }
 }

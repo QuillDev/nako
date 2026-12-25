@@ -321,7 +321,7 @@ priv fn draw_choice(s: State, mut v: ui.View<Msg>, key: str, label: str, shown: 
             words_in(mut v, "text", shown, 13.0, SANS, TEXT)
             icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.6)
         }
-        v.on_input { move e => if presses(e) { .Send(.Access(.Menu { key: key.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } }
+        v.on_input { move e => if nako.ui.presses(e) { .Send(.Access(.Menu { key: key.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } }
     }
 }
 

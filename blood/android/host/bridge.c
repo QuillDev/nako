@@ -1,5 +1,5 @@
-// Between Kotlin (src/), the window (kit/ui/android) and the app. The app runs on one thread of its own for as long as the process lives.
-#include "../../kit/ui/android/shell_android.h"
+// Between Kotlin (src/), the window (nako-blood-ui/kit/ui/android) and the app. The app runs on one thread of its own for as long as the process lives.
+#include "../../nako-blood-ui/kit/ui/android/shell_android.h"
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <dlfcn.h>

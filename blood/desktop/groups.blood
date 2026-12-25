@@ -224,7 +224,7 @@ priv fn small(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg
     let bg: Option<ui.Color> = if light { button_ink(TEXT, CARD, enabled) } else { .Some(ui.Color.clear()) }
     let hover: Option<ui.Color> = if !enabled { .None } else if light { laid_on(CARD, shade(TEXT), 0.88) } else { edge_on(CARD, 0.06) }
     let look = ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: if light { ink(BG) } else { button_ink(TEXT, CARD, enabled) }, bg, hover_bg: hover }
-    if enabled { v.button_box(key, label, .Hug, .Fixed(24.0), v.style(look), move msg) } else { still_button(mut v, key, label, 24.0, look) }
+    nako.ui.action(mut v, key, label, 24.0, look, enabled, move msg)
 }
 
 priv fn row_height(t: GroupThread) -> f32 { if t.activity.trim().len() + t.summary.trim().len() > 0 { 42.0 } else { 40.0 } }
@@ -425,7 +425,7 @@ pub fn draw_group_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let tall: f32 = if main.len() > 0 { 147.0 } else { 119.0 }
     overlay(mut v, "menu", CARD, 0.0, s.menu.x, std.num.min(s.menu.y, v.height() - tall - 8.0), 206.0, .CloseMenu, 0.0) { mut v =>
         v.col("items", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
-            if main.len() > 0 { context_item(s, mut v, "open", "message_square", "Open main chat", TEXT, .Pick(main)) }
+            if main.len() > 0 { context_item(s, mut v, "open", "message_square", "Open main chat", TEXT, .Pick(main.clone())) }
             context_item(s, mut v, "rename", "pencil", "Rename group", TEXT, .StartGroupRename(id.clone()))
             v.row("colors", ui.Box { h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                 for color in GROUP_COLORS {

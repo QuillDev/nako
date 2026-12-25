@@ -410,11 +410,11 @@ priv fn turn_panel(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w
 }
 
 /// The window over a module's figure. Returns whether anything changed.
-priv fn turn_note(mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool needs { ui.WindowHost, std.sys.Clock } {
+priv fn turn_note(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: Widths) -> bool needs { ui.WindowHost, std.sys.Clock } {
     let .Some(slot) = r.find_slot(Win.Note) else { s.notes = Notes {}; return false }
     let .Some(lw) = move r.take_slot(slot) else { return false }
     defer r.restore_slot(slot, move lw)
-    prepare_note(mut s, mut lw)
+    prepare_note(mut s, mut w, mut lw)
 }
 
 /// One turn of the window's loop. Returns the exit code once it is over.
@@ -530,7 +530,7 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
         if s.loading_older { changed = true }
     }
     if turn_panel(l, mut r, mut s, mut k.widths) { changed = true }
-    if turn_note(mut r, mut s) { changed = true }
+    if turn_note(mut r, mut s, mut k.widths) { changed = true }
     if changed { r.invalidate_all() }
     k.bottom = follow_newest(mut r, mut s, k.bottom)
     .None

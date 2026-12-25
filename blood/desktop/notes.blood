@@ -1,11 +1,22 @@
 /// The window over a module's figure: a bubble with what just happened in a chat, and how many chats run or wait.
 namespace nako_desktop
 
-pub enum NoteOp { Open(str), Drop, App }
+pub enum NoteOp { Open(str), App }
 
-pub struct Notes { pub queue: Vec<ChatNews> = [], pub since: u64 = 0, pub origin: Corner = Corner { x: 0, y: 0 }, pub icons_light: Option<bool> = .None }
+/// `bubble`, `tally` and `origin` are what the window shows. They change together, so it never draws one at the other's size.
+pub struct Notes { pub queue: Vec<ChatNews> = [], pub since: u64 = 0, pub origin: Corner = Corner { x: 0, y: 0 }, pub bubble: Option<Bubble> = .None, pub tally: Tally = Tally {}, pub tally_w: f32 = TALLY_H }
 
 priv const NOTE_NS: u64 = 8_000_000_000
+priv const NOTE_PT: f32 = 13.0
+priv const NOTE_LINE: f32 = 19.0
+priv const NOTE_ROOM: f32 = 252.0
+priv const NOTE_LINES: u64 = 5
+priv const NOTE_PAD: f32 = 14.0
+priv const TITLE_PT: f32 = 12.0
+priv const TITLE_H: f32 = 20.0
+/// The dot before a chat's name, with its gap.
+priv const TITLE_DOT: f32 = 14.0
+priv const TALLY_H: f32 = 26.0
 
 /// Whether the owner has the open chat in front of them. A phone and a browser don't say.
 pub fn is_looking(s: State) -> bool { s.focused || s.on_phone || s.in_tab }
@@ -21,17 +32,19 @@ pub fn tally(s: State) -> Tally {
     tally_of(s.chats, program_here(s, name).session, if is_looking(s) { s.open.clone() } else { "" })
 }
 
-/// Whether there is a bubble now. News waits while the figure's panel is open, which would be under it.
-priv fn has_bubble(s: State) -> bool { s.notes.queue.len() > 0 && s.panel.of.len() == 0 }
+/// The bubble beside her head, only as big as its words.
+@derive(std.Eq)
+pub struct Bubble { pub news: ChatNews, pub lines: Vec<str>, pub w: f32, pub h: f32, pub right: bool }
+
+/// The window without the room for its shadow. A bubble takes the place of the counts.
+priv fn inner_size(n: Notes) -> (f32, f32) { match n.bubble { .Some(b) => (b.w + TAIL, b.h), .None => (n.tally_w, TALLY_H) } }
 
 pub fn note_size(s: State) -> ui.app.Size {
-    let m = 2.0 * panel_margin()
-    if has_bubble(s) { ui.app.Size { w: NOTE_W + m, h: NOTE_H + NOTE_GAP + TALLY_H + m } } else { ui.app.Size { w: TALLY_W + m, h: TALLY_H + m } }
+    let (w, h) = inner_size(s.notes)
+    ui.app.Size { w: w + 2.0 * panel_margin(), h: h + 2.0 * panel_margin() }
 }
 
-priv fn shows_tally(t: Tally) -> bool { t.needs + t.look + t.working > 0 }
-
-pub fn shows_note(s: State) -> bool { has_bubble(s) || shows_tally(tally(s)) }
+pub fn shows_note(s: State) -> bool { s.notes.bubble is .Some(_) || s.notes.tally != Tally {} }
 
 pub fn hear_news(mut s: State, session: str, title: str, body: str) {
     if teller(s) is .None || (s.panel.of.len() > 0 && session == panel_session(s)) { return }
@@ -50,70 +63,98 @@ pub fn act_note(mut s: State, move op: NoteOp) -> Vec<Ask> needs { std.sys.Clock
             s.raise = .Some("")
             return open_target(mut s, .Chat(id))
         },
-        .Drop => { if s.notes.queue.len() > 0 { let _ = try s.notes.queue.remove(0) }; s.notes.since = 0 },
         .App => s.raise = .Some(""),
     }
     []
 }
 
-/// Takes away news that was read or shown long enough, and keeps the window by the figure. Returns whether anything changed.
-pub fn prepare_note(mut s: State, mut lw: ui.app.WindowSlot<Win, Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
-    let changed = false
-    if s.notes.icons_light != .Some(is_light(s)) { copy_icons(s, mut lw.sh); s.notes.icons_light = .Some(is_light(s)); changed = true }
-    if s.notes.queue.len() > 0 {
-        let now = std.sys.Clock.now()
-        let first = s.notes.queue[0].session.clone()
-        let chats = s.chats.clone()
-        let had = s.notes.queue.len()
-        s.notes.queue.retain { n => is_news(chats, n) }
-        if s.notes.queue.len() != had { changed = true }
-        if s.notes.queue.len() == 0 || s.notes.queue[0].session != first { s.notes.since = 0 }
-        if s.notes.queue.len() > 0 {
-            if s.panel.of.len() > 0 { s.notes.since = 0 } else if s.notes.since == 0 { s.notes.since = now } else if now - s.notes.since > NOTE_NS { let _ = try s.notes.queue.remove(0); s.notes.since = 0; changed = true }
-        }
+/// Lays out `news` in as few and as short lines as it needs.
+priv fn bubble_of(mut w: Widths, sh: ui.Window, news: ChatNews) -> Bubble needs { ui.WindowHost } {
+    let lines: Vec<str> = []
+    for l in wrap(mut w, sh, [Run { text: news.body.clone() }], NOTE_ROOM, NOTE_PT, false) { lines.push(std.text.join([r.text.clone() for r in l.runs], "")) }
+    if lines.len() > NOTE_LINES {
+        lines.truncate(NOTE_LINES)
+        let last = lines[NOTE_LINES - 1].clone()
+        while last.len() > 0 && sh.measure_text("$last…", NOTE_PT, SANS, "") > NOTE_ROOM { last = last[..last.floor_char_boundary(last.len() - 1)].clone() }
+        lines[NOTE_LINES - 1] = "${last.trim_end()}…"
     }
-    let area = (lw.sh.window_display() ?? return changed).visible_rect()
-    let at = program_here(s, teller(s) ?? return changed).at ?? Corner { x: (area.x + area.w - 560.0).to_i64(), y: (area.y + area.h - 560.0).to_i64() }
-    let m = panel_margin()
-    let size = note_size(s)
-    let put = place_note(at, (area.x, area.y, area.w, area.h), size.w - 2.0 * m, size.h - 2.0 * m)
-    let origin = Corner { x: put.x - m.to_i64(), y: put.y - m.to_i64() }
-    if origin != s.notes.origin { s.notes.origin = origin; changed = true }
-    changed
+    let wide = std.num.min(width_of(mut w, sh, news.title, TITLE_PT, SANS_MEDIUM) + TITLE_DOT + 1.0, NOTE_ROOM)
+    for l in lines { wide = std.num.max(wide, width_of(mut w, sh, l, NOTE_PT, SANS)) }
+    Bubble { news: news.clone(), w: std.f32.ceil(wide) + 2.0 * NOTE_PAD + 2.0, h: TITLE_H + 3.0 + lines.len().to_f32() * NOTE_LINE + 20.0, lines: move lines, right: true }
 }
 
-priv fn count_in(mut v: ui.View<Msg>, key: str, n: u64, rgb: u32, label: str) needs { Theme } {
-    if n == 0 { return }
-    v.row(key, ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center }) { mut v =>
-        v.describe(0, "$n $label")
-        dot_in(mut v, "dot", rgb, 8.0)
-        words_in(mut v, "count", "$n", 13.0, SANS_MEDIUM, TEXT)
+priv fn counts_of(t: Tally) -> Vec<(str, u64, u32, str)> { [c.clone() for c in [("needs", t.needs, WARNING, "need you"), ("look", t.look, SUCCESS, "to look at"), ("working", t.working, PRIMARY, "running")] if c.1 > 0] }
+
+/// Takes away news that was read or shown long enough, and keeps the window by the figure. Returns whether anything changed.
+pub fn prepare_note(mut s: State, mut w: Widths, mut lw: ui.app.WindowSlot<Win, Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let chats = s.chats.clone()
+    let first = if s.notes.queue.len() > 0 { s.notes.queue[0].session.clone() } else { "" }
+    s.notes.queue.retain { n => is_news(chats, n) }
+    // News waits while the figure's panel is open, which would be under it.
+    if s.notes.queue.len() == 0 || s.notes.queue[0].session != first || s.panel.of.len() > 0 { s.notes.since = 0 } else if s.notes.since == 0 { s.notes.since = now } else if now - s.notes.since > NOTE_NS { let _ = try s.notes.queue.remove(0); s.notes.since = 0 }
+
+    let bubble: Option<Bubble> = if s.notes.queue.len() > 0 && s.panel.of.len() == 0 { .Some(bubble_of(mut w, lw.sh, s.notes.queue[0])) } else { .None }
+    let t = tally(s)
+    let tally_w: f32 = 2.0 + 2.0 * 11.0 - 11.0
+    for (_, n, _, _) in counts_of(t) { tally_w += 7.0 + 6.0 + std.f32.ceil(width_of(mut w, lw.sh, "$n", TITLE_PT, SANS_MEDIUM)) + 11.0 }
+    let area = (lw.sh.window_display() ?? return false).visible_rect()
+    let at = program_here(s, teller(s) ?? return false).at ?? Corner { x: (area.x + area.w - 560.0).to_i64(), y: (area.y + area.h - 560.0).to_i64() }
+    let screen = (area.x, area.y, area.w, area.h)
+    let put = place_tally(at, screen, tally_w, TALLY_H)
+    if bubble is .Some(b) {
+        let (spot, right) = place_bubble(at, screen, b.w + TAIL, b.h)
+        put = spot
+        bubble = .Some(Bubble { right, ..b.clone() })
     }
+    let m = panel_margin().to_i64()
+    let origin = Corner { x: put.x - m, y: put.y - m }
+    if origin == s.notes.origin && bubble == s.notes.bubble && t == s.notes.tally { return false }
+    s.notes.origin = origin
+    s.notes.bubble = move bubble
+    s.notes.tally = t
+    s.notes.tally_w = tally_w
+    true
+}
+
+/// The tail, over the bubble's own edge so the two are one shape.
+priv fn draw_tail(mut v: ui.View<Msg>, b: Bubble) needs { Theme } {
+    let (edge, out): (f32, f32) = if b.right { (b.w - 1.0, 1.0) } else { (1.0, -1.0) }
+    let line = edge_on(FLOAT, 0.12) ?? return
+    let fill = ink(FLOAT) ?? return
+    v.tris([
+        ui.engine.tri_solid(edge, TAIL_Y - TAIL, edge, TAIL_Y + TAIL, edge + out * TAIL, TAIL_Y, line, 1.0, ui.engine.NO_CLIP, 0),
+        ui.engine.tri_solid(edge - out, TAIL_Y - TAIL, edge - out, TAIL_Y + TAIL, edge + out * (TAIL - 1.5), TAIL_Y, fill, 1.0, ui.engine.NO_CLIP, 0),
+    ])
 }
 
 pub fn draw_note(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let round = panel_margin() > 0.0
-    v.col("note", ui.Box { h: .Fill, gap: NOTE_GAP, align: .Center, pad: ui.Insets.all(panel_margin()) }) { mut v =>
-        if has_bubble(s) {
-            let n = s.notes.queue[0].clone()
-            v.col("bubble", ui.Box { w: .Fixed(NOTE_W), h: .Fixed(NOTE_H), gap: 6.0, style: v.style(ui.Style { bg: ink(BG), hover_bg: ink(CARD), radius: if round { 18.0 } else { 0.0 }, border_w: 1.0, border: edge_on(BG, 0.14), clip_children: true, shadow_blur: 7.0, shadow_dy: 3.0, shadow_alpha: 0.4, pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 } }) }) { mut v =>
-                v.on_click(.Note(.Open(n.session.clone())))
-                v.row("head", ui.Box { h: .Fixed(24.0), gap: 7.0, align: .Center }) { mut v =>
-                    dot_in(mut v, "dot", if n.asks { WARNING } else { SUCCESS }, 7.0)
-                    line_in(mut v, "title", n.title, 13.0, SANS_MEDIUM, TEXT)
-                    if s.notes.queue.len() > 1 { words_in(mut v, "more", "${s.notes.queue.len() - 1} more", 11.0, SANS, MUTED) }
-                    icon_button(s, mut v, "close", "close", "Dismiss", .Note(.Drop), 0.6)
+    let m = panel_margin()
+    let look = ui.Style { bg: ink(FLOAT), border_w: 1.0, border: edge_on(FLOAT, 0.12), shadow_blur: 7.0, shadow_dy: 3.0, shadow_alpha: 0.35 }
+    if s.notes.bubble is .Some(b) {
+        v.col("note", ui.Box { h: .Fill, pad: ui.Insets { left: if b.right { m } else { m + TAIL }, top: m, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("bubble", ui.Box { w: .Fixed(b.w), h: .Fixed(b.h), gap: 3.0, style: v.style(ui.Style { radius: 14.0, pad: ui.Insets.xy(NOTE_PAD, 9.0), ..look }) }) { mut v =>
+                draw_tail(mut v, b)
+                v.on_click(.Note(.Open(b.news.session.clone())))
+                v.row("head", ui.Box { h: .Fixed(TITLE_H), gap: 7.0, align: .Center }) { mut v =>
+                    dot_in(mut v, "dot", if b.news.asks { WARNING } else { SUCCESS }, 7.0)
+                    line_in(mut v, "title", b.news.title, TITLE_PT, SANS_MEDIUM, TAG_KEY)
                 }
-                block(mut v, "body", n.body, 13.0, TEXT, 18.0, NOTE_W - 30.0)
+                v.col("body", ui.Box {}) { mut v => for i in 0..b.lines.len() { flat(mut v, "line-$i", b.lines[i], NOTE_PT, SANS, TEXT, NOTE_LINE) } }
             }
         }
-        let t = tally(s)
-        if shows_tally(t) {
-            v.row("tally", ui.Box { w: .Hug, h: .Fixed(TALLY_H), gap: 11.0, align: .Center, style: v.style(ui.Style { bg: ink(BG), hover_bg: ink(CARD), radius: if round { TALLY_H / 2.0 } else { 0.0 }, border_w: 1.0, border: edge_on(BG, 0.14), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
-                v.on_click(.Note(.App))
-                count_in(mut v, "needs", t.needs, WARNING, "need you")
-                count_in(mut v, "look", t.look, SUCCESS, "to look at")
-                count_in(mut v, "working", t.working, PRIMARY, "running")
+        return
+    }
+    if !shows_note(s) { return }
+    v.col("note", ui.Box { h: .Fill, pad: ui.Insets.all(m) }) { mut v =>
+        v.row("tally", ui.Box { h: .Fixed(TALLY_H), gap: 11.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: TALLY_H / 2.0, ..look }) }) { mut v =>
+            v.on_click(.Note(.App))
+            for (key, n, rgb, label) in counts_of(s.notes.tally) {
+                v.row(key, ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.describe(0, "$n $label")
+                    dot_in(mut v, "dot", rgb, 7.0)
+                    words_in(mut v, "count", "$n", TITLE_PT, SANS_MEDIUM, TEXT)
+                }
             }
         }
     }

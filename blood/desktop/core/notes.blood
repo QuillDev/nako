@@ -2,6 +2,7 @@
 namespace nako_desktop
 
 /// Something that happened in a chat. `asks` marks one that waits for the owner.
+@derive(std.Eq)
 pub struct ChatNews { pub session: str, pub title: str, pub body: str, pub asks: bool }
 
 @derive(Copy, std.Eq)
@@ -34,27 +35,43 @@ pub fn is_news(chats: Vec<Chat>, news: ChatNews) -> bool {
     true
 }
 
-pub const NOTE_W: f32 = 368.0
-pub const NOTE_H: f32 = 158.0
-pub const TALLY_W: f32 = 160.0
-pub const TALLY_H: f32 = 28.0
-pub const NOTE_GAP: f32 = 8.0
-/// How far down the picture the counts end, just above the figure's head.
+/// How far the bubble's tail reaches out of it, and how far down it is.
+pub const TAIL: f32 = 8.0
+pub const TAIL_Y: f32 = 30.0
+/// How far down the picture the counts end, just above the figure's head, and where a bubble starts, beside it.
 priv const OVER_HEAD: f32 = 58.0
+priv const BESIDE_HEAD: f32 = 72.0
 
-/// Puts a window `w` by `h` above the figure's head, inside the screen `(x, y, w, h)` when she is on it.
-pub fn place_note(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) -> Corner {
-    let middle = at.x.to_f32() + PICTURE / 2.0
-    let px = middle - w / 2.0
-    let py = at.y.to_f32() + OVER_HEAD - h
+/// Whether her feet are on the screen `(x, y, w, h)`.
+priv fn stands_on(at: Corner, screen: (f32, f32, f32, f32)) -> bool {
     let (sx, sy, sw, sh) = screen
+    let middle = at.x.to_f32() + PICTURE / 2.0
     let feet = at.y.to_f32() + PICTURE - 1.0
-    if middle >= sx && middle < sx + sw && feet >= sy && feet < sy + sh {
-        // With no room above her, it goes beside her.
-        if py < sy { py = sy; if h > TALLY_H { px = if middle > sx + sw / 2.0 { middle - REACH - w } else { middle + REACH } } }
-        px = std.num.max(std.num.min(px, sx + sw - w), sx)
+    middle >= sx && middle < sx + sw && feet >= sy && feet < sy + sh
+}
+
+/// Puts the counts, `w` by `h`, above the figure's head.
+pub fn place_tally(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) -> Corner {
+    let px = at.x.to_f32() + (PICTURE - w) / 2.0
+    let py = at.y.to_f32() + OVER_HEAD - h
+    if stands_on(at, screen) {
+        px = std.num.max(std.num.min(px, screen.0 + screen.2 - w), screen.0)
+        py = std.num.max(py, screen.1)
     }
     Corner { x: px.to_i64(), y: py.to_i64() }
+}
+
+/// Puts a bubble, `w` by `h` with its tail, beside the figure's head. Also returns whether the tail is on its right.
+pub fn place_bubble(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) -> (Corner, bool) {
+    let middle = at.x.to_f32() + PICTURE / 2.0
+    let left = middle - REACH + TAIL - w
+    let right = middle + REACH - TAIL
+    let py = at.y.to_f32() + BESIDE_HEAD
+    if !stands_on(at, screen) { return (Corner { x: left.to_i64(), y: py.to_i64() }, true) }
+    let (sx, sy, sw, sh) = screen
+    let on_left = left >= sx || right + w > sx + sw
+    let px = std.num.max(std.num.min(if on_left { left } else { right }, sx + sw - w), sx)
+    (Corner { x: px.to_i64(), y: std.num.max(std.num.min(py, sy + sh - h), sy).to_i64() }, on_left)
 }
 
 priv fn chat_with(id: str, status: str, finished: bool, group: str = "") -> Chat {
@@ -73,14 +90,14 @@ test "what waits for the owner goes next, and a chat's newer news replaces its o
     assert std.text.join([n.body.clone() for n in queue], "") == "6345"
 }
 
-test "the note stays by her head and on her screen" {
+test "the counts are over her head and a bubble is beside it, both on her screen" {
     let screen: (f32, f32, f32, f32) = (0.0, 0.0, 1920.0, 1040.0)
-    let above = place_note(Corner { x: 700, y: 480 }, screen, 160.0, 28.0)
-    assert above.x == 900 && above.y == 510
-    let edge = place_note(Corner { x: 1500, y: 480 }, screen, 368.0, 194.0)
-    assert edge.x + 368 <= 1920
-    let high = place_note(Corner { x: 1200, y: -40 }, screen, 368.0, 194.0)
-    assert high.y == 0 && high.x + 368 <= 1480 - 110
-    let other = place_note(Corner { x: 2600, y: 480 }, screen, 160.0, 28.0)
-    assert other.x == 2800
+    let counts = place_tally(Corner { x: 700, y: 480 }, screen, 80.0, 26.0)
+    assert counts.x == 940 && counts.y == 512
+    assert place_tally(Corner { x: 700, y: -60 }, screen, 80.0, 26.0).y == 0
+    assert place_tally(Corner { x: 2600, y: 480 }, screen, 80.0, 26.0).x == 2840
+    let (beside, right) = place_bubble(Corner { x: 1360, y: 480 }, screen, 288.0, 90.0)
+    assert right && beside.x + 288 < 1640 - 90 && beside.y == 552
+    let (flipped, on_right) = place_bubble(Corner { x: -100, y: 480 }, screen, 288.0, 90.0)
+    assert !on_right && flipped.x > 180 + 90
 }

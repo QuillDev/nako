@@ -4,7 +4,7 @@ namespace nako_server
 /// The interface version modules are written for. It changes only when existing modules would break.
 priv const MODULE_VERSION: i64 = 1
 /// What a module may ask Nako for, by the names it lists in `can`.
-priv const MODULE_CAN: [str; 6] = ["images", "store", "timers", "notify", "post", "log"]
+priv const MODULE_CAN: [str; 7] = ["images", "store", "timers", "notify", "post", "log", "channels"]
 priv const SETTING_KINDS: [str; 7] = ["text", "longtext", "number", "switch", "list", "secret", "preset"]
 
 /// Which field of a tool's answer holds the file it made, and which argument says where the file goes.
@@ -18,7 +18,17 @@ pub struct ModuleTimer { pub name: str, pub every_ms: u64 }
 /// of other servers that reach the same service. A host that starts with a dot covers its subdomains too.
 pub struct ModuleService { pub label: str, pub issuer: str, pub signs_in: bool, pub app_sign_in: bool, pub member_tools: bool, pub servers: Vec<str>, pub matches: Vec<str> }
 
-pub struct Manifest { pub name: str, pub title: str, pub version: str, pub run: Vec<str>, pub can: Vec<str>, pub fields: Vec<FieldSpec>, pub tools: Vec<ModuleTool>, pub timers: Vec<ModuleTimer>, pub service: Option<ModuleService> = .None }
+/// The part of a module that runs in the owner's desktop app. Its files are in the module's `client` folder.
+pub struct ModuleClient { pub programs: Vec<ClientProgram>, pub files: Vec<str>, pub can: Vec<str> }
+
+@derive(std.Json)
+pub struct ClientProgram { pub platform: str, pub file: str }
+
+priv const CLIENT_PLATFORMS: [str; 3] = ["windows-x64", "macos-arm64", "linux-x64"]
+/// What a client part may ask the app for.
+priv const CLIENT_CAN: [str; 3] = ["chat", "chats", "channels"]
+
+pub struct Manifest { pub name: str, pub title: str, pub version: str, pub run: Vec<str>, pub can: Vec<str>, pub fields: Vec<FieldSpec>, pub tools: Vec<ModuleTool>, pub timers: Vec<ModuleTimer>, pub service: Option<ModuleService> = .None, pub client: Option<ModuleClient> = .None }
 
 /// `why` is shown in Settings.
 pub struct BadManifest { pub why: str }
@@ -113,6 +123,21 @@ priv fn read_module_service(module: str, v: std.json.Value) -> ModuleService fai
     ModuleService { label: filled_text(v, "label", "\"service\"")?, issuer, signs_in: nako_gateway.json_flag(v, "signs_in"), app_sign_in: nako_gateway.json_flag(v, "app_sign_in"), member_tools, servers, matches }
 }
 
+priv fn read_client(v: std.json.Value) -> ModuleClient fails { BadManifest } {
+    if !v.is_object() { fail bad_manifest("\"client\" must be an object") }
+    let given = nako_gateway.json_get(v, "programs")
+    let programs: Vec<ClientProgram> = []
+    for platform in CLIENT_PLATFORMS { if nako_gateway.json_text(given, platform) is .Some(file) { programs.push(ClientProgram { platform: platform.clone(), file: file.clone() }) } }
+    if programs.len() == 0 { fail bad_manifest("\"client\" needs a program for windows-x64, macos-arm64 or linux-x64") }
+    let files = words_of(v, "files")?
+    let all = files.clone()
+    for p in programs { all.push(p.file.clone()) }
+    for f in all { if !is_asset_name(f) { fail bad_manifest("\"client\": \"$f\" must be the name of a file in the client folder") } }
+    let can = words_of(v, "can")?
+    for one in can { if !CLIENT_CAN.any({ c => c == one }) { fail bad_manifest("\"client\" asks for \"$one\", which this version of Nako doesn't have") } }
+    ModuleClient { programs, files, can }
+}
+
 priv fn no_twins(names: Vec<str>, what: str) fails { BadManifest } {
     for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { fail bad_manifest("$what \"${names[i]}\" is listed twice") } } }
 }
@@ -124,10 +149,14 @@ pub fn read_manifest(name: str, raw: str) -> Manifest fails { BadManifest } {
     if !v.is_object() { fail bad_manifest("module.json must hold an object") }
     let version = nako_gateway.json_get(v, "nako").as_i64() ?? fail bad_manifest("module.json needs \"nako\": $MODULE_VERSION")
     if version != MODULE_VERSION { fail bad_manifest("made for ${if version > MODULE_VERSION { "a newer" } else { "an older" }} version of Nako") }
+    let part = nako_gateway.json_get(v, "client")
+    let client: Option<ModuleClient> = if part.is_null() { .None } else { .Some(read_client(part)?) }
     let run = words_of(v, "run")?
-    if run.len() == 0 || run[0] == "" { fail bad_manifest("module.json needs \"run\"") }
+    if (run.len() == 0 && client.is_none()) || (run.len() > 0 && run[0] == "") { fail bad_manifest("module.json needs \"run\"") }
     let can = words_of(v, "can")?
     for one in can { if !MODULE_CAN.any({ c => c == one }) { fail bad_manifest("it asks for \"$one\", which this version of Nako doesn't have") } }
+    let there = if client is .Some(c) { c.can.contains("channels") } else { false }
+    if there != can.contains("channels") { fail bad_manifest("\"channels\" must be in both \"can\" and the client's \"can\"") }
     let fields = [read_setting(one)? for one in rows_of(v, "settings")?]
     let tools = [read_tool(name, one)? for one in rows_of(v, "tools")?]
     let timers = [read_timer(one)? for one in rows_of(v, "timers")?]
@@ -138,7 +167,8 @@ pub fn read_manifest(name: str, raw: str) -> Manifest fails { BadManifest } {
     if timers.len() > 0 && !can.contains("timers") { fail bad_manifest("timers need \"timers\" in \"can\"") }
     let given = nako_gateway.json_get(v, "service")
     let service: Option<ModuleService> = if given.is_null() { .None } else { .Some(read_module_service(name, given)?) }
-    Manifest { service, name: name.clone(), title: filled_text(v, "title", "module.json")?, version: nako_gateway.json_text(v, "version") ?? "", run, can, fields, tools, timers }
+    if run.len() == 0 && (tools.len() > 0 || timers.len() > 0 || can.len() > 0 || service.is_some()) { fail bad_manifest("tools, timers, \"can\" and \"service\" need \"run\"") }
+    Manifest { client, service, name: name.clone(), title: filled_text(v, "title", "module.json")?, version: nako_gateway.json_text(v, "version") ?? "", run, can, fields, tools, timers }
 }
 
 /// Whether `pattern` is found anywhere in `s`, as in JavaScript.

@@ -74,6 +74,19 @@ impl From<SavedWindowPlacement> for rune::WindowPlacement {
     }
 }
 
+/// A module's client part on this computer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientModule {
+    /// The server it came from. Another server's module never runs because of this entry.
+    pub server: String,
+    pub on: bool,
+    /// The chat it talks in.
+    pub session: Option<String>,
+    /// Where it was put on the desktop.
+    pub at: Option<(i32, i32)>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -88,6 +101,7 @@ pub struct AppConfig {
     /// Show spawned chats indented under the chat that started them.
     pub nest_chats: bool,
     pub last_session: Option<String>,
+    pub client_modules: HashMap<String, ClientModule>,
     /// Chat to the desktop run whose preview was dismissed there.
     pub dismissed_desktops: HashMap<String, String>,
     pub window_placement: Option<SavedWindowPlacement>,
@@ -106,6 +120,7 @@ impl Default for AppConfig {
             notifications: true,
             nest_chats: true,
             last_session: None,
+            client_modules: HashMap::new(),
             dismissed_desktops: HashMap::new(),
             window_placement: None,
         }

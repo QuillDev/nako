@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod client_modules;
 pub mod context;
 pub mod files;
 pub mod local_dive;
@@ -588,6 +589,7 @@ pub struct MiniThreadCache {
     pub refresh_from: Option<i64>,
     pub running: bool,
     pub live: Option<Live>,
+    pub requests: Vec<contracts::PortalRequest>,
     pub loaded: bool,
     pub error: Option<String>,
 }
@@ -729,6 +731,7 @@ pub struct AppState {
     pub machines: crate::machines::Machines,
     pub desktops: DesktopsState,
     pub local_dive: local_dive::LocalDive,
+    pub client: client_modules::ClientModules,
 
     // Images (bundled avatar + antigravity SVG + fetched authenticated chat media)
     pub image_cache: ImageCache,
@@ -897,6 +900,7 @@ impl AppState {
             machines: Default::default(),
             desktops: DesktopsState::default(),
             local_dive: local_dive::LocalDive::default(),
+            client: client_modules::ClientModules::default(),
             image_cache,
             avatar_image,
             antigravity_image,
@@ -1169,6 +1173,10 @@ impl AppState {
 
     pub fn clear_login(&mut self) {
         self.stop_local_dive("Signed out");
+        self.hide_client_chat();
+        for module in self.config.client_modules.values_mut() {
+            module.session = None;
+        }
         self.config.cookie = None;
         self.config.last_session = None;
         self.config.save();
@@ -1190,6 +1198,7 @@ impl AppState {
             fresh.machines.tray = self.machines.tray.take();
         }
         fresh.local_dive.overlay = self.local_dive.overlay.take();
+        fresh.client.panel = self.client.panel.take();
         fresh.backend = self.backend.take();
         fresh.screen = Screen::SignIn;
         fresh.app_update = self.app_update.clone();
@@ -2395,6 +2404,9 @@ impl AppState {
     }
 
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        if tx.window_key() == Some(client_modules::PANEL) {
+            return self.open_in_app(url.to_owned());
+        }
         let origin = self.origin_str();
         if let Some((path, name)) = nako_client_links::preview_link(url, &origin) {
             if !self.owner() {

@@ -8,7 +8,7 @@ pub enum Route {
     LoginOptions, LoginFinish, RegisterOptions, RegisterFinish, Logout, DesktopLink, DesktopSession, Passkeys, RemovePasskey, SetName,
     Errors, Timings, Timeline, Votes, Vote, Inbox, PushSubscribe, Picks, SavePreset, RemovePreset, ToggleFavorite,
     Location, ReportLocation, ClearLocation, Log, LogFilters, LogMessage, LogContext,
-    MachineLoad, Voice, PutVoice, RemoveVoice, VoiceActive, VoiceSpeed, VoiceClip, Speak, VoiceOptions, File, Docs, DocItem, DocAsset, DocSearch,
+    MachineLoad, Voice, PutVoice, RemoveVoice, VoiceActive, VoiceSpeed, VoiceClip, Speak, VoiceOptions, File, Docs, DocItem, DocAsset, DocSearch, ModuleFile,
     Requests, RequestCount, RequestLines, AnswerRequest, InstructRequest,
     Secrets, ReadSecret, PutSecret, CreateSecret, RemoveSecret, Processes, ProcessLog, Environments, StopEnvironment, Commands,
     GetModel, SetModel, ModelOptions, DefaultModel, SetDefaultModel, RefreshModels, SlackJudge, SetSlackJudge, CommentJudge, SetCommentJudge,
@@ -27,7 +27,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 210] = [
+priv const ROUTES: [(http.Method, str, Route); 211] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/review/github", .ReviewEvent),
@@ -154,6 +154,7 @@ priv const ROUTES: [(http.Method, str, Route); 210] = [
     (.Post, "/api/machines/{id}/view", .ViewMachine),
     (.Post, "/api/machines/{id}/video", .VideoMachine),
     (.Get, "/api/modules", .Modules),
+    (.Get, "/api/modules/{name}/client/{file}", .ModuleFile),
     (.Post, "/api/modules/{name}", .SetModule),
     (.Post, "/api/modules/{name}/account", .ModuleAccount),
     (.Get, "/api/usage", .Usage),
@@ -515,6 +516,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .MachineLoad => .Reply(machine_load_reply(realm)?),
         .Voice | .PutVoice | .RemoveVoice | .VoiceActive | .VoiceSpeed => .Reply(answer_voice(route, req, site.home)?),
         .VoiceClip => send_clip(req, request_id, realm, site)?,
+        .ModuleFile => send_module_file(req, request_id, realm, site)?,
         .Log | .LogMessage | .LogContext => .Reply(answer_log(route, req, realm)?),
         _ => .Reply(answer(route, req, by.login != "", realm, site)?),
     }
@@ -680,6 +682,7 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
 /// Applies one client message: which chat it shows, and whether someone is looking.
 pub fn hear(realm: std.sync.Shared<std.sync.Mutex<Realm>>, m: Received) needs { sql.Db } fails { sql.Error } {
     let body = std.json.decode<std.json.Value>(m.text) ?? return
+    if realm.with_mutex({ mut r => hear_modules(mut r, m.client, body) }) { return }
     let watch = body.get("watch") ?? std.json.Value.Bool { value: false }
     let looking = body.get("looking") ?? std.json.Value.Null
     let has_watch = body.get_view("watch").is_some()
@@ -768,7 +771,7 @@ priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, backgro
         follow_servers(site)?
     }
     let frames = take_owed(realm)?
-    realm.with_mutex { mut r => flush_sockets(mut r, frames) }
+    realm.with_mutex { mut r => deliver_mail(mut r); flush_sockets(mut r, frames) }
 }
 
 pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {

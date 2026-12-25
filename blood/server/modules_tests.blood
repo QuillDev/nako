@@ -60,9 +60,13 @@ priv fn own_module(raw: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
 test "a module folder is listed, or says why it can't load" {
     provide { std.sys.MemFs } {
         assert own_module(r#"{"nako":1,"title":"Weather","run":["./weather"]}"#)? == "Weather"
+        assert own_module(r#"{"nako":1,"title":"Only here","client":{"programs":{"windows-x64":"w.exe"}}}"#)? == "Only here"
         for (raw, why) in [
             ("{", "module.json isn't valid JSON"),
             (r#"{"nako":2,"title":"W","run":["./w"]}"#, "made for a newer version of Nako"),
+            (r#"{"nako":1,"title":"W"}"#, "module.json needs \"run\""),
+            (r#"{"nako":1,"title":"W","client":{"programs":{"windows-x64":"w.exe"},"files":["../../nako.db"]}}"#, "\"client\": \"../../nako.db\" must be the name of a file in the client folder"),
+            (r#"{"nako":1,"title":"W","run":["./w"],"can":["channels"]}"#, "\"channels\" must be in both \"can\" and the client's \"can\""),
             (r#"{"nako":1,"title":"W","run":["./w"],"can":["everything"]}"#, "it asks for \"everything\", which this version of Nako doesn't have"),
             (r#"{"nako":1,"title":"W","run":["./w"],"tools":[{"name":"terminal","description":"d","schema":{"type":"object"}}]}"#, "Tool \"terminal\" must start with \"weather_\" and use lowercase letters, numbers and underscores"),
             (r#"{"nako":1,"title":"W","run":["./w"],"settings":[{"key":"n","label":"N","kind":"number","above":0,"default":0}]}"#, "Setting \"n\" has a default that isn't allowed: Too small: expected number to be >0"),

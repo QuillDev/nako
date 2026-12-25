@@ -130,10 +130,13 @@ export const ModuleChoice = z.object({ id, label: text });
 export const ModuleField = z.object({ key: text, label: text, kind: ModuleFieldKind, setup_prompt: text.optional(), destinations: ModuleDestination.array().optional(), accounts: ModuleAccount.array().optional(), choices: ModuleChoice.array().optional() });
 /** A module setting's value: text, longtext, secret and preset are text, switch a flag, list a list of text. */
 export const ModuleValue = z.union([text, z.number(), flag, text.array()]);
+/** The part of a module the desktop app can install. `file` and `files` are names under the module's client route. */
+export const ModuleProgram = z.object({ platform: text, file: text });
+export const ModuleClient = z.object({ programs: ModuleProgram.array(), files: text.array(), can: text.array() });
 /** `settings` holds null for a setting with no saved value and no default. */
 export const ModuleInfo = z.object({
   name: text, title: text, custom: flag.optional(), enabled: flag, error: text.nullable(), fields: ModuleField.array(),
-  settings: z.record(text, ModuleValue.nullable()),
+  settings: z.record(text, ModuleValue.nullable()), client: ModuleClient.optional(),
 });
 export const ModuleChange = z.object({ enabled: flag.optional(), settings: z.record(text, ModuleValue).optional() });
 
@@ -197,6 +200,7 @@ export const endpoints = {
   "POST /api/vault-logins/{id}/remove": { name: "remove_vault_login", response: SecretRemoval },
   "POST /api/vault-logins/import/bitwarden": { name: "import_bitwarden", body: BitwardenImportWrite, response: BitwardenImportResult },
   "GET /api/modules": { name: "list_modules", response: ModuleInfo.array() },
+  "GET /api/modules/{name}/client/{file}": { name: "get_module_file", response: "binary" },
   "POST /api/modules/{name}": { name: "set_module", body: ModuleChange, response: ModuleInfo.array() },
   "POST /api/modules/{name}/account": { name: "module_account", body: ModuleAccountLookup, response: ModuleAccount },
   "GET /api/mcp": { name: "list_mcp_servers", response: McpList },

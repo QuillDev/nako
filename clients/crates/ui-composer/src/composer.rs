@@ -860,6 +860,23 @@ fn editor<'a>(
         .scroll_bar(true)
 }
 
+/// The composer without files, models or dictation, for a chat shown outside the main window.
+pub fn small(
+    k: &Kit,
+    key: &str,
+    draft: &TextEdit,
+    placeholder: &str,
+    on_edit: impl Fn(&mut AppState) -> &mut TextEdit + 'static,
+    submit: fn(&mut AppState, &mut Tx),
+) -> El {
+    let editor = editor(format!("{key}-input"), draft, placeholder, "Message composer")
+        .on_edit(on_edit)
+        .on_submit(submit)
+        .build(k);
+    let send = send_button(k, format!("{key}-send"), "Send message", !draft.text.trim().is_empty(), submit);
+    pill(k, key, editor, None, None, None, send)
+}
+
 fn send_button(
     k: &Kit,
     key: impl Into<String>,

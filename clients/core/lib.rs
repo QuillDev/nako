@@ -300,7 +300,9 @@ pub fn start() {
         let pointer = app.overlay(local_dive::pointer_spec(), local_dive::Pointer::default());
         let drawings = app.overlay(local_dive::drawings_spec(), local_dive::Drawings::default());
         let need = app.overlay(local_dive::need_spec(), local_dive::NeedCard::default());
+        let window = _handle.clone();
         _handle.update(move |s, _| {
+            s.client.panel = Some(ui::client_chat::panel(window));
             s.local_dive.overlay = Some(local_dive::overlay(overlay, pointer, drawings, need));
         });
         app

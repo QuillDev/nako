@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use nako_client_backend_types::{BackendCmd, BackendEvent, DesktopAction, MessageDelivery, Setting};
+use nako_client_backend_types::{BackendCmd, BackendEvent, ClientModuleEvent, DesktopAction, MessageDelivery, Setting};
 use nako_client_contracts as contracts;
 use nako_client_contracts::{AccountSigninPrompt, AccountSigninState};
 use nako_client_links::{ActiveRoute, SettingsPage};
@@ -155,6 +155,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if linked {
                     s.refresh_viewer_chat();
                 }
+                s.client_link_changed();
                 s.machines.refresh_at = 0.0;
             }
             BackendEvent::HubConnected(build) => {
@@ -192,6 +193,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     tx.set_title(format!("{} - Nako", row.title));
                 }
                 s.sessions_loaded = true;
+                s.tell_client_chats();
                 s.connection_settled = true;
                 if first_load
                     && !s.demo_mode
@@ -416,6 +418,10 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if needs_group_refresh {
                     s.send_cmd(BackendCmd::RefreshSessions);
                 }
+                s.tell_client_chats();
+                if s.shows_client_chat(&session) {
+                    s.load_client_chat();
+                }
             }
             BackendEvent::RequestAdded { session, request } => {
                 if let Some(ref mut cur) = s.current
@@ -438,7 +444,10 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 body,
             } => {
                 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-                if s.config.notifications && !rune_notify::app_focused() {
+                if s.config.notifications
+                    && !rune_notify::app_focused()
+                    && !session.as_deref().is_some_and(|id| s.shows_client_chat(id))
+                {
                     let mut note = rune_notify::Notification::new(
                         session.as_deref().unwrap_or("nako-alert"),
                         &title,
@@ -459,6 +468,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                         item.session = to.clone();
                     }
                 }
+                s.move_client_chat(&from, &to);
                 s.invalidate_cached_session(&from);
                 if matches!(&s.route, ActiveRoute::Chat(id) if id == &from) {
                     #[cfg(target_arch = "wasm32")]
@@ -726,6 +736,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if let Some(row) = s.sessions.iter_mut().find(|r| r.id == session) {
                     row.title = title.clone();
                 }
+                s.tell_client_chats();
                 if let Some(ref mut cur) = s.current
                     && cur.session == session
                 {
@@ -802,11 +813,24 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     }
                 }
             }
+            BackendEvent::ModuleMessage(message) => s.message_to_client(message),
+            BackendEvent::ClientModule { name, event } => match event {
+                ClientModuleEvent::Clicked => s.client_clicked(&name),
+                ClientModuleEvent::Moved(x, y) => s.edit_client_module(&name, |module| module.at = Some((x, y))),
+                ClientModuleEvent::Send(message) => s.send_from_client(&name, &message),
+                ClientModuleEvent::Ended(error) => s.client_ended(&name, error),
+                ClientModuleEvent::Told(result) => s.client_told(&name, result),
+            },
             BackendEvent::MiniThreadLoaded {
                 session,
                 opened,
                 since,
             } => {
+                if let Some(to) = opened.moved_to.as_ref().filter(|to| **to != session && s.shows_client_chat(&session)) {
+                    s.move_client_chat(&session, to);
+                    return;
+                }
+                let shown = s.shows_client_chat(&session);
                 let entry = s.mini_threads.entry(session).or_default();
                 let merged = if let Some(from) = since {
                     nako_client_model::merge_session_page(&entry.messages, opened.messages, from)
@@ -820,8 +844,12 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     .or(since);
                 entry.running = opened.running;
                 entry.live = opened.live;
+                entry.requests = opened.requests;
                 entry.loaded = true;
                 entry.error = None;
+                if shown {
+                    s.client_chat_loaded();
+                }
             }
             BackendEvent::MiniThreadFailed { session, error } => {
                 let entry = s.mini_threads.entry(session).or_default();
@@ -1126,6 +1154,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     Ok(list) => {
                         s.settings.modules_unavailable = list.is_none();
                         s.settings.modules = list;
+                        s.sync_client_modules();
                         tx.request_poll();
                     }
                     Err(error) => {
@@ -1158,6 +1187,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
             }
             BackendEvent::ModuleSaved { form, name, list } => {
                 s.settings.modules = Some(list);
+                s.sync_client_modules();
                 if form == s.settings.form && s.editing_module(&name) {
                     s.settings.module_form.saving = false;
                     s.confirm("Settings saved", tx);

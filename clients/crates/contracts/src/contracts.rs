@@ -1233,6 +1233,14 @@ pub enum Frame {
     },
     #[serde(rename = "location.request")]
     LocationRequest,
+    #[serde(rename = "module")]
+    Module {
+        #[serde(deserialize_with = "nonempty")]
+        module: String,
+        #[serde(deserialize_with = "nonempty")]
+        channel: String,
+        data: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2471,6 +2479,13 @@ pub struct ModuleChoice {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleClient {
+    pub programs: Vec<ModuleProgram>,
+    pub files: Vec<String>,
+    pub can: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModuleDestination {
     pub target: String,
     pub label: String,
@@ -2534,6 +2549,28 @@ pub struct ModuleInfo {
     pub error: Option<String>,
     pub fields: Vec<ModuleField>,
     pub settings: std::collections::HashMap<String, Option<ModuleValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub client: Option<ModuleClient>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleList {
+    pub modules: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleProgram {
+    pub platform: String,
+    pub file: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleSend {
+    #[serde(deserialize_with = "nonempty")]
+    pub module: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub channel: String,
+    pub data: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

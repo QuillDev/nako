@@ -79,6 +79,21 @@ pub fn modules_page(s: &AppState, k: &Kit) -> El {
                 )
                 .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.icon_muted)),
         );
+        if s.client_part(&module.name).is_some() {
+            let name = module.name.clone();
+            let on = s.client_on(&name);
+            let switch = Switch::new(on)
+                .label(format!("Use {} on this computer", module.title))
+                .hide_label()
+                .on_toggle(move |s: &mut AppState| s.set_client_module(&name, !on))
+                .build(k);
+            let label = text("On this computer").font(k.ty.text_small).color(k.c.text_muted);
+            list = list
+                .child(el().w_full().pl(18.0).pr(32.0).child(control_row(label, switch)).key(format!("module-client-{}", module.name)))
+                .children(s.client.errors.get(&module.name).map(|error| {
+                    el().pl(18.0).child(nako_client_ui_common::settings_ui::inline_error(error, k))
+                }));
+        }
     }
     list
 }

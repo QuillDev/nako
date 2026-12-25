@@ -30,6 +30,7 @@ priv fn ability_of(method: str) -> str {
         "nako/notify" => "notify",
         "nako/post" => "post",
         "nako/log" => "log",
+        "nako/send" => "channels",
         _ => "",
     }
 }
@@ -45,6 +46,10 @@ pub fn ModuleBoard.take_ask(mut b: ModuleBoard, name: str, id: std.json.Value, m
     let i = b.row(name) ?? return ""
     if ability == "" { return error_line(id, -32601, "Method not found") }
     if !b.rows[i].m.can.contains(ability) { return error_line(id, -32601, "module.json doesn't list \"$ability\" in \"can\"") }
+    if method == "nako/send" {
+        let why = b.send_mail(name, params)
+        return if why == "" { reply_line(id, ("result", std.json.object().finish())) } else { error_line(id, -32000, why) }
+    }
     if b.asks.len() >= MOST_ASKS { return error_line(id, -32000, "Too many requests at once. Nothing was done") }
     b.asks.push(OwnAsk { module: name.clone(), run: b.rows[i].run, id: id.encode(), method: method.clone(), params: params.encode() })
     ""

@@ -89,6 +89,9 @@ export const CreatedConfirmation = z.object({ session: id, confirmation: id, mes
 export const CreatedSession = z.union([CreatedDelivery, CreatedConfirmation]);
 
 export const Watch = z.object({ watch: id.nullable(), looking: flag });
+/** What a window says about modules: the ones it runs a program of, and a message for one. Only the Blood server listens. */
+export const ModuleList = z.object({ modules: text.array() });
+export const ModuleSend = z.object({ module: id, channel: id, data: text });
 export const Mood = z.enum(["needs-you", "working", "idle"]);
 export const Completion = z.enum(["complete", "error"]);
 export const Started = z.object({});
@@ -125,4 +128,5 @@ export const Frame = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("status.synced") }),
   z.object({ kind: z.literal("agent.build"), hermes: AgentBuild }),
   z.object({ kind: z.literal("location.request") }),
+  z.object({ kind: z.literal("module"), module: id, channel: id, data: text }),
 ]);

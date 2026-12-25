@@ -29,7 +29,7 @@ priv struct OwnCall { id: u64, module: str, setup: str, method: str = "tools/cal
 /// Work only the database thread may do.
 priv enum OwnJob { TurnOff { name: str, why: str }, Agree { name: str, asks: str } }
 
-pub struct ModuleBoard { priv rows: Vec<OwnRow> = [], priv calls: Vec<OwnCall> = [], priv count: u64 = 0, priv look: u64 = 0, priv jobs: Vec<OwnJob> = [], priv asks: Vec<OwnAsk> = [], priv replies: Vec<OwnReply> = [], priv send: Option<OwnSend> = .None, priv post_at: i64 = 0 }
+pub struct ModuleBoard { priv rows: Vec<OwnRow> = [], priv calls: Vec<OwnCall> = [], priv count: u64 = 0, priv look: u64 = 0, priv jobs: Vec<OwnJob> = [], priv asks: Vec<OwnAsk> = [], priv replies: Vec<OwnReply> = [], priv send: Option<OwnSend> = .None, priv post_at: i64 = 0, priv mail: Vec<WindowMail> = [] }
 
 pub fn ModuleBoard.row(b: ModuleBoard, name: str) -> Option<u64> {
     for i in 0..b.rows.len() { if b.rows[i].m.name == name { return .Some(i) } }
@@ -62,6 +62,7 @@ priv fn own_asks(m: Manifest) -> str {
     let out = m.can.clone()
     for f in m.fields { if f.kind == "secret" { out.push("secret ${f.label}") } }
     if m.service.is_some() { out.push("teammates' own accounts") }
+    if m.client is .Some(c) { out.push("a program on your computers"); for one in c.can { out.push("${one} on your computers") } }
     nako_gateway.json_strings(out).encode()
 }
 
@@ -115,9 +116,12 @@ priv fn want_own(one: Listed, config: std.json.Value, names: Vec<str>, site: Sit
     .Some(OwnWant { key: own_key(site.home, m), m, setup, secrets: given, block, agreed: agreed.is_some() })
 }
 
+/// Whether it has a program for this server. One with only a client part doesn't.
+priv fn is_run_here(one: Listed) -> bool { if one.own is .Some(m) { m.run.len() > 0 } else { false } }
+
 /// Every module that should run, or none when the settings can't be read now. `only` narrows it to one.
 priv fn wanted_own(site: Site, only: str) -> Option<Vec<OwnWant>> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
-    let own = [l.clone() for l in listed_modules(site.home) if l.own.is_some() && (only == "" || l.spec.name == only)]
+    let own = [l.clone() for l in listed_modules(site.home) if is_run_here(l) && (only == "" || l.spec.name == only)]
     if own.len() == 0 { return .Some([]) }
     let names = vault_names(site.home) ?? return .None
     let out: Vec<OwnWant> = []
@@ -133,7 +137,7 @@ priv fn wanted_own(site: Site, only: str) -> Option<Vec<OwnWant>> needs { nako_s
 /// How many are turned on. Each holds a thread while it runs.
 pub fn own_modules_on(home: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, nako_gateway.Refused } {
     let config = nako_gateway.get_config()?.root
-    listed_modules(home).filter({ l => l.own.is_some() && nako_gateway.json_flag(saved_module(config, l.spec.name), "enabled") }).len()
+    listed_modules(home).filter({ l => is_run_here(l) && nako_gateway.json_flag(saved_module(config, l.spec.name), "enabled") }).len()
 }
 
 /// Brings the board in line with what should run. Answers the modules to start.

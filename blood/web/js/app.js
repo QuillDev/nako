@@ -113,7 +113,11 @@ const js = {
   nako_web_signed_out() { leaving = true; socket?.close(); sound.close(); sound.record(false); sound.call(0, false); screen.open('', '', false) },
   nako_web_alert(sp, sn, tp, tn, bp, bn) {
     const session = words(sp, sn), title = words(tp, tn), body = words(bp, bn)
-    const tell = clicked => { guard(() => pass(encoder.encode(session), (p, n) => wasm.nako_web_alerted(app, clicked, p, n))); wake() }
+    // A blocked notification can fail immediately. Let the current app turn finish before calling back into it.
+    const tell = clicked => queueMicrotask(() => {
+      guard(() => pass(encoder.encode(session), (p, n) => wasm.nako_web_alerted(app, clicked, p, n)))
+      wake()
+    })
     const show = async () => {
       if (!window.Notification || (Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission) !== 'granted') return tell(0)
       const note = new Notification(title, { body, icon: 'nako.png', tag: session || undefined })

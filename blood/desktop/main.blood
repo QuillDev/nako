@@ -33,8 +33,9 @@ priv fn follow_newest(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, was:
             bottom = range.most
             let at = lw.session.scene.scroll_of(id)
             // Content that grew leaves the old offset at the old bottom; only a scroll moves it above.
-            if at < was - 2.0 { s.follow = false }
-            if at >= bottom - 2.0 || s.to_end { s.follow = true }
+            // A slow finger moves it a sixteenth of a point at a time.
+            if at < was - 0.05 { s.follow = false }
+            if at >= bottom - 0.05 || s.to_end { s.follow = true }
             s.to_end = false
             if !s.follow { lw.session.scene.hold_place(id, column_id(), [(column_id().child(was), column_id().child(now)) for (was, now) in s.renamed]) }
             if std.mem.replace(mut s.keep_place, false) { return bottom }

@@ -75,16 +75,20 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
                 scroller.forceFinished(true)
                 speed = VelocityTracker.obtain().apply { addMovement(e) }
                 fromX = e.x; fromY = e.y; lastX = e.x; lastY = e.y
-                // A finger that stops a moving list doesn't press what is under it.
-                held = if (moving) Held.Done else Held.Down
+                // A finger that catches a moving list drags it at once, and doesn't press what is under it.
+                held = if (moving) Held.Scroll else Held.Down
                 point(Phone.MOVE, 0, e.x, e.y)
-                postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
+                if (!moving) postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
             }
             MotionEvent.ACTION_MOVE -> {
-                if (held != Held.Scroll && (held == Held.Down || !scroller.isFinished) && maxOf(abs(e.x - fromX), abs(e.y - fromY)) > slop) {
+                if (held == Held.Down && maxOf(abs(e.x - fromX), abs(e.y - fromY)) > slop) {
                     removeCallbacks(press)
                     held = Held.Scroll
-                    sideways = abs(e.x - fromX) > abs(e.y - fromY)
+                    // A thumb swipes in an arc, so only a clearly flat swipe goes sideways.
+                    sideways = abs(e.x - fromX) > abs(e.y - fromY) * 2
+                    // What it took to tell a swipe from a tap doesn't count, or the list would jump.
+                    lastX += (e.x - fromX).coerceIn(-slop.toFloat(), slop.toFloat())
+                    lastY += (e.y - fromY).coerceIn(-slop.toFloat(), slop.toFloat())
                 }
                 if (held == Held.Scroll) { scroll(e.x - lastX, e.y - lastY); lastX = e.x; lastY = e.y }
             }

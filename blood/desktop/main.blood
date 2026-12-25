@@ -315,6 +315,7 @@ pub struct Lines {
     pub looks: view std.sync.Channel<bool>,
     pub media: view std.sync.Channel<MediaAsk>,
     pub updates: view std.sync.Channel<UpdateAsk>,
+    pub programs: view std.sync.Channel<ProgramAsk>,
 }
 
 /// What the window's loop remembers from one turn to the next.
@@ -459,6 +460,7 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Stat
     if poll_live(mut s) { changed = true }
     poll_player(mut s)
     if poll_app(mut s) { changed = true }
+    for ask in std.mem.replace(mut s.programs.asks, []) { let _ = l.programs.send(ask.clone()) }
     for ask in std.mem.replace(mut s.update_asks, []) { let _ = l.updates.send(ask.clone()) }
     for ask in std.mem.replace(mut s.media_asks, []) { let _ = l.media.send(ask.clone()) }
     // The loop looks for frames this often, which is every one of a 60 a second video.
@@ -536,6 +538,8 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     defer std.sync.Channel.release(move media)
     let updates: std.sync.Channel<UpdateAsk> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move updates)
+    let programs: std.sync.Channel<ProgramAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move programs)
     let calls: std.sync.Channel<CallAsk> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move calls)
     let heard: std.sync.Channel<Heard> = std.sync.Channel.new(0)
@@ -575,6 +579,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, voice, news) } }
         let signer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_signs(signs, news) } }
         let updater = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_updates(own, updates, news) } }
+        let programmer = fork { provide { nako_tls.OpenSsl(test_ca) } { answer_programs(line, here.config, programs, news) } }
         let assets = std.path.parent(here.fonts) ?? "."
         let tray = fork { answer_tray(assets, news, stop) }
         let watcher = fork { if phone { follow_phone(looks, stop) } else { follow_system(desktop, looks, stop) } }
@@ -585,7 +590,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
             s.on_phone = phone
             s.app_version = own.version.clone()
             choose_server(mut s, std.sys.Env.var("NAKO_BLOOD_URL") ?? "", std.sys.Env.var("NAKO_BLOOD_TOKEN") ?? "", test_ca.len() > 0)
-            let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, saves, tabs, desks, views, voice, looks, media, updates }
+            let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, saves, tabs, desks, views, voice, looks, media, updates, programs }
             let done: Option<u8> = .None
             let keys = PhoneKeys {}
             while done is .None { done = turn_window(l, mut r, mut s, mut k); if phone { turn_phone(l, mut r, mut s, mut keys) } }
@@ -606,6 +611,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         voice.close()
         media.close()
         updates.close()
+        programs.close()
         stop.cancel()
         caller.join_ok()
         loader_a.join_ok()
@@ -628,6 +634,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         listener.join_ok()
         signer.join_ok()
         updater.join_ok()
+        programmer.join_ok()
         tray.join_ok()
         alerter.join_ok()
         watcher.join_ok()

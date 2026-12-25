@@ -1,0 +1,192 @@
+/// Installs the programs of modules on this computer and runs them. See "On your computers" in docs/modules.md.
+namespace nako_desktop
+
+pub enum ProgramNews {
+    Clicked,
+    Moved(Corner),
+    /// It couldn't start, or closed by itself.
+    Ended(str),
+}
+
+priv linear struct RunningProgram { name: str, turn: u64, child: std.sys.IoChild, heard: std.bytes.Bytes, owed: std.bytes.Bytes }
+
+priv const MOST_PROGRAM_FILE: u64 = 1_073_741_824
+/// A program that reads nothing for this long loses what it was told.
+priv const MOST_OWED: u64 = 4_194_304
+priv const PROGRAM_TURN_NS: u64 = 20_000_000
+priv const LEAVE_NS: u64 = 3_000_000_000
+
+/// A plain name, so nothing the server sends leads out of the module's folder.
+priv fn is_plain_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 || name.starts_with(".") || name.ends_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// Programs run as the owner, so they come only over https or from this machine.
+priv fn may_install_from(url: str) -> bool {
+    let at = (try std.url.parse(url)).ok() ?? return false
+    at.scheme == "https" || (at.scheme == "http" && (at.host == "localhost" || at.host == "127.0.0.1" || at.host == "[::1]"))
+}
+
+priv fn install_program(server: Server, home: str, p: ProgramStart) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako_windows.C } fails { Refused }
+{
+    if !may_install_from(server.url) { fail Refused { message: "Programs are only installed over https." } }
+    let files = p.files.clone()
+    files.push(p.file.clone())
+    if !is_plain_name(p.name) || files.any({ f => !is_plain_name(f) }) { fail Refused { message: "The server named a file that can't be used." } }
+    let folder = std.path.join(std.path.join(home, "modules"), p.name)
+    if (try std.sys.Fs.make_dir_all(folder)).ok() is .None { fail Refused { message: "Couldn't save it here." } }
+    if std.os.target() is .Windows && !nako_windows.private_folder(folder) { fail Refused { message: "Couldn't keep other people on this computer out of its folder." } }
+    for f in files { fetch_program_file(server, p.name, f, folder, f == p.file)? }
+    folder
+}
+
+/// Downloads one file unless the saved one is still current.
+priv fn fetch_program_file(server: Server, name: str, file: str, folder: str, runs: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
+{
+    let to = std.path.join(folder, file)
+    let ask = http.ClientRequest.get("${server.url}/api/modules/${segment(name)}/client/${segment(file)}").with_max_response_bytes(MOST_PROGRAM_FILE).with_timeout(http.ClientTimeout { total_ms: 600_000, idle_ms: 60_000 })
+    let had = if (try std.sys.Fs.exists(to)).ok() ?? false { (try std.sys.Fs.read_text("$to.etag")).ok() ?? "" } else { "" }
+    if had.len() > 0 { try { ask.headers.set("If-None-Match", had)? } catch { _ => () } }
+    let stream = open_load(server, move ask)?
+    defer http.HttpStream.close(move stream)
+    let status = stream.status().to_u32()
+    if status == 304 { return }
+    if status == 404 { fail Refused { message: "The server doesn't have $file." } }
+    if status != 200 { fail Refused { message: "Couldn't download it (HTTP $status)." } }
+    let tag = stream.header("ETag") ?? ""
+    let part = "$to.part"
+    let _ = try std.sys.Fs.remove(part)
+    // A half-written file never takes the place of a good one.
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, if runs { 0o700 } else { 0o600 })?
+        defer std.sys.Fs.close_quiet(move fd)
+        while stream.next_chunk()? is .Some(chunk) { std.sys.Fs.write_all(fd, chunk)? }
+    } catch {
+        std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove(part); fail Refused { message: "Couldn't save it here." } },
+        _ => { let _ = try std.sys.Fs.remove(part); fail Refused { message: "Couldn't download it. Check your connection." } },
+    }
+    let _ = try std.sys.Fs.remove("$to.etag")
+    if (try std.sys.Fs.rename(part, to)).ok() is .None { fail Refused { message: "Couldn't save it here." } }
+    let _ = try std.sys.Fs.write_atomic("$to.etag", std.bytes.of_str(tag))
+}
+
+priv fn start_program(folder: str, p: ProgramStart, turn: u64) -> RunningProgram needs { std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(folder, p.file)
+    let cmd = std.sys.command(if std.os.target() is .Windows { path.replace("/", "\\") } else { path })
+    std.sys.arg(mut cmd, "nako")
+    if p.at is .Some(at) { std.sys.arg(mut cmd, "${at.x}"); std.sys.arg(mut cmd, "${at.y}") }
+    cmd.cwd = folder.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    RunningProgram { name: p.name.clone(), turn, child: move child, heard: std.bytes.Bytes.new(), owed: std.bytes.Bytes.new() }
+}
+
+/// Closes its input, which asks it to leave, and ends it when it doesn't.
+priv fn end_program(move r: RunningProgram) needs { std.sys.Process } {
+    let RunningProgram { name: _, turn: _, child, heard: _, owed: _ } = move r
+    child.close_stdin()
+    let _ = (try child.wait_within(LEAVE_NS)).ok()
+    std.sys.IoChild.abort(move child)
+}
+
+/// Moves what is waiting both ways. False once the program is gone.
+priv fn turn_program(mut r: RunningProgram, wait_ns: u64) -> bool {
+    if r.owed.len() > 0 {
+        let wrote: Option<u64> = try { .Some(r.child.write_some(r.owed.view_of())?) } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Some(0) } else { .None } }
+        let .Some(n) = wrote else { return false }
+        r.owed.consume(n)
+    }
+    try { r.child.read_stdout_within(mut r.heard, wait_ns)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+}
+
+/// The program's next whole line.
+priv fn take_program_line(mut r: RunningProgram) -> Option<str> {
+    let end = r.heard.view_of().find_index({ c => c == '\n' }) ?? return .None
+    let line = std.text.from_utf8_lossy(r.heard.view_of()[..end]).trim()
+    r.heard.consume(end + 1)
+    .Some(line)
+}
+
+/// What a line says. `.None` for one this app doesn't know.
+pub fn read_program_line(line: str) -> Option<ProgramNews> {
+    if line == "click" { return .Some(.Clicked) }
+    let words = line.split(" ")
+    if words.len() != 3 || words[0] != "at" { return .None }
+    let x = std.num.parse_i64(words[1]) ?? return .None
+    let y = std.num.parse_i64(words[2]) ?? return .None
+    .Some(.Moved(Corner { x, y }))
+}
+
+test "a program's lines are read, and ones from a newer program are skipped" {
+    assert read_program_line("click") is .Some(.Clicked)
+    assert read_program_line("at -12 340") is .Some(.Moved(at)) && at == Corner { x: -12, y: 340 }
+    for line in ["", "at 1", "at a b", "at 1 2 3", "dance"] { assert read_program_line(line) is .None }
+}
+
+test "only plain names are installed, over https or from this machine" {
+    for name in ["nako.exe", "model.vrm", "a-b_c.1"] { assert is_plain_name(name) }
+    for name in ["", ".", "..", "../x", "a/b", "a\\b", "c:x", "x.", "a b"] { assert !is_plain_name(name) }
+    for url in ["https://portal.example.test", "http://127.0.0.1:8080", "http://localhost:1"] { assert may_install_from(url) }
+    for url in ["http://portal.example.test", "http://127.0.0.1.example.test", "http://localhost.example.test", "ftp://localhost", ""] { assert !may_install_from(url) }
+}
+
+/// Runs every program until `asks` closes. A login's programs end with it.
+pub fn answer_programs(line: std.sync.Shared<std.sync.Mutex<Server>>, home: str, asks: std.sync.Channel<ProgramAsk>, news: std.sync.Channel<News>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako_windows.C }
+{
+    let all: Vec<RunningProgram> = Vec.new_linear()
+    let open = true
+    while open {
+        let server = server_on(line)
+        // With none running there is nothing to poll, so wait for the next ask.
+        let next: Option<ProgramAsk> = if all.len() == 0 {
+            match try asks.recv() { .Ok(a) => .Some(a), .Err(_) => { open = false; .None } }
+        } else {
+            match asks.try_recv() { .Ok(a) => .Some(a), .Err(why) => { if why is .Closed { open = false }; .None } }
+        }
+        if next is .Some(ask) {
+            server = server_on(line)
+            match ask {
+                .Start(p) => {
+                    let failed = try {
+                        let folder = install_program(server, home, p)?
+                        all.push_linear(start_program(folder, p, server.turn)?)
+                        ""
+                    } catch {
+                        Refused { message, .. } => message,
+                        std.sys.IoError { .. } => "Couldn't start it.",
+                    }
+                    if failed.len() > 0 { tell(line, server, news, News.Program { name: p.name.clone(), what: .Ended(failed) }) }
+                },
+                .Stop(name) => {
+                    let i: u64 = 0
+                    while i < all.len() { if all[i].name == name { if (try all.swap_remove(i)) is .Ok(r) { end_program(move r) } } else { i += 1 } }
+                },
+                .Line { name, text } => for r in mut all { if r.name == name && r.owed.len() < MOST_OWED { r.owed.push_str(text); r.owed.push_str("\n") } },
+            }
+        }
+        let i: u64 = 0
+        while i < all.len() {
+            let stale = all[i].turn != server.turn
+            let here = !stale && turn_program(mut all[i], PROGRAM_TURN_NS / all.len())
+            let bye = false
+            while take_program_line(mut all[i]) is .Some(said) {
+                if said == "bye" { bye = true } else if read_program_line(said) is .Some(what) { tell(line, server, news, News.Program { name: all[i].name.clone(), what }) }
+            }
+            if here && !bye { i += 1; continue }
+            let name = all[i].name.clone()
+            if (try all.swap_remove(i)) is .Ok(r) { end_program(move r) }
+            if !stale { tell(line, server, news, News.Program { name, what: .Ended("It closed by itself. Turn it off and on to try again.") }) }
+        }
+    }
+    Vec.drain_with(move all, { move r => end_program(move r) })
+}

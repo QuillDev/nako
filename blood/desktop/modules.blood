@@ -20,7 +20,7 @@ pub struct ModuleField {
 }
 
 @derive(std.Json)
-pub struct ModuleInfo { pub name: str, pub title: str, pub custom: bool = false, pub enabled: bool, pub error: Option<str>, pub fields: Vec<ModuleField> = [], pub settings: Map<str, std.json.Value> = Map.new() }
+pub struct ModuleInfo { pub name: str, pub title: str, pub custom: bool = false, pub enabled: bool, pub error: Option<str>, pub fields: Vec<ModuleField> = [], pub settings: Map<str, std.json.Value> = Map.new(), pub client: Option<ModuleClient> = .None }
 
 /// A multi-line box and what's typed in it.
 pub struct TextBox { pub text: str = "", pub edit: Editor = Editor {} }
@@ -47,6 +47,8 @@ pub struct ModuleForm {
 pub enum ModuleOp {
     Open(str),
     Toggle { name: str, on: bool },
+    /// Turns its program on or off on this computer.
+    Here { name: str, on: bool },
     Flag { key: str, on: bool },
     Order { key: str, items: Vec<str> },
     Pick { key: str, id: str },
@@ -164,6 +166,7 @@ pub fn act_module(mut s: State, move op: ModuleOp) -> Vec<Ask> needs { std.sys.C
             s.set.error = ""
             s.tab_asks.push(.SetModule { turn: 0, name, turning_on: on, body: "{\"enabled\":$on}" })
         },
+        .Here { name, on } => set_here(mut s, name, on),
         .Flag { key, on } => s.set.module.values.insert(key, .Bool { value: on }),
         .Order { key, items } => s.set.module.values.insert(key, list_value(items)),
         .Pick { key, id } => { s.set.unfolded = ""; s.set.module.values.insert(key, text_value(id)) },

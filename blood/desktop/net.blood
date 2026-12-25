@@ -162,6 +162,8 @@ pub enum News {
     /// The new build is in place, so close and start it.
     Relaunch,
     Groups { groups: Vec<ChatGroup> },
+    /// From a module's program on this computer.
+    Program { name: str, what: ProgramNews },
     Idle { group: str, result: IdleResult },
     Speaking { id: u64, secs: u64, level: f32 },
     Heard { id: u64, text: str },

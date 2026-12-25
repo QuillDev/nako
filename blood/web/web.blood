@@ -132,7 +132,7 @@ priv linear struct Channels {
     signs: std.sync.Channel<nako_desktop.SignAsk>, alerts: std.sync.Channel<nako_desktop.Alert>, asks: std.sync.Channel<nako_desktop.Ask>, pages: std.sync.Channel<nako_desktop.Ask>,
     news: std.sync.Channel<nako_desktop.News>, watch: std.sync.Channel<str>, links: std.sync.Channel<str>, files: std.sync.Channel<nako_desktop.FileAsk>, tabs: std.sync.Channel<nako_desktop.TabAsk>,
     desks: std.sync.Channel<nako_desktop.DeskAsk>, views: std.sync.Channel<nako_desktop.ViewAsk>, voice: std.sync.Channel<nako_desktop.VoiceAsk>, looks: std.sync.Channel<bool>,
-    media: std.sync.Channel<nako_desktop.MediaAsk>, updates: std.sync.Channel<nako_desktop.UpdateAsk>,
+    media: std.sync.Channel<nako_desktop.MediaAsk>, updates: std.sync.Channel<nako_desktop.UpdateAsk>, programs: std.sync.Channel<nako_desktop.ProgramAsk>,
 }
 
 /// What the microphone has heard. `id` is 0 while it's off.
@@ -247,7 +247,7 @@ priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs 
 }
 
 priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
-    let l = nako_desktop.Lines { line: ch.line, signs: ch.signs, alerts: ch.alerts, asks: ch.asks, pages: ch.pages, news: ch.news, watch: ch.watch, links: ch.links, files: ch.files, saves: ch.files, tabs: ch.tabs, desks: ch.desks, views: ch.views, voice: ch.voice, looks: ch.looks, media: ch.media, updates: ch.updates }
+    let l = nako_desktop.Lines { line: ch.line, signs: ch.signs, alerts: ch.alerts, asks: ch.asks, pages: ch.pages, news: ch.news, watch: ch.watch, links: ch.links, files: ch.files, saves: ch.files, tabs: ch.tabs, desks: ch.desks, views: ch.views, voice: ch.voice, looks: ch.looks, media: ch.media, updates: ch.updates, programs: ch.programs }
     let done = nako_desktop.turn_window(l, mut m.r, mut m.s, mut m.k)
     while ch.asks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
     while ch.pages.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
@@ -262,6 +262,7 @@ priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_d
     while ch.voice.try_recv() is .Ok(ask) { take_voice(ch, mut m, ask) }
     while ch.media.try_recv() is .Ok(ask) { take_media(ch, ask) }
     while ch.updates.try_recv() is .Ok(_) {}
+    while ch.programs.try_recv() is .Ok(_) {}
     let page: str = if m.s.modal is .Page { file } { "${m.s.origin}${nako_desktop.file_url(file, false)}" } else { "" }
     if page != m.page { m.page = page; Js.page(m.page, nako_desktop.PAGE_BAR.to_f64()) }
     if !m.out && m.s.screen != .Main { m.out = true; Js.signed_out() }
@@ -270,7 +271,7 @@ priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_d
 
 priv fn drop_app(move app: App) {
     let App { ch, .. } = move app
-    let Channels { line, signs, alerts, asks, pages, news, watch, links, files, tabs, desks, views, voice, looks, media, updates } = move ch
+    let Channels { line, signs, alerts, asks, pages, news, watch, links, files, tabs, desks, views, voice, looks, media, updates, programs } = move ch
     std.sync.Shared.release_mutex(move line)
     std.sync.Channel.release(move signs)
     std.sync.Channel.release(move alerts)
@@ -287,6 +288,7 @@ priv fn drop_app(move app: App) {
     std.sync.Channel.release(move looks)
     std.sync.Channel.release(move media)
     std.sync.Channel.release(move updates)
+    std.sync.Channel.release(move programs)
 }
 
 @export("nako_web_open")
@@ -300,7 +302,7 @@ pub fn open(origin: [u8]) -> u64 {
         s.server = nako_desktop.Server { url, cookie: "browser", turn: 1 }
         s.screen = .Main
         let seen = s.server.clone()
-        let ch = Channels { line: std.sync.Shared.new_mutex(s.server.clone()), signs: std.sync.Channel.new(0), alerts: std.sync.Channel.new(0), asks: std.sync.Channel.new(0), pages: std.sync.Channel.new(0), news: std.sync.Channel.new(0), watch: std.sync.Channel.new(0), links: std.sync.Channel.new(0), files: std.sync.Channel.new(0), tabs: std.sync.Channel.new(0), desks: std.sync.Channel.new(0), views: std.sync.Channel.new(0), voice: std.sync.Channel.new(0), looks: std.sync.Channel.new(0), media: std.sync.Channel.new(0), updates: std.sync.Channel.new(0) }
+        let ch = Channels { line: std.sync.Shared.new_mutex(s.server.clone()), signs: std.sync.Channel.new(0), alerts: std.sync.Channel.new(0), asks: std.sync.Channel.new(0), pages: std.sync.Channel.new(0), news: std.sync.Channel.new(0), watch: std.sync.Channel.new(0), links: std.sync.Channel.new(0), files: std.sync.Channel.new(0), tabs: std.sync.Channel.new(0), desks: std.sync.Channel.new(0), views: std.sync.Channel.new(0), voice: std.sync.Channel.new(0), looks: std.sync.Channel.new(0), media: std.sync.Channel.new(0), updates: std.sync.Channel.new(0), programs: std.sync.Channel.new(0) }
         match move std.hot.try_box_new<App>(App { ch: move ch, main: Main { r, s, k, view: View { server: seen } } }) { .Ok(id) => id, .Err(app) => { drop_app(move app); 0 } }
     }
 }

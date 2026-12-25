@@ -414,6 +414,9 @@ pub struct State {
     pub blocks: Vec<Block> = [],
     /// The messages of the thread open in the message box.
     pub mini_blocks: Vec<Block> = [],
+    /// The modules the server has, as last heard.
+    pub offered: Vec<ModuleInfo> = [],
+    pub programs: Programs = Programs {},
     /// Set when `blocks` no longer match the page, so the window rebuilds them before drawing.
     pub stale: bool = true,
     pub expanded: Set<str> = Set.new(),
@@ -1383,6 +1386,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .AppUpdated(update) => heard_update(mut s, move update),
         .Relaunch => { s.relaunch = true; s.closing = true },
         .Groups { groups } => s.groups = move groups,
+        .Program { name, what } => return heard_program(mut s, name, what),
         .Idle { group, result } => {
             if group != s.dock.group { return [] }
             s.dock.busy = false

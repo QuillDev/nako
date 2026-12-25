@@ -1,10 +1,15 @@
 package bot.nako.blood
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -76,6 +81,39 @@ object Phone {
     }
 
     fun chosen(uris: List<Uri>) { Thread { picked.offer(uris, 5, TimeUnit.SECONDS) }.start() }
+
+    private const val RATE = 16_000
+    private const val PIECE = RATE * 2 * 80 / 1000
+    private val answered = SynchronousQueue<Boolean>()
+    private var recorder: AudioRecord? = null
+
+    /** Turns the microphone on or off. 1 when it did, -1 when the owner said no. */
+    @JvmStatic fun microphone(on: Boolean): Int {
+        recorder?.release()
+        recorder = null
+        if (!on) return 1
+        val at = activity ?: return 0
+        if (at.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            while (answered.poll() != null) { /* An answer nobody waited for. */ }
+            at.runOnUiThread { at.askMicrophone() }
+            if (answered.poll(2, TimeUnit.MINUTES) != true) return -1
+        }
+        val least = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(least * 2, PIECE * 4))
+        val started = mic.state == AudioRecord.STATE_INITIALIZED && runCatching { mic.startRecording() }.isSuccess && mic.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        if (!started) { mic.release(); return 0 }
+        recorder = mic
+        return 1
+    }
+
+    fun allowed(yes: Boolean) { Thread { answered.offer(yes, 5, TimeUnit.SECONDS) }.start() }
+
+    /** The next 80 ms of sound, or nothing once the microphone stopped. */
+    @JvmStatic fun hear(@Suppress("UNUSED_PARAMETER") on: Boolean): ByteArray {
+        val piece = ByteArray(PIECE)
+        val n = recorder?.read(piece, 0, PIECE) ?: 0
+        return if (n > 0) piece.copyOf(n) else ByteArray(0)
+    }
 
     private fun name(at: Context, uri: Uri): String? =
         at.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use {

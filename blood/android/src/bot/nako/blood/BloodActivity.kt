@@ -1,7 +1,9 @@
 package bot.nako.blood
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
@@ -95,6 +97,12 @@ class BloodActivity : Activity() {
         Phone.chosen(if (result != RESULT_OK) emptyList() else if (many != null) List(many.itemCount) { many.getItemAt(it).uri } else listOfNotNull(data?.data))
     }
 
+    fun askMicrophone() = requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
+
+    override fun onRequestPermissionsResult(code: Int, names: Array<out String>, results: IntArray) {
+        if (code == MICROPHONE) Phone.allowed(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+    }
+
     /** Fonts and pictures are read by path, so they are copied out once for each installed version. */
     private fun unpack(): File {
         val to = File(filesDir, "things")
@@ -109,5 +117,5 @@ class BloodActivity : Activity() {
         return to
     }
 
-    private companion object { const val PICK = 1 }
+    private companion object { const val PICK = 1; const val MICROPHONE = 2 }
 }

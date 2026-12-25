@@ -8,8 +8,11 @@ priv const HAND_LOOK_NS: u64 = 100_000_000
 /// How long a server that handed over stays for requests already on their way to it.
 priv const LINGER_NS: u64 = 5_000_000_000
 
+/// How long it stays after its last turn, so the next server can read how that ended.
+priv const LAST_WORDS_NS: u64 = 3_000_000_000
+
 /// `lease` is the home lock's descriptor, or -1. `left` is when the next server took over, or 0.
-pub struct HandoverDesk { pub lease: i32 = -1, pub on: bool = false, look: u64 = 0, named: bool = false, eased: bool = false, given: bool = false, pub left: u64 = 0 }
+pub struct HandoverDesk { pub lease: i32 = -1, pub on: bool = false, look: u64 = 0, named: bool = false, eased: bool = false, given: bool = false, pub left: u64 = 0, busy_at: u64 = 0 }
 
 /// `next` says another live server asked for the work, `passes` that no job or pass runs here, and `quiet` that nothing more is heard here.
 pub struct HandNow { pub holds: bool, pub next: bool, pub eased: bool, pub given: bool, pub passes: bool, pub quiet: bool }
@@ -94,7 +97,8 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
         let left = realm.with_mutex({ mut r => r.handover.left })
         if left == 0 || now < left + 1_000_000_000 { return action }
         send_windows_on(realm)
-        let done = now >= left + LINGER_NS && Gateway.busy().len() == 0 && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat)
+        if Gateway.busy().len() > 0 { realm.with_mutex { mut r => r.handover.busy_at = now } }
+        let done = now >= left + LINGER_NS && now >= realm.with_mutex({ mut r => r.handover.busy_at }) + LAST_WORDS_NS && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat)
         if done { std.sys.Stdio.eprintln("handover: done here, stopping"); http.TickAction.Stop } else { action }
     }
 }

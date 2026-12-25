@@ -105,6 +105,8 @@ pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, to
 /// Passes on what the hub told people about the owner's own chats, and answers waiting workers. Runs on the database thread.
 pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     for (session, title, body) in realm.with_mutex({ mut r => std.mem.replace(mut r.hub.phone_alerts, []) }) {
+        // The server that took over tells people now.
+        if realm.with_mutex({ mut r => r.handover.left > 0 }) { continue }
         let mine = try { match owner_session(session)? { .Some(row) => row.source == "portal", .None => false } } catch { _ => false }
         if !mine { continue }
         queue_push(realm, site, session, title, body)

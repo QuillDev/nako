@@ -108,6 +108,7 @@ pub fn answer_peer(req: http.Request, request: u64, realm: std.sync.Shared<std.s
             json_reply(open)
         }
         "asks" => json_reply(open_asks(realm)?),
+        "turns" => json_reply(realm.with_mutex({ mut r => r.hub.turns_here() })),
         _ => fail refuse("Unknown control call"),
     })
 }

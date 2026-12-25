@@ -29,6 +29,8 @@ pub struct Hub {
     pub unread: Set<str>,
     pub titles: Map<str, str>,
     pub running: Set<str>,
+    /// Running chats whose turn another server has, by session, with what was last shown of each.
+    pub mirrored: Map<str, str>,
     pub queued: Map<str, Vec<QueuedMessage>>,
     pub requests: Map<str, Held>,
     pub command_turns: Set<str>,
@@ -49,7 +51,7 @@ pub struct Hub {
 
 pub fn Hub.new() -> Hub {
     Hub {
-        viewers: Map.new(), status: Map.new(), unread: Set.new(), titles: Map.new(), running: Set.new(), queued: Map.new(),
+        viewers: Map.new(), status: Map.new(), unread: Set.new(), titles: Map.new(), running: Set.new(), mirrored: Map.new(), queued: Map.new(),
         requests: Map.new(), command_turns: Set.new(), owed: [], connected: true, build: .None, progress: Map.new(), turn_sessions: Map.new(),
         started_in: Map.new(), last_text: Map.new(), settling: [], sticker: .None, next_client: 1, phone_alerts: [],
     }
@@ -264,6 +266,7 @@ priv fn follow(mut h: Hub, chat: str, session: str) {
 }
 
 pub fn Hub.turn_started(mut h: Hub, chat: str, session: str) {
+    let _ = h.mirrored.shift_remove(session)
     let was = h.started_in.lookup(chat) ?? ""
     h.started_in.insert(chat.clone(), session.clone())
     if was != "" && was != session && h.running.contains(was) {
@@ -392,8 +395,8 @@ pub fn Hub.settle(mut h: Hub, id: str) {
     if held.elsewhere && !h.running.contains(held.session) { drop_status(mut h, held.session) } else { h.set_status(held.session, WORKING, false) }
 }
 
-/// All questions open on the other servers. Their own server notifies about them.
-pub fn Hub.peer_requests(mut h: Hub, open: Vec<Held>) {
+/// All questions open on the other servers. `tells` says this server notifies about them, else their own does.
+pub fn Hub.peer_requests(mut h: Hub, open: Vec<Held>, tells: bool = false) {
     for id in h.requests.keys() {
         if (h.requests.lookup(id) ?? continue).elsewhere && !open.any({ o => o.request.id == id }) { h.settle(id) }
     }
@@ -402,7 +405,47 @@ pub fn Hub.peer_requests(mut h: Hub, open: Vec<Held>) {
         h.requests.insert(o.request.id.clone(), o.clone())
         h.set_status(o.session, NEEDS_YOU, false)
         tell_watchers(mut h, o.session, Frame.Request { session: o.session.clone(), request: o.request.clone() })
+        if tells { h.notify(o.session, "needs your ok") }
     }
+}
+
+// Turns another server has
+
+/// Every turn of this server, running or ended, for the other one to show.
+pub fn Hub.turns_here(h: Hub) -> Vec<PeerTurn> {
+    let out: Vec<PeerTurn> = []
+    for session in h.running.items_view() {
+        if !h.mirrored.contains(session) { out.push(PeerTurn { session: session.clone(), status: WORKING.clone(), live: h.live_turn(session) ?? LiveTurn { messages: [], tools: [] }, queued: h.queued.lookup(session) ?? [] }) }
+    }
+    for session in h.status.keys() {
+        let status = h.status.lookup(session) ?? continue
+        if (status == DONE || status == FAILED) && !h.running.contains(session) { out.push(PeerTurn { session: session.clone(), status, live: LiveTurn { messages: [], tools: [] }, queued: [] }) }
+    }
+    out
+}
+
+/// Shows a turn as far as the other server has got.
+pub fn Hub.mirror(mut h: Hub, t: PeerTurn) {
+    if h.running.contains(t.session) && !h.mirrored.contains(t.session) { return }
+    let payload = std.json.encode(SyncedTurn { running: true, live: t.live.clone(), queued: t.queued.clone() })
+    if h.mirrored.lookup(t.session) == .Some(payload.clone()) { return }
+    h.mirrored.insert(t.session.clone(), payload.clone())
+    let _ = h.running.insert(t.session.clone())
+    h.progress.insert(t.session.clone(), Progress { messages: t.live.messages.clone(), tools: t.live.tools.clone() })
+    h.queued.insert(t.session.clone(), t.queued.clone())
+    if !h.asked(t.session) { h.set_status(t.session, WORKING, false) }
+    event(mut h, t.session, "turn.synced", payload)
+}
+
+/// Ends a turn shown for another server. `tells` says this server notifies about it.
+pub fn Hub.mirror_over(mut h: Hub, session: str, failed: bool, quiet: bool, tells: bool, reply: str) {
+    if h.mirrored.shift_remove(session).is_none() { return }
+    end_turn(mut h, session)
+    h.set_status(session, if failed { FAILED } else { DONE }, quiet)
+    event(mut h, session, "message.complete", std.json.encode(Completed { status: if failed { "error" } else { "complete" } }))
+    if quiet || !tells { return }
+    let said = preview(reply)
+    h.notify(session, if failed { "hit an error" } else if said == "" { "done" } else { said })
 }
 
 pub fn Hub.requests_here(h: Hub) -> Vec<Held> { [held.clone() for held in h.requests.values_view() if !held.elsewhere] }

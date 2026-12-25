@@ -2,7 +2,7 @@
 python3 compare/desk_dive.py <server binary>"""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import base64,hashlib,http.server,json,os,shutil,signal,socket,sqlite3,struct,subprocess,sys,tempfile,threading,time,urllib.error,urllib.request
-here=os.path.dirname(os.path.abspath(__file__)); top=tempfile.mkdtemp(prefix="nd-",dir="/tmp"); home=top+"/home"; user=top+"/user"; run=top+"/run"; desks=user+"/.local/share/nako-desks"; bad=0
+top=tempfile.mkdtemp(prefix="nd-",dir="/tmp"); home=top+"/home"; user=top+"/user"; run=top+"/run"; desks=user+"/.local/share/nako-desks"; bad=0
 ID="11111111-1111-4111-8111-111111111111"
 def free():
     with socket.socket() as s: s.bind(("127.0.0.1",0)); return s.getsockname()[1]
@@ -124,7 +124,7 @@ w=http.server.ThreadingHTTPServer(("127.0.0.1",0),H); threading.Thread(target=w.
 print(json.dumps(dict(type="ready",url=f"http://127.0.0.1:{{w.server_port}}",token="made-up")),flush=True)
 sys.stdin.read()
 ''',0o755)
-json.dump({"MADE_UP_VOICE":"made-up-key"},open(top+"/s.json","w")); subprocess.run(["bun",here+"/secrets.ts","make",top+"/s.json",home],check=True)
+offline.put_secrets(home, {"MADE_UP_VOICE":"made-up-key"})
 def call(p,b=None,token="made-up"):
     try:
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{p}",None if b is None else json.dumps(b).encode(),{"authorization":"Bearer "+token,"content-type":"application/json"}),timeout=20) as a: return a.status,json.loads(a.read())

@@ -2,10 +2,9 @@
 With "off" it runs without background work and ends before the parts that need it."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import base64, hashlib, http.server, json, os, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-server-"); home = top + "/home"
+top = tempfile.mkdtemp(prefix="nako-server-"); home = top + "/home"
 os.makedirs(home); os.makedirs(top + "/w"); KEY = "fake_live_0123456789"; bad = 0; seen = []; calls = []
-json.dump({"FAKE_KEY": KEY}, open(top + "/s.json", "w"))
-subprocess.run(["bun", here + "/secrets.ts", "make", top + "/s.json", home], check=True)
+offline.put_secrets(home, {"FAKE_KEY": KEY})
 def tool(id, **args): return {"tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": "terminal", "arguments": json.dumps(args)}}]}
 # Chosen by the first word of the newest user message; the round is how many tool results follow it.
 SCRIPTS = {
@@ -369,38 +368,29 @@ try:
     big, _ = new("quick hi"); idle(big); write("update sessions set provider='openrouter', model='claude-sonnet-5-5' where id=?", big); say(big, "halfway there"); idle(big); seen.clear(); say(big, "also this"); idle(big)
     check("a chat measured at half of a 1M window stays", not moved(big) and len(seen) == 1 and seen[0]["model"] == "claude-sonnet-5-5" and rows(big)[-1][1] == "Heard you", [len(seen), rows(big)])
     pick("gemini", "gemini-2.5-pro"); check("a picked model that can't run says so instead of switching", calls == [] and "No credentials configured" in rows(s)[-1][1], [calls, rows(s)[-1]])
-    # The group, preset and thread tools, against the TypeScript's own on the same server.
+    # The group, preset and thread tools.
     write("insert or replace into kv values('portal:model_presets', ?)", json.dumps([{"id": "p1", "name": "Coding", "pick": {"provider": "openrouter", "model": "made/up"}}]))
     SCRIPTS["[From"] = [[{"content": "Quick"}]]
     def use(s, *asked):
         """Has a chat make these calls. Answers what each gave."""
         SCRIPTS["usetools"] = [[{"tool_calls": [{"index": 0, "id": "u", "type": "function", "function": {"name": "tool_call", "arguments": json.dumps({"calls": [{"name": n, "arguments": a} for n, a in asked]})}}]}], [{"content": "Used"}]]
         say(s, "usetools now"); idle(s); v = json.loads([r[1] for r in rows(s) if r[0] == "tool"][-1]); return v["results"] if len(asked) > 1 else v.get("results", [v])
-    def ids(v):
-        """Without what differs from run to run."""
-        if isinstance(v, dict): return {k: "?" if k in ("id", "now", "last_active", "updated_at", "created_at", "age") else ids(x) for k, x in v.items()}
-        return sorted((ids(x) for x in v), key=lambda x: str(x.get("title", "")) if isinstance(x, dict) else "") if isinstance(v, list) else v
     lead, _ = new("quick lead"); idle(lead); helper, _ = new("quick helper"); idle(helper); open(home + "/local-url", "w").write(f"http://127.0.0.1:{local}\n")
-    G = [("group_create", {"name": "Work \u00e9 x", "color": "blue", "goal": "ship it", "lead_session": lead}), ("group_add", {"group": "Made", "create": True, "color": "red", "sessions": [helper]}), ("group_add", {"group": "made", "create": True}), ("group_list", {}), ("group_overview", {"group": "Work \u00e9 x"}),
+    groups = [("group_create", {"name": "Work \u00e9 x", "color": "blue", "goal": "ship it", "lead_session": lead}), ("group_add", {"group": "Made", "create": True, "color": "red", "sessions": [helper]}), ("group_add", {"group": "made", "create": True}), ("group_list", {}), ("group_overview", {"group": "Work \u00e9 x"}),
          ("group_update", {"group": "Made", "name": "Made up", "lead_session": helper, "goal": "g"}), ("group_update", {"group": "Made up", "lead_session": None, "goal": ""}), ("group_thread_update", {"task_state": "waiting", "summary": "on CI", "links": [{"label": "PR", "url": "https://x.example/1", "kind": "pr"}]}), ("group_thread_update", {"session": helper, "task_state": "done"}),
-         ("group_overview", {"group": "Made up"}), ("group_thread_update", {"task_state": None, "summary": None, "links": []}), ("group_thread_update", {"session": helper, "task_state": None}), ("group_remove", {"sessions": [helper]}), ("group_remove", {}), ("group_overview", {"group": "nope"}), ("group_delete", {"group": "Made up"}), ("group_delete", {"group": "Work \u00e9 x"}), ("group_list", {}),
-         ("group_thread_update", {"task_state": "nope"}), ("group_thread_update", {"summary": 5}), ("group_update", {"group": "g", "lead_session": 5}), ("group_create", {"name": "a", "color": "pink"}), ("group_create", {"name": ""}), ("group_thread_update", {"links": [{"label": "a"}]}), ("group_thread_update", {"links": [{"label": "a", "url": "ftp://x"}]}),
-         ("spawn_thread", {"brief": "x", "preset": "  "}), ("spawn_thread", {"brief": "x", "reply_to": "email:x"}), ("spawn_thread", {"brief": "x", "rules": "r" * 4001}), ("spawn_thread", {}),
-         ("preset_manage", {"action": "list"}), ("preset_manage", {"action": "create", "name": "Extra", "instructions": "Be brief.", "pick": {"provider": "openrouter", "model": "made/up"}}), ("preset_manage", {"action": "edit", "preset": "extra", "name": "Extra 2", "pick": {"effort": "low"}}), ("preset_manage", {"action": "remove", "preset": "Extra 2"}), ("preset_manage", {"action": "remove", "preset": "nope"}), ("preset_manage", {"action": "create", "name": "Bad"}),
-         ("preset_manage", {"action": "guess"}), ("tool_describe", {})]
-    names = ["spawn_thread", "preset_manage", *(f"group_{x}" for x in ("list", "overview", "create", "update", "thread_update", "delete", "add", "remove"))]; G = G[:-1]
-    json.dump(G, open(top + "/calls.json", "w"))
-    def original(calls_path): return json.loads(subprocess.run(["bun", here + "/portal_tools.ts", home, calls_path, lead], capture_output=True, text=True, check=True).stdout)
-    # The chat that calls is working in one run and at rest in the other, so its state is compared by itself.
-    def settle(v):
-        if isinstance(v, dict): return {k: "?" if k in ("status", "running", "counts", "child_counts", "elapsed", "last_text", "preview", "snippet", "message_count") else settle(x) for k, x in v.items()}
-        return [settle(x) for x in v] if isinstance(v, list) else v
-    theirs = original(top + "/calls.json"); ours = use(lead, *G); wrong = [(g, a, b) for g, a, b in zip(G, theirs, ours) if settle(ids(a)) != settle(ids(b))]
-    check("the group and preset tools answer as the TypeScript's do", len(theirs) == len(ours) == len(G) and not wrong, wrong)
+         ("group_overview", {"group": "Made up"}), ("group_thread_update", {"task_state": None, "summary": None, "links": []}), ("group_thread_update", {"session": helper, "task_state": None}), ("group_remove", {"sessions": [helper]}), ("group_remove", {}), ("group_overview", {"group": "nope"}), ("group_delete", {"group": "Made up"}), ("group_delete", {"group": "Work \u00e9 x"}), ("group_list", {})]
+    invalid = [("group_thread_update", {"task_state": "nope"}), ("group_thread_update", {"summary": 5}), ("group_update", {"group": "g", "lead_session": 5}), ("group_create", {"name": "a", "color": "pink"}), ("group_create", {"name": ""}), ("group_thread_update", {"links": [{"label": "a"}]}), ("group_thread_update", {"links": [{"label": "a", "url": "ftp://x"}]}),
+         ("spawn_thread", {"brief": "x", "preset": "  "}), ("spawn_thread", {"brief": "x", "reply_to": "email:x"}), ("spawn_thread", {"brief": "x", "rules": "r" * 4001}), ("spawn_thread", {})]
+    presets = [("preset_manage", {"action": "list"}), ("preset_manage", {"action": "create", "name": "Extra", "instructions": "Be brief.", "pick": {"provider": "openrouter", "model": "made/up"}}), ("preset_manage", {"action": "edit", "preset": "extra", "name": "Extra 2", "pick": {"effort": "low"}}), ("preset_manage", {"action": "remove", "preset": "Extra 2"}), ("preset_manage", {"action": "remove", "preset": "nope"}), ("preset_manage", {"action": "create", "name": "Bad"}),
+         ("preset_manage", {"action": "guess"})]
+    results = use(lead, *groups)
+    check("the renamed group can be read and both groups deleted", results[9]["group"]["name"] == "Made up" and [r["deleted"]["name"] for r in results[-3:-1]] == ["Made up", "Work é x"], results)
+    errors = use(lead, *invalid)
+    check("bad group and thread requests are refused", len(errors) == len(invalid) and all("error" in r for r in errors), errors)
+    results = use(lead, *presets)
+    check("a preset can be created, edited and removed only once", all("error" not in r for r in results[1:4]) and all("error" in r for r in results[4:]), results)
     r = use(lead, ("group_create", {"name": "a/b c"}), ("group_overview", {"group": "A/B c"}), ("group_update", {"group": "a/b c", "name": "d/e"}), ("group_delete", {"group": "d/e"}), ("group_delete", {"group": "d/e"}))
     check("a group with a slash in its name can be read, changed and deleted", r[1].get("group", {}).get("name") == "a/b c" and r[2].get("name") == "d/e" and r[3].get("deleted", {}).get("name") == "d/e" and r[4] == {"error": 'No group called "d/e"'}, r)
-    json.dump([("tool_describe", {"names": names})], open(top + "/calls.json", "w")); SCRIPTS["describe"] = [[{"tool_calls": [{"index": 0, "id": "u", "type": "function", "function": {"name": "tool_describe", "arguments": json.dumps({"names": names})}}]}], [{"content": "Read"}]]
-    say(lead, "describe them"); idle(lead); mine = json.loads([r[1] for r in rows(lead) if r[0] == "tool"][-1]); check("they are described as the TypeScript describes them", mine == original(top + "/calls.json")[0], mine)
 
     def about(s): return one("select title, archived, cwd, account_id, chat_id from sessions where id=?", s)
     def one(q, *a): d = sqlite3.connect(f"file:{home}/nako.db?mode=ro", uri=True); r = d.execute(q, a).fetchone(); d.close(); return r
@@ -420,7 +410,7 @@ try:
 
     # Findings handed back for a member's request become a reply in their chat, written by the team's model.
     team = {"slack": {"coworker_access": True, "team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}}, "modules": {"slack": {"enabled": True, "settings": {"my_account": "UOWNER"}}}, "model": {"provider": "openrouter", "default": "made/up"}}
-    scope = subprocess.run(["bun", "-e", f"const {{ portalScope }} = await import('{here}/../../portal/server/gateway/delegation/slack-profiles.ts'); console.log(portalScope({json.dumps(team)}, 'ann', true, {{ services: {{}} }}).scope)"], capture_output=True, text=True, check=True).stdout.rstrip("\n")
+    scope = "default:p1e32bf91993e13cc2947093a1c81a0d4"  # Saved scope for this team in the legacy Portal.
     for k, v in {"config:default": json.dumps(team), "portal:model_presets": json.dumps([{"id": "tp", "name": "Team", "pick": {"provider": "openai", "model": "team-model", "effort": "low"}}]), "portal:role:ann": "user", "portal:work-scope:member1": scope}.items(): write("insert or replace into kv values(?, ?)", k, v)
     write("insert into sessions(id, source, user_id, chat_id, started_at, last_activity_at, account_id, profile_name) values('member1', 'portal', 'member', 'thread', 1, 1, 'ann', 'ann')")
     def ask(id): write("insert into owner_requests(id, session_id, origin, requester, place, ask, created, decision, answered, handback, delivery) values(?, 'member1', ?, 'Ann', 'Portal', 'check the proof', 1, 'accept', 2, ?, 'compose')", id, json.dumps({"source": "portal", "chat": "thread", "user": "member", "account": "ann", "generation": None, "message": 1, "thread": None, "external": None}), json.dumps({"message": "print approved"}))

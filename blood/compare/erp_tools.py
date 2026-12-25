@@ -1,8 +1,8 @@
-"""The ERP module's tools: the shared ones signed in as its application, and a member's own. python3 erp_tools.py <server binary>, after `bun install` in portal/server/.
+"""The ERP module's tools: the shared ones signed in as its application, and a member's own. python3 erp_tools.py <server binary>.
 The ERP, the model, the member, every login and every secret are made up."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import base64, hashlib, http.server, json, shutil, socket, sqlite3, subprocess, tempfile, threading, time, urllib.error, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-erptools-"); home = top + "/home"; bad = 0
+top = tempfile.mkdtemp(prefix="nako-erptools-"); home = top + "/home"; bad = 0
 for d in (home + "/mcp-tokens", home + "/modules/erp", home + "/cron", top + "/w"): os.makedirs(d)
 def check(what, ok, got=""):
     global bad
@@ -54,7 +54,7 @@ fake = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); fake.daemon_threads
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
 base = f"http://127.0.0.1:{port_model}"; ERP = "https://erp-api.example.test"; MCP = "/erp/erp-gpt/mcp"
 open(home + "/.env", "w").write("OPENAI_API_KEY=made-up\n"); open(home + "/modules/erp/index.ts", "w").write("// the main Nako's own\n")
-json.dump({"ERP_ID": "made-up-id", "ERP_SECRET": "made-up-secret", "ERP_ID2": "made-up-id"}, open(top + "/s.json", "w")); subprocess.run(["bun", here + "/secrets.ts", "make", top + "/s.json", home], check=True)
+offline.put_secrets(home, {"ERP_ID": "made-up-id", "ERP_SECRET": "made-up-secret", "ERP_ID2": "made-up-id"})
 # An older connection with a login and a header of its own. Neither may go along with the application's token.
 json.dump({"access_token": "made-up-old-login", "token_type": "Bearer"}, open(home + "/mcp-tokens/erp.json", "w")); json.dump({"issuer": ERP}, open(home + "/mcp-tokens/erp.meta.json", "w"))
 SET = {"api_url": ERP, "session_cookie": "erp-session", "client_id": "ERP_ID", "client_secret": "ERP_SECRET", "sync_enabled": False, "interval_seconds": 15}
@@ -135,7 +135,7 @@ try:
     P = top + "/portal.db"; key = b"\1\1\1"; REV = "3b589d2d-d601-4d78-a48b-1a07af6750b6"; own = home + "/member-providers/" + hashlib.sha256(b"ann").hexdigest() + "/initial/work"; os.makedirs(own, mode=0o700)
     db("insert into members(profile, name, role, status) values('ann','Ann','user','active')", path=P); db("insert into member_credentials(id, cose_key, sign_count, label, created_at, profile) values(?, x'00', 0, 'x', 1, 'ann')", key, path=P); db("insert into logins values(?, ?, 1, ?)", hashlib.sha256(b"login-ann").hexdigest(), key, time.time() + 9999, path=P)
     def lend(token):
-        state["member"] = token; shutil.rmtree(own); os.makedirs(own, mode=0o700); json.dump({"erp_" + REV.replace("-", ""): json.dumps({"label": "ann@example.test", "id": "u1", "access": token, "expires": None})}, open(top + "/login.json", "w")); subprocess.run(["bun", here + "/secrets.ts", "make", top + "/login.json", own], check=True)
+        state["member"] = token; shutil.rmtree(own); os.makedirs(own, mode=0o700); offline.put_secrets(own, {"erp_" + REV.replace("-", ""): json.dumps({"label": "ann@example.test", "id": "u1", "access": token, "expires": None})})
     lend("made-up-member"); 
     for k, v in {"portal:model_presets": json.dumps([{"id": "tp", "name": "Team", "pick": {"provider": "openai", "model": "team-model", "effort": "low"}}]), "portal:role:ann": "user", "portal:work:ann:erp": REV}.items(): db("insert or replace into kv values(?,?)", k, v)
     chats = 0

@@ -1,6 +1,6 @@
 # Designing Nako
 
-Use these six decisions to design and review changes. They describe what to optimize for. The [architecture](architecture.md) turns them into layers, and the [development guide](development.md) covers the TypeScript code.
+Use these six decisions to design and review changes. They describe what to optimize for. The [architecture](architecture.md) turns them into layers, and the [development guide](development.md) covers the Blood workspace.
 
 ## 1. Put capability first
 

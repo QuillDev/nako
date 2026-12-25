@@ -1,7 +1,7 @@
 """Runs pull request reviews in the built server, against a pretend GitHub, Slack, model and `gh`: python3 reviews.py <server binary>. Takes over a minute, because one pull request is checked once a minute at most."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import hashlib, hmac, http.server, json, shutil, signal, socket, sqlite3, subprocess, tempfile, threading, time, urllib.error, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-reviews-"); home = top + "/home"; bad = 0; asked = []; prompts = []; slack = []; down = 0; renamed = False
+top = tempfile.mkdtemp(prefix="nako-reviews-"); home = top + "/home"; bad = 0; asked = []; prompts = []; slack = []; down = 0; renamed = False
 SECRET, LOGIN = "made-up-hook", "made-up-gh-login"; SAM = {"login": "sam", "id": 501, "type": "User"}
 pull = {"number": 7, "title": "Add totals", "html_url": "https://github.example.test/acme/app/pull/7", "state": "open", "user": SAM, "author_association": "MEMBER", "head": {"sha": "aaaaaaaaaa", "ref": "totals"}, "base": {"ref": "develop"}}
 comments = []
@@ -71,7 +71,7 @@ def said(session, role="user"): return [r[0] for r in db("select content from me
 try:
     for d in (home, top + "/bin"): os.makedirs(d)
     open(top + "/bin/gh", "w").write(f'#!/bin/sh\n[ "$*" = "auth token" ] && echo {LOGIN}\n'); os.chmod(top + "/bin/gh", 0o755); open(home + "/.env", "w").write("SLACK_BOT_TOKEN=made-up-slack\n")
-    json.dump({"HOOK": SECRET}, open(top + "/s.json", "w")); subprocess.run(["bun", here + "/secrets.ts", "make", top + "/s.json", home], check=True)
+    offline.put_secrets(home, {"HOOK": SECRET})
     env = {"PATH": top + "/bin:/usr/bin:/bin", "HOME": top, "NAKO_DRAIN_TIMEOUT_S": "0", "NAKO_BLOOD_BACKGROUND": "1", "NAKO_BLOOD_PORT": str(port), "NAKO_BLOOD_DB": home + "/nako.db", "NAKO_BLOOD_TOKEN": "made-up", "NAKO_BLOOD_PROVIDER_PROXY": site, "NAKO_BLOOD_SLACK_API": site + "/slack"}
     p = subprocess.Popen([os.path.abspath(sys.argv[1])], env=env, cwd=home, stderr=open(top + "/log", "w"))
     try:

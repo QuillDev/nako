@@ -1,8 +1,8 @@
 """A whole Dive call on a pretend hosted desktop. Display, control socket, helpers, Freefall, model and home are all made up.
-Nako signs in there, and the viewer's client leaves and comes back at awkward moments: python3 compare/signin_dive.py <server binary>, after `bun install` in portal/server/."""
+Nako signs in there, and the viewer's client leaves and comes back at awkward moments: python3 compare/signin_dive.py <server binary>."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import base64,hashlib,http.server,json,os,shutil,signal,socket,sqlite3,struct,subprocess,sys,tempfile,threading,time,urllib.error,urllib.request
-here=os.path.dirname(os.path.abspath(__file__)); top=tempfile.mkdtemp(prefix="nd-",dir="/tmp"); home=top+"/home"; user=top+"/user"; run=top+"/run"; desks=user+"/.local/share/nako-desks"; bad=0
+top=tempfile.mkdtemp(prefix="nd-",dir="/tmp"); home=top+"/home"; user=top+"/user"; run=top+"/run"; desks=user+"/.local/share/nako-desks"; bad=0
 ID="11111111-1111-4111-8111-111111111111"
 def free():
     with socket.socket() as s: s.bind(("127.0.0.1",0)); return s.getsockname()[1]
@@ -124,7 +124,7 @@ w=http.server.ThreadingHTTPServer(("127.0.0.1",0),H); threading.Thread(target=w.
 print(json.dumps(dict(type="ready",url=f"http://127.0.0.1:{{w.server_port}}",token="made-up")),flush=True)
 sys.stdin.read()
 ''',0o755)
-json.dump({"MADE_UP_VOICE":"made-up-key"},open(top+"/s.json","w")); subprocess.run(["bun",here+"/secrets.ts","make",top+"/s.json",home],check=True)
+offline.put_secrets(home, {"MADE_UP_VOICE":"made-up-key"})
 def call(p,b=None,token="made-up"):
     try:
         with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{p}",None if b is None else json.dumps(b).encode(),{"authorization":"Bearer "+token,"content-type":"application/json"}),timeout=20) as a: return a.status,json.loads(a.read())
@@ -157,7 +157,6 @@ class Shop(http.server.BaseHTTPRequestHandler):
         elif s.path=="/orders" and f.get("otp") in codes(): s.page("<p data-signed-in-account='ann@example.test'>ann@example.test</p><h1>Your orders</h1>")
         else: s.page("<p role=alert>Wrong password</p>")
 shopd=http.server.ThreadingHTTPServer(("127.0.0.1",0),Shop); shopd.daemon_threads=True; threading.Thread(target=shopd.serve_forever,daemon=True).start(); SHOP=f"http://127.0.0.1:{shopd.server_port}"
-r=subprocess.run(["bun",here+"/signin_login.ts",home,SHOP],capture_output=True,text=True); print("saved",r.returncode,r.stdout.strip()[:200],r.stderr[-500:])
 # Chrome's own sandbox can't start inside bwrap. Without it Chrome runs only where nothing but this machine can be reached.
 alone=[l.split(":")[0].strip() for l in open("/proc/net/dev").readlines()[2:]]==["lo"]
 gc=subprocess.Popen(["/usr/bin/google-chrome",*(["--no-sandbox"] if alone else []),"--headless=new",f"--remote-debugging-port={cdp}",f"--user-data-dir={top}/chrome",'--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',"--disable-background-networking","--no-first-run","--no-default-browser-check","--password-store=basic","about:blank"],env={"HOME":user,"PATH":"/usr/bin:/bin"},stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -167,6 +166,7 @@ try:
         try: return call("/api/me")
         except OSError: return False
     until(up)
+    ok("the owner saves a login",call("/api/vault-logins",{"label":"Pretend shop","username":"ann@example.test","password":PW,"totp_secret":SEED,"uris":[SHOP]})[0]==200)
     k=sqlite3.connect(home+"/nako.db",timeout=10)
     k.execute("insert or replace into kv(key,value) values('config:default',?)",(json.dumps({"model":{"provider":"pretend","default":"fake","base_url":f"http://127.0.0.1:{model.server_port}/v1"},"desktops":{"root":desks},"modules":{"desktops":{"enabled":True},"skydive":{"enabled":True}}}),)); k.commit()
     V="/api/desktops/work/view"; op=lambda: call(V,{"action":"open","instance":ID}); cur={}

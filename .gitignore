@@ -1,6 +1,5 @@
 node_modules/
 dist/
-portal/web-dist/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

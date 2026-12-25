@@ -1,4 +1,4 @@
-/// Every prompt's shipped wording. Written by compare/prompts.ts from the TypeScript's defaults.yaml, so change it there.
+/// Every prompt's shipped wording. Edit the defaults here.
 namespace nako_agent.prompts
 
 priv fn shipped(path: str) -> Option<str> {

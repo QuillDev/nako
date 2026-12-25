@@ -1,7 +1,7 @@
 """Runs scheduled jobs in the built server, in a made-up home with a scripted model: python3 cron.py <server binary>. Takes about two minutes, because the clock ticks every 30 seconds."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import datetime, http.server, json, os, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-cron-"); home = top + "/home"; bad = 0; seen = []
+top = tempfile.mkdtemp(prefix="nako-cron-"); home = top + "/home"; bad = 0; seen = []
 for d in ("cron", "scripts"): os.makedirs(f"{home}/{d}")
 path = home + "/cron/jobs.json"
 def stamp(secs): return datetime.datetime.fromtimestamp(time.time() + secs, datetime.timezone.utc).isoformat()
@@ -51,24 +51,28 @@ def stop(p): p.send_signal(signal.SIGTERM); return p.wait(20)
 def chat(text):
     b = f'--x\r\nContent-Disposition: form-data; name="text"\r\n\r\n{text}\r\n--x--\r\n'.encode()
     urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/sessions", b, {"authorization": "Bearer made-up", "content-type": "multipart/form-data; boundary=x"}), timeout=10).read()
-# The TypeScript's own lock, as its gateway takes it.
-open(top + "/hold.ts", "w").write(f'import {{ lockSupervisor }} from {json.dumps(os.path.abspath(here + "/../../portal/server/gateway/control.ts"))};\ntry {{ const free = lockSupervisor(process.argv[2]!); console.log("held"); await Bun.stdin.text(); free(); }} catch {{ console.log("refused"); }}\n')
-def hold(): return subprocess.Popen(["bun", top + "/hold.ts", home], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def hold():
+    lock = sqlite3.connect(home + "/gateway-supervisor.lock", timeout=0)
+    try: lock.execute("BEGIN EXCLUSIVE")
+    except sqlite3.OperationalError:
+        lock.close()
+        return None
+    return lock
 srv = None; finished = False
 try:
     write({**script("old"), "next_run_at": stamp(-9000)}); before = read()
     srv = start(); chat("run job old please"); until("the refusal", lambda: any("Nothing ran" in a for a in answers()))
     time.sleep(1); check("off by default: nothing fires, the file is untouched and run is refused", read() == before and not ran("old"), [answers(), log()]); stop(srv)
 
-    other = hold(); other.stdout.readline(); srv = subprocess.Popen([sys.argv[1]], env={**env, "NAKO_BLOOD_CRON": "1"}, cwd=top, stderr=open(top + "/log", "w"))
-    check("it refuses to start while a TypeScript Nako holds the lock", srv.wait(15) == 1 and read() == before and not ran("old") and "another Nako" in log(), log()); other.communicate()
+    other = hold(); srv = subprocess.Popen([sys.argv[1]], env={**env, "NAKO_BLOOD_CRON": "1"}, cwd=top, stderr=open(top + "/log", "w"))
+    check("it refuses to start while another supervisor holds the lock", srv.wait(15) == 1 and read() == before and not ran("old") and "another Nako" in log(), log()); other.close()
 
     slow = script("slow", "sleep 60; echo late >> " + top + "/late")
     write({**script("old"), "next_run_at": stamp(-9000)}, {**script("gone"), "schedule": {"kind": "once", "run_at": stamp(-9000)}}, {**script("soon"), "next_run_at": stamp(10)}, slow | {"next_run_at": stamp(90000)},
       {"id": "agent", "name": "agent", "prompt": "write the report", "deliver": "portal", "schedule": {"kind": "interval", "minutes": 600}, "next_run_at": stamp(10), "mine": {"a": 1}})
     srv = start(NAKO_BLOOD_CRON="1"); time.sleep(2)
     check("the first time it is on, nothing overdue fires", not ran("old") and not ran("gone") and job("gone")["state"] == "paused" and job("old")["next_run_at"] > stamp(0), [read(), log()])
-    late = hold(); check("a TypeScript Nako can't start meanwhile", late.communicate()[0].strip() == "refused")
+    check("another supervisor cannot take the lock meanwhile", hold() is None)
     until("the due jobs", lambda: job("soon").get("last_run_at") and job("agent").get("last_run_at"), 45); time.sleep(1)
     check("due script and agent jobs each run once and reach the inbox", ran("soon") == 1 and inbox() == ["soon says hi", "Report ready"] and job("agent")["last_status"] == "ok" and job("agent")["mine"] == {"a": 1}, [inbox(), read(), log()])
     check("an agent job has its own chat", db("select source, title from sessions where source = 'cron'") == [("cron", "agent")], db("select source, title from sessions"))
@@ -83,7 +87,8 @@ try:
     check("a stop with time to wait lets a running job finish, and records and delivers it", code == 0 and 2 < took < 15 and os.path.exists(top + "/brief-done") and ran("brief") == 1 and job("brief")["last_status"] == "ok" and inbox().count("brief says hi") == 1 and not ran("due"), [code, took, read(), inbox(), log()])
     write({**script("first", "sleep 4"), "next_run_at": stamp(-5)}, {**script("second"), "next_run_at": stamp(-5)}); srv = start(NAKO_BLOOD_CRON="1", NAKO_DRAIN_TIMEOUT_S="20"); until("the first of two due jobs", lambda: ran("first")); code = stop(srv); early = ran("second"), dict(job("second")); srv = start(NAKO_BLOOD_CRON="1"); until("the second due job", lambda: job("second").get("last_run_at")); time.sleep(1); stop(srv)
     check("a job whose turn comes while the server stops waits, unfailed, and the next start runs it once", code == 0 and not early[0] and "last_status" not in early[1] and ran("first") == ran("second") == 1 and job("first")["last_status"] == job("second")["last_status"] == "ok", [code, early, read(), log()])
-    srv = start(NAKO_BLOOD_CRON="1"); srv.kill(); srv.wait(); free = hold(); check("a killed server leaves no lock behind", free.stdout.readline().strip() == "held"); free.communicate()
+    srv = start(NAKO_BLOOD_CRON="1"); srv.kill(); srv.wait(); free = hold(); check("a killed server leaves no lock behind", free is not None)
+    if free: free.close()
     finished = True
 finally:
     if srv and srv.poll() is None: srv.kill()

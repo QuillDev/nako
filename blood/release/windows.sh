@@ -14,4 +14,4 @@ zip=$work/nako-$version-$platform.zip
 if [[ ${2:-} == --dry-run ]]; then cp "$zip" "$3/"; echo "built $3/$(basename "$zip")"; exit 0; fi
 gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" -R "$GH_REPO" --prerelease --latest=false --title "Nako Blood for Windows" --notes ""
 GH_TOKEN=$(gh auth token) VERSION=$version PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) NOTES=$(git log -1 --format='%s (%h)') \
-  nako secret run NAKO_UPDATER_KEY_PASSWORD -- nako secret run NAKO_UPDATER_KEY -- bash ../scripts/release/publish-desktop-rune.sh "$platform=$zip"
+  nako secret run NAKO_UPDATER_KEY_PASSWORD -- nako secret run NAKO_UPDATER_KEY -- bash release/publish-app.sh "$platform=$zip"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Installs or updates Nako from a published release. Running it again updates in place.
+# Installs or updates the legacy TypeScript version of Nako from a published release. Running it again updates in place.
 #   curl -fsSL https://nako.bot/install.sh | bash                  stable
-#   curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly  nightly (every merge to develop)
+#   curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly  nightly (last TypeScript build)
 # --check prints the channel's newest version and changes nothing.
 set -euo pipefail
 

@@ -1,8 +1,8 @@
-"""Checks a Portal member's private workers on the built server: python3 member_workers.py <server binary>, after `bun install` in portal/server/.
+"""Checks a Portal member's private workers on the built server: python3 member_workers.py <server binary>.
 It makes its own empty home. The model, the ERP, the member and their logins are all made up."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import hashlib, http.server, json, os, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-mworkers-"); home = top + "/home"; os.makedirs(home); os.makedirs(top + "/w"); bad = 0; asked = []
+top = tempfile.mkdtemp(prefix="nako-mworkers-"); home = top + "/home"; os.makedirs(home); os.makedirs(top + "/w"); bad = 0; asked = []
 def check(what, ok, got=""):
     global bad
     bad += not ok; print("ok   " if ok else "WRONG", what, "" if ok else json.dumps(got)[:1500])
@@ -88,8 +88,7 @@ try:
     check("a member who lost access hears nothing more", "Late boxes." not in json.dumps(db("select content from messages")) and said()[k:] == ["Sent a slow one."], said()[k:])
     # A pretend ERP login, then the same change from the member's turn, from its worker and from a new message.
     REV = "3b589d2d-d601-4d78-a48b-1a07af6750b6"; mine = home + "/member-providers/" + hashlib.sha256(b"ann").hexdigest() + "/initial"; os.makedirs(mine + "/work", mode=0o700, exist_ok=True)
-    json.dump({"erp_" + REV.replace("-", ""): json.dumps({"label": "ann@example.test", "id": "u1", "access": "made-up-erp", "expires": None})}, open(top + "/login.json", "w"))
-    subprocess.run(["bun", here + "/secrets.ts", "make", top + "/login.json", mine + "/work"], check=True)
+    offline.put_secrets(mine + "/work", {"erp_" + REV.replace("-", ""): json.dumps({"label": "ann@example.test", "id": "u1", "access": "made-up-erp", "expires": None})})
     db("insert or replace into kv values('portal:work:ann:erp', ?)", REV); db("update kv set value='user' where key='portal:role:ann'")
     db("insert into sessions(id, source, user_id, chat_id, started_at, last_activity_at, account_id, profile_name) values('ann3', 'portal', 'member', 'chat3', 1, 1, 'ann', 'ann')")
     save = ("mcp__erp__write", {"method": "POST", "path": "/erp-datasets", "body": {"name": "Boxes"}}); sent = lambda: [e for e in erp if e[2] == "tools/call"]

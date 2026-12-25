@@ -1,8 +1,8 @@
-"""Runs browser_exec and browser_vault through both versions and prints every difference: python3 browser.py <server binary>.
-Each side starts its own headless Chrome with a throwaway profile. It can reach nothing but this machine."""
+"""Runs browser_exec and browser_vault: python3 browser.py <server binary>.
+The test starts its own headless Chrome with a throwaway profile. It can reach nothing but this machine."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
-import base64, http.server, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-browser-"); home = top + "/home"; bad = 0
+import http.server, json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+top = tempfile.mkdtemp(prefix="nako-browser-"); home = top + "/home"; bad = 0
 KEY = "made-up-value-123"; IDS = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
 def free():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
@@ -63,18 +63,10 @@ def fixtures():
     for d in ("home", "user", "run", "seat", "desktops"): shutil.rmtree(f"{top}/{d}", ignore_errors=True); os.makedirs(f"{top}/{d}")
     for d in ("free", "taken", "held", "down", "private"): os.makedirs(f"{top}/desktops/{d}")
     os.makedirs(top + "/run/nako-waydesk-private")
-    json.dump(rounds, open(top + "/calls.json", "w")); json.dump(CONFIG, open(top + "/config.json", "w"))
     open(top + "/chrome", "w").write('#!/bin/sh\nexec /usr/bin/google-chrome --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" --disable-background-networking ' + ("--no-sandbox " if os.environ.get("NAKO_OFFLINE") else "") + '"$@"\n'); os.chmod(top + "/chrome", 0o755)
-    subprocess.run(["bun", here + "/browser.ts", "make", home, top + "/config.json"], env=env, check=True)
+    offline.put_secrets(home, {"DEMO_KEY": KEY})
     return subprocess.Popen([top + "/chrome", "--headless=new", f"--remote-debugging-port={seat}", f"--user-data-dir={top}/seat", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "about:blank"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 def chromes(): return [p for p in subprocess.run(["pgrep", "-f", top + "/home/browser"], capture_output=True, text=True).stdout.split()]
-def clean(a):
-    if isinstance(a, str):
-        a = re.sub(r"screenshot-\d+", "screenshot-N", a)
-        if a.startswith("iVBORw0KGgo"): return "PNG %dx%d" % struct.unpack(">II", base64.b64decode(a)[16:24])
-        return clean(json.loads(a)) if a.startswith("{") and '"workspace"' in a else a
-    if isinstance(a, list): return [clean(i) for i in a]
-    return {k: clean(i) for k, i in a.items()} if isinstance(a, dict) else a
 def until(f, secs=20):
     end = time.time() + secs
     while time.time() < end:
@@ -99,32 +91,22 @@ def check(what, ok, got=""):
     print("ok   " if ok else "WRONG", what, "" if ok else json.dumps(got, default=str)[:900], flush=True)
 def blood():
     stop(start()); d = sqlite3.connect(home + "/nako.db"); d.execute("insert or replace into kv(key, value) values('config:default', ?)", (json.dumps(CONFIG),)); d.commit(); d.close()
-    p = start(); s = None; out = []
+    p = start(); s = None
     try:
         for i, r in enumerate(rounds):
             if isinstance(r, dict): open(r["write"][0], "w").write(r["write"][1]); continue
-            before = len(rows(s)) if s else 0
             if s: call(f"/api/sessions/{s}/messages", {"text": f"run {i}"})
             else: s = call("/api/sessions", f"run {i}")["session"]
-            until(lambda: not call(f"/api/sessions/{s}")["running"], 60); out.append(rows(s)[before:])
+            until(lambda: not call(f"/api/sessions/{s}")["running"], 60)
         check("the vault value is saved nowhere in the chat", KEY not in json.dumps(rows(s)))
         check("browser_exec is sent with a request and browser_vault isn't", "browser_exec" in offered and "browser_vault" not in offered, sorted(offered))
         check("its Chrome runs while the server does", chromes()); rc = stop(p); check("shutting down ends it", rc == 0 and until(lambda: not chromes(), 5), [rc, chromes()])
     finally:
         if p.poll() is None: p.kill(); p.wait()
-    return out
 try:
-    own = fixtures(); ran = subprocess.run(["bun", here + "/browser.ts", top + "/calls.json", home, top + "/config.json"], env=env, stdout=open(top + "/ts", "w"), stderr=subprocess.PIPE, text=True, timeout=120); own.terminate(); own.wait(); until(lambda: not chromes(), 5)
-    if ran.returncode: sys.exit(ran.stderr[-2000:])
-    ts = [json.loads(l) for l in open(top + "/ts")]; own = fixtures(); mine = blood(); own.terminate(); own.wait()
-    made = [r for r in rounds if isinstance(r, list)]; diff = 0
-    if not len(ts) == len(mine) == len(made): bad += 1; print("DIFFERENT counts", len(made), len(ts), len(mine))
-    for r, t, m in zip(made, ts, mine):
-        if clean(t) != clean(m): diff += 1; print(json.dumps(r)[:200], "\n   ts   ", json.dumps(clean(t))[:700], "\n   blood", json.dumps(clean(m))[:700])
-        elif "-v" in sys.argv: print(json.dumps(r)[:150], "\n     ", json.dumps(clean(m), ensure_ascii=False)[:420])
-    print(len(made), "rounds,", diff, "different"); bad += diff
-except subprocess.TimeoutExpired:
-    done = open(top + "/ts").read().splitlines(); bad += 1; print("the TypeScript hung on", [r for r in rounds if isinstance(r, list)][len(done)], "after", done[-2:])
+    own = fixtures()
+    try: blood()
+    finally: own.terminate(); own.wait()
 finally:
     subprocess.run(["pkill", "-9", "-f", top]); time.sleep(0.3); shutil.rmtree(top, ignore_errors=True)
 print(bad, "wrong"); sys.exit(bool(bad))

@@ -403,7 +403,7 @@ try:
         return sorted(rows) == sorted([["chat", "oldchat", "the lantern order shipped"], ["doc", "d1", "lantern sizes"]] + ([["chat", "annchat", "a private lantern"]] if members else []))
     run("zlook", "Looked it up."); check("a teammate's Slack turn searches the owner's and members' chats and the docs", looked("zlook", True), results("zlook"))
     run("zlook owner", "Looked it up.", "UOWNER", "D1", "im"); check("the owner's Slack DM searches the owner's chats and the docs", looked("zlook owner", False), results("zlook owner"))
-    json.dump({"DEMO": "made-up-value"}, open(top + "/vault.json", "w")); subprocess.run(["bun", os.path.dirname(os.path.abspath(__file__)) + "/secrets.ts", "make", top + "/vault.json", home], check=True)
+    offline.put_secrets(home, {"DEMO": "made-up-value"})
     def offers(mark): return [{t["name"] for t in b["tools"]} & {"secret_list", "secret_share"} for b in asked if b.get("tools") and mark in json.dumps(b["input"])][-1]
     run("zsecret", "Looked."); got = results("zsecret"); check("a teammate's turn sees secret names but can't share one", offers("zsecret") == set() and '"DEMO' in got.replace("\\", "") and got.count("Unknown tool") == 2 and "SECRET:DEMO" not in got and "made-up-value" not in got, [offers("zsecret"), got])
     run("zsecret owner", "Looked.", "UOWNER", "D1", "im"); got = results("zsecret owner"); check("the owner's own DM can share it, without the value", offers("zsecret owner") == {"secret_share"} and got.count("SECRET:DEMO") == 2 and "made-up-value" not in got, [offers("zsecret owner"), got])
@@ -527,7 +527,7 @@ try:
     check("the owner gets one notice each with their ID, and their words are kept nowhere", sorted(asker(t) for t in notices()) == ["301", "303", "ULINK", "UNEW", "UTAG"] and kept == [] and not asked, [notices(), kept, len(asked)])
 
     # Untagged messages in a channel Nako watches. The judge decides, on its own preset when one is picked.
-    json.dump({"DEMO": "made-up-value"}, open(top + "/vault.json", "w")); subprocess.run(["bun", os.path.dirname(os.path.abspath(__file__)) + "/secrets.ts", "make", top + "/vault.json", home], check=True)
+    offline.put_secrets(home, {"DEMO": "made-up-value"})
     watched = json.loads(json.dumps(config)); watched["slack"].update(free_response_channels="CWATCH", channel_prompts={"CWATCH": "Speak up about orders. made-up-value <!-- owner only below --> OWNER-RULES"}, channel_models={"CWATCH": {"provider": "openai", "model": "channel-model"}}); put("config:default", watched); judged.clear()
     def decided(ts): until("a decision on " + ts, lambda: db("select 1 from platform_events where kind = 'decision' and target_id = ? and (detail like 'judge%' or detail like 'local fallback%')", ts)); return db("select detail, reason from platform_events where kind = 'decision' and target_id = ? and (detail like 'judge%' or detail like 'local fallback%')", ts)
     def eyed(ts): return any(m == "reactions.add" and b["timestamp"] == ts for m, b, _ in list(slack))

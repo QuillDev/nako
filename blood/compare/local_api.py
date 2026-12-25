@@ -1,6 +1,6 @@
 """Checks the private local API's own files and its two refused routes, in made-up homes: python3 local_api.py <server binary>. Run it where there is no network."""
 import http.client, json, os, shutil, signal, socket, subprocess, sys, tempfile, time
-here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-local-api-"); bad = 0; running = []; n = 0
+top = tempfile.mkdtemp(prefix="nako-local-api-"); bad = 0; running = []; n = 0
 def check(what, ok, got=""):
     global bad; bad += not ok; print("ok   " if ok else "WRONG", what, "" if ok else json.dumps(got, default=str)[:1200], flush=True)
 def free():
@@ -32,8 +32,6 @@ try:
     for method, path, body in (("GET", "/gateway?code=auto", None), ("POST", "/front/handover", top + "/release")):
         got = [h.ask(method, path, t, body) for t in (None, "wrong", token)]; check(f"{path.split('?')[0]} checks the token before it answers 409", [g[0] for g in got] == [401, 401, 409], got)
     os.makedirs(top + "/release/portal/server"); open(top + "/release/portal/server/serve.ts", "w").write(f"require('fs').writeFileSync({json.dumps(top + '/launched')}, '')"); before = os.stat(top + "/release").st_atime_ns; check("the posted folder is never opened or run", h.ask("POST", "/front/handover", token, top + "/release")[0] == 409 and time.sleep(1) is None and not os.path.exists(top + "/launched") and os.stat(top + "/release").st_atime_ns == before)
-    ran = subprocess.run(["bun", here + "/link_retry.ts", h.dir, "9"], capture_output=True, text=True, timeout=60); got = json.loads(ran.stdout.strip().split("\n")[-1]) if ran.returncode == 0 else {}; at = got.get("dials", []); gaps = [b - a for a, b in zip(at, at[1:])]
-    check("the TypeScript's agent process keeps running after a 409 and waits longer each time", not got.get("connected", True) and len(gaps) == 3 and all(abs(g - want) < 500 for g, want in zip(gaps, (1000, 2000, 4000))), [got, ran.stderr[-600:]])
     stop(p); old = h.read("local-token"); p = h.start(); check("a token that is there stays, and the API opens with it", h.read("local-token") == old and h.ask("GET", "/health", old)[0] == 200); check("a new port doesn't change the address by itself, and says so once", h.read("local-url") != ours(h) and p.log().count("local-url") == 1, [h.read("local-url"), p.log()]); stop(p)
     for what, home in (("empty", Home("")), ("readable by others", Home("made-up", mode=0o644))): text = home.read("local-token"); p = home.start(); check(f"a token that is {what} still stops the start", p.poll() not in (None, 0) and home.read("local-token") == text and home.read("local-url") is None, p.log())
     h = Home("made-up-token\n"); p = h.start(); check("a token made elsewhere works unchanged", h.read("local-token") == "made-up-token\n" and h.ask("GET", "/health", "made-up-token")[0] == 200); stop(p)

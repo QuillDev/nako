@@ -97,6 +97,7 @@ pub fn shipped_modules() -> Vec<ModuleSpec> {
             FieldSpec { setup: WEBHOOK_SETUP.clone(), ..field("changes_url", "Drive changes webhook (HTTPS, optional)", "text", .WebUrl, "\"\"") },
             field("interval_seconds", "Backup check every (seconds)", "number", .AtLeast { min: 30 }, "120"),
             field("allowed_emails", "Who can ask Nako (emails, or whole domains like @example.com)", "list", .Emails, "[]"),
+            field("extra_rules", "Extra rules for answering comments", "longtext", .Text, "\"\""),
         ] },
         ModuleSpec { name: "drive_sync", title: "Google Drive Document Sync", fields: document_fields() },
         ModuleSpec { name: "erp", title: "ERP", fields: erp_fields() },

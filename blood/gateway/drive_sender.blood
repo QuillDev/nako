@@ -24,6 +24,11 @@ priv fn is_drive_ask(ask: TurnAsk) -> bool {
     seen.text.len() > 0 && seen.text == ask.text && chat_channel(ask.session.chat_id ?? "") == seen.file
 }
 
+/// What a file's chat is told about itself, with the owner's own rules from the settings.
+priv fn drive_rules(c: Config) -> str {
+    join_filled([c.prompt("drive.place"), nako_agent.text.trim(json_text(json_get(c.module("drive_comments"), "settings"), "extra_rules") ?? "")], "\n\n")
+}
+
 /// Tools that only do work outside the file, or tell of the owner's private life.
 priv const DRIVE_DISABLED: str = "send_message slack_message cronjob_manage spawn_thread skill_manage mcp_signin preset_manage group_create group_update group_thread_update group_delete group_add group_remove user_location wake_owner computer_use desktop machine_desktop machine_terminal skydive_control skydive_report drive_comments_watch review_watch review_done"
 

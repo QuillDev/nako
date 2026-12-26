@@ -818,10 +818,32 @@ priv fn ghost_with_icon(s: State, mut v: ui.View<Msg>, key: str, before: str, la
     }
 }
 
+/// The renderers in `offered`, as the settings file and the picker name them.
+priv fn renderer_names(offered: u64) -> Vec<(str, str, u64)> {
+    let all: Vec<(str, str, u64)> = [("vulkan", "Vulkan", ui.RENDER_VULKAN), ("metal", "Metal", ui.RENDER_METAL), ("cpu", "CPU", ui.RENDER_CPU)]
+    all.retain { r => offered & r.2 != 0 }
+    all
+}
+
+/// 0 leaves the choice to the window.
+pub fn renderer_bit(name: str) -> u64 {
+    for r in renderer_names(std.u64.MAX) { if r.0 == name { return r.2 } }
+    0
+}
+
+priv fn draw_renderer(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let offered = renderer_names(s.renderers)
+    let labels: Vec<(str, str)> = [(r.1.clone(), "") for r in offered]
+    let picked = offered.len()
+    for i in 0..offered.len() { if offered[i].2 == s.renderer { picked = i } }
+    setting_row(mut v, "renderer", "Renderer") { mut v => draw_segments(s, mut v, "picker", 68.0 * labels.len().to_f32(), labels, picked) { i => Msg.SetRenderer(offered[i].0.clone()) } }
+}
+
 priv fn draw_appearance(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let names = ["system", "light", "dark"]
     v.col("list", ui.Box { gap: 6.0 }) { mut v =>
         setting_row(mut v, "theme", "Theme") { mut v => draw_segments(s, mut v, "picker", 204.0, [("system", ""), ("light", ""), ("dark", "")], if s.prefs.theme == "light" { 1 } else if s.prefs.theme == "dark" { 2 } else { 0 }) { i => Msg.SetTheme(names[i].clone()) } }
+        if s.renderers != 0 { draw_renderer(s, mut v) }
         setting_row(mut v, "nest", "Nest spawned chats") { mut v => switch_in(mut v, "switch", "Nest spawned chats", s.prefs.nest_chats, .ToggleNest) }
     }
 }

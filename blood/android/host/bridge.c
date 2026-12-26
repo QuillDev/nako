@@ -83,6 +83,7 @@ static size_t fill_from(const char *name, bool arg, uint8_t *out, size_t cap) {
 void ui_android_on_field(bool active) { call_on("onField", active); }
 void ui_android_on_theme(bool on) { call_on("onTheme", on); }
 void ui_android_on_raise(void) {}
+void ui_android_on_renew(void) { call_on("renew", true); }
 bool ui_android_clipboard_write(const uint8_t *text, uint64_t n) { return call_bytes("copy", text, n, NULL, 0, false); }
 
 // A paste is read twice: once for its size, then for its bytes.

@@ -89,6 +89,7 @@ export function createHost(canvas, typed, draw, memory, addFiles, wake) {
       blood_ui_poll: poll, blood_ui_poll_live: poll,
       blood_ui_toggle_fullscreen: () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); return 1n },
       blood_ui_window_state: () => document.fullscreenElement ? 2n : 0n,
+      blood_ui_renderers: () => 0n, blood_ui_renderer: () => 0n, blood_ui_set_renderer: () => 1n,
       blood_ui_window_display(h, p) { const [w, t] = size(); floats(p, [0, 0, w, t, 0, 0, w, t, 0, 0, 0, 0, 0, 0, devicePixelRatio]); view().setUint32((p >>> 0) + 60, 0, true); return 1n },
       blood_ui_font: (h, face, p, n) => { draw.text.face(Number(face), words(p, n).split('/').pop().replace('.ttf', '')); return 1n },
       blood_ui_font_metrics: (h, pt, face, p, n) => { if (n < 4) return 0n; draw.text.scale(devicePixelRatio); floats(p, draw.text.metrics(Number(face), pt)); return 4n },

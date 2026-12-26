@@ -14,6 +14,8 @@ pub struct Prefs {
     pub nest_chats: bool = true,
     /// "system", "light" or "dark".
     pub theme: str = "system",
+    /// "vulkan", "metal" or "cpu", or empty for the best one here.
+    pub renderer: str = "",
     /// The desktop run whose live picture was dismissed, by chat.
     pub dismissed: Map<str, str> = Map.new(),
     pub origin: str = "",

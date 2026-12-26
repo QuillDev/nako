@@ -44,6 +44,7 @@ object Phone {
     @JvmStatic fun onField(on: Boolean) = onScreen { it.view.field = on; it.view.syncKeyboard() }
     @JvmStatic fun onTyping(on: Boolean) = onScreen { it.view.box = on; it.view.syncKeyboard() }
     @JvmStatic fun onTheme(light: Boolean) = onScreen { it.dress(light) }
+    @JvmStatic fun renew(@Suppress("UNUSED_PARAMETER") on: Boolean) = onScreen { it.view.renew() }
     @JvmStatic fun leave(@Suppress("UNUSED_PARAMETER") on: Boolean) = onScreen { it.moveTaskToBack(true) }
 
     @JvmStatic fun open(url: ByteArray): Boolean {

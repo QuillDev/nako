@@ -47,6 +47,9 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
     override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, height: Int) = Phone.window(h.surface, w, height, scale)
     override fun surfaceDestroyed(h: SurfaceHolder) = Phone.window(null, 0, 0, 1f)
 
+    /** Hiding the view gives up its surface, and showing it makes another. */
+    fun renew() { visibility = INVISIBLE; post { visibility = VISIBLE; requestFocus() } }
+
     // Fingers.
 
     private enum class Held { None, Down, Scroll, Done }

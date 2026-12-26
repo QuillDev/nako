@@ -25,8 +25,6 @@ if [[ ! -d $MAC_OPENSSL ]]; then
   mv -T "$work/openssl" "$MAC_OPENSSL"
 fi
 
-export MAC_AVAILABLE=$work/available.o
-clang --target=arm64-apple-macosx15.0 -isysroot "$MAC_SDK" -O2 -Wall -Wextra -c macos/available.c -o "$MAC_AVAILABLE"
 install -m755 macos/cc.sh "$work/cc"
 contents=$work/Nako.app/Contents
 mkdir -p "$contents/MacOS" "$contents/Resources/fonts"

@@ -12,6 +12,6 @@ for a in "$@"; do
 done
 if [[ " $* " == *apple* ]]; then
   extra=(-isysroot "$MAC_SDK")
-  if (( link )); then extra+=(-fuse-ld=lld "$MAC_AVAILABLE"); fi
+  if (( link )); then extra+=(-fuse-ld=lld); fi
 fi
 exec clang "${extra[@]}" "${args[@]}"

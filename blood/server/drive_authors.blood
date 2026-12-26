@@ -1,0 +1,87 @@
+/// Who wrote a Drive comment. The comment itself only has a name, so the author's account comes from Google's activity record and their
+/// emails from the company directory.
+namespace nako_server
+
+/// A login of its own that may read both. Without it, authors are matched by name.
+priv const ACTIVITY_LOGIN: str = "drive-activity"
+/// How often a comment the record doesn't have yet is looked for, a second apart. It usually takes one or two.
+priv const AUTHOR_TRIES: u64 = 10
+
+/// What is known about a comment's author. `Outside` has an account the company directory doesn't show.
+@derive(Eq)
+priv enum Author { Known { emails: Vec<str> }, Outside, Missing }
+
+/// The account that added each comment and reply. Resolving or deleting one says nothing about who wrote it.
+priv fn comment_accounts(activities: Vec<std.json.Value>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for a in activities {
+        let comment = nako_gateway.json_get(nako_gateway.json_get(a, "primaryActionDetail"), "comment")
+        let post = nako_gateway.json_text(nako_gateway.json_get(comment, "post"), "subtype") ?? ""
+        let assigned = nako_gateway.json_text(nako_gateway.json_get(comment, "assignment"), "subtype") ?? ""
+        if post != "ADDED" && post != "REPLY_ADDED" && assigned != "ADDED" && assigned != "REPLY_ADDED" { continue }
+        let actors = json_items(nako_gateway.json_get(a, "actors"))
+        if actors.len() != 1 { continue }
+        let account = nako_gateway.json_text(nako_gateway.json_get(nako_gateway.json_get(actors[0], "user"), "knownUser"), "personName") ?? ""
+        if !nako_gateway.text_matches("people/[0-9]+", account) { continue }
+        for t in json_items(nako_gateway.json_get(a, "targets")) {
+            if nako_gateway.json_text(nako_gateway.json_get(t, "fileComment"), "legacyCommentId") is .Some(id) { out.insert(id.clone(), account.clone()) }
+        }
+    }
+    out
+}
+
+/// Only addresses Google verified. A profile can also hold ones its owner typed in.
+priv fn verified_emails(person: std.json.Value) -> Vec<str> {
+    [nako_gateway.json_text(e, "value") ?? "" for e in json_items(nako_gateway.json_get(person, "emailAddresses")) if nako_gateway.json_flag(nako_gateway.json_get(e, "metadata"), "verified")]
+}
+
+priv fn read_activity(file: str, since: str) -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let out: Vec<std.json.Value> = []
+    let token = ""
+    loop {
+        let asked: Vec<(str, std.json.Value)> = [("itemName", js_text("items/$file")), ("pageSize", std.json.Value.from_i64(100)), ("filter", js_text("detail.action_detail_case:COMMENT AND time >= \"$since\""))]
+        if token != "" { asked.push(("pageToken", js_text(token))) }
+        let page = google_json(ACTIVITY_LOGIN, .Post, "https://driveactivity.googleapis.com/v2/activity:query", .Some(js_object(asked)), GOOGLE_MS, true)?
+        out.append_move(json_items(nako_gateway.json_get(page, "activities")))
+        token = nako_gateway.json_text(page, "nextPageToken") ?? ""
+        if token == "" { return out }
+    }
+}
+
+priv fn read_emails(account: str) -> Vec<str> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    try { verified_emails(google_json(ACTIVITY_LOGIN, .Get, "https://people.googleapis.com/v1/$account?personFields=emailAddresses&sources=READ_SOURCE_TYPE_PROFILE&sources=READ_SOURCE_TYPE_DOMAIN_CONTACT", .None, GOOGLE_MS, true)?) } catch {
+        GoogleFault { status, why, body } => { if status != 404 { fail GoogleFault { status, why, body } }; [] }
+    }
+}
+
+/// The authors of these comments and replies. None without a login that may look them up.
+priv fn comment_authors(file: CommentFile, items: Vec<std.json.Value>) -> Option<Map<str, Author>> needs { GoogleWeb, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
+    if !(GoogleWeb.has_login(ACTIVITY_LOGIN) ?? false) { return .None }
+    let first = made_ms(items[0]) ?? 0
+    for i in items { first = std.num.min<i64>(first, made_ms(i) ?? first) }
+    let since = nako_gateway.iso_time(first - 1000).replace("+00:00", "Z")
+    let out: Map<str, Author> = Map.new()
+    try {
+        let accounts: Map<str, str> = Map.new()
+        for go in 0..AUTHOR_TRIES {
+            accounts = comment_accounts(read_activity(file.id, since)?)
+            if go + 1 == AUTHOR_TRIES || items.all({ i => accounts.contains(item_id(i)) }) { break }
+            if nako_agent.tools.ToolState.stopped(HELPERS_OVER) { fail GoogleFault { why: "Nako is stopping" } }
+            std.sys.Clock.sleep(std.time.millis(1000))
+        }
+        let known: Map<str, Author> = Map.new()
+        for i in items {
+            let account = accounts.lookup(item_id(i)) ?? { out.insert(item_id(i), .Missing); continue }
+            if !known.contains(account) { let emails = read_emails(account)?; known.insert(account.clone(), if emails.len() == 0 { Author.Outside } else { Author.Known { emails } }) }
+            out.insert(item_id(i), known.lookup(account) ?? .Missing)
+        }
+    } catch {
+        GoogleFault { status, why, body } => {
+            let f = GoogleFault { status, why, body }
+            if !is_gone(f) && f.status != 401 { fail f }
+            std.sys.Stdio.eprintln("comment watch: Google won't say who comments on ${file.name}, so their names are used: ${f.why}")
+            return .None
+        }
+    }
+    .Some(out)
+}

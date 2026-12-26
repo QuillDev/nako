@@ -40,7 +40,7 @@ priv fn work_address(reach: nako_agent.model.Reach, url: str) -> str fails { Ser
     if reach.proxy != "" {
         if !nako_agent.model.is_local_proxy(reach.proxy) { fail ServiceDown {} }
         out = ""
-        for (origin, name) in [("https://api.github.com/", "github"), ("https://oauth2.googleapis.com/", "google-oauth"), ("https://openidconnect.googleapis.com/", "google-openid"), ("https://www.googleapis.com/", "google-apis"), ("https://workspaceevents.googleapis.com/", "google-events"), ("https://pubsub.googleapis.com/", "google-pubsub"), ("https://docs.googleapis.com/", "google-docs"), ("https://sheets.googleapis.com/", "google-sheets"), ("https://docs.google.com/", "google-export")] {
+        for (origin, name) in [("https://api.github.com/", "github"), ("https://oauth2.googleapis.com/", "google-oauth"), ("https://openidconnect.googleapis.com/", "google-openid"), ("https://www.googleapis.com/", "google-apis"), ("https://workspaceevents.googleapis.com/", "google-events"), ("https://pubsub.googleapis.com/", "google-pubsub"), ("https://driveactivity.googleapis.com/", "google-activity"), ("https://people.googleapis.com/", "google-people"), ("https://docs.googleapis.com/", "google-docs"), ("https://sheets.googleapis.com/", "google-sheets"), ("https://docs.google.com/", "google-export")] {
             if url.starts_with(origin) { out = "${reach.proxy}/$name/${url[origin.len()..]}" }
         }
     }

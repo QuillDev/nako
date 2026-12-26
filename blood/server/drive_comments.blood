@@ -267,7 +267,13 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     let config = std.json.Value.Null
     if items.any({ c => c.judged }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
     let chat = ChatRule { on: desk_ask(.MayAsk { file: file.id.clone() })? is .Removed { yes: true } }
-    if chat.on && items.any({ c => c.judged && !is_mine(c.item) }) && desk_ask(.Allowed)? is .Ids { ids: allowed } && allowed.len() > 0 { chat.allowed = allowed.clone(); chat.people = others_on(file_people(file)?, account_email()?) }
+    let others = [c.item.clone() for c in items if c.judged && !is_mine(c.item)]
+    if chat.on && others.len() > 0 && desk_ask(.Allowed)? is .Ids { ids: allowed } && allowed.len() > 0 {
+        chat.allowed = allowed.clone()
+        chat.authors = comment_authors(file, others)?
+        let unnamed = match chat.authors { .Some(all) => others.any({ i => all.lookup(item_id(i)) == .Some(Author.Outside) }), .None => true }
+        if unnamed { chat.people = others_on(file_people(file)?, account_email()?) }
+    }
     let (kept, messages, requests) = comment_batch(file, name, email, config, items, chat, { c =>
         let verdict: Option<nako_gateway.SlackVerdict> = .None
         if model is .Some(m) {
@@ -287,11 +293,20 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
 /// Without a verdict only an ask that names her still goes through.
 priv fn should_respond(verdict: Option<nako_gateway.SlackVerdict>, addressed: bool) -> bool { match verdict { .Some(v) => v.respond, .None => addressed } }
 
-/// Whether files have chats of their own, which emails may ask there, and who the file is shared with.
-priv struct ChatRule { on: bool, allowed: Vec<str> = [], people: Vec<std.json.Value> = [] }
+/// Whether files have chats of their own, which emails may ask there, and who the file is shared with. `authors` says who wrote each
+/// comment, when Google tells.
+priv struct ChatRule { on: bool, allowed: Vec<str> = [], people: Vec<std.json.Value> = [], authors: Option<Map<str, Author>> = .None }
 
 priv fn takes_ask(rule: ChatRule, item: std.json.Value) -> bool {
-    rule.on && (is_mine(item) || may_comment(nako_gateway.json_text(nako_gateway.json_get(item, "author"), "displayName") ?? "", rule.people, rule.allowed))
+    if !rule.on || is_mine(item) { return rule.on }
+    let name = nako_gateway.json_text(nako_gateway.json_get(item, "author"), "displayName") ?? ""
+    let authors = rule.authors ?? return may_comment(name, rule.people, rule.allowed)
+    match authors.lookup(item_id(item)) ?? Author.Missing {
+        .Known { emails } => emails.any({ e => is_allowed(e, rule.allowed) }),
+        // Someone outside the company directory has no email there. Only an address listed by itself can let them in, by their name on the file.
+        .Outside => may_comment(name, rule.people, [a.clone() for a in rule.allowed if a.contains("@") && !nako_agent.text.trim(a).starts_with("@")]),
+        .Missing => false,
+    }
 }
 
 /// Whether `email` is listed, or its whole domain is, as `example.com` or `@example.com`.

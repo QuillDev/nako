@@ -13,5 +13,5 @@ cd ..
 LIB="$x/crt/lib/x86_64;$x/sdk/lib/um/x86_64;$x/sdk/lib/ucrt/x86_64" \
   INCLUDE="$x/crt/include;$x/sdk/include/ucrt;$x/sdk/include/um;$x/sdk/include/shared;$x/sdk/include/winrt" \
   CPATH="$x/crt/include:$x/sdk/include/ucrt:$x/sdk/include/um:$x/sdk/include/shared:$x/sdk/include/winrt" \
-  "${BLOOD:-blood}" build desktop --target x86_64-pc-windows-msvc -o "$out"
+  "${BLOOD:-blood}" build desktop --opt 1 --target x86_64-pc-windows-msvc -o "$out"
 python3 windows/no_console.py "$out"

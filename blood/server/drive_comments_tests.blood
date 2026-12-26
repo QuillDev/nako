@@ -50,7 +50,7 @@ test "every ask on Nako's own file goes to the file's chat, whoever wrote it and
     let file = CommentFile { id: "deck", name: "Review", mime: "", home: "", added_at: 1_000_000.0, all_since: .Some(2_000_000_000.0) }
     let all: Vec<str> = [comment("ask", false, "where'd you get plan"), comment("mine", true, "round these"), comment("bye", false, "thanks all"), comment("early", false, "old plan?", "[]", "2020-01-01T00:00:00Z")]
     let comments = json_items(nako_gateway.parse_json("[${std.text.join(all, ",")}]")?)
-    let (kept, sent, requests) = comment_batch(file, "nako", "", std.json.Value.Null, collect_comments(comments, [], file, "nako", ""), ChatRule { on: true }, { c => Option<nako_gateway.SlackVerdict>.Some(nako_gateway.SlackVerdict { respond: !c.text.contains("thanks"), reason: "" }) }, { => "" }, { id => id.clone() })
+    let (kept, sent, requests) = comment_batch(file, "nako", "", std.json.Value.Null, collect_comments(comments, [], file, "nako", ""), pat_rule(["@example.test"])?, { c => Option<nako_gateway.SlackVerdict>.Some(nako_gateway.SlackVerdict { respond: !c.text.contains("thanks"), reason: "" }) }, { => "" }, { id => id.clone() })
     assert sent.len() == 0 && kept.len() == 3 && [r.item.clone() for r in requests] == ["ask", "mine"]
     assert requests[0].file == "deck" && requests[0].name == "Private Pat" && requests[0].text.contains("where'd you get plan") && requests[0].text.contains("Request ask:")
     // Any other file still needs her name.
@@ -93,23 +93,42 @@ test "the owner is told about an answer, not about the reply it replaces" {
     assert after.len() == 1 && !after[0].edited
 }
 
-test "naming her on an unknown file starts watching it from that comment, but an outsider's file only gives the owner a link" {
-    let file = CommentFile { id: "new", name: "New", mime: "", home: "", added_at: 1_000_000.0, owner: "Ann@Example.test" }
+/// A file shared with Private Pat, under these allowed emails.
+priv fn pat_rule(allowed: Vec<str>) -> ChatRule fails { nako_gateway.Refused } {
+    ChatRule { on: true, allowed: allowed.clone(), people: json_items(nako_gateway.parse_json(r#"[{"type":"user","displayName":"Private Pat","emailAddress":"Pat@Example.test"},{"type":"user","displayName":"Eve","emailAddress":"eve@other.test"}]"#)?) }
+}
+
+test "naming her on an unknown file starts watching it from that comment, but only for allowed emails" {
+    let file = CommentFile { id: "new", name: "New", mime: "", home: "", added_at: 1_000_000.0 }
     let all: Vec<str> = [comment("quiet", false, "what is this?"), comment("named", false, "nako, where is this from?", "[]", "2026-12-26T00:00:02.000Z"), comment("mine", true, "nako add a total", "[]", "2026-12-26T00:00:01.000Z")]
     let comments = json_items(nako_gateway.parse_json("[${std.text.join(all, ",")}]")?)
     let items = collect_comments(comments, [], file, "nako", "")
-    let company = ChatRule { on: true, company: is_company(file.owner, ["example.test"]) }
-    let (_, sent, requests) = comment_batch(file, "nako", "", std.json.Value.Null, items, company, { _ => Option<nako_gateway.SlackVerdict>.None }, { => "" }, { id => id.clone() })
+    let (_, sent, requests) = comment_batch(file, "nako", "", std.json.Value.Null, items, pat_rule(["example.test"])?, { _ => Option<nako_gateway.SlackVerdict>.None }, { => "" }, { id => id.clone() })
     assert sent.len() == 0 && [r.item.clone() for r in requests] == ["named", "mine"]
     assert watch_from(file, requests) == Option<f64>.Some(1798243201.0)
     // Watched from then on, so she needn't be named again, and nothing is added twice.
     let watched = CommentFile { all_since: .Some(1798243201.0), ..file.clone() }
     assert collect_comments(comments, ["named", "mine"], watched, "nako", "").len() == 1 && watch_from(watched, requests) is .None
-    // The owner's own ask still counts on an outsider's file. The outsider's doesn't.
-    assert !is_company("ann@other.test", ["example.test"]) && !is_company("", ["example.test"]) && !is_company("ann@example.test.evil.test", ["example.test"])
-    let (_, told, mine) = comment_batch(file, "nako", "", std.json.Value.Null, items, ChatRule { on: true }, { _ => Option<nako_gateway.SlackVerdict>.None }, { => "" }, { id => id.clone() })
-    assert [r.item.clone() for r in mine] == ["mine"] && told.len() == 1 && told[0].notice && told[0].text.contains("disco=named")
+    // Someone who isn't allowed gets nothing, on a watched file too. The owner always may.
+    for one in [file.clone(), watched.clone()] {
+        let (_, told, mine) = comment_batch(one, "nako", "", std.json.Value.Null, items, pat_rule(["other.test"])?, { _ => Option<nako_gateway.SlackVerdict>.None }, { => "" }, { id => id.clone() })
+        assert [r.item.clone() for r in mine] == ["mine"] && told.len() == 1 && told[0].notice && told[0].text.contains("disco=named")
+    }
     // Chatter that only mentions her starts nothing.
-    let (_, _, none) = comment_batch(file, "nako", "", std.json.Value.Null, items, company, { _ => Option<nako_gateway.SlackVerdict>.Some(nako_gateway.SlackVerdict { respond: false, reason: "" }) }, { => "" }, { id => id.clone() })
+    let (_, _, none) = comment_batch(file, "nako", "", std.json.Value.Null, items, pat_rule(["example.test"])?, { _ => Option<nako_gateway.SlackVerdict>.Some(nako_gateway.SlackVerdict { respond: false, reason: "" }) }, { => "" }, { id => id.clone() })
     assert watch_from(file, none) is .None
+}
+
+test "a commenter is allowed by address or domain, and never by a name an outsider shares" {
+    assert is_allowed("Ann@Example.test", ["example.test"]) && is_allowed("ann@example.test", [" @Example.test "]) && is_allowed("ann@example.test", ["ann@example.test"])
+    assert !is_allowed("bob@example.test", ["ann@example.test"]) && !is_allowed("ann@example.test.evil.test", ["example.test"]) && !is_allowed("", ["example.test"]) && !is_allowed("ann@example.test", [])
+    let people = json_items(nako_gateway.parse_json(r#"[{"type":"user","displayName":"Ann","emailAddress":"ann@example.test"},{"type":"user","displayName":"Eve","emailAddress":"eve@other.test"},{"type":"group","displayName":"Team","emailAddress":"team@example.test"}]"#)?)
+    assert may_comment("Ann", people, ["example.test"]) && !may_comment("Eve", people, ["example.test"])
+    // Not named on the file: fine only when everything it is shared with is allowed.
+    assert !may_comment("Bob", people, ["example.test"]) && may_comment("Bob", people, ["example.test", "other.test"])
+    let twin = people.clone()
+    twin.push(nako_gateway.parse_json(r#"{"type":"user","displayName":"Ann","emailAddress":"ann@other.test"}"#)?)
+    assert !may_comment("Ann", twin, ["example.test"])
+    let open = json_items(nako_gateway.parse_json(r#"[{"type":"domain","displayName":"Example","domain":"example.test"},{"type":"anyone"}]"#)?)
+    assert !may_comment("Bob", open, ["example.test"]) && may_comment("Bob", [open[0].clone()], ["example.test"]) && !may_comment("Ann", [], ["example.test"])
 }

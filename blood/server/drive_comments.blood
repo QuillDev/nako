@@ -1,6 +1,6 @@
 /// Reads Drive comments and sends the owner's asks to a chat. Ported from drive_comments/watch.ts and poll.ts.
-/// On a file Nako made or watches, every ask goes to the file's own chat. Naming her on any other file starts that too, for the connected
-/// Google account anywhere and for others on the company's own files. Anyone else's becomes a link, without a word of what they wrote.
+/// On a file Nako made or watches, every ask goes to the file's own chat. Naming her on any other file starts that too. The connected Google
+/// account may always ask, and others when the settings allow their email. Anyone else's becomes a link, without a word of what they wrote.
 namespace nako_server
 
 priv const SECOND: u64 = 1_000_000_000
@@ -267,7 +267,7 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     let config = std.json.Value.Null
     if items.any({ c => c.judged }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
     let chat = ChatRule { on: desk_ask(.MayAsk { file: file.id.clone() })? is .Removed { yes: true } }
-    if file.all_since.is_none() && desk_ask(.Domains)? is .Ids { ids: domains } { chat.company = is_company(file.owner, domains) }
+    if chat.on && items.any({ c => c.judged && !is_mine(c.item) }) && desk_ask(.Allowed)? is .Ids { ids: allowed } && allowed.len() > 0 { chat.allowed = allowed.clone(); chat.people = file_people(file)? }
     let (kept, messages, requests) = comment_batch(file, name, email, config, items, chat, { c =>
         let verdict: Option<nako_gateway.SlackVerdict> = .None
         if model is .Some(m) {
@@ -287,15 +287,39 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
 /// Without a verdict only an ask that names her still goes through.
 priv fn should_respond(verdict: Option<nako_gateway.SlackVerdict>, addressed: bool) -> bool { match verdict { .Some(v) => v.respond, .None => addressed } }
 
-/// Whether files have chats of their own, and whether this file is the company's.
-priv struct ChatRule { on: bool, company: bool = false }
+/// Whether files have chats of their own, which emails may ask there, and who the file is shared with.
+priv struct ChatRule { on: bool, allowed: Vec<str> = [], people: Vec<std.json.Value> = [] }
 
-/// Outsiders can share a file with the owner, so naming her there isn't enough to get answers.
-priv fn takes_ask(rule: ChatRule, file: CommentFile, item: std.json.Value) -> bool { rule.on && (file.all_since.is_some() || rule.company || is_mine(item)) }
+priv fn takes_ask(rule: ChatRule, item: std.json.Value) -> bool {
+    rule.on && (is_mine(item) || may_comment(nako_gateway.json_text(nako_gateway.json_get(item, "author"), "displayName") ?? "", rule.people, rule.allowed))
+}
 
-priv fn is_company(owner: str, domains: Vec<str>) -> bool {
-    let at = std.text.lower(owner).split("@")
-    at.len() == 2 && domains.contains(at[1])
+/// Whether `email` is listed, or its whole domain is, as `example.com` or `@example.com`.
+priv fn is_allowed(email: str, allowed: Vec<str>) -> bool {
+    let at = std.text.lower(email).split("@")
+    if at.len() != 2 || at[1] == "" { return false }
+    allowed.any({ one => let entry = std.text.lower(nako_agent.text.trim(one)); entry == "${at[0]}@${at[1]}" || entry == at[1] || entry == "@${at[1]}" })
+}
+
+/// Google gives a comment only its author's name. Everyone on the file with that name must be allowed. Someone who isn't named there came
+/// in through a group or a domain, so then everything the file is shared with must be.
+priv fn may_comment(name: str, people: Vec<std.json.Value>, allowed: Vec<str>) -> bool {
+    let on: Vec<std.json.Value> = [p.clone() for p in people if !nako_gateway.json_flag(p, "deleted")]
+    let named = [p.clone() for p in on if name != "" && nako_gateway.json_text(p, "type") == .Some("user") && nako_gateway.json_text(p, "displayName") == .Some(name.clone())]
+    let asked = if named.len() > 0 { named } else { on }
+    asked.len() > 0 && asked.all({ p => is_allowed(if nako_gateway.json_text(p, "type") == .Some("domain") { "any@${nako_gateway.json_text(p, "domain") ?? ""}" } else { nako_gateway.json_text(p, "emailAddress") ?? "" }, allowed) })
+}
+
+/// Who the file is shared with. Google hides that from accounts that can't edit the file, and then nobody else may ask there.
+priv fn file_people(file: CommentFile) -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
+    try { read_pages("", "files/${url_part(file.id)}/permissions", [("fields", "nextPageToken,permissions(type,displayName,emailAddress,domain,deleted)"), ("pageSize", "100"), ("supportsAllDrives", "true")], "permissions")? } catch {
+        GoogleFault { status, why, body } => {
+            let f = GoogleFault { status, why, body }
+            if !is_gone(f) { fail f }
+            std.sys.Stdio.eprintln("comment watch: who can open ${file.name} is hidden, so only the connected account may ask there")
+            []
+        }
+    }
 }
 
 /// `chat` says when the file's own chat takes an ask. A chat the owner chose for the file still gets their own.
@@ -311,7 +335,7 @@ priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json
             let verdict = judge(c)?
             let respond = should_respond(verdict, c.addressed)
             if verdict is .Some(v) { reason = .Some(v.reason.clone()) }
-            let own_chat = takes_ask(chat, file, c.item)
+            let own_chat = takes_ask(chat, c.item)
             outcome = if !respond { "judge skip" } else if own_chat || is_mine(c.item) { "turn" } else { "notify" }
             if outcome == "turn" { if own_chat && !(is_mine(c.item) && file.home != "") { requests.push(drive_request(config, file, c, encode)) } else { asks.push(c.clone()) } }
             if outcome == "notify" { notices.push(c.clone()) }
@@ -367,11 +391,6 @@ priv fn check_watched(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
     .None
 }
 
-priv fn file_owner(meta: std.json.Value) -> str {
-    let owners = json_items(nako_gateway.json_get(meta, "owners"))
-    if owners.len() == 0 { "" } else { nako_gateway.json_text(owners[0], "emailAddress") ?? "" }
-}
-
 /// Checks a file Drive reported, unless it is a folder or in the trash.
 priv fn check_reported(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, meta: std.json.Value, since: f64, name: str)
     needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
@@ -382,7 +401,7 @@ priv fn check_reported(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site
     // Google says which files this login's own app made.
     let from = if nako_gateway.json_flag(meta, "isAppAuthorized") { kept_value("madeSince")?.as_f64() } else { Option<f64>.None }
     let all_since: Option<f64> = match from { .Some(ms) => .Some(ms / 1000.0), .None => .None }
-    check_comments(realm, site, door, CommentFile { id: id.clone(), name: nako_gateway.json_text(meta, "name") ?? id, mime, home: "", added_at: since / 1000.0, all_since, owner: file_owner(meta) }, name)?
+    check_comments(realm, site, door, CommentFile { id: id.clone(), name: nako_gateway.json_text(meta, "name") ?? id, mime, home: "", added_at: since / 1000.0, all_since }, name)?
 }
 
 priv fn watched_since() -> (Vec<CommentFile>, f64) needs { DriveDesk } fails { GoogleFault } {

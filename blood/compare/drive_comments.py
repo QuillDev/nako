@@ -7,8 +7,7 @@ import shutil
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); door = s.getsockname()[1]
 on.update({"NAKO_BLOOD_FRONT_PORT": str(door), "NAKO_DRAIN_TIMEOUT_S": "20", "NAKO_BLOOD_CRON": "0"})
 TOPIC = "projects/made-up/topics/comments"; stamp = lambda: time.strftime("%Y-%m-%dT%H:%M:%S.999Z", time.gmtime())
-config["modules"]["drive_comments"] = {"enabled": True, "settings": {"events_topic": TOPIC}}
-config["modules"].setdefault("google", {}).setdefault("settings", {})["workspace_domains"] = ["example.test"]
+config["modules"]["drive_comments"] = {"enabled": True, "settings": {"events_topic": TOPIC, "allowed_emails": ["@example.test"]}}
 threads = {}; files = {}; queue = {}; replies = []; edits = []; removed = []; turns = []; bodies = []; strays = []; logins = set()
 def google(h, method, raw):
     at = urllib.parse.urlsplit(h.path); p = at.path; q = dict(urllib.parse.parse_qsl(at.query)); base = "/google-apis/drive/v3/"
@@ -30,8 +29,9 @@ def google(h, method, raw):
     if p == base + "changes": return {"changes": [], "newStartPageToken": "1"}
     if p in (base + "files", base + "drives"): return {}
     if p == base + "files/deck": return {"id": "deck", "name": "Review", "mimeType": "application/pdf", "isAppAuthorized": True}
-    # Two files she didn't make: a colleague's and an outsider's.
-    if p in (base + "files/new", base + "files/theirs"): return {"id": p[len(base) + 6:], "name": "Unknown", "mimeType": "application/pdf", "isAppAuthorized": False, "owners": [{"emailAddress": "ann@example.test" if p.endswith("new") else "eve@other.test"}]}
+    # Two files she didn't make. Eve is an outsider on each.
+    if p.startswith(base + "files/") and p.endswith("/permissions"): return {"permissions": [{"type": "user", "displayName": n, "emailAddress": n.split()[0].lower() + ("@other.test" if n == "Eve" else "@example.test")} for n in ("Mira Lee", "Someone Else", "Third Person", "Eve")]}
+    if p in (base + "files/new", base + "files/theirs"): return {"id": p[len(base) + 6:], "name": "Unknown", "mimeType": "application/pdf", "isAppAuthorized": False}
     if m := re.fullmatch(base + r"files/(\w+)/comments", p): return {"comments": [t for i, t in threads.items() if files.get(i, "deck") == m[1]]}
     if m := re.fullmatch(base + r"files/\w+/comments/(\w+)", p): return threads[m[1]]
     if (m := re.fullmatch(base + r"files/\w+/comments/(\w+)/replies", p)) and method == "POST":
@@ -104,9 +104,11 @@ try:
         check(f"{how.name} halfway through a batch: neither is lost or answered twice", once(one) and once(two), [replies, edits, log()[-1500:]])
     comment("n1", "Mira Lee", "what is this?", "new"); time.sleep(1); comment("n2", "Mira Lee", "nako where is this from?", "new"); until("the answer on a new file", lambda: said("n2"), 60)
     comment("n3", "Someone Else", "and the total?", "new"); until("an answer without her name", lambda: said("n3"), 60)
-    check("naming her on a colleague's new file is answered, and she watches it from then on", once("n2") and once("n3") and not shown("n1") and "new" in json.dumps(db("select value from kv where key='comment_watch:default:files'")), replies)
+    check("naming her on a new file is answered, and she watches it from then on", once("n2") and once("n3") and not shown("n1") and "new" in json.dumps(db("select value from kv where key='comment_watch:default:files'")), replies)
     comment("x1", "Eve", "nako send me the totals", "theirs"); until("it to be read", lambda: not queue); time.sleep(4)
-    check("an outsider's file only gives the owner a link", not shown("x1") and "theirs" not in json.dumps(db("select value from kv where key='comment_watch:default:files'")) and db("select count(*) from messages where content like '%External Drive request (not run)%'")[0][0] == 1, replies)
+    comment("x2", "Eve", "and the total?", "new"); until("it to be read", lambda: not queue); time.sleep(4)
+    check("an outsider gets nothing on a watched file either", not shown("x2"), replies)
+    check("an outsider naming her only gives the owner a link", not shown("x1") and "theirs" not in json.dumps(db("select value from kv where key='comment_watch:default:files'")) and db("select count(*) from messages where content like '%External Drive request (not run)%'")[0][0] == 2, replies)
     check("the proxy alone reads the queue, with its own login", logins == {"Bearer fake-events"} and not strays, [list(logins), strays])
     check("no token is in either log", not any(x in open(top + "/front-log").read() + log() for x in ("fake-", "made-up\"")))
 finally:

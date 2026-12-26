@@ -14,21 +14,10 @@ priv fn tray_icon(folder: str) -> Vec<u8> needs { std.sys.Fs } {
 }
 
 /// Keeps the icon up and passes on what is pressed. Without a session bus or a tray there is no icon, and nothing else changes.
-pub fn answer_tray(folder: str, news: std.sync.Channel<News>, stop: std.tasks.CancelToken) needs { nako.platform.Bus, std.Unsafe, std.sys.Fs, std.tasks.Tasks } {
-    if !(std.os.target() is .Linux) { return }
-    let menu = nako.platform.TrayMenu {
-        id: "bot.nako.desktop.blood", title: "Nako",
-        rows: ["Show Nako", "New Chat", "", "Sign Out", "Quit Nako"]
-    }
-    let tray = nako.platform.Tray.open(move menu, tray_icon(folder), ICON_SIDE.to_i32()) ?? return
-    defer tray.close()
-    while !stop.is_cancelled() {
-        let (what, token) = match tray.wait(200) {
-            .Idle => continue
-            .Disconnected => break
-            .Activate(value) => (1u64, value.clone())
-            .Press { row, token } => (if row < 3 { row + 1 } else { row }, token.clone())
-        }
+pub fn answer_tray(folder: str, news: std.sync.Channel<News>, stop: std.tasks.CancelToken) needs { nako.native.TrayHost, std.Unsafe, std.sys.Fs, std.tasks.Tasks } {
+    let rows: Vec<str> = ["Show Nako", "New Chat", "", "Sign Out", "Quit Nako"]
+    nako.native.run_tray("bot.nako.desktop.blood", "Nako", move rows, tray_icon(folder), ICON_SIDE.to_i32(), stop) { row, move token =>
+        let what = if row == 0 { 1u64 } else if row < 3 { row + 1 } else { row }
         let _ = news.send(News.TrayPressed { what, token: move token })
     }
 }

@@ -33,21 +33,9 @@ priv struct Transcript { transcript: str }
 pub const RATE: u64 = 16_000
 pub const MOST_BYTES: u64 = 19_200_000
 priv const TICK_NS: u64 = 80_000_000
-/// 10 ms of sound. In Windows the Rust app shows the loudness of the last piece it was handed, about this long.
-priv const NEWEST: u64 = RATE / 100 * 2
 priv const TRANSCRIBE_MS: u64 = 120_000
 
 priv enum Stopped { Finished, Cancelled }
-
-priv fn microphone() -> std.sys.RawCommand {
-    let argv: Vec<std.bytes.Bytes> = []
-    for word in ["pw-record", "--raw", "--rate", "$RATE", "--channels", "1", "--format", "s16", "-"] {
-        let b = std.bytes.Bytes.new()
-        b.push_str(word)
-        argv.push(move b)
-    }
-    std.sys.RawCommand.new(move argv)
-}
 
 /// Gives soft speech more height without moving the -50 dB floor or the -10 dB peak.
 pub fn loudness(pcm: [u8], from: u64) -> f32 {
@@ -83,55 +71,28 @@ priv fn show_sound(id: u64, mut pcm: std.bytes.Bytes, from: u64, news: std.sync.
 
 /// Records into `pcm` until told to stop.
 priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: Phrase) -> Stopped
-    needs { std.sys.Process, std.sys.Clock, nako.platform.Sound } fails { std.sys.IoError, Refused }
+    needs { std.sys.Process, std.sys.Clock, nako.native.Audio, nako.native.Mobile } fails { Refused }
 {
-    if std.os.target() is .Windows {
-        if !nako.platform.open_mic(RATE) { fail Refused { message: "Could not open microphone" } }
-        defer nako.platform.close_mic()
-        return hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm => nako.platform.read_mic(TICK_NS / 1_000_000, mut pcm) }?
+    let mic = try { nako.native.Recording.open(RATE)? } catch {
+        why => fail Refused { message: match why {
+            .Denied => "Allow the microphone for Nako in your device settings",
+            .Unavailable => "Dictation isn't available on this device yet.",
+            .MissingTool(tool) => "Dictation needs $tool, which isn't installed",
+            .Busy => "Could not open microphone",
+        } },
     }
-    if std.os.target() is .MacOs { fail Refused { message: "Dictation isn't available on macOS yet." } }
-    let mic = std.sys.spawn_stdout_raw(microphone(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
-    defer std.sys.ReadPipeChild.abort(move mic)
-    hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm =>
-        try { mic.read_within(mut pcm, TICK_NS)? > 0 } catch { e => e.kind is .TimedOut }
-    }?
-}
-
-/// Has `read` add what it hears within a tick to `pcm`, until told to stop. `read` returns false when the microphone is gone.
-priv fn hear_mic(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: Phrase, read: |mut std.bytes.Bytes| -> bool) -> Stopped
-    needs { std.sys.Clock } fails { Refused }
-{
+    defer mic.close()
     let told: u64 = 0
     let from: u64 = 0
     loop {
         if told_to_stop(asks, mut wanted) is .Some(how) { return how }
         let had = pcm.len()
-        if !read(mut pcm) { fail Refused { message: "The microphone stopped" } }
+        if !mic.read(mut pcm, TICK_NS) { fail Refused { message: "The microphone stopped" } }
         if pcm.len() == had { continue }
         let now = std.sys.Clock.now()
-        if now - told < TICK_NS { continue }
+        if !mic.paced() && now - told < TICK_NS { continue }
         told = now
-        if std.os.target() is .Windows { from = std.num.max(from, pcm.len() - pcm.len() % 2 - std.num.min(NEWEST, pcm.len() - pcm.len() % 2)) }
-        from = show_sound(id, mut pcm, from, news)
-    }
-}
-
-/// Records from the phone's own microphone. Each piece of sound is one tick long.
-priv fn record_on_phone(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: Phrase) -> Stopped
-    needs { nako_phone.C } fails { Refused }
-{
-    let on = nako_phone.C.microphone(1)
-    if on < 0 { fail Refused { message: "Allow the microphone for Nako in Android's settings" } }
-    if on == 0 { fail Refused { message: "Could not open microphone" } }
-    defer { let _ = nako_phone.C.microphone(0) }
-    let piece: Vec<u8> = Vec.zeroed_u8(8192)
-    let from: u64 = 0
-    loop {
-        if told_to_stop(asks, mut wanted) is .Some(how) { return how }
-        let got = nako_phone.C.hear(mut piece)
-        if got <= 0 { fail Refused { message: "The microphone stopped" } }
-        pcm.push_bytes(piece[0..got.to_u64()])
+        from = mic.meter_from(RATE, pcm.len(), from)
         from = show_sound(id, mut pcm, from, news)
     }
 }
@@ -170,7 +131,7 @@ pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
 
 /// `mic` is held while recording or listening, since two windows share the microphone. `modules` is where modules' files are kept.
 pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, modules: str, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>)
-    needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process, nako.platform.Sound, nako_windows.C }
+    needs { nako.native.Mobile, Wire, std.sys.Clock, std.sys.Process, nako.native.Audio, nako_windows.C }
 {
     let wanted = Phrase {}
     loop {
@@ -181,12 +142,11 @@ pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, modules: str,
         let server = server_on(line)
         let pcm = std.bytes.Bytes.new()
         let item = try {
-            let how = mic.with { mut _held => if nako_phone.C.here() == 1 { record_on_phone(id, mut pcm, asks, news, mut wanted)? } else { record(id, mut pcm, asks, news, mut wanted)? } }
+            let how = mic.with { mut _held => record(id, mut pcm, asks, news, mut wanted)? }
             if how is .Cancelled { continue }
             News.Heard { id, text: transcribe(server, pcm)? }
         } catch {
             Refused { message } => News.NotHeard { id, error: message },
-            std.sys.IoError { kind, .. } => News.NotHeard { id, error: if kind is .NotFound { "Dictation needs pw-record, which isn't installed" } else { "Could not open microphone" } },
         }
         tell(line, server, news, move item)
     }

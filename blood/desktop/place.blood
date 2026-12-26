@@ -23,49 +23,42 @@ pub service Place {
 /// Where this machine keeps the app's things.
 pub struct Folders { pub fonts: str, pub config: str, pub downloads: str, pub pasted: str }
 
-pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako.platform.Win, nako_macos.C } {
-    let home = std.sys.home_dir() ?? "."
-    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
-    Folders {
-        fonts: font_folder(), config: config_folder(), downloads: if std.os.target() is .Windows && nako.platform.downloads() is .Some(at) { at } else { std.path.join(home, "Downloads") }
-        pasted: if std.os.target() is .Windows { std.path.join(config_folder(), "pasted") } else { std.path.join(if runtime.len() > 0 { runtime } else { std.path.join(home, ".cache") }, "nako-blood-paste") }
-    }
+pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako.native.Files, nako_macos.C } {
+    let config = config_folder()
+    let pasted = nako.native.runtime_folder(std.path.join(config, "pasted"), "nako-blood-paste")
+    Folders { fonts: font_folder(), config, downloads: nako.native.downloads(), pasted }
 }
 
-pub layer Place.Machine(move at: Folders): Place needs { nako_phone.C, std.sys.Fs, std.sys.Process, std.sys.Clock, nako.platform.Win, nako.desktop.Dialogs } {
+pub layer Place.Machine(move at: Folders): Place needs { nako.native.Mobile, std.sys.Fs, std.sys.Process, std.sys.Clock, nako.native.Files, nako.native.Dialogs } {
     fn fonts() -> str { at.fonts.clone() }
     fn asset(name: str) -> Option<Vec<u8>> { (try std.sys.Fs.read(std.path.join(std.path.parent(at.fonts) ?? ".", name))).ok() }
     fn kept(name: str) -> Option<str> { (try std.sys.Fs.read_text(std.path.join(at.config, name))).ok() }
-    fn keep(name: str, body: str) -> bool { write_private(at.config, name, body) }
+    fn keep(name: str, body: str) -> bool { nako.native.write_private(at.config, name, body) }
     fn read(path: str, most: u64) -> Option<Vec<u8>> { if (try std.sys.Fs.read_regular_bounded(path, most)).ok() is .Some(bytes) { .Some(bytes.view_of().to_vec()) } else { .None } }
     fn pick(what: Picking) -> Option<Vec<str>> {
-        if nako_phone.C.here() == 1 { return .Some(pick_on_phone(what)) }
-        // The rest of the app splits paths at "/", which Windows takes too.
-        if std.os.target() is .Windows { return if nako.desktop.pick(what is .Picture) is .Some(paths) { .Some([p.replace("\\", "/") for p in paths]) } else { .None } }
-        if std.os.target() is .MacOs { return .None }
-        (try run_picker(if what is .Picture { ["--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp"] } else { ["--multiple", "--separator=\n"] })).ok()
+        nako.native.pick(what is .Picture)
     }
-    fn paper(pdf: Vec<u8>, at: u64, side: u64) -> PaperDrawn { draw_paper(pdf, at, side) }
-    fn pasted() -> Vec<str> { if nako_phone.C.here() == 1 { return [] }; (try clipboard_files(at.pasted)).ok() ?? [] }
+    fn paper(pdf: Vec<u8>, at: u64, side: u64) -> PaperDrawn {
+        match move nako.native.draw_paper(pdf, at, side) {
+            .Page { png, pages } => .Page { png, pages },
+            .Bad => .Bad,
+            .NoTool => .NoTool,
+        }
+    }
+    fn pasted() -> Vec<str> { (try clipboard_files(at.pasted)).ok() ?? [] }
 }
 
-priv fn pick_on_phone(what: Picking) -> Vec<str> needs { nako_phone.C } {
-    let out: Vec<u8> = Vec.zeroed_u8(65536)
-    let n = nako_phone.C.pick(if what is .Picture { 1 } else { 0 }, mut out)
-    [line.clone() for line in std.text.from_utf8_lossy(out[0..n.to_u64()]).split("\n") if line.len() > 0]
-}
-
-/// Windows reads fonts from files, so the ones inside the program are put in its folder.
-pub fn unpack(at: Folders) needs { std.sys.Fs, nako.platform.Win } {
-    if !(std.os.target() is .Windows) { return }
+/// Copy resources embedded in the executable to the asset folder.
+pub fn unpack(at: Folders) needs { std.sys.Fs, nako.native.Files } {
+    if !nako.native.embedded_assets() { return }
     let _ = try std.sys.Fs.make_dir_all(at.fonts)
     let app = std.path.parent(at.fonts) ?? return
     for name in ["nako.png", "antigravity.png"] { unpack_one(name, std.path.join(app, name)) }
     for name in ["InstrumentSerif-normal.ttf", "InstrumentSerif-italic.ttf", "Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Oblique.ttf", "Inter-SemiBoldOblique.ttf", "Inter-LICENSE.txt"] { unpack_one(name, std.path.join(at.fonts, name)) }
 }
 
-priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako.platform.Win } {
-    let .Some(bytes) = nako.platform.built_in(name) else { return }
+priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako.native.Files } {
+    let .Some(bytes) = nako.native.built_in(name) else { return }
     if (try std.sys.Fs.read(to)).ok() is .Some(had) && had == bytes { return }
     let _ = try std.sys.Fs.write_atomic(to, bytes)
 }
@@ -75,94 +68,24 @@ priv fn font_folder() -> str needs { std.sys.Env, std.sys.Fs, nako_macos.C } {
     let given = std.sys.Env.var("NAKO_BLOOD_FONTS") ?? ""
     if given.len() > 0 { return given }
     if nako_macos.info(true) is .Some(resources) { return std.path.join(resources, "fonts") }
-    if std.os.target() is .Windows { return std.path.join(std.path.join(config_folder(), "app"), "fonts") }
-    let program = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
-    std.path.join(std.path.parent(program) ?? ".", "fonts")
+    std.path.join(nako.native.asset_folder(std.path.join(config_folder(), "app")), "fonts")
 }
 
 priv fn config_folder() -> str needs { std.sys.Env } {
-    let given = std.sys.Env.var("NAKO_CONFIG_DIR") ?? ""
-    // In Windows, the local folder, so a login never follows the user to another machine.
-    let base = if given.len() > 0 { given } else { std.sys.Env.var(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "XDG_CONFIG_HOME" }) ?? "" }
-    if base.len() == 0 { base = std.path.join(std.sys.home_dir() ?? ".", ".config") }
-    std.path.join(base, "nako-desktop-blood")
+    std.path.join(std.sys.Env.var_non_empty("NAKO_CONFIG_DIR") ?? nako.native.config_root(), "nako-desktop-blood")
 }
 
-priv fn write_private(folder: str, name: str, body: str) -> bool needs { std.sys.Fs, nako.platform.Win } {
-    if std.os.target() is .Windows {
-        // Windows has no file modes, so access lists do this. Each is read back, and nothing is saved where others could read it.
-        let _ = try std.sys.Fs.make_dir_all(std.path.parent(folder) ?? ".")
-        if !nako.platform.private_folder(folder) { return false }
-    } else if !((try std.sys.Fs.exists(folder)).ok() ?? false) {
-        let parent = std.path.parent(folder) ?? "."
-        let _ = try std.sys.Fs.make_dir_all(parent)
-        // Drafts and the login are private, so only the owner may open the folder.
-        if (try std.sys.Fs.create_dir_mode(folder, 0o700)).ok() is .None { return false }
+/// A copied picture becomes a file before the app attaches it.
+priv fn clipboard_files(folder: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, nako.native.Mobile, nako.native.Dialogs } fails { std.sys.IoError } {
+    let .Some(what) = nako.native.copied() else { return [] }
+    match move what {
+        .Files(paths) => paths,
+        .Png(bytes) => [keep_picture(folder, bytes)?],
+        .Picture { w, h, rgba } => {
+            let made = try image.png_encode(image.Image { w, h, pixels: rgba })
+            if made is .Ok(bytes) { [keep_picture(folder, bytes)?] } else { [] }
+        },
     }
-    let to = std.path.join(folder, name)
-    let part = "$to.part"
-    let _ = try std.sys.Fs.remove(part)
-    try {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
-        defer std.sys.Fs.close_quiet(move fd)
-        // Checked while it is still empty.
-        if std.os.target() is .Windows && !nako.platform.private_file(part) { return false }
-        std.sys.Fs.write_all(fd, std.bytes.of_str(body))?
-        std.sys.Fs.sync(fd, .Stable)?
-        std.sys.Fs.rename(part, to)?
-        if std.os.target() is .Windows && !nako.platform.is_private(to) { let _ = try std.sys.Fs.remove(to); return false }
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
-
-/// `name` without what Windows gives a meaning to: folders, streams and wildcards.
-pub fn windows_name(name: str) -> str {
-    // Whole bytes are swapped, so letters of several bytes stay as they are.
-    let bytes: Vec<u8> = []
-    for i in 0..name.len() { let c = name.byte(i); bytes.push(if c < ' ' || std.bytes.of_str("<>:\"/\\|?*").contains(c) { '_' } else { c }) }
-    let out: str = std.text.from_utf8_lossy(bytes.view_of())
-    while out.ends_with(".") || out.ends_with(" ") { out = cut(out, 0, out.len() - 1) }
-    if out.len() == 0 { "file" } else { out }
-}
-
-/// Asks the desktop's own picker. Fails when there isn't one.
-priv fn run_picker(move more: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
-    let args: Vec<str> = ["--file-selection"]
-    args.append_move(move more)
-    let said = std.sys.run_bytes(std.sys.Command {
-        program: "zenity", args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 600_000_000_000
-    }, 0)?
-    [line.trim() for line in std.text.from_utf8_lossy(said.stdout).split("\n") if line.trim().len() > 0]
-}
-
-/// Blood reads only text from the clipboard, so ask the desktop's own tool for the rest.
-priv fn clipboard(move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
-    std.sys.run_bytes(std.sys.Command { program: "wl-paste", args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000 }, 0)?.stdout.clone()
-}
-
-/// The files on the clipboard. A copied picture is saved to a private folder first.
-priv fn clipboard_files(folder: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, nako.platform.Win, nako.desktop.Dialogs } fails { std.sys.IoError } {
-    if std.os.target() is .Windows {
-        let copied = nako.desktop.copied()
-        let .Some(what) = copied else { return [] }
-        return match what {
-            .Files(paths) => [p.replace("\\", "/") for p in paths],
-            .Png(bytes) => [keep_picture(folder, bytes)?],
-            .Picture { w, h, rgba } => {
-                let made = try image.png_encode(image.Image { w, h, pixels: rgba.clone() })
-                if made is .Ok(bytes) { [keep_picture(folder, bytes)?] } else { [] }
-            },
-        }
-    }
-    if std.os.target() is .MacOs { return [] }
-    let kinds = std.text.from_utf8_lossy(clipboard(["--list-types"])?).split("\n")
-    if kinds.contains("text/uri-list") {
-        return listed_files(std.text.from_utf8_lossy(clipboard(["--no-newline", "--type", "text/uri-list"])?))
-    }
-    if !kinds.contains("image/png") { return [] }
-    let bytes = clipboard(["--type", "image/png"])?
-    if bytes.len() == 0 { return [] }
-    [keep_picture(folder, bytes)?]
 }
 
 priv fn keep_picture(folder: str, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
@@ -171,4 +94,3 @@ priv fn keep_picture(folder: str, bytes: Vec<u8>) -> str needs { std.sys.Fs, std
     std.sys.Fs.write_atomic(to, bytes)?
     to
 }
-

@@ -113,7 +113,7 @@ priv struct Held { id: u64 = 0, last: Heading = Heading {} }
 
 /// Fetches one file at a time and plays it. The player is given the bytes and never an address, a path or the login.
 pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<MediaAsk>, news: std.sync.Channel<News>)
-    needs { nako.platform.Media, Wire, std.sys.Clock }
+    needs { nako.native.Playback, Wire, std.sys.Clock }
 {
     let held = Held {}
     let server = server_on(line)
@@ -124,30 +124,30 @@ pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
         } else {
             match asks.recv_timeout(12_000_000) {
                 .Ok(next) => .Some(next.clone()),
-                .Err(why) => if why is .Closed { nako.platform.Media.close(held.id); return } else { .None },
+                .Err(why) => if why is .Closed { nako.native.close_media(held.id); return } else { .None },
             }
         }
         if ask is .Some(what) {
             match what {
                 .Open { id, file } => {
-                    if held.id > 0 { nako.platform.Media.close(held.id) }
+                    if held.id > 0 { nako.native.close_media(held.id) }
                     held = Held {}
                     server = server_on(line)
                     let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
-                    let opened = got is .Some(bytes) && nako.platform.Media.open(id, bytes.view_of(), is_video(file.path))
-                    if opened { held.id = id; nako.platform.Media.play(id, true) } else { tell(line, server, news, News.Playing { id, now: Heading { state: BROKEN } }) }
+                    let opened = got is .Some(bytes) && nako.native.open_media(id, bytes.view_of(), is_video(file.path))
+                    if opened { held.id = id; nako.native.set_playing(id, true) } else { tell(line, server, news, News.Playing { id, now: Heading { state: BROKEN } }) }
                 },
-                .Close => { if held.id > 0 { nako.platform.Media.close(held.id) }; held = Held {} },
-                .Play(on) => { nako.platform.Media.play(held.id, on) },
-                .Seek { at, exact } => { nako.platform.Media.seek(held.id, at, exact) },
-                .Rate(rate) => { nako.platform.Media.rate(held.id, rate.to_i32()) },
-                .Loud { at, muted } => { nako.platform.Media.volume(held.id, at.to_i32(), muted) },
+                .Close => { if held.id > 0 { nako.native.close_media(held.id) }; held = Held {} },
+                .Play(on) => { nako.native.set_playing(held.id, on) },
+                .Seek { at, exact } => { nako.native.seek(held.id, at, exact) },
+                .Rate(rate) => { nako.native.rate(held.id, rate.to_i32()) },
+                .Loud { at, muted } => { nako.native.volume(held.id, at.to_i32(), muted) },
             }
         }
         if held.id == 0 { continue }
         // Signing out or changing server stops what the last login was playing.
-        if server_on(line).turn != server.turn { nako.platform.Media.close(held.id); held = Held {}; continue }
-        let seen = nako.platform.Media.look(held.id)
+        if server_on(line).turn != server.turn { nako.native.close_media(held.id); held = Held {}; continue }
+        let seen = nako.native.look(held.id)
         if seen.frame is .Some(frame) {
             tell(line, server, news, News.Film { id: held.id, art: Pixels { path: "", w: frame.w, h: frame.h, rgba: frame.rgba } })
         }
@@ -157,7 +157,7 @@ pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
             held.last = now
             tell(line, server, news, News.Playing { id: held.id, now })
         }
-        if now.state == BROKEN { nako.platform.Media.close(held.id); held = Held {} }
+        if now.state == BROKEN { nako.native.close_media(held.id); held = Held {} }
     }
 }
 
@@ -207,7 +207,7 @@ priv fn draw_sound(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
     module_frame(s, mut v, file_name(p.file.path), "", std.num.min(540.0, v.width() - 32.0), false, false, { mut v =>
         if p.fetching || p.failed {
             v.row("status", ui.Box { min_h: 108.0, align: .Center }) { mut v =>
-                v.row("words", ui.Box { align: .Center }) { mut v => words_in(mut v, "text", if p.failed { if std.os.target() is .Windows { "Playing audio isn’t available on Windows yet. Try downloading it." } else { "Can’t play this audio. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
+                v.row("words", ui.Box { align: .Center }) { mut v => words_in(mut v, "text", if p.failed { if !s.in_tab && !nako.native.supports_media(s.on_phone) { "Playing audio isn’t available on this device. Try downloading it." } else { "Can’t play this audio. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
                 play_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(p.file.clone()))
             }
             return
@@ -256,7 +256,7 @@ priv fn draw_film(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
             }
             drags_window(s, mut v)
             if !ready {
-                v.row("status", ui.Box { justify: .Center, pad: ui.Insets.xy(12.0, 24.0) }) { mut v => words_in(mut v, "text", if p.failed { if std.os.target() is .Windows { "Playing video isn’t available on Windows yet. Try downloading it." } else { "Can’t preview this video. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
+                v.row("status", ui.Box { justify: .Center, pad: ui.Insets.xy(12.0, 24.0) }) { mut v => words_in(mut v, "text", if p.failed { if !s.in_tab && !nako.native.supports_media(s.on_phone) { "Playing video isn’t available on this device. Try downloading it." } else { "Can’t preview this video. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
                 return
             }
             v.row("frame", ui.Box { h: .Fixed(room.h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }) { mut v =>

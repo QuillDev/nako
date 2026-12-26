@@ -6,6 +6,9 @@ pub enum NoteOp { Open(str), List }
 /// `bubble`, `tally` and `origin` are what the window shows. They change together, so it never draws one at the other's size.
 pub struct Notes { pub queue: Vec<ChatNews> = [], pub since: u64 = 0, pub origin: Corner = Corner { x: 0, y: 0 }, pub bubble: Option<Bubble> = .None, pub tally: Tally = Tally {}, pub tally_w: f32 = TALLY_H }
 
+/// Only a transparent window has room for a shadow around the note.
+pub fn panel_margin() -> f32 { if nako.native.transparent_windows() { 20.0 } else { 0.0 } }
+
 priv const NOTE_NS: u64 = 8_000_000_000
 priv const NOTE_PT: f32 = 13.0
 priv const NOTE_LINE: f32 = 19.0

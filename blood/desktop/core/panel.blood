@@ -3,8 +3,6 @@ namespace nako_desktop
 
 pub const CARD_W: f32 = 380.0
 pub const CARD_H: f32 = 460.0
-/// Room around a note for its shadow. Linux windows here can't be see-through, so there the note fills the window.
-pub fn panel_margin() -> f32 { if std.os.target() is .Windows { 20.0 } else { 0.0 } }
 /// The program's picture, and how far the figure reaches from its middle.
 priv const PICTURE: f32 = 560.0
 priv const REACH: f32 = 110.0

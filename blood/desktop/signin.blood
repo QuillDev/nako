@@ -169,8 +169,8 @@ priv fn cookie_for(origin: str, code: str, verifier: str) -> str
 }
 
 /// Waits until a phone shows the app again. False when the user cancelled.
-priv fn in_front(asks: std.sync.Channel<SignAsk>) -> bool needs { nako_phone.C } {
-    while nako_phone.C.front() == 0 {
+priv fn in_front(asks: std.sync.Channel<SignAsk>) -> bool needs { nako.native.Mobile } {
+    while nako.native.Mobile.front() == 0 {
         match asks.recv_timeout(TICK) {
             .Ok(_) => return false,
             .Err(why) => if why is .Closed { return false },
@@ -180,7 +180,7 @@ priv fn in_front(asks: std.sync.Channel<SignAsk>) -> bool needs { nako_phone.C }
 }
 
 priv fn sign_in(origin: str, asks: std.sync.Channel<SignAsk>, news: std.sync.Channel<News>) -> str
-    needs { nako_phone.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { Refused, std.sys.IoError, std.os.Errno }
+    needs { nako.native.Mobile, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { Refused, std.sys.IoError, std.os.Errno }
 {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -194,7 +194,7 @@ priv fn sign_in(origin: str, asks: std.sync.Channel<SignAsk>, news: std.sync.Cha
 }
 
 pub fn answer_signs(asks: std.sync.Channel<SignAsk>, news: std.sync.Channel<News>)
-    needs { nako_phone.C, Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
+    needs { nako.native.Mobile, Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
 {
     while (try asks.recv()).ok() is .Some(ask) {
         match ask {

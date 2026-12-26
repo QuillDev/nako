@@ -1,50 +1,5 @@
-/// The phone this runs on. `blood/android` answers these.
+/// Connect the activity to the shared mobile services.
 namespace nako_phone
-
-pub shareable service C {
-    /// 1 on a phone.
-    fn here() -> i32;
-    /// Opens a page in the browser. 1 when it did.
-    fn open(url: [u8]) -> i32;
-    /// Asks for files and waits. Fills in their paths, a line each, and returns the size.
-    fn pick(picture: i32, mut out: [u8]) -> i32;
-    /// Saves to the phone's downloads. 1 when it did.
-    fn save(name: [u8], bytes: [u8]) -> i32;
-    /// Turns the microphone on or off. It asks for permission and waits. 1 when it did, -1 when the owner said no.
-    fn microphone(on: i32) -> i32;
-    /// Waits for the next sound from the microphone, as 16 kHz mono s16, and returns its size. 0 once it stopped.
-    fn hear(mut out: [u8]) -> i32;
-    /// Opens Android's installer on a downloaded build of this app. 1 when it did.
-    fn install(path: [u8]) -> i32;
-    /// Whether a box with more than one line has the keyboard.
-    fn typing(on: i32) -> i32;
-    /// 1 when the phone is in its light theme.
-    fn light() -> i32;
-    /// Goes to the home screen, and leaves the app running.
-    fn leave() -> i32;
-    /// 1 while the app is on the screen. Android gives it no network behind another app.
-    fn front() -> i32;
-    /// How many times Back was pressed.
-    fn backs() -> i32;
-    /// The last sideways swipe: how many there were, 0 while it goes on, 1 once lifted or 2 when taken away, how far it went in sixteenths of a point, and when in milliseconds.
-    fn swipe(mut out: [i32]);
-}
-
-pub layer C.Desktop: C {
-    fn here() -> i32 { 0 }
-    fn open(_url: [u8]) -> i32 { 0 }
-    fn pick(_picture: i32, mut _out: [u8]) -> i32 { 0 }
-    fn save(_name: [u8], _bytes: [u8]) -> i32 { 0 }
-    fn microphone(_on: i32) -> i32 { 0 }
-    fn hear(mut _out: [u8]) -> i32 { 0 }
-    fn install(_path: [u8]) -> i32 { 0 }
-    fn typing(_on: i32) -> i32 { 0 }
-    fn light() -> i32 { 0 }
-    fn leave() -> i32 { 0 }
-    fn front() -> i32 { 1 }
-    fn backs() -> i32 { 0 }
-    fn swipe(mut _out: [i32]) {}
-}
 
 pub shareable extern service Native {
     pub fn here() -> i32 = "nako_phone_here";
@@ -62,7 +17,7 @@ pub shareable extern service Native {
     pub fn swipe(mut out: [i32]) = "nako_phone_swipe";
 }
 
-pub layer C.Android: C needs { Native } {
+pub layer Activity: nako.native.Mobile needs { Native } {
     fn here() -> i32 { Native.here() }
     fn open(url: [u8]) -> i32 { Native.open(url) }
     fn pick(picture: i32, mut out: [u8]) -> i32 { Native.pick(picture, mut out) }

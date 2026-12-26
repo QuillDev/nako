@@ -17,7 +17,7 @@ priv const NO_RELEASE: str = "this portal doesn't run from an installed release"
 pub struct ReleaseBoard { priv busy: bool = false, priv target: str = "", priv started: u64 = 0, priv error: str = "", priv latest: str = "", priv checked: Option<u64> = .None, priv notes: Map<(str, str), Vec<str>> = Map.new() }
 
 @derive(std.Json)
-priv struct ReleaseState { installed: Option<str>, latest: Option<str>, available: bool, updating: bool, error: Option<str>, changes: Option<Vec<str>> }
+priv struct ReleaseState { installed: Option<str>, latest: Option<str>, available: bool, updating: bool, error: Option<str>, changes: Option<Vec<str>>, apps: Vec<str> }
 
 /// Where releases are kept: this server's own when it runs from one, else the TypeScript's.
 priv fn release_root(site: Site) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
@@ -38,11 +38,15 @@ priv fn shared_root(site: Site) -> str needs { nako_agent.tools.ToolState } {
 /// The version in package.blood, which code can't read. Change both together.
 priv const OWN_VERSION: str = "0.1.0-blood"
 
+priv fn beside_program(name: str) -> str needs { std.sys.Fs } {
+    let program = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? return ""
+    let folder = (try std.path.parent(program)).ok() ?? return ""
+    std.sys.Fs.read_text("$folder/$name") ?? ""
+}
+
 /// This server's own version: the VERSION file beside its program, or the one above.
 pub fn own_build() -> AgentBuild needs { std.sys.Fs } {
-    let program = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
-    let folder = (try std.path.parent(program)).ok() ?? ""
-    let found = if folder == "" { "" } else { nako_agent.text.trim(std.sys.Fs.read_text("$folder/VERSION") ?? "") }
+    let found = nako_agent.text.trim(beside_program("VERSION"))
     let version = if found == "" { OWN_VERSION.clone() } else { found }
     AgentBuild { version: version.clone(), build: version, queued: .None }
 }
@@ -89,7 +93,7 @@ priv fn check_release(root: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
     let found = ""
     if ran is .Some(r) && r.code == "0" { let lines = nako_agent.text.trim(std.text.from_utf8_lossy(r.out)).split("\n"); found = nako_agent.text.trim(lines[lines.len() - 1]) }
     let now = std.sys.Clock.now()
-    realm.with_mutex { mut r => if found != "" { r.release.latest = found.clone() }; r.release.checked = .Some(now) }
+    realm.with_mutex { mut r => r.release.latest = found.clone(); r.release.checked = .Some(now) }
 }
 
 priv fn is_updating(root: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
@@ -112,11 +116,13 @@ priv fn free_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>) { realm.with
 priv fn release_state(root: str, updating: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> ReleaseState
     needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
-    let installed = installed_release(root)
+    // The proxy switches a little before the installer moves current. Report the build answering this request.
+    let installed = if is_own_release(root) { own_build().version } else { installed_release(root) }
+    let apps = if is_own_release(root) { beside_program("apps").lines() } else { [] }
     let (latest, target, error) = realm.with_mutex { mut r => (r.release.latest.clone(), r.release.target.clone(), r.release.error.clone()) }
     let available = latest != "" && latest != installed
     ReleaseState {
-        installed: some_text(.Some(installed.clone())), latest: some_text(.Some(if updating { target } else { latest.clone() })), available, updating, error: some_text(.Some(error)),
+        installed: some_text(.Some(installed.clone())), latest: some_text(.Some(if updating { target } else { latest.clone() })), available, updating, apps, error: some_text(.Some(error)),
         changes: if available && !updating { release_changes(root, installed, latest, realm, site) } else { .None },
     }
 }
@@ -160,7 +166,7 @@ pub fn start_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) 
     if site.background && !is_own_release(root) { fail Refused { status: 409, message: HOLDS_HOME } }
     claim_release(realm)?
     defer free_release(realm)
-    let now = look_at_release(root, false, realm, site)
+    let now = look_at_release(root, true, realm, site)
     if now.latest.is_none() { fail Refused { status: 503, message: "Couldn't check for updates" } }
     if now.updating || !now.available { return json_reply(now) }
     let why = try {

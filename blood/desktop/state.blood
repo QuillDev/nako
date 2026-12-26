@@ -383,11 +383,10 @@ pub struct State {
     /// Set when the window should come forward, to the token that allows it.
     pub raise: Option<str> = .None,
     pub relaunch: bool = false,
-    /// This app's own update, since when it stands so, and whether its install was asked for.
+    /// This app's own update, and when it last changed.
     pub app: AppUpdate = .Idle,
     pub app_version: str = APP_VERSION,
     pub app_at: u64 = 0,
-    pub app_sent: bool = false,
     pub updates_on: bool = false,
     pub update_asks: Vec<UpdateAsk> = [],
     /// The chat beside the viewer's screen, broken into lines.
@@ -1166,7 +1165,10 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             // Only an owner may ask for the modules, so wait until the role is known.
             let new_role = me.role != s.me.role
             s.me = move me
-            if new_role { load_modules(mut s) }
+            if new_role {
+                if !is_owner(s) { s.foot = Foot {} }
+                load_modules(mut s)
+            }
         },
         .Chats { chats } => {
             s.chats = move chats
@@ -1204,6 +1206,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             s.linked = linked
             // Events may have been missed while disconnected.
             if linked && !was {
+                s.foot.release_due = 0
                 if s.error.starts_with(UNTRUSTED) { s.error = "" }
                 load_offers(mut s)
                 load_modules(mut s)
@@ -1359,7 +1362,12 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Load { load, missing } => { s.foot.no_load = missing; if missing || load is .Some(_) { s.foot.load = load } },
         .CacheRates { rates } => s.foot.cache = low_rates(rates),
         .Release { release, turn, check, missing } => return release_read(mut s, release, turn, check, missing),
-        .NotUpdated { error } => { s.foot.error = move error; s.foot.started = false },
+        .NotUpdated { turn, error } => if s.foot.turn == turn {
+            s.foot.asking = false
+            s.foot.error = move error
+            finish_server(mut s)
+        },
+        .Prepared { login, update } => if login == s.server.turn { app_prepared(mut s, move update) },
         .AppUpdated(update) => heard_update(mut s, move update),
         .Relaunch => { s.relaunch = true; s.closing = true },
         .Groups { groups } => s.groups = move groups,

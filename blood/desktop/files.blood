@@ -187,7 +187,7 @@ pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
 
 /// Whether files let go at `x` and `y` would be attached. A reply to a request takes them on its box only.
 priv fn takes_drop(s: State, x: f32, y: f32) -> bool {
-    if s.screen != .Main || updating(s) || !(s.modal is .None) || s.viewer is .Some(_) || !can_attach(s) { return false }
+    if s.screen != .Main || !(s.modal is .None) || s.viewer is .Some(_) || !can_attach(s) { return false }
     if s.tab == "requests" {
         let r = s.reply_at
         return s.replying.len() > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h

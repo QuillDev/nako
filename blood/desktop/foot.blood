@@ -37,7 +37,7 @@ pub struct CacheRates { @std.Json(rename: "cacheRates6h") rates: Vec<CacheRate>,
 
 @derive(std.Json)
 pub struct Release {
-    pub installed: Option<str>, pub latest: Option<str>, pub available: bool, pub updating: bool, pub error: Option<str>, pub changes: Option<Vec<str>>
+    pub installed: Option<str>, pub latest: Option<str>, pub available: bool, pub updating: bool, pub error: Option<str>, pub changes: Option<Vec<str>>, pub apps: Vec<str> = []
 }
 
 pub enum Checked { Idle, Checking, Latest, Failed }
@@ -60,7 +60,7 @@ pub struct Foot {
     pub checked_at: u64 = 0,
     /// Why the last update didn't start.
     pub error: str = "",
-    /// Whether an update was asked for and not answered yet.
+    /// Only the device that started the server update should install its own app afterward.
     pub started: bool = false,
     pub pinned: bool = false,
 }
@@ -96,42 +96,61 @@ pub fn poll_foot(mut s: State, mut asks: Vec<Ask>) -> bool needs { std.sys.Clock
 }
 
 pub fn release_read(mut s: State, release: Option<Release>, turn: u64, check: bool, missing: bool) -> Vec<Ask> needs { std.sys.Clock } {
+    if turn != s.foot.turn { return [] }
     let now = std.sys.Clock.now()
     if check {
         s.foot.checked_at = now
-        s.foot.checked = if missing { .Idle } else if release is .Some(r) { if r.available { .Idle } else { .Latest } } else { .Failed }
+        s.foot.checked = if missing { .Idle } else if release is .Some(r) { if r.latest.is_none() { .Failed } else if r.available { .Idle } else { .Latest } } else { .Failed }
     } else {
         s.foot.asking = false
         s.foot.release_due = now + if server_updating(s) { UPDATING_NS } else { RELEASE_NS }
     }
-    if turn != s.foot.turn { return [] }
-    if !check { s.foot.started = false }
-    if missing { s.foot.release = .None; s.foot.no_release = true; s.foot.error = ""; return [] }
+    if missing {
+        s.foot.release = .None
+        s.foot.no_release = true
+        s.foot.error = ""
+        finish_server(mut s)
+        if s.modal is .Update && !any_ready(s) { s.modal = .None }
+        return []
+    }
     // The server doesn't answer while it restarts into an update.
     let .Some(r) = release else { return [] }
-    if r.updating || !r.available { s.foot.error = "" }
+    if r.updating || (!r.available && r.latest is .Some(_)) { s.foot.error = "" }
     let done = server_updating(s) && !r.updating
-    if r.updating { s.modal = .None; s.foot.pinned = false; s.foot.load_open = false; s.foot.release_due = now + UPDATING_NS }
     s.foot.release = .Some(r.clone())
+    if r.updating { s.foot.release_due = now + UPDATING_NS } else { finish_server(mut s) }
+    if s.modal is .Update && !any_ready(s) { s.modal = .None }
     if done { [Ask.Me, Ask.List, Ask.Snoozed] } else { [] }
+}
+
+/// The server publishes first. Wait for a matching app only when this release includes one.
+pub fn finish_server(mut s: State) {
+    if !std.mem.replace(mut s.foot.started, false) || !s.updates_on { return }
+    let platform = if s.on_phone { "android" } else { "windows" }
+    let expected = ""
+    if s.foot.release is .Some(r) && r.apps.contains(platform) && r.installed is .Some(version) && is_newer(version, s.app_version) { expected = version.clone() }
+    prepare_app(mut s, expected)
 }
 
 pub fn act_foot(mut s: State, move op: FootOp) -> Vec<Ask> {
     match op {
         .Version(open) => {
+            if open && updating(s) { return [] }
             s.foot.pinned = open
             if open { check_app(mut s) }
             if open && s.foot.release is .Some(_) && !(s.foot.checked is .Checking) { s.foot.checked = .Checking; return [Ask.Release { turn: s.foot.turn, check: true }] }
         },
-        .Update => { s.foot.pinned = false; s.foot.load_open = false; s.modal = .Update },
+        .Update => if any_ready(s) { s.foot.pinned = false; s.foot.load_open = false; s.modal = .Update },
         .Install => {
             s.modal = .None
-            install_app(mut s)
-            if !update_ready(s) { return [] }
+            if !any_ready(s) { return [] }
+            if !s.linked || !is_owner(s) || s.foot.no_release { prepare_app(mut s, ""); return [] }
             s.foot.started = true
+            s.foot.asking = true
+            s.foot.checked = .Idle
             s.foot.error = ""
             s.foot.turn += 1
-            return [Ask.Update { turn: s.foot.turn }]
+            return [Ask.Update { turn: s.foot.turn, login: s.server.turn }]
         },
         .Load(open) => {
             s.foot.pinned = false
@@ -143,11 +162,10 @@ pub fn act_foot(mut s: State, move op: FootOp) -> Vec<Ask> {
     []
 }
 
-priv fn server_updating(s: State) -> bool { s.foot.release is .Some(r) && r.updating }
-pub fn updating(s: State) -> bool { server_updating(s) || s.app is .Installing { .. } }
-pub fn server_busy(s: State) -> bool { server_updating(s) || s.foot.started }
-priv fn any_ready(s: State) -> bool { update_ready(s) || app_ready(s) }
-priv fn update_ready(s: State) -> bool { s.foot.release is .Some(r) && r.available && r.latest is .Some(_) && !r.updating }
+priv fn server_updating(s: State) -> bool { is_owner(s) && s.foot.release is .Some(r) && r.updating }
+priv fn updating(s: State) -> bool { server_updating(s) || s.foot.started || s.app is .Preparing || s.app is .Installing }
+priv fn any_ready(s: State) -> bool { !updating(s) && (update_ready(s) || app_ready(s)) }
+priv fn update_ready(s: State) -> bool { s.linked && is_owner(s) && s.foot.release is .Some(r) && r.available && r.latest is .Some(_) && !r.updating }
 
 priv fn release_error(s: State) -> str {
     if s.foot.error.len() > 0 { return s.foot.error.clone() }
@@ -266,8 +284,8 @@ priv fn draw_update_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
 
 priv fn draw_version(s: State, mut v: ui.View<Msg>, agent: AgentBuild) needs { Theme } {
     let ready = any_ready(s)
-    let status: str = if s.foot.checked is .Checking || s.app is .Checking { "checking…" } else if s.app is .Downloading { "downloading…" } else if s.foot.checked is .Failed || s.app is .Failed(_) { "couldn't check" } else if !ready && (s.foot.checked is .Latest || s.app is .Latest) { "up to date" } else { "" }
-    let label = if server_updating(s) { "Updating" } else if ready { "Updates ready" } else if agent.queued is .Some(q) { "Restart queued: $q" } else { "Nako Agent ${agent.version} build details" }
+    let status: str = if ready { "" } else if s.foot.checked is .Checking || s.app is .Checking { "checking…" } else if s.app is .Downloading { "downloading…" } else if s.foot.checked is .Failed || s.app is .Failed(_) { "couldn't check" } else if s.foot.checked is .Latest || s.app is .Latest { "up to date" } else { "" }
+    let label = if ready { "Updates ready" } else if agent.queued is .Some(q) { "Restart queued: $q" } else { "Nako Agent ${agent.version} build details" }
     let on = version_open(s, mut v)
     let press: Msg = if ready { .Foot(.Update) } else { .Foot(.Version(true)) }
     foot_button(mut v, "version", label, on, move press) { mut v =>
@@ -281,7 +299,7 @@ priv fn draw_version(s: State, mut v: ui.View<Msg>, agent: AgentBuild) needs { T
 pub fn draw_side_foot(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let up = s.linked && s.me.connected
     dot_in(mut v, "dot", if up { SUCCESS } else if s.linked { DANGER } else { WARNING }, 7.0)
-    if !up {
+    if updating(s) { short_in(mut v, "status", "updating…", 112.0) } else if !up {
         if s.linked { v.row("offline", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => words_in(mut v, "text", "nako is offline", 11.0, SANS, MUTED) } }
         draw_update_button(s, mut v)
     } else if is_owner(s) && s.agent is .Some(agent) { draw_version(s, mut v, agent) } else { draw_update_button(s, mut v) }
@@ -440,19 +458,6 @@ pub fn draw_update(s: State, mut v: ui.View<Msg>) needs { Theme } {
     }) { mut v =>
         bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
         big_button(mut v, "update", "Update", PRIMARY, true, .Foot(.Install))
-    }
-}
-
-pub fn draw_updating(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let own = s.app is .Installing { .. }
-    let latest: str = ""
-    if s.app is .Installing { version, .. } { latest = version.clone() } else if s.foot.release is .Some(r) { latest = r.latest.clone() ?? "" }
-    let commit = build_commit(latest)
-    let name = if latest.len() == 0 { "the update" } else if commit.len() > 0 { "${version_label(latest)} (${cut(commit, 0, 7)})" } else { version_label(latest) }
-    v.col("updating", ui.Box { h: .Fill, gap: 11.0, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, top: 40.0, right: 24.0, bottom: 0.0 }, style: v.style(ui.Style { bg: ink(BG) }) }) { mut v =>
-        words_in(mut v, "title", "Updating", 14.0, SANS_MEDIUM, TEXT)
-        words_in(mut v, "note", "Installing $name. Nako ${if own { "restarts" } else { "comes back" }} when it's done.", 13.0, SANS, MUTED)
-        v.row("wait", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => words_in(mut v, "text", "installing…", 13.0, SANS, MUTED) }
     }
 }
 

@@ -15,7 +15,7 @@ priv const OLDER_H: f32 = 212.0
 /// Messages and update checks load on lines of their own, a few at once, so a slow one holds nothing else up.
 priv fn ask_all(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, move wanted: Vec<Ask>) {
     for ask in move wanted {
-        let _ = if ask is .Open { .. } || ask is .OpenMini { .. } || ask is .Older { .. } || ask is .Release { .. } || ask is .Usage { .. } || ask is .Provider(_) { pages.send(move ask) } else { asks.send(move ask) }
+        let _ = if ask is .Open { .. } || ask is .OpenMini { .. } || ask is .Older { .. } || ask is .Release { .. } || ask is .Update { .. } || ask is .Usage { .. } || ask is .Provider(_) { pages.send(move ask) } else { asks.send(move ask) }
     }
 }
 

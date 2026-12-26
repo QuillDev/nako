@@ -54,13 +54,16 @@ priv fn read_emails(account: str) -> Vec<str> needs { GoogleWeb, std.sys.Clock, 
     }
 }
 
+/// `by` is what is known of each comment's author, `accounts` their Google id, and `users` everyone among them.
+priv struct Authors { by: Map<str, Author> = Map.new(), accounts: Map<str, str> = Map.new(), users: Vec<nako_gateway.DriveUser> = [] }
+
 /// The authors of these comments and replies. None without a login that may look them up.
-priv fn comment_authors(file: CommentFile, items: Vec<std.json.Value>) -> Option<Map<str, Author>> needs { GoogleWeb, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
+priv fn comment_authors(file: CommentFile, items: Vec<std.json.Value>) -> Option<Authors> needs { GoogleWeb, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
     if !(GoogleWeb.has_login(ACTIVITY_LOGIN) ?? false) { return .None }
     let first = made_ms(items[0]) ?? 0
     for i in items { first = std.num.min<i64>(first, made_ms(i) ?? first) }
     let since = nako_gateway.iso_time(first - 1000).replace("+00:00", "Z")
-    let out: Map<str, Author> = Map.new()
+    let out = Authors {}
     try {
         let accounts: Map<str, str> = Map.new()
         for go in 0..AUTHOR_TRIES {
@@ -71,9 +74,15 @@ priv fn comment_authors(file: CommentFile, items: Vec<std.json.Value>) -> Option
         }
         let known: Map<str, Author> = Map.new()
         for i in items {
-            let account = accounts.lookup(item_id(i)) ?? { out.insert(item_id(i), .Missing); continue }
-            if !known.contains(account) { let emails = read_emails(account)?; known.insert(account.clone(), if emails.len() == 0 { Author.Outside } else { Author.Known { emails } }) }
-            out.insert(item_id(i), known.lookup(account) ?? .Missing)
+            let account = accounts.lookup(item_id(i)) ?? { out.by.insert(item_id(i), .Missing); continue }
+            let id: str = account["people/".len()..].clone()
+            if !known.contains(account) {
+                let emails = read_emails(account)?
+                out.users.push(nako_gateway.DriveUser { id: id.clone(), name: nako_agent.text.head(nako_gateway.json_text(nako_gateway.json_get(i, "author"), "displayName") ?? "", 100), emails: emails.clone() })
+                known.insert(account.clone(), if emails.len() == 0 { Author.Outside } else { Author.Known { emails } })
+            }
+            out.by.insert(item_id(i), known.lookup(account) ?? .Missing)
+            out.accounts.insert(item_id(i), id)
         }
     } catch {
         GoogleFault { status, why, body } => {

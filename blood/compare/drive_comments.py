@@ -7,6 +7,7 @@ import shutil
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); door = s.getsockname()[1]
 on.update({"NAKO_BLOOD_FRONT_PORT": str(door), "NAKO_DRAIN_TIMEOUT_S": "20", "NAKO_BLOOD_CRON": "0"})
 TOPIC = "projects/made-up/topics/comments"; stamp = lambda: time.strftime("%Y-%m-%dT%H:%M:%S.999Z", time.gmtime())
+config["slack"]["people"] = [{"slack_id": "UMATE", "google_email": "mira@example.test", "context": "runs the close"}]
 config["modules"]["drive_comments"] = {"enabled": True, "settings": {"events_topic": TOPIC, "allowed_emails": ["@example.test"]}}
 WHO = ["Mira Lee", "Someone Else", "Third Person", "Eve", "Sly"]; writers = {}; lookups = set(); threads = {}; files = {}; queue = {}; replies = []; edits = []; removed = []; turns = []; bodies = []; strays = []; logins = set()
 def google(h, method, raw):
@@ -95,6 +96,8 @@ try:
     check("a comment made meanwhile joined the same turn", len(sessions()) == 1 and any("c5" in l and len(l) > 1 and at - t5 < 20 for at, l in turns), [sessions(), turns])
     check("the oldest is answered first", [c for c, _ in edits] == ["c1", "c2", "c4", "c5"], edits)
     check("each was told she is looking first, and that reply became the answer", [r for r in replies if r[0] in ("c1", "c2", "c4", "c5")] == [(i, LOOK) for i in ("c1", "c2", "c4", "c5")] and not removed, [replies, removed])
+    words = json.dumps(bodies[0]["input"]); users = {k.split(":")[-1]: json.loads(v) for k, v in db("select key, value from kv where key like 'drive:user:%'")}
+    check("the turn is told which teammate commented, and each commenter is saved", "slack_id UMATE" in words and "runs the close" in words and users.get("1", {}).get("emails") == ["mira@example.test"] and {"2", "3"} <= set(users), [words[-1500:], users])
     check("chatter gets nothing", not shown("c3"), replies)
     names = [t.get("name") for t in bodies[0]["tools"]]; check("the file's turn has the usual tools and the team's model", "terminal" in names and "tool_search" in names and bodies[0]["model"] == "team-model", [names, bodies[0]["model"]])
     until("the events to be acknowledged", lambda: not queue)

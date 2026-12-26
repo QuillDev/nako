@@ -38,6 +38,7 @@ priv fn identity_key(source: str) -> Option<str> {
     match source {
         "slack" => .Some("slack_id"),
         "discord" => .Some("discord_id"),
+        "drive" => .Some("google_id"),
         "portal" => .Some("portal_account"),
         _ => .None,
     }

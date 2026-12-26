@@ -67,6 +67,7 @@ priv fn person_rule() -> Rule {
         opt("prompt_version", .Positive), opt("slack_id", pattern(SLACK_USER)), opt("discord_id", pattern("[1-9][0-9]*", 20)),
         opt("portal_account", .Account), opt("name", .Trimmed { min: 1, max: 100 }),
         opt("permissions", .Trimmed { min: 1, max: 8000 }), opt("extras", .Trimmed { min: 1, max: 8000 }), opt("context", .Trimmed { min: 0, max: 8000 }), opt("google_email", .Email),
+        opt("google_id", pattern("[0-9]+", 30)),
     ] }
 }
 
@@ -289,12 +290,12 @@ priv fn check_people(c: Config) fails { Refused } {
         let .Some(person) = people.at_view(i) else { continue }
         let slack = json_text(person, "slack_id")
         let discord = json_text(person, "discord_id")
-        if slack is .None && discord is .None && json_text(person, "portal_account") is .None { fail Refused { why: "Provide a chat identity" } }
+        if slack is .None && discord is .None && json_text(person, "portal_account") is .None && json_text(person, "google_id") is .None { fail Refused { why: "Provide a chat identity" } }
         if json_has(person, "permissions") && json_has(person, "extras") { fail Refused { why: "Use permissions or extras, not both" } }
         if (slack is .Some(_) && slack == slack_owner) || (discord is .Some(_) && discord == discord_owner) {
             fail Refused { why: "The owner cannot be linked to a teammate" }
         }
-        let keys: Vec<str> = ["slack_id", "discord_id", "portal_account", "google_email"]
+        let keys: Vec<str> = ["slack_id", "discord_id", "portal_account", "google_email", "google_id"]
         for key in keys {
             if json_text(person, key) is .Some(id) && !seen.insert("$key:$id") { fail Refused { why: "An identity can only belong to one person" } }
         }

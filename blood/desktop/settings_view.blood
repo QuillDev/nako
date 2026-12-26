@@ -69,7 +69,7 @@ priv fn badge(mut v: ui.View<Msg>, key: str, text: str, rgb: u32) needs { Theme 
 /// A small pink button.
 priv fn submit_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg) needs { Theme } {
     let look = ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: button_ink(0xffffff, BG, enabled), bg: button_ink(PRIMARY, BG, enabled), hover_bg: if enabled { lit_button(PRIMARY) } else { .None }, pressed_bg: if enabled { held_button(PRIMARY) } else { .None } }
-    if enabled { v.button_box(key, label, .Hug, .Fixed(24.0), v.style(look), move msg) } else { still_button(mut v, key, label, 24.0, look) }
+    nako.ui.action(mut v, key, label, 24.0, look, enabled, move msg)
 }
 
 /// A small button with no fill until the pointer is on it.

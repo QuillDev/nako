@@ -17,10 +17,10 @@ cc=("$bin/clang" "--target=aarch64-linux-android$api" -O2 -fPIC -fvisibility=hid
 [[ -f $deps/lib/libwgpu_native.a ]] || NAKO_ANDROID_DEPS=$deps bash deps.sh
 
 mkdir -p dist/{obj,lib,apk/lib/arm64-v8a,dex}
-kit=(-std=gnu23 -D_GNU_SOURCE -Wno-sign-compare -Wno-unused-function -Iinc -I../kit/ui -I../kit/ui/linux -I../kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
-"${cc[@]}" "${kit[@]}" -c ../kit/ui/linux/wgpu_linux.c -o dist/obj/wgpu.o
-"${cc[@]}" "${kit[@]}" -c ../kit/ui/linux/text_linux.c -o dist/obj/text.o
-"${cc[@]}" "${kit[@]}" -c ../kit/ui/android/shell_android.c -o dist/obj/shell.o
+kit=(-std=gnu23 -D_GNU_SOURCE -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/kit/ui -I../nako-blood-ui/kit/ui/linux -I../nako-blood-ui/kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
+"${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/wgpu_linux.c -o dist/obj/wgpu.o
+"${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/text_linux.c -o dist/obj/text.o
+"${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/android/shell_android.c -o dist/obj/shell.o
 "${cc[@]}" -std=gnu23 -c host/bridge.c -o dist/obj/bridge.o
 "${cc[@]}" -std=gnu11 -I"$deps/include" -c ../tls/shim.c -o dist/obj/tls.o
 "${cc[@]}" -std=gnu11 -c ../media/shim.c -o dist/obj/media.o

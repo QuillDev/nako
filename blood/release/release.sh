@@ -22,6 +22,7 @@ git checkout -q --detach --force "$head"
 version=0.4.0-nightly.$(date -u +%Y%m%d%H%M%S).${head:0:7}
 echo "building $version"
 cd blood
+git submodule update --init --checkout -- nako-blood-ui blood-ui-windows
 bash sqlite/fetch.sh
 blood pkg fetch
 blood test
@@ -37,14 +38,14 @@ gh release view "$tag" -R "$gh_repo" --json assets -q '.assets[].name' | grep '^
   while read -r old; do gh release delete-asset "$tag" "$old" -R "$gh_repo" --yes; done
 echo "published $version"
 # The Android app goes out after the server, and only when something in it changed.
-app=(blood/{android,desktop,kit,media,phone,tls,tray,package.lock,release/android.sh,release/publish-app.sh})
+app=(blood/{android,desktop,nako-blood-ui,blood-ui-windows,media,phone,tls,tray,package.lock,release/android.sh,release/publish-app.sh})
 if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app")" "$head" -- "${app[@]}"; then
   bash release/android.sh "$version"
   echo "$head" >"$state/app"
   echo "published the Android app $version"
 fi
 # So does the Windows app.
-app=(blood/{desktop,kit,media,phone,tls,tray,windows,package.lock,release/windows.sh,release/publish-app.sh})
+app=(blood/{desktop,nako-blood-ui,blood-ui-windows,media,phone,tls,tray,windows,package.lock,release/windows.sh,release/publish-app.sh})
 if [[ ! -f $state/windows ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/windows")" "$head" -- "${app[@]}"; then
   bash release/windows.sh "$version"
   echo "$head" >"$state/windows"

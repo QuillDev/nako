@@ -257,7 +257,7 @@ priv fn service_action(s: State, mut v: ui.View<Msg>, a: WorkAccount) needs { Th
             v.describe(0, "Other ERP sign-in options")
             icon_in(s, mut v, "icon", "chevron_down", 14.0, if free { 1.0 } else { 0.5 })
         }
-        if free { v.on_input { move e => if presses(e) { .Send(.Service(.Menu { x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } } }
+        if free { v.on_input { move e => if nako.ui.presses(e) { .Send(.Service(.Menu { x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } } }
     }
 }
 

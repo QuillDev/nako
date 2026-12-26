@@ -101,25 +101,15 @@ pub fn white_icon(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32)
 }
 
 /// The window blends in linear light, so a faded icon needs less opacity to look as faded as it should, and a dark one needs more.
-priv fn dim(opacity: f32) -> f32 needs { Theme } { if Theme.light() { 1.0 - (1.0 - opacity) * (1.0 - opacity) } else { opacity * opacity * (0.8 + 0.2 * opacity) } }
+fn dim(opacity: f32) -> f32 needs { Theme } { if Theme.light() { 1.0 - (1.0 - opacity) * (1.0 - opacity) } else { opacity * opacity * (0.8 + 0.2 * opacity) } }
 
 pub fn icon_button(s: State, mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg, opacity: f32 = 1.0, on: bool = false, stop: ui.TabStop = .Auto) needs { Theme } {
-    let st = v.style(ui.Style { focus_look: .Button, tab_stop: stop, radius: 12.0, bg: if on { veil(0.10) } else { .None }, hover_bg: veil(0.06), pressed_bg: veil(0.10) })
-    v.row(key, ui.Box { style: st, w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
-        v.on_click(move msg)
-        v.describe(0, label)
-        icon_in(s, mut v, "icon", name, 16.0, opacity)
-    }
+    let look = ui.Style { focus_look: .Button, tab_stop: stop, radius: 12.0, bg: if on { veil(0.10) } else { .None }, hover_bg: veil(0.06), pressed_bg: veil(0.10) }
+    nako.ui.icon_action(mut v, key, label, button_icon(s, name, opacity), look, move msg)
 }
 
-/// Whether an input event presses a button that needs to know where it is.
-pub fn presses(e: ui.InputEvent) -> bool { match e.kind { .Down { button, .. } => button is .Left, .Key { key, repeat } => !repeat && (key is .Enter || key is .Space), _ => false } }
-
-/// A button that can't be pressed. A bare text box would leave out its fill and border.
-pub fn still_button(mut v: ui.View<Msg>, key: str, label: str, h: f32, look: ui.Style) {
-    let words = v.style(ui.Style { color: look.color, font: look.font })
-    let frame = v.style(ui.Style { radius: look.radius, pad: ui.Insets.xy(look.pad.left, 0.0), bg: look.bg, border_w: look.border_w, border: look.border })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(h), align: .Center, style: frame }) { mut v => v.text("text", label, words) }
+fn button_icon(s: State, name: str, opacity: f32) -> nako.ui.Icon needs { Theme } {
+    nako.ui.Icon { image: s.icons.lookup(name) ?? ui.ImageId.none(), opacity: dim(opacity) }
 }
 
 pub fn pill_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, enabled: bool, move msg: Msg) needs { Theme } {
@@ -128,7 +118,7 @@ pub fn pill_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, ena
         color: button_ink(if primary { 0xffffff } else { TEXT }, BG, enabled), bg: button_ink(if primary { PRIMARY } else { BUTTON }, BG, enabled)
         hover_bg: if enabled { lit_button(if primary { PRIMARY } else { BUTTON }) } else { .None }, pressed_bg: if enabled { held_button(if primary { PRIMARY } else { BUTTON }) } else { .None }
     }
-    if enabled { v.button_box(key, label, .Hug, .Fixed(28.0), v.style(look), move msg) } else { still_button(mut v, key, label, 28.0, look) }
+    nako.ui.action(mut v, key, label, 28.0, look, enabled, move msg)
 }
 
 /// The smaller button settings rows use. `on` is the surface behind it, and `edged` gives it an outline.
@@ -138,7 +128,7 @@ pub fn small_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, mo
         border_w: if edged { 1.0 } else { 0.0 }, border: if edged { edge_on(on, if enabled { 0.04 } else { 0.02 }) } else { .None }
         bg: button_ink(BUTTON, on, enabled), hover_bg: if enabled { lit_button(BUTTON) } else { .None }, pressed_bg: if enabled { held_button(BUTTON) } else { .None }
     }
-    if enabled { v.button_box(key, label, .Hug, .Fixed(24.0), v.style(look), move msg) } else { still_button(mut v, key, label, 24.0, look) }
+    nako.ui.action(mut v, key, label, 24.0, look, enabled, move msg)
 }
 
 pub fn field_edge() -> Option<ui.Color> needs { Theme } { if Theme.light() { edge_on(BG, 0.08) } else { ink(BUTTON) } }

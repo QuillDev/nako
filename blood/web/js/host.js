@@ -1,4 +1,4 @@
-// The window the kit asks for: one canvas, its input, and the functions in kit/ui/host/abi.blood.
+// The window the kit asks for: one canvas, its input, and the functions in nako-blood-ui/kit/ui/host/abi.blood.
 const EV = { tick: 1, resize: 2, move: 3, down: 4, up: 5, scroll: 6, key: 7, text: 8, blur: 12, focus: 13, mods: 14 }
 const KEYS = { Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ' ': 32, ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703, Delete: 0xf728, Home: 0xf729, End: 0xf72b, PageUp: 0xf72c, PageDown: 0xf72d }
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform), decoder = new TextDecoder(), encoder = new TextEncoder()
@@ -107,7 +107,7 @@ export function createHost(canvas, typed, draw, memory, addFiles, wake) {
         // 0 tells the app that nobody can see it.
         if (!w || !t || document.hidden) return 0n
         const took = draw.frame(memory().buffer, { quads: lane(0), tris: lane(1), runs: lane(3), text: lane(4), strokes: lane(5), images: lane(6), clips: lane(7) }, w, t, devicePixelRatio, () => {
-          // The kit forgets a frame that wasn't taken, so ask it for a new one, as kit/ui/linux does.
+          // The kit forgets a frame that wasn't taken, so ask it for a new one, as nako-blood-ui/kit/ui/linux does.
           if (missed) { missed = false; push(EV.resize, 0, innerWidth * 16, innerHeight * 16) } else if (animating) wake()
         })
         if (!took) missed = true

@@ -186,7 +186,7 @@ priv fn draw_desktop_details(s: State, mut v: ui.View<Msg>, d: DesktopInfo, smal
             } else { pill_button(mut v, "main", does.0, false, true, does.1.clone()) }
         }
         v.row("more", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, radius: 14.0, hover_bg: veil(0.06) }) }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
-        v.on_input { move e => if presses(e) { .Send(.DesktopMenu { name: d.name.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
+        v.on_input { move e => if nako.ui.presses(e) { .Send(.DesktopMenu { name: d.name.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
     }
 }
 

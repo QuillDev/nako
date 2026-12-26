@@ -104,18 +104,7 @@ priv fn start_of(path: str, bytes: [u8]) -> str {
 }
 
 /// The files on this machine that a `text/uri-list` names.
-pub fn listed_files(list: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for line in list.split("\n") {
-        let uri = line.trim()
-        let low = lower(uri)
-        let from: u64 = if low.starts_with("file:///") { 7 } else if low.starts_with("file://localhost/") { 16 } else { continue }
-        let path = decoded(cut(uri, from, uri.len()))
-        if std.os.target() is .Windows && path.len() > 2 && path.byte(2) == ':' { path = cut(path, 1, path.len()) }
-        if !path.contains("\0") { out.push(path) }
-    }
-    out
-}
+pub fn listed_files(list: str) -> Vec<str> { nako.ui.file_paths(list, std.os.target() is .Windows) }
 
 /// A file to preview, from its chat or from this computer.
 priv fn whole_file(server: Server, file: FileRef) -> Option<Vec<u8>> needs { Place, Wire, std.sys.Clock } {

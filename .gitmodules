@@ -1,0 +1,6 @@
+[submodule "blood/nako-blood-ui"]
+	path = blood/nako-blood-ui
+	url = https://github.com/QuillDev/nako-blood-ui.git
+[submodule "blood/blood-ui-windows"]
+	path = blood/blood-ui-windows
+	url = https://github.com/QuillDev/blood-ui-windows.git

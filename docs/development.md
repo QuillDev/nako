@@ -2,7 +2,7 @@
 
 ## Local setup
 
-Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). From the repository root:
+Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). Setup checks out the pinned `nako-blood-ui` and `blood-ui-windows` submodules. Run it again after pulling a change to either pin. From the repository root:
 
 ```bash
 bash scripts/setup.sh

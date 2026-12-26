@@ -4,6 +4,8 @@ Package {
     entry: "nako_desktop.main"
     deps: [
         Dep { name: "nako_desktop.core" }
+        Dep { name: "nako.ui", allow_ffi: true }
+        Dep { name: "host", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

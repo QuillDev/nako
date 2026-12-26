@@ -129,7 +129,7 @@ pub enum Msg {
     ResetDivider(Divider),
     HoldDivider(Option<Divider>),
     DragDivider { which: Divider, x: f32 },
-    Bar(BarOp),
+    Bar(nako.ui.BarOp),
     FindText(str),
     /// Goes to the next match, or the one before.
     FindStep(bool),
@@ -195,10 +195,7 @@ pub enum Msg {
     ShowFolder(str),
     OpenMenu { session: str, x: f32, y: f32 },
     SnoozedMenu { session: str, x: f32, y: f32 },
-    Window(ui.WindowAct),
-    CloseWindow,
-    /// Where the pointer went down on the titlebar.
-    Grab(Option<(f32, f32)>),
+    Frame(nako.ui.FrameOp),
     CloseMenu,
     Pin { session: str, pinned: bool },
     Archive(str),
@@ -328,8 +325,7 @@ pub struct State {
     /// The divider being dragged.
     pub held: Option<Divider> = .None,
     /// The scroll bars of the pages in view, and the one being held.
-    pub bars: Vec<Bar> = [],
-    pub bar_held: Option<HeldBar> = .None,
+    pub bars: nako.ui.Bars = nako.ui.Bars {},
     /// Unsent text by chat, and "new" for the next chat.
     pub drafts: Map<str, str> = Map.new(),
     /// The request the message box answers privately, and what a chat had in the box before.
@@ -1556,7 +1552,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .ResetDivider(which) => { s.held = .None; if which == .Side { s.prefs.side_width = 256.0 } else { s.prefs.files_width = 314.0 } },
         .HoldDivider(which) => s.held = which,
         .DragDivider { which, x } => drag_divider(mut s, which, x),
-        .Bar(op) => act_bar(mut s, op),
+        .Bar(op) => s.bars.act(op),
         .ToggleFind => if s.open.len() > 0 && s.tab.len() == 0 { s.find = Finder { open: !s.find.open } },
         .FindText(text) => s.find = Finder { open: true, text, go: true },
         .FindStep(back) => step_find(mut s, back),
@@ -1674,9 +1670,11 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Save(file) => start_fetch(mut s, file),
         .Fetch(file) => open_fetch(mut s, file),
         .ShowFolder(path) => s.file_asks.push(.ShowFolder { path }),
-        .Window(what) => { s.grabbed = .None; s.window_asks.push(what) },
-        .CloseWindow => s.closing = true,
-        .Grab(at) => s.grabbed = at,
+        .Frame(op) => match op {
+            .Act(what) => { s.grabbed = .None; s.window_asks.push(what) },
+            .Close => s.closing = true,
+            .Grab(at) => s.grabbed = at,
+        },
         .SnoozedMenu { session, x, y } => s.menu = Menu { snoozed: session, x, y },
         .OpenMenu { session, x, y } => s.menu = Menu { session, x, y },
         .CloseMenu => s.menu = Menu {},

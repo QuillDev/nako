@@ -2,21 +2,14 @@
 namespace nako_desktop
 
 pub fn menu_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
-    let st = v.style(ui.Style { focus_look: .Fill, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06) })
-    v.row(key, ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, style: st }) { mut v =>
-        v.on_click(move msg)
-        icon_in(s, mut v, "icon", icon, 14.0, 0.6)
-        line_in(mut v, "label", label, 13.0, SANS, rgb)
-    }
+    let look = ui.Style { focus_look: .Fill, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), font: ui.Font.sized(13.0, SANS), color: ink(rgb) }
+    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, 0.6), 30.0, look, move msg)
 }
 
 /// One line of a menu opened from the chat list.
 pub fn context_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
-        v.on_click(move msg)
-        icon_in(s, mut v, "icon", icon, 14.0, 1.0)
-        line_in(mut v, "label", label, 13.0, SANS, rgb)
-    }
+    let look = ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: edge_on(CARD, 0.06), font: ui.Font.sized(13.0, SANS), color: ink(rgb) }
+    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, 1.0), 28.0, look, move msg)
 }
 
 /// Splits a chat list menu in two.
@@ -27,36 +20,17 @@ pub fn context_line(mut v: ui.View<Msg>) needs { Theme } {
 /// A panel over the window, filled with `fill`.
 @inline
 pub fn overlay(mut v: ui.View<Msg>, key: str, fill: u32, dim: f32, x: f32, y: f32, w: f32, move close: Msg, edge: f32 = 1.0, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
-    let cover = v.style(ui.Style { overlay: true, bg: scrim(dim) })
-    // A narrow window may be narrower than the panel, or than where it hangs.
-    let tight = narrow(v.width())
-    let w = if tight { std.num.min(w, v.width() - 16.0) } else { w }
-    let x = if tight { std.num.max(std.num.min(x, v.width() - w - 8.0), 8.0) } else { x }
-    v.stack(key, ui.Box { h: .Fill, style: cover }) { mut v =>
-        v.key(.Escape, ui.Mods {}, close.clone())
-        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
-        v.on_click(close.clone())
-        v.decorative()
-        v.col("place", ui.Box { w: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let panel = v.style(ui.Style {
-                overlay: true, bg: ink(fill), radius: 12.0, border_w: edge, border: veil(0.14)
-                shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4
-            })
-            v.col("panel", ui.Box { w: .Fixed(w), style: panel }) { mut v =>
-                // A panel that fills the window blocks the shortcut declared behind it.
-                v.key(.Escape, ui.Mods {}, close.clone())
-                body(mut v)
-            }
-        }
+    let look = ui.Style {
+        overlay: true, bg: ink(fill), radius: 12.0, border_w: edge, border: veil(0.14)
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4
     }
+    let compact = narrow(v.width())
+    nako.ui.popup(mut v, key, x, y, w, compact, scrim(dim), look, move close) { mut v => body(mut v) }
 }
 
 priv fn float_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
-        v.on_click(move msg)
-        icon_in(s, mut v, "icon", icon, 14.0, if rgb == DANGER { 1.0 } else { 0.6 })
-        line_in(mut v, "label", label, 13.0, SANS_MEDIUM, rgb)
-    }
+    let look = ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(FLOAT, 0.06), font: ui.Font.sized(13.0, SANS_MEDIUM), color: ink(rgb) }
+    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, if rgb == DANGER { 1.0 } else { 0.6 }), 28.0, look, move msg)
 }
 
 /// Hangs from the button at `s.menu`, lined up with its right edge.
@@ -201,7 +175,7 @@ priv fn draw_found(s: State, mut v: ui.View<Msg>, rows: Vec<FoundRow>) needs { T
             if row.snoozed {
                 v.row("more", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, radius: 12.0, hover_bg: veil(0.06) }) }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
                 v.describe(0, "Actions for ${row.title}")
-                v.on_input { move e => if presses(e) { .Send(.SnoozedMenu { session: row.id.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
+                v.on_input { move e => if nako.ui.presses(e) { .Send(.SnoozedMenu { session: row.id.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
             }
         }
     }

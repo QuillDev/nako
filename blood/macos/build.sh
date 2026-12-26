@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Apple silicon app on Linux: build.sh <version> <output folder>. Leaves an unsigned Nako.app there.
-# Needs clang, lld, Pillow and a macOS SDK, which MAC_SDK names.
+# Needs clang, lld, LLVM tools and a macOS SDK, which MAC_SDK names.
 set -euo pipefail
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
@@ -35,7 +35,7 @@ if llvm-otool -L "$contents/MacOS/Nako" | tail -n +2 | grep -vE '^\s+(/System/|/
 cp desktop/fonts/{*.ttf,*LICENSE.txt} "$contents/Resources/fonts/"
 cp desktop/{nako,antigravity}.png "$contents/Resources/"
 cp "$MAC_OPENSSL/LICENSE.txt" "$contents/Resources/OpenSSL-LICENSE.txt"
-python3 -I -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGBA").resize((1024, 1024)).save(sys.argv[2])' desktop/nako.png "$contents/Resources/Nako.icns"
+cp macos/Nako.icns "$contents/Resources/"
 # Three numeric components, ordered to the nearest ten seconds.
 ticks=$(( ($(date -u +%s) - 1577836800) / 10 ))
 cat >"$contents/Info.plist" <<PLIST

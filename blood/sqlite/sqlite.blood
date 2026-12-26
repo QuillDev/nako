@@ -1,44 +1,6 @@
 /// `sql.Db` on the real SQLite library, one connection per layer.
 namespace nako_sqlite
 
-/// The library itself. A program provides it only where it opens a database. Safe to share between threads: SQLite is built
-/// with SQLITE_THREADSAFE=1, and each connection sits behind one lock.
-pub shareable extern service C {
-    fn open(path: [u8], busy_ms: i32, read_only: i32) -> i64 = "nsq_open";
-    /// Takes the write lock of a file used only as a lock, until `close`. Below 0 is SQLite's error, 5 being busy.
-    fn lock(path: [u8]) -> i64 = "nsq_lock";
-    fn close(db: i64) -> i32 = "nsq_close";
-    fn prepare(db: i64, s: [u8]) -> i64 = "nsq_prepare";
-    fn exec(db: i64, s: [u8]) -> i32 = "nsq_exec";
-    fn code(db: i64) -> i32 = "nsq_code";
-    fn error_at(db: i64) -> i32 = "nsq_error_at";
-    fn params(st: i64) -> i32 = "nsq_params";
-    fn bind_null(st: i64, i: i32) -> i32 = "nsq_bind_null";
-    fn bind_int(st: i64, i: i32, v: i64) -> i32 = "nsq_bind_int";
-    fn bind_real(st: i64, i: i32, v: f64) -> i32 = "nsq_bind_real";
-    fn bind_text(st: i64, i: i32, s: [u8]) -> i32 = "nsq_bind_text";
-    fn bind_blob(st: i64, i: i32, s: [u8]) -> i32 = "nsq_bind_blob";
-    fn step(st: i64) -> i32 = "nsq_step";
-    fn finalize(st: i64) -> i32 = "nsq_finalize";
-    fn columns(st: i64) -> i32 = "nsq_columns";
-    fn cell_type(st: i64, c: i32) -> i32 = "nsq_type";
-    fn cell_int(st: i64, c: i32) -> i64 = "nsq_int";
-    fn cell_real(st: i64, c: i32) -> f64 = "nsq_real";
-    fn cell_size(st: i64, c: i32) -> i64 = "nsq_size";
-    fn cell_copy(st: i64, c: i32, mut out: [u8]) = "nsq_copy";
-    fn name_size(st: i64, c: i32) -> i64 = "nsq_name_size";
-    fn name_copy(st: i64, c: i32, mut out: [u8]) = "nsq_name";
-    fn autocommit(db: i64) -> i32 = "nsq_autocommit";
-    fn changes(db: i64) -> i64 = "nsq_changes";
-    fn total_changes(db: i64) -> i64 = "nsq_total_changes";
-    fn guard(db: i64) -> i32 = "nsq_guard";
-    fn stop_after(db: i64, ms: i64) = "nsq_stop_after";
-    fn scratch(busy_ms: i32) -> i64 = "nsq_scratch";
-    fn prepare_first(db: i64, s: [u8]) -> i64 = "nsq_prepare_first";
-    fn message_size(db: i64) -> i64 = "nsq_message_size";
-    fn message(db: i64, mut out: [u8]) = "nsq_message";
-}
-
 /// `tx` is the open transaction, or 0.
 priv struct Conn { db: i64, tx: u64 = 0, last_tx: u64 = 0 }
 
@@ -65,7 +27,7 @@ priv fn error_of(code: i32, at: i32) -> sql.Error {
 priv fn last_error(db: i64) -> sql.Error needs { C } { error_of(C.code(db), C.error_at(db)) }
 
 priv fn open_conn(path: str, read_only: bool) -> std.sync.Mutex<Conn> needs { C } fails { sql.Error } {
-    let db = C.open(std.bytes.of_str(path), BUSY_MS, if read_only { 1 } else { 0 })
+    let db = open_db(path, read_only)
     if db <= 0 { fail error_of((0 - db).to_i32(), -1) }
     std.sync.Mutex.new(Conn { db })
 }
@@ -73,14 +35,18 @@ priv fn open_conn(path: str, read_only: bool) -> std.sync.Mutex<Conn> needs { C 
 /// Closing also ends an open transaction without saving it.
 priv fn close_conn(move m: std.sync.Mutex<Conn>) needs { C } { let _ = C.close(std.sync.Mutex.into_inner(move m).db) }
 
+/// SQLITE_TRANSIENT: SQLite must copy borrowed bytes before the call returns.
+priv const TRANSIENT: i64 = -1
+
 priv fn bind(st: i64, i: i32, v: sql.Val) -> i32 needs { C } fails { sql.Error } {
     match v {
         .Null => C.bind_null(st, i),
         .Bool(b) => C.bind_int(st, i, if b { 1 } else { 0 }),
         .Int(n) => C.bind_int(st, i, n),
         .Real(f) => C.bind_real(st, i, f),
-        .Text(s) => C.bind_text(st, i, std.bytes.of_str(s)),
-        .Bytes(b) => C.bind_blob(st, i, b.view_of()),
+        // An empty slice can be a null pointer, which SQLite would bind as SQL NULL.
+        .Text(s) => if s.is_empty() { C.bind_text(st, i, [0], 0, TRANSIENT, 1) } else { C.bind_text(st, i, s, s.len(), TRANSIENT, 1) },
+        .Bytes(b) => if b.is_empty() { C.bind_zero(st, i, 0) } else { C.bind_blob(st, i, b.view_of(), b.len(), TRANSIENT) },
         .Ext { .. } => fail sql.Error.Usage,
     }
 }
@@ -90,8 +56,7 @@ priv fn cell(st: i64, c: i32) -> sql.Val needs { C } {
     if kind == 1 { return .Int(C.cell_int(st, c)) }
     if kind == 2 { return .Real(C.cell_real(st, c)) }
     if kind == 5 { return .Null }
-    let b = Vec.zeroed_u8(C.cell_size(st, c).to_u64())
-    C.cell_copy(st, c, mut b)
+    let b = copy_bytes(C.cell_blob(st, c), C.cell_size(st, c).to_i64().to_u64())
     // Broken text is read with replacement characters, as the TypeScript does.
     if kind == 3 { .Text(std.text.from_utf8_lossy(b)) } else { .Bytes(b) }
 }
@@ -110,9 +75,7 @@ priv fn drain(db: i64, st: i64, params: [sql.Val], keep: bool) -> sql.Rows needs
             named = true
             count = C.columns(st)
             for c in 0..count {
-                let b = Vec.zeroed_u8(C.name_size(st, c).to_u64())
-                C.name_copy(st, c, mut b)
-                rows.columns.push(std.text.from_utf8_lossy(b))
+                rows.columns.push(column_name(st, c))
             }
         }
         if code == 101 { break }
@@ -125,7 +88,7 @@ priv fn drain(db: i64, st: i64, params: [sql.Val], keep: bool) -> sql.Rows needs
 }
 
 priv fn run_one(db: i64, kind: sql.BatchKind, query: str, params: [sql.Val]) -> sql.BatchOut needs { C } fails { sql.Error } {
-    let st = C.prepare(db, std.bytes.of_str(query))
+    let st = prepare(db, query, false)
     if st == -1 { fail sql.Error.Usage }
     if st == 0 { if C.code(db) == 0 { fail sql.Error.Usage }; fail last_error(db) }
     defer { let _ = C.finalize(st) }
@@ -149,7 +112,7 @@ priv fn enter(c: Conn, scope: sql.TxScope) fails { sql.Error } {
 priv fn leave(mut c: Conn, scope: sql.TxScope) needs { C } fails { sql.Error } {
     let open = C.autocommit(c.db) == 0
     if scope is .In(_) { if !open { c.tx = 0 }; return }
-    if open { let _ = C.exec(c.db, std.bytes.of_str("ROLLBACK")); fail sql.Error.Transaction }
+    if open { let _ = exec(c.db, c"ROLLBACK"); fail sql.Error.Transaction }
 }
 
 priv fn run_all(mut c: Conn, scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { C } fails { sql.Error } {
@@ -176,7 +139,10 @@ priv fn run_single(mut c: Conn, scope: sql.TxScope, kind: sql.BatchKind, query: 
 
 priv fn run_script(mut c: Conn, script: str) needs { C } fails { sql.Error } {
     enter(c, .Auto)?
-    let code = C.exec(c.db, std.bytes.of_str(script))
+    let code = provide { std.mem.Arena } {
+        let text = sql_text(script) ?? fail sql.Error.Usage
+        exec(c.db, text)
+    }
     let at = C.error_at(c.db)
     leave(mut c, .Auto)?
     if code != 0 { fail error_of(code, at) }
@@ -184,8 +150,8 @@ priv fn run_script(mut c: Conn, script: str) needs { C } fails { sql.Error } {
 
 priv fn begin_tx(mut c: Conn, mode: sql.TxMode) -> u64 needs { C } fails { sql.Error } {
     if c.tx != 0 { fail sql.Error.Busy }
-    let how = match mode { .Deferred | .ReadOnly => "BEGIN DEFERRED", .Immediate => "BEGIN IMMEDIATE", .Exclusive => "BEGIN EXCLUSIVE" }
-    let code = C.exec(c.db, std.bytes.of_str(how))
+    let how = match mode { .Deferred | .ReadOnly => c"BEGIN DEFERRED", .Immediate => c"BEGIN IMMEDIATE", .Exclusive => c"BEGIN EXCLUSIVE" }
+    let code = exec(c.db, how)
     if code != 0 { fail error_of(code, -1) }
     c.last_tx += 1
     c.tx = c.last_tx
@@ -195,7 +161,7 @@ priv fn begin_tx(mut c: Conn, mode: sql.TxMode) -> u64 needs { C } fails { sql.E
 /// A commit that fails leaves the transaction open, so it can be tried again or rolled back.
 priv fn commit_tx(mut c: Conn, id: u64) needs { C } fails { sql.Error } {
     enter(c, .In(id))?
-    let code = C.exec(c.db, std.bytes.of_str("COMMIT"))
+    let code = exec(c.db, c"COMMIT")
     if C.autocommit(c.db) != 0 { c.tx = 0 }
     if code != 0 { fail error_of(code, -1) }
 }
@@ -205,7 +171,7 @@ priv fn rollback_tx(mut c: Conn, id: u64) needs { C } fails { sql.Error } {
     c.tx = 0
     // SQLite may have rolled back already.
     if C.autocommit(c.db) != 0 { return }
-    let code = C.exec(c.db, std.bytes.of_str("ROLLBACK"))
+    let code = exec(c.db, c"ROLLBACK")
     if code != 0 { fail error_of(code, -1) }
 }
 

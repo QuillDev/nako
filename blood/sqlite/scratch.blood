@@ -9,9 +9,11 @@ pub struct Found { pub rows: sql.Rows, pub more: bool }
 
 /// Everything run on it stops `ms` from now.
 pub fn Scratch.open(ms: i64) -> Scratch needs { C } fails { SqlFailed } {
-    let db = C.scratch(5_000)
-    if db <= 0 { fail SqlFailed { why: "out of memory" } }
-    C.stop_after(db, ms)
+    let db: i64 = 0
+    let code = C.open_v2(c":memory:", mut db, READ_WRITE_CREATE | URI | FULL_MUTEX, 0)
+    if code == 0 { code = C.busy_timeout(db, 5_000) }
+    if code != 0 { let _ = C.close(db); fail SqlFailed { why: "out of memory" } }
+    C.progress(db, 1000, C.past(), now_ms() + ms)
     Scratch { db }
 }
 
@@ -21,8 +23,7 @@ pub fn Scratch.close(move s: Scratch) needs { C } {
 }
 
 priv fn failed(db: i64) -> SqlFailed needs { C } {
-    let b = Vec.zeroed_u8(C.message_size(db).to_u64())
-    C.message(db, mut b)
+    let b = copy_string(C.message(db))
     query_failure(C.code(db), b)
 }
 
@@ -42,12 +43,12 @@ pub fn Scratch.attach(s: Scratch, path: str, name: str) needs { C } fails { SqlF
 /// From here on nothing can be changed, opened or looked up with PRAGMA.
 pub fn Scratch.lock(s: Scratch) needs { C } fails { SqlFailed } {
     let _ = s.ask("PRAGMA query_only = ON", [], 0)?
-    if C.guard(s.db) != 0 { fail failed(s.db) }
+    if C.authorizer(s.db, C.guard(), 0) != 0 { fail failed(s.db) }
 }
 
 /// The first statement's rows, up to `most`. Too few values are refused, but none at all leaves every parameter null, as Bun does.
 pub fn Scratch.ask(s: Scratch, query: str, params: [sql.Val], most: u64) -> Found needs { C } fails { SqlFailed } {
-    let st = C.prepare_first(s.db, std.bytes.of_str(query))
+    let st = prepare(s.db, query, true)
     if st == 0 { if C.code(s.db) == 0 { fail SqlFailed { why: "Invalid SQL statement" } }; fail failed(s.db) }
     defer { let _ = C.finalize(st) }
     let wanted = C.params(st).to_i64().to_u64()
@@ -61,9 +62,7 @@ pub fn Scratch.ask(s: Scratch, query: str, params: [sql.Val], most: u64) -> Foun
     let count = C.columns(st)
     let out = Found { rows: sql.Rows { columns: [], items: [] }, more: false }
     for c in 0..count {
-        let b = Vec.zeroed_u8(C.name_size(st, c).to_u64())
-        C.name_copy(st, c, mut b)
-        out.rows.columns.push(std.text.from_utf8_lossy(b))
+        out.rows.columns.push(column_name(st, c))
     }
     while true {
         let code = C.step(st)

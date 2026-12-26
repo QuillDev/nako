@@ -37,6 +37,9 @@ if [[ ${1:-} != --dry-run ]]; then
   if [[ ! -f $state/windows ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/windows")" "$head" -- "${shared[@]}" blood/{windows,release/windows.sh}; then
     apps+=(windows)
   fi
+  if [[ -n ${NAKO_MAC_BUILDER:-} ]] && { [[ ! -f $state/macos ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/macos")" "$head" -- "${shared[@]}" blood/{macos,release/macos.sh}; }; then
+    apps+=(macos)
+  fi
 fi
 
 # Keep the release lock until every builder has stopped, including on failure.

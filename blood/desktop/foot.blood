@@ -126,7 +126,7 @@ pub fn release_read(mut s: State, release: Option<Release>, turn: u64, check: bo
 /// The server publishes first. Wait for a matching app only when this release includes one.
 pub fn finish_server(mut s: State) {
     if !std.mem.replace(mut s.foot.started, false) || !s.updates_on { return }
-    let platform = if s.on_phone { "android" } else { "windows" }
+    let platform = if s.on_phone { "android" } else if std.os.target() is .MacOs { "macos" } else { "windows" }
     let expected = ""
     if s.foot.release is .Some(r) && r.apps.contains(platform) && r.installed is .Some(version) && is_newer(version, s.app_version) { expected = version.clone() }
     prepare_app(mut s, expected)

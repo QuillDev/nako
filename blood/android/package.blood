@@ -8,6 +8,7 @@ Package {
         Dep { name: "nako_media", allow_ffi: true }
         Dep { name: "nako_tray", allow_ffi: true }
         Dep { name: "nako_phone", allow_ffi: true }
+        Dep { name: "nako_macos", allow_ffi: true }
         Dep { name: "nako_windows", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

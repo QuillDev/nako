@@ -23,7 +23,7 @@ pub service Place {
 /// Where this machine keeps the app's things.
 pub struct Folders { pub fonts: str, pub config: str, pub downloads: str, pub pasted: str }
 
-pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako_windows.C } {
+pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako_windows.C, nako_macos.C } {
     let home = std.sys.home_dir() ?? "."
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     Folders {
@@ -71,9 +71,10 @@ priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako_windows.C } {
 }
 
 /// The fonts sit in a folder beside the program, or in Windows with the app's things.
-priv fn font_folder() -> str needs { std.sys.Env, std.sys.Fs, nako_windows.C } {
+priv fn font_folder() -> str needs { std.sys.Env, std.sys.Fs, nako_windows.C, nako_macos.C } {
     let given = std.sys.Env.var("NAKO_BLOOD_FONTS") ?? ""
     if given.len() > 0 { return given }
+    if nako_macos.info(true) is .Some(resources) { return std.path.join(resources, "fonts") }
     if std.os.target() is .Windows { return std.path.join(std.path.join(config_folder(), "app"), "fonts") }
     let program = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
     std.path.join(std.path.parent(program) ?? ".", "fonts")

@@ -1,43 +1,44 @@
-/// The presets dialogs: the list, and making or changing one.
+/// Changing one of your models, which the server calls presets. Changes save by themselves.
 namespace nako_desktop
 
-/// What the open preset editor holds.
+/// What the open editor holds.
 pub struct PresetForm {
-    /// Counts editors, so an answer meant for an earlier one is ignored.
-    pub turn: u64 = 0,
     pub preset: ModelPreset = ModelPreset {},
-    pub filter: str = "",
     pub note: TextBox = TextBox {},
-    pub saving: bool = false,
-    /// Set while "Preset saved" is up, which then goes back to the list.
-    pub saved: bool = false,
-    /// The preset asked about before it is deleted.
-    pub asked: str = "",
-    /// Whether the list has more above and below what shows.
-    pub above: bool = false,
-    pub below: bool = false,
+    /// When something was last typed that isn't saved yet, or zero.
+    pub typed_at: u64 = 0,
+    /// Set once Remove was pressed, which asks first.
+    pub asked: bool = false,
 }
 
 pub enum PresetOp {
-    Manage, New, Save, CloseMenu,
-    Open(str), Ask(str), Delete(str),
-    Name(str), Icon(str), Filter(str), Note(EditOp),
+    Open(str), Ask(bool), Delete(str),
+    Name(str), Icon(str), Note(EditOp),
     Model { provider: str, model: str },
-    Menu { speed: bool, x: f32, y: f32 },
     Tune { speed: bool, value: str },
 }
 
-priv const PRESET_W: f32 = 480.0
-priv const PRESET_ROW: f32 = 52.0
-/// Five rows and half of a sixth, so a longer list looks like one that scrolls.
-priv const PRESETS_TALL: f32 = 5.5 * (PRESET_ROW + 2.0)
-priv const MODELS_TALL: f32 = 160.0
 /// What the editor's instructions box is called among the multi-line boxes.
 pub const PRESET_BOX: str = "preset instructions"
+/// The server takes names up to this many characters.
+pub const NAME_MOST: u64 = 40
+priv const LABEL_W: f32 = 84.0
+priv const TYPED_NS: u64 = 500_000_000
+priv const MODEL_MENU: str = "preset-model"
 priv const EFFORT_MENU: str = "preset-effort"
 priv const SPEED_MENU: str = "preset-speed"
 
-priv fn catalog_model(s: State, pick: ModelPick) -> Option<CatalogModel> {
+/// The room for a line of instructions.
+pub fn note_room(window: f32) -> f32 { std.num.min(MODELS_W, window - 32.0) - 40.0 - LABEL_W - 8.0 - 2.0 * EDIT_PAD }
+
+pub fn first_chars(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() { if n == most { break }; out.push_scalar(c); n += 1 }
+    out
+}
+
+pub fn catalog_model(s: State, pick: ModelPick) -> Option<CatalogModel> {
     let .Some(base) = s.default_model else { return .None }
     for p in base.providers ?? [] {
         if provider_key(p.provider) != provider_key(pick.provider) { continue }
@@ -47,218 +48,183 @@ priv fn catalog_model(s: State, pick: ModelPick) -> Option<CatalogModel> {
     .None
 }
 
-priv fn edit_preset(mut s: State, move p: ModelPreset) {
+pub fn edit_preset(mut s: State, p: ModelPreset) {
+    go_dialog(mut s, .EditPreset)
     let note = (p.instructions ?? "").clone()
     let end = note.len()
+    s.set.preset = PresetForm { preset: p.clone(), note: TextBox { text: note, edit: Editor { anchor: end, caret: end, plain: true, least: 4, most: 8 } } }
+}
+
+/// Shows `p` as saved and sends it. The server's answer replaces what is shown.
+pub fn save_preset(mut s: State, p: ModelPreset) {
+    let had = false
+    for x in mut s.set.presets { if x.id == p.id { x = p.clone(); had = true } }
+    if !had { s.set.presets.push(p.clone()) }
+    s.model_presets = s.set.presets.clone()
     s.set.error = ""
-    s.set.unfolded = ""
-    s.set.preset = PresetForm { turn: s.set.preset.turn + 1, preset: p, note: TextBox { text: note, edit: Editor { anchor: end, caret: end, plain: true, least: 2, most: 4 } } }
-    s.modal = .EditPreset
+    s.preset_turn += 1
+    s.tab_asks.push(.ChangePresets { turn: s.preset_turn, path: "/api/model-picks/presets", body: std.json.encode(p) })
 }
 
-/// Shows the list. The editor goes back to it too.
-pub fn open_presets(mut s: State) {
-    s.set.error = ""
-    s.set.unfolded = ""
-    s.set.preset = PresetForm { turn: s.set.preset.turn + 1 }
-    s.modal = .Presets
+/// Saves what was typed in the editor and isn't saved yet.
+pub fn flush_preset(mut s: State) {
+    if s.set.preset.typed_at == 0 { return }
+    s.set.preset.typed_at = 0
+    let p = s.set.preset.preset.clone()
+    p.name = p.name.trim()
+    // A name can't be empty, so an emptied one stays what it was.
+    if p.name.len() == 0 { for x in s.set.presets { if x.id == p.id { p.name = x.name.clone() } } }
+    p.icon = p.icon.trim()
+    let note = s.set.preset.note.text.trim().clone()
+    p.instructions = if note.len() > 0 { .Some(note) } else { .None }
+    save_preset(mut s, p)
 }
 
-pub fn act_preset(mut s: State, move op: PresetOp) needs { std.sys.Clock } {
-    if s.set.preset.saving && s.modal is .EditPreset { return }
-    match move op {
-        .Manage => open_presets(mut s),
-        .New => {
-            let pick = if s.default_model is .Some(m) { ModelPick { provider: m.provider.clone(), model: m.model.clone(), effort: (m.effort ?? "").clone(), speed: (m.speed ?? "").clone() } } else { ModelPick {} }
-            edit_preset(mut s, ModelPreset { id: "preset-${(now_secs() * 1000.0).to_u64()}", pick })
-        },
-        .Open(id) => for p in s.set.presets.clone() { if p.id == id { edit_preset(mut s, p.clone()) } },
-        .Ask(id) => s.set.preset.asked = id,
-        .Delete(id) => {
-            s.set.preset.asked = ""
-            s.set.error = ""
-            s.set.presets.retain { p => p.id != id }
-            s.model_presets.retain { p => p.id != id }
-            s.tab_asks.push(.ChangePresets { turn: 0, path: "/api/model-picks/presets/${segment(id)}/remove", body: "{}" })
-        },
-        .Name(text) => s.set.preset.preset.name = text,
-        .Icon(text) => s.set.preset.preset.icon = text,
-        .Filter(text) => s.set.preset.filter = text,
-        .Note(op) => s.set.preset.note.edit.ops.push(op),
-        .Model { provider, model } => {
-            let pick = ModelPick { provider, model, ..s.set.preset.preset.pick.clone() }
-            let known = catalog_model(s, pick) ?? CatalogModel { id: "" }
-            if !known.efforts.contains(pick.effort) { pick.effort = "" }
-            if known.speeds.len() < 2 || !known.speeds.contains(pick.speed) { pick.speed = "" }
-            s.set.preset.preset.pick = pick
-        },
-        .Menu { speed, x, y } => { s.set.typed.insert("menu-filter", ""); s.set.menu_x = x; s.set.menu_y = y; s.set.unfolded = if speed { SPEED_MENU } else { EFFORT_MENU } },
-        .CloseMenu => s.set.unfolded = "",
-        .Tune { speed, value } => { s.set.unfolded = ""; if speed { s.set.preset.preset.pick.speed = value } else { s.set.preset.preset.pick.effort = value } },
-        .Save => {
-            let p = s.set.preset.preset.clone()
-            p.name = p.name.trim()
-            if p.name.len() == 0 { s.set.error = "Give the preset a name."; return }
-            p.icon = p.icon.trim()
-            let note = s.set.preset.note.text.trim().clone()
-            p.instructions = if note.len() > 0 { .Some(note) } else { .None }
-            s.set.error = ""
-            s.set.preset.saving = true
-            s.tab_asks.push(.ChangePresets { turn: s.set.preset.turn, path: "/api/model-picks/presets", body: std.json.encode(p) })
-        },
-    }
-}
+pub fn note_typed(mut s: State) needs { std.sys.Clock } { s.set.preset.typed_at = std.sys.Clock.now() }
 
-/// The server's answer to a save, or with `turn` zero to a delete.
-pub fn presets_changed(mut s: State, turn: u64, picks: Option<ModelPicks>, error: str) needs { std.sys.Clock } {
-    if picks is .Some(x) { s.favorites = x.favorites.clone(); s.model_presets = x.presets.clone(); s.set.presets = x.presets.clone() }
-    if turn == 0 {
-        if error.len() == 0 { return }
-        if s.modal is .Presets || in_settings(s) { s.set.error = error.clone() } else { s.error = error.clone() }
-        // The preset wasn't deleted, so show it again.
-        s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" })
-        return
-    }
-    if turn != s.set.preset.turn || !(s.modal is .EditPreset) { return }
-    s.set.preset.saving = false
-    if error.len() > 0 { s.set.error = error.clone(); return }
-    s.set.unfolded = ""
-    s.set.preset.saved = true
-    confirm(mut s, "Model preset", PRESET_W, "Preset saved")
-}
-
-/// Notes which ends of the list are cut off. Returns whether that changed.
-pub fn fade_presets(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    if !(s.modal is .Presets) { return false }
-    let id = ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("list").child("rows")
-    let most = if scene.scroll_range_for(id.bits) is .Some(range) { range.most } else { 0.0 }
-    let at = scene.scroll_of(id)
-    let above = most > 0.0 && at > 0.5
-    let below = most > 0.0 && at < most - 0.5
-    if above == s.set.preset.above && below == s.set.preset.below { return false }
-    s.set.preset.above = above
-    s.set.preset.below = below
+/// Saves a moment after the last key. Returns whether it did.
+pub fn poll_preset(mut s: State) -> bool needs { std.sys.Clock } {
+    if s.set.preset.typed_at == 0 || std.sys.Clock.now() - s.set.preset.typed_at < TYPED_NS { return false }
+    flush_preset(mut s)
     true
 }
 
-priv fn full_details(p: ModelPick) -> str {
-    let out = p.model.clone()
+pub fn act_preset(mut s: State, move op: PresetOp) needs { std.sys.Clock } {
+    match move op {
+        .Open(id) => for p in s.set.presets.clone() { if p.id == id { edit_preset(mut s, p) } },
+        .Ask(on) => s.set.preset.asked = on,
+        .Delete(id) => {
+            // What was typed goes with it.
+            s.set.preset.typed_at = 0
+            step_back(mut s)
+            s.set.presets.retain { p => p.id != id }
+            s.model_presets.retain { p => p.id != id }
+            s.preset_turn += 1
+            s.tab_asks.push(.ChangePresets { turn: s.preset_turn, path: "/api/model-picks/presets/${segment(id)}/remove", body: "{}" })
+        },
+        .Name(text) => { s.set.preset.preset.name = first_chars(text, NAME_MOST); note_typed(mut s) },
+        .Icon(text) => { s.set.preset.preset.icon = first_chars(text, 8); note_typed(mut s) },
+        .Note(op) => s.set.preset.note.edit.ops.push(op),
+        .Model { provider, model } => {
+            let old = s.set.preset.preset.pick.clone()
+            let was = catalog_model(s, old) ?? CatalogModel { id: old.model.clone() }
+            let pick = ModelPick { provider, model, ..old }
+            let known = catalog_model(s, pick) ?? CatalogModel { id: pick.model.clone() }
+            if !known.efforts.contains(pick.effort) { pick.effort = "" }
+            if known.speeds.len() < 2 || !known.speeds.contains(pick.speed) { pick.speed = "" }
+            // A model that was never renamed is still called what it is.
+            if s.set.preset.preset.name == first_chars(model_name(was), NAME_MOST) { s.set.preset.preset.name = first_chars(model_name(known), NAME_MOST) }
+            s.set.preset.preset.pick = pick
+            s.set.unfolded = ""
+            note_typed(mut s)
+            flush_preset(mut s)
+        },
+        .Tune { speed, value } => {
+            s.set.unfolded = ""
+            if speed { s.set.preset.preset.pick.speed = value } else { s.set.preset.preset.pick.effort = value }
+            note_typed(mut s)
+            flush_preset(mut s)
+        },
+    }
+}
+
+/// The server's answer to a save or a delete. One that a later change follows is out of date already.
+pub fn presets_changed(mut s: State, turn: u64, picks: Option<ModelPicks>, error: str) {
+    if error.len() > 0 {
+        if in_settings(s) { s.set.error = error.clone() } else { s.error = error.clone() }
+        // Shows what is really saved.
+        s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" })
+        return
+    }
+    if turn != s.preset_turn { return }
+    if picks is .Some(x) { s.favorites = x.favorites.clone(); s.model_presets = x.presets.clone(); s.set.presets = x.presets.clone() }
+}
+
+pub fn full_details(p: ModelPick) -> str {
+    let out = short_model(p.model)
+    if out.starts_with("claude-") { out = cut(out, "claude-".len(), out.len()) }
     if p.effort.len() > 0 { out.push(" · ${p.effort}") }
     if p.speed.len() > 0 { out.push(" · ${p.speed}") }
     out
 }
 
-priv fn draw_preset_row(s: State, mut v: ui.View<Msg>, p: ModelPreset) needs { Theme } {
-    v.row("preset-${p.id}", ui.Box { h: .Fixed(PRESET_ROW), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
-        v.row("edit", ui.Box { h: .Fill, gap: 10.0, align: .Center }) { mut v =>
-            v.on_click(.Preset(.Open(p.id.clone())))
-            v.describe(0, "Edit ${p.name}")
-            let _ = draw_provider_mark(s, mut v, p.pick.provider, 16.0)
-            v.col("words", ui.Box {}) { mut v =>
-                let glyph = p.icon.trim()
-                let star = glyph == "*" || glyph == "★" || glyph == "star"
-                v.row("title", ui.Box { h: .Fixed(21.0), gap: 5.0, align: .Center }) { mut v =>
-                    if star { icon_in(s, mut v, "star", "star", 12.0, 1.0) }
-                    line_in(mut v, "name", if star || p.icon.len() == 0 { p.name.clone() } else { "${p.icon} ${p.name}" }, 13.0, SANS, TEXT)
-                }
-                v.text_box("details", full_details(p.pick), .Fill, .Fixed(13.0), v.style(ui.Style { color: ink(MUTED), font: ui.Font.sized(11.0, SANS) }))
-            }
-        }
-        if s.set.preset.asked == p.id {
-            v.row("sure", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                ghost_button(mut v, "cancel", "Cancel", true, .Preset(.Ask("")))
-                v.row("delete", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), bg: ink(CARD), border_w: 1.0, border: edge_on(CARD, 0.03), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
-                    v.on_click(.Preset(.Delete(p.id.clone())))
-                    words_in(mut v, "text", "Delete", 11.0, SANS_MEDIUM, DANGER)
-                }
-            }
-        } else { icon_button(s, mut v, "bin", "trash", "Delete ${p.name}", .Preset(.Ask(p.id.clone())), 0.6) }
+/// A label with its control beside it.
+@inline
+priv fn editor_row(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.row(key, ui.Box { min_h: 34.0, gap: 8.0, align: .Center }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(LABEL_W) }) { mut v => line_in(mut v, "text", label, 13.0, SANS, MUTED) }
+        body(mut v)
     }
 }
 
-priv fn draw_presets(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    module_frame(s, mut v, "Presets", "", PRESET_W, false, true, { mut v =>
-        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
-            let all = s.set.presets
-            if all.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => words_in(mut v, "text", "No saved presets yet.", 13.0, SANS, MUTED) } } else {
-                let tall = std.num.min(all.len().to_f32() * (PRESET_ROW + 2.0) - 2.0, PRESETS_TALL)
-                v.stack("list", ui.Box { h: .Fixed(tall) }) { mut v =>
-                    v.scroll("rows", ui.Box { h: .Fixed(tall), gap: 2.0 }) { mut v => for p in all { draw_preset_row(s, mut v, p) } }
-                    let edge = shade(CARD)
-                    let clear = edge.with_alpha(0.0)
-                    if s.set.preset.above { v.rect("above", ui.Box { h: .Fixed(24.0), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: edge, to: clear, vertical: true }) }) }) }
-                    if s.set.preset.below {
-                        v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("below", ui.Box { h: .Fixed(24.0), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: clear, to: edge, vertical: true }) }) }) }
-                    }
-                }
-            }
-            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
-        }
-    }) { mut v => big_button(mut v, "new", "New preset", PRIMARY, true, .Preset(.New)) }
+/// A pill that opens the menu `key`, `wide` points wide, under its left edge.
+pub fn menu_opener(s: State, mut v: ui.View<Msg>, key: str, label: str, text: str, wide: f32, right: bool, enabled: bool) needs { Theme } {
+    v.row("open", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: if enabled { 1.0 } else { dim(0.5) } }) }) { mut v =>
+        menu_pill(s, mut v, label, "", text)
+        if enabled { v.on_input { move e => if nako.ui.presses(e) { .Send(.Module(.Menu { key: key.clone(), x: if right { e.rect.x + e.rect.w } else { e.rect.x + wide }, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } } }
+    }
 }
 
-priv fn draw_models_to_pick(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let .Some(base) = s.default_model else { return }
+pub fn draw_preset_editor(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let f = s.set.preset
-    let query = lower(f.filter.trim())
-    let pick = f.preset.pick.clone()
-    let rows: Vec<(str, str, str)> = []
-    for p in base.providers ?? [] { for m in p.models { if lower(m).contains(query) || lower(p.label).contains(query) { rows.push((p.provider.clone(), p.label.clone(), m.clone())) } } }
-    if rows.len() == 0 { return }
-    v.scroll("models", ui.Box { h: .Fixed(std.num.min(rows.len().to_f32() * 31.5 - 2.0, MODELS_TALL)), gap: 2.0 }) { mut v =>
-        for r in rows {
-            let on = pick.model == r.2 && provider_key(pick.provider) == provider_key(r.0)
-            v.row("model-${r.0}-${r.2}", ui.Box { h: .Fixed(29.5), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { edge_on(CARD, 0.10) } else { .None }, hover_bg: edge_on(CARD, if on { 0.10 } else { 0.06 }) }) }) { mut v =>
-                v.on_click(.Preset(.Model { provider: r.0.clone(), model: r.2.clone() }))
-                let _ = draw_provider_mark(s, mut v, r.0, 13.0)
-                line_in(mut v, "name", short_model(r.2), 13.0, SANS, TEXT)
-                words_in(mut v, "from", r.1, 11.0, SANS, FAINT)
-                if on { icon_in(s, mut v, "check", "check", 13.0, 1.0) }
+    let pick = f.preset.pick
+    let known = catalog_model(s, pick) ?? CatalogModel { id: pick.model.clone() }
+    let title: str = if f.preset.name.trim().len() > 0 { f.preset.name.clone() } else { model_name(known) }
+    module_frame(s, mut v, title, "", MODELS_W, false, true, { mut v =>
+        v.col("all", ui.Box { gap: 8.0 }) { mut v =>
+            editor_row(mut v, "name", "Name") { mut v =>
+                v.row("icon", ui.Box { w: .Fixed(58.0) }) { mut v => field_in(mut v, "typed", "Icon", f.preset.icon) { move text => Msg.Preset(.Icon(move text)) } }
+                field_in(mut v, "typed", "Name", f.preset.name) { move text => Msg.Preset(.Name(move text)) }
             }
-        }
-    }
-}
-
-priv fn draw_tuning(s: State, mut v: ui.View<Msg>, speed: bool) needs { Theme } {
-    let pick = s.set.preset.preset.pick
-    let now = if speed { pick.speed.clone() } else { pick.effort.clone() }
-    v.row(if speed { "speed" } else { "effort" }, ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
-        line_in(mut v, "label", if speed { "Speed" } else { "Effort" }, 11.0, SANS_MEDIUM, MUTED)
-        menu_pill(s, mut v, if speed { "Speed" } else { "Effort" }, "", if now.len() > 0 { now } else { "default" })
-        v.on_input { move e => if nako.ui.presses(e) { .Send(.Preset(.Menu { speed, x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } }
-    }
-}
-
-priv fn draw_preset_editor(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let f = s.set.preset
-    let known = catalog_model(s, f.preset.pick) ?? CatalogModel { id: "" }
-    module_frame(s, mut v, "Model preset", "", PRESET_W, false, true, { mut v =>
-        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
-            v.row("names", ui.Box { gap: 8.0 }) { mut v =>
-                v.row("icon", ui.Box { w: .Fixed(68.0) }) { mut v => field_in(mut v, "typed", "Icon", f.preset.icon) { move text => Msg.Preset(.Icon(move text)) } }
-                field_in(mut v, "name", "Preset name", f.preset.name) { move text => Msg.Preset(.Name(move text)) }
+            editor_row(mut v, "model", "Model") { mut v => menu_opener(s, mut v, MODEL_MENU, "Model", model_name(known), 300.0, false, true) }
+            editor_row(mut v, "effort", "Effort") { mut v => menu_opener(s, mut v, EFFORT_MENU, "Effort", if pick.effort.len() > 0 { pick.effort } else { "default" }, 200.0, false, known.efforts.len() > 0) }
+            editor_row(mut v, "speed", "Speed") { mut v => menu_opener(s, mut v, SPEED_MENU, "Speed", if pick.speed.len() > 0 { pick.speed } else { "default" }, 200.0, false, known.speeds.len() > 1) }
+            v.row("note", ui.Box { gap: 8.0, align: .Start }) { mut v =>
+                v.row("label", ui.Box { w: .Fixed(LABEL_W), pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => line_in(mut v, "text", "Instructions", 13.0, SANS, MUTED) }
+                v.col("frame", ui.Box { style: v.style(ui.Style { bg: ink(BG), radius: 18.0, border_w: 1.0, border: if f.note.edit.focused { typing_edge() } else { field_edge() }, clip_children: true }) }) { mut v => draw_text_box(s, mut v, "area", PRESET_BOX, f.note.text, f.note.edit, "Optional", false) }
             }
-            field_in(mut v, "filter", "Filter models...", f.filter) { move text => Msg.Preset(.Filter(move text)) }
-            draw_models_to_pick(s, mut v)
-            if known.efforts.len() > 0 { draw_tuning(s, mut v, false) }
-            if known.speeds.len() > 1 { draw_tuning(s, mut v, true) }
-            v.col("note", ui.Box { style: v.style(ui.Style { bg: ink(BG), radius: 18.0, border_w: 1.0, border: if f.note.edit.focused { typing_edge() } else { field_edge() }, clip_children: true }) }) { mut v => draw_text_box(s, mut v, "area", PRESET_BOX, f.note.text, f.note.edit, "Optional extra instructions for this preset...", false) }
             if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
         }
     }) { mut v =>
-        bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
-        big_button(mut v, "save", "Save preset", PRIMARY, !f.saving, .Preset(.Save))
+        if f.asked {
+            bare_button(s, mut v, "cancel", "", "Cancel", true, .Preset(.Ask(false)))
+            bare_button(s, mut v, "delete", "trash_red", "Remove", true, .Preset(.Delete(f.preset.id.clone())))
+        } else { bare_button(s, mut v, "ask", "", "Remove", true, .Preset(.Ask(true))) }
+    }
+    draw_editor_menu(s, mut v, pick, known)
+}
+
+priv fn draw_editor_menu(s: State, mut v: ui.View<Msg>, pick: ModelPick, known: CatalogModel) needs { Theme } {
+    let query = lower(typed_in(s, "menu-filter").trim())
+    if s.set.unfolded == MODEL_MENU {
+        let rows: Vec<(str, str, str, str)> = []
+        if s.default_model is .Some(base) {
+            for p in base.providers ?? [] { for id in p.models {
+                let name = short_model(id)
+                for m in p.catalog { if m.id == id { name = model_name(m) } }
+                if lower("$name $id ${p.label}").contains(query) { rows.push((p.provider.clone(), id.clone(), name, p.label.clone())) }
+            } }
+        }
+        pick_menu(s, mut v, "Search models", 300.0, std.num.min(rows.len().to_f32() * 28.0 + 8.0, 236.0), 0.0, .Module(.CloseMenu), { mut v =>
+            for r in rows {
+                let on = r.1 == pick.model && provider_key(r.0) == provider_key(pick.provider)
+                v.row("row-${r.0}-${r.1}", ui.Box { h: .Fixed(28.0), gap: 7.0, align: .Center, style: v.style(ui.Style { radius: 14.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { edge_on(FLOAT, 0.06) } else { .None }, hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+                    v.on_click(.Preset(.Model { provider: r.0.clone(), model: r.1.clone() }))
+                    draw_mark(s, mut v, r.0, 14.0)
+                    line_in(mut v, "name", r.2, 13.0, SANS, TEXT)
+                    words_in(mut v, "from", r.3, 11.0, SANS, FAINT)
+                }
+            }
+        }) { mut v => () }
+        return
     }
     if s.set.unfolded != EFFORT_MENU && s.set.unfolded != SPEED_MENU { return }
     let speed = s.set.unfolded == SPEED_MENU
-    let now = if speed { f.preset.pick.speed.clone() } else { f.preset.pick.effort.clone() }
-    let query = lower(typed_in(s, "menu-filter").trim())
+    let now = if speed { pick.speed.clone() } else { pick.effort.clone() }
     let all: Vec<(str, str)> = [("", "default")]
     for x in if speed { known.speeds } else { known.efforts } { all.push((x.clone(), x.clone())) }
     let rows = [o.clone() for o in all if lower(o.1).contains(query)]
-    pick_menu(s, mut v, "Search", 200.0, std.num.min(rows.len().to_f32() * 28.0 + 8.0, 192.0), 0.0, .Preset(.CloseMenu), { mut v =>
+    pick_menu(s, mut v, "Search", 200.0, std.num.min(rows.len().to_f32() * 28.0 + 8.0, 192.0), 0.0, .Module(.CloseMenu), { mut v =>
         for o in rows { pick_row(s, mut v, "row-${o.0}", "", o.1, o.0 == now, .Preset(.Tune { speed, value: o.0.clone() })) }
     }) { mut v => () }
 }
-
-pub fn draw_preset_dialog(s: State, mut v: ui.View<Msg>) needs { Theme } { if s.modal is .EditPreset { draw_preset_editor(s, mut v) } else { draw_presets(s, mut v) } }

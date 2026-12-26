@@ -1,4 +1,4 @@
-/// Settings > Providers > Add a custom provider. A worker asks the address for its models, and the database thread saves.
+/// Settings > Models > AI providers > Add a custom provider. A worker asks the address for its models, and the database thread saves.
 namespace nako_server
 
 /// Read before the request leaves the database thread. `rows` are the providers saved then.
@@ -12,6 +12,9 @@ pub struct CustomDesk { priv tickets: Map<u64, CustomTicket>, priv saves: Vec<Cu
 pub fn CustomDesk.new() -> CustomDesk { CustomDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
 
 pub fn CustomDesk.forget(mut d: CustomDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+
+@derive(std.Json)
+priv struct CustomSaved { ok: bool, slug: str }
 
 @derive(std.Json)
 priv struct SavedCatalog { models: Vec<nako_agent.model.CatalogModel>, expires: i64 }
@@ -63,7 +66,7 @@ pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std
     let catalog = nako_agent.model.custom_catalog_key(next, if owner { "default" } else { t.home.clone() }, key)
     realm.with_mutex { mut r => r.custom.saves.push(CustomSave { id: request, ticket: t.clone(), old: old.clone(), next: next.clone(), api_key: draft.api_key.clone(), catalog: catalog.clone(), models: models.clone() }) }
     while !is_closing(realm) {
-        if realm.with_mutex({ mut r => r.custom.answers.remove(request) }) is .Some(why) { if why != "" { fail refuse(why) }; return ok_reply() }
+        if realm.with_mutex({ mut r => r.custom.answers.remove(request) }) is .Some(why) { if why != "" { fail refuse(why) }; return json_reply(CustomSaved { ok: true, slug: next.slug.clone() }) }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail offline()

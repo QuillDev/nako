@@ -1,4 +1,4 @@
-/// Settings > Providers > Sign in: the provider's own command prints a link or a code, and leaves the login in a folder of its own.
+/// Settings > Models > AI providers > Sign in: the provider's own command prints a link or a code, and leaves the login in a folder of its own.
 /// One task runs the commands, workers wait for them, and the database thread says whether a member may still save.
 namespace nako_server
 

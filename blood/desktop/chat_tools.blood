@@ -113,7 +113,7 @@ pub fn edit_dots(mut text: str, mut field: ui.TextField, change: ui.FieldChange)
 pub fn show_dots(mut s: State) { s.secret_dots.set(dots(s.secret)) }
 
 pub fn secret_field_id(s: State) -> ui.Id {
-    if s.modal is .ModuleSecret { .. } || s.modal is .Secret { .. } || is_provider_dialog(s.modal) {
+    if s.modal is .ModuleSecret { .. } || s.modal is .Secret { .. } || s.modal is .Voice || is_provider_dialog(s.modal) {
         let body = ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all")
         return (if s.modal is .CustomProvider(_) { body.child("key") } else { body }).child("entry").child(if s.secret_shown { "value" } else { "hidden" })
     }

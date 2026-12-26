@@ -87,7 +87,7 @@ priv fn read_agy(command: str, args: Vec<str>, cwd: str, env: Vec<str>, cancel: 
     let ran = run_quick(command, args, env, cwd, 8_000, direct, cancel) ?? fail UsageFailed { why: "agy couldn't be run" }
     let says = std.text.lower(ran.err)
     if ran.code == 1 && (says.contains("please sign in") || says.contains("not signed in")) {
-        return UsageAccount { label: "", windows: [], note: .Some("Signed out. Go to Settings > Providers > Add > Antigravity to reconnect.") }
+        return UsageAccount { label: "", windows: [], note: .Some("Signed out. Go to Settings > Models > AI providers to reconnect.") }
     }
     let windows = if ran.code == 0 { agy_report(ran.out) } else { [] }
     let who = run_quick(command, ["login", "--status"], env, cwd, 3_000, false, cancel) ?? Ran { code: 1, out: "", err: "" }

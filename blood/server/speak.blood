@@ -160,7 +160,7 @@ pub fn answer_speak(route: Route, req: http.Request, request: u64, realm: std.sy
     }
 }
 
-priv const NO_VOICE_KEY: str = "Add ElevenLabs in Settings > Providers"
+priv const NO_VOICE_KEY: str = "Add your ElevenLabs key in Settings > Modules > Voice replies"
 priv const NOTHING_TO_SAY: str = "Nothing in that reply to read aloud"
 
 pub fn clip_name(kind: str, voice: str, model: str, spoken: str) -> str {

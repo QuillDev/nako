@@ -406,7 +406,7 @@ priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: 
 {
     if command.is_none() { fail refuse("Hex is not installed on this server") }
     let settings = realm.with_mutex { mut r => r.speech.settings.clone() }
-    if !settings.enabled { fail refuse("Dictation is turned off in Settings > Models") }
+    if !settings.enabled { fail refuse("Dictation is turned off in Settings > Modules") }
     if audio.len() == 0 { fail refuse("No audio recorded") }
     if !is_wav(audio) { fail refuse("Expected WAV audio") }
     let hex = need_hex(realm)?
@@ -418,7 +418,7 @@ priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: 
     let reply = ask_hex(hex, request, 120_000)?
     if reply.status < 200 || reply.status > 299 {
         let code = text_field(reply.body, "code")
-        if code == "model-not-installed" || code == "model-not-prepared" || reply.status == 404 { fail refuse("Dictation model isn't ready yet. Check Settings > Models.") }
+        if code == "model-not-installed" || code == "model-not-prepared" || reply.status == 404 { fail refuse("Dictation model isn't ready yet. Check Settings > Modules.") }
         if code == "queue-full" || reply.status == 429 { fail refuse("Hex is busy transcribing another clip. Try again in a moment.") }
         fail refuse(hex_message(reply.body, "Hex transcription failed (${reply.status})"))
     }

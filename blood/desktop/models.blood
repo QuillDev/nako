@@ -1,0 +1,481 @@
+/// The Models page's dialogs: your models, adding one, and the AI providers they come from.
+namespace nako_desktop
+
+pub enum ModelsOp {
+    Mine, Providers,
+    /// Opens the ways to connect one company.
+    Ways(str),
+    /// Picks a model to add. `goal` is the setting it is for: "default", "judge" or empty.
+    Add(str),
+    /// Goes to the page and adds a first model there.
+    Start,
+    Choose { provider: str, model: str },
+    Step { up: bool }, Enter, Back,
+}
+
+priv enum ListRow { Head(str), Mine(ModelPreset), Offer { provider: str, model: str, name: str }, Connect(Provider), Company(str), Custom, Another }
+
+pub const MODELS_W: f32 = 460.0
+priv const LIST_ROW: f32 = 36.0
+priv const LIST_HEAD: f32 = 28.0
+priv const LIST_TALL: f32 = 340.0
+
+pub fn is_models_dialog(m: Modal) -> bool { m is .Presets || m is .EditPreset || m is .PickModel { .. } || m is .Providers || m is .ProviderWays(_) || is_provider_dialog(m) }
+
+// Going from one dialog to the next and back
+
+/// Opens `next` over the open dialog, which Back returns to.
+pub fn go_dialog(mut s: State, move next: Modal) {
+    leave_dialog(mut s)
+    // Trying a sign-in again takes the place of the one that failed.
+    if is_models_dialog(s.modal) && !(s.modal is .ProviderSignIn { .. }) { s.set.trail.push(s.modal.clone()) }
+    s.modal = move next
+    let key = find_key(s.modal)
+    if key.len() > 0 { s.set.typed.insert(key, "") }
+    s.set.at = 0
+    s.set.stepped = false
+    s.code_shown = !s.on_phone
+}
+
+/// Saves or drops what the open dialog holds.
+priv fn leave_dialog(mut s: State) {
+    flush_preset(mut s)
+    s.set.unfolded = ""
+    s.set.preset.asked = false
+    cancel_provider_sign_in(mut s)
+    fresh_provider(mut s)
+}
+
+pub fn step_back(mut s: State) {
+    leave_dialog(mut s)
+    s.modal = (try s.set.trail.pop()).ok() ?? Modal.None
+    s.set.at = 0
+    s.set.stepped = false
+}
+
+pub fn close_dialogs(mut s: State) {
+    leave_dialog(mut s)
+    s.set.trail = []
+    s.modal = .None
+}
+
+/// Goes on once `slug` is connected: to its models when adding one, or else back to the list it was opened from.
+pub fn provider_ready(mut s: State, slug: str) {
+    leave_dialog(mut s)
+    while (try s.set.trail.pop()).ok() is .Some(was) {
+        if was is .PickModel { goal, .. } {
+            s.modal = was.clone()
+            go_dialog(mut s, .PickModel { only: slug.clone(), goal: goal.clone() })
+            return
+        }
+        if was is .Providers || was is .Presets { s.modal = was.clone(); return }
+    }
+    s.modal = .None
+}
+
+pub fn act_models(mut s: State, move op: ModelsOp) -> Vec<Ask> needs { std.sys.Clock } {
+    match move op {
+        .Mine => go_dialog(mut s, .Presets),
+        .Providers => go_dialog(mut s, .Providers),
+        .Ways(company) => go_dialog(mut s, .ProviderWays(company)),
+        .Add(goal) => go_dialog(mut s, .PickModel { only: "", goal }),
+        .Start => { open_tab(mut s, "models"); go_dialog(mut s, .PickModel { only: "", goal: "default" }) },
+        .Choose { provider, model } => add_model(mut s, provider, model),
+        .Step { up } => {
+            let many = pickable(dialog_rows(s, typed_in(s, find_key(s.modal)))).len()
+            if many == 0 { return [] }
+            let first = marked(s) is .None
+            s.set.at = if first { 0 } else if up { (s.set.at + many - 1) % many } else { (s.set.at + 1) % many }
+            s.set.stepped = true
+            s.set.follow = true
+        },
+        .Enter => {
+            let rows = dialog_rows(s, typed_in(s, find_key(s.modal)))
+            if marked(s) is .Some(i) { return act(mut s, dialog_msg(rows[i])) }
+        },
+        .Back => step_back(mut s),
+    }
+    []
+}
+
+priv fn add_model(mut s: State, provider: str, model: str) needs { std.sys.Clock } {
+    let .PickModel { goal, .. } = s.modal else { return }
+    let goal = goal.clone()
+    let pick = ModelPick { provider: provider.clone(), model: model.clone() }
+    let known = catalog_model(s, pick) ?? CatalogModel { id: model.clone() }
+    if known.efforts.contains("medium") { pick.effort = "medium" }
+    let p = ModelPreset { id: "preset-${(now_secs() * 1000.0).to_u64()}", name: first_chars(model_name(known), NAME_MOST), pick }
+    save_preset(mut s, p)
+    if goal.len() > 0 {
+        close_dialogs(mut s)
+        post_tab(mut s, if goal == "judge" { "/api/slack-judge" } else { "/api/model" }, std.json.encode(selection_of(p)))
+        return
+    }
+    // The first model is also what new chats use.
+    if s.set.presets.len() == 1 && s.default_model is .Some(m) && m.preset.len() == 0 { post_tab(mut s, "/api/model", std.json.encode(selection_of(p))) }
+    s.set.trail = [Modal.Presets]
+    s.modal = .None
+    edit_preset(mut s, p)
+    s.code_shown = !s.on_phone
+}
+
+// The lists
+
+/// Where the open dialog's search is kept, or empty when it has none.
+pub fn find_key(m: Modal) -> str {
+    match m { .Presets => "find-mine", .PickModel { only, .. } => if only.len() > 0 { "find-offers" } else { "find-any" }, .AddProvider => "find-provider", _ => "" }
+}
+
+pub fn model_name(m: CatalogModel) -> str { if m.name.len() > 0 { m.name.clone() } else { short_model(m.id) } }
+
+/// The providers models come from. ElevenLabs only speaks, so it is set up with Voice replies.
+priv fn ai_providers(s: State, connected: bool) -> Vec<Provider> {
+    [p.clone() for p in s.set.providers ?? [] if (p.slug != "elevenlabs" && (p.connected || (p.accounts ?? []).len() > 0) == connected)]
+}
+
+/// Whether nobody is signed in to it any more.
+priv fn is_lapsed(p: Provider) -> bool { let accounts = p.accounts ?? []; accounts.len() > 0 && accounts.all({ a => !a.signed_in }) }
+
+/// The providers still to be set up, and those whose sign-in ended.
+priv fn to_connect(s: State) -> Vec<Provider> { [p.clone() for p in s.set.providers ?? [] if (p.slug != "elevenlabs" && (is_lapsed(p) || (!p.connected && (p.accounts ?? []).len() == 0)))] }
+
+/// The company behind a provider that can be connected in more than one way, or empty.
+priv fn company_of(slug: str) -> str {
+    match provider_key(slug) { "claude-subscription" | "anthropic" => "Claude", "openai-codex" | "openai" => "ChatGPT", "antigravity" | "gemini" => "Google", _ => "" }
+}
+
+/// Whose mark a company goes by.
+priv fn company_mark(company: str) -> str { match company { "Claude" => "claude-subscription", "ChatGPT" => "openai-codex", _ => "antigravity" } }
+
+/// A company's providers, its subscription before its API key.
+priv fn ways_of(s: State, company: str) -> Vec<Provider> {
+    let all = [p.clone() for p in s.set.providers ?? [] if company_of(p.slug) == company]
+    let out = [p.clone() for p in all if p.kind != "key"]
+    for p in all { if p.kind == "key" { out.push(p.clone()) } }
+    out
+}
+
+priv fn way_name(p: Provider) -> str {
+    match provider_key(p.slug) { "claude-subscription" => "Claude subscription", "openai-codex" => "ChatGPT subscription", "antigravity" => "Google account (Antigravity)", "gemini" => "Gemini API key", _ => "API key" }
+}
+
+priv fn is_set_up(p: Provider) -> bool { p.connected || (p.accounts ?? []).len() > 0 }
+
+/// How a company is connected so far, or empty.
+priv fn company_note(s: State, company: str) -> str { std.text.join([provider_note(p) for p in ways_of(s, company) if is_set_up(p)], " · ") }
+
+/// Whether a provider has to be connected before there is any model to add.
+pub fn needs_connecting(s: State) -> bool { if s.set.providers is .None { no_models(s) } else { ai_providers(s, true).all({ p => is_lapsed(p) }) } }
+
+/// What setting up a provider takes.
+priv fn connect_verb(p: Provider) -> str { if is_lapsed(p) { "Sign in again" } else if signs_in(p) || p.kind == "cli" { "Sign in" } else { "Add key" } }
+
+pub fn lapsed_provider(s: State) -> Option<Provider> { for p in ai_providers(s, true) { if is_lapsed(p) { return .Some(p.clone()) } }; .None }
+
+priv fn provider_named(s: State, id: str) -> Option<Provider> {
+    for p in s.set.providers ?? [] { if provider_key(p.slug) == provider_key(id) { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn has_words(text: str, query: str) -> bool { lower(text).contains(query) }
+
+/// The rows of the open dialog that match `typed`.
+priv fn dialog_rows(s: State, typed: str) -> Vec<ListRow> {
+    let query = lower(typed.trim())
+    let out: Vec<ListRow> = []
+    if s.modal is .Presets {
+        for p in s.set.presets {
+            let known = catalog_model(s, p.pick) ?? CatalogModel { id: "" }
+            let from: str = if provider_named(s, p.pick.provider) is .Some(x) { x.label.clone() } else { "" }
+            if has_words("${p.name} ${full_details(p.pick)} ${known.name} $from", query) { out.push(.Mine(p.clone())) }
+        }
+        return out
+    }
+    let only: str = if s.modal is .PickModel { only, .. } { only.clone() } else { "" }
+    let adding = s.modal is .PickModel { .. } && (only.len() > 0 || !needs_connecting(s))
+    if adding && s.default_model is .Some(base) {
+        for p in base.providers ?? [] {
+            if only.len() > 0 && provider_key(p.provider) != provider_key(only) { continue }
+            let titled = only.len() > 0
+            for id in p.models {
+                let name = short_model(id)
+                for m in p.catalog { if m.id == id { name = model_name(m) } }
+                if !has_words("$name $id ${p.label}", query) { continue }
+                if !titled { titled = true; out.push(.Head(p.label.clone())) }
+                out.push(.Offer { provider: p.provider.clone(), model: id.clone(), name })
+            }
+        }
+    }
+    if only.len() > 0 { return out }
+    if adding {
+        if out.len() == 0 { out.push(.Head(if query.len() > 0 { "No matches." } else { no_offers(s) })) }
+        out.push(.Another)
+        return out
+    }
+    let seen: Vec<str> = []
+    for p in to_connect(s) {
+        let company = company_of(p.slug)
+        if company.len() == 0 { if has_words("${p.label} ${p.slug} ${p.description}", query) { out.push(.Connect(p.clone())) }; continue }
+        if seen.contains(company) { continue }
+        seen.push(company.clone())
+        if has_words(company, query) || ways_of(s, company).any({ w => has_words("${w.label} ${w.slug} ${w.description}", query) }) { out.push(.Company(company)) }
+    }
+    if s.set.providers is .Some(_) && has_words("openai-compatible openai compatible custom", query) { out.push(.Custom) }
+    out
+}
+
+priv fn no_offers(s: State) -> str { if s.set.finding || s.default_model is .None { "Looking for models…" } else { "No models found." } }
+
+priv fn pickable(rows: Vec<ListRow>) -> Vec<u64> { [i for i in 0..rows.len() if !(rows[i] is .Head(_))] }
+
+/// The row Enter opens. Your own models have none until something is typed or an arrow is pressed.
+priv fn marked(s: State) -> Option<u64> {
+    let typed = typed_in(s, find_key(s.modal))
+    if s.modal is .Presets && typed.trim().len() == 0 && !s.set.stepped { return .None }
+    let all = pickable(dialog_rows(s, typed))
+    if s.set.at < all.len() { .Some(all[s.set.at]) } else { .None }
+}
+
+priv fn dialog_msg(r: ListRow) -> Msg {
+    match r {
+        .Mine(p) => .Preset(.Open(p.id.clone())),
+        .Offer { provider, model, .. } => .Models(.Choose { provider: provider.clone(), model: model.clone() }),
+        .Connect(p) => .Provider(if signs_in(p) { .SignIn(p.slug.clone()) } else { .Open(p.slug.clone()) }),
+        .Company(company) => .Models(.Ways(company.clone())),
+        .Custom => .Provider(.Custom("")),
+        .Another => .Provider(.Add),
+        .Head(_) => .Provider(.FocusCode),
+    }
+}
+
+priv fn tall_of(rows: Vec<ListRow>) -> f32 {
+    let tall: f32 = 0.0
+    for r in rows { tall += if r is .Head(_) { LIST_HEAD } else { LIST_ROW } }
+    tall
+}
+
+/// How high a list may be. The rest of the dialog, `around` points of it, stays in the window.
+priv fn list_room(rows: f32, window: f32, around: f32) -> f32 { std.num.max(std.num.min(std.num.min(rows, LIST_TALL), window - around), LIST_ROW) }
+
+pub fn dialog_body() -> ui.Id { ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all") }
+
+/// Scrolls the marked row into view after a key moved the mark. Returns whether it scrolled.
+pub fn follow_row(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !std.mem.replace(mut s.set.follow, false) { return false }
+    let key = find_key(s.modal)
+    if key.len() == 0 { return false }
+    let id = dialog_body().child(key)
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    let at = scene.scroll_of(id)
+    let rows = dialog_rows(s, typed_in(s, key))
+    let spot = marked(s) ?? 0
+    let top = tall_of([rows[i].clone() for i in 0..std.num.min(spot, rows.len())])
+    let room = list_room(tall_of(dialog_rows(s, "")), scene.vp().h, if s.modal is .Presets { 206.0 } else { 152.0 })
+    let to = if s.set.at == 0 { 0.0 } else if top < at { top } else if top + LIST_ROW > at + room { top + LIST_ROW - room } else { return false }
+    scene.eph.scroll_by(id, to - at, range.most, scene.now_ns)
+}
+
+/// Where typing goes in the open dialog.
+pub fn dialog_field(s: State) -> ui.Id {
+    if find_key(s.modal).len() > 0 { return dialog_body().child("find").child("typed") }
+    if s.modal is .EditPreset { return dialog_body().child("name").child("typed") }
+    if s.modal is .CustomProvider(_) { return dialog_body().child("name").child("line").child("typed") }
+    secret_field_id(s)
+}
+
+// Drawing
+
+/// A preset's own icon, or else its provider's.
+priv fn draw_model_glyph(s: State, mut v: ui.View<Msg>, p: ModelPreset) needs { Theme } {
+    v.row("glyph-box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+        if p.icon.trim().len() > 0 { preset_icon(s, mut v, p.icon) } else { draw_mark(s, mut v, p.pick.provider, 15.0) }
+    }
+}
+
+/// A provider's mark, or a plug for one without its own.
+pub fn draw_mark(s: State, mut v: ui.View<Msg>, slug: str, size: f32) needs { Theme } { if !draw_provider_mark(s, mut v, slug, size) { icon_in(s, mut v, "plug", "plug", size, 0.6) } }
+
+/// A small amber button that says what is wrong and fixes it.
+pub fn amber_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
+        v.on_click(move msg)
+        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, WARNING)
+    }
+}
+
+/// The words at the right end of a row. A long one gives way to the name.
+priv fn row_note(mut v: ui.View<Msg>, text: str, most: f32) needs { Theme } {
+    let font = ui.Font.aligned(11.0, SANS, .Right)
+    let wide = std.num.min(v.measure_text(text, ui.Font.sized(11.0, SANS)) + 1.0, most)
+    v.text_box("note", text, .Fixed(wide), .Fixed(16.5), v.style(ui.Style { color: ink(MUTED), font }))
+}
+
+/// Opens a provider's sign-in or its settings, whichever it needs next.
+priv fn fix_msg(p: Provider) -> Msg { .Provider(if signs_in(p) { .SignIn(p.slug.clone()) } else { .Open(p.slug.clone()) }) }
+
+priv fn draw_my_row(s: State, mut v: ui.View<Msg>, p: ModelPreset, wide: f32) needs { Theme } {
+    let from = provider_named(s, p.pick.provider)
+    let ok = is_available(s.default_model, p)
+    let fix = if from is .Some(x) { if is_lapsed(x) { connect_verb(x) } else if !x.connected && (x.accounts ?? []).len() == 0 { connect_verb(x) } else { "" } } else { "" }
+    draw_model_glyph(s, mut v, p)
+    line_in(mut v, "name", p.name, 13.0, SANS, if ok && fix.len() == 0 { TEXT } else { FAINT })
+    if fix.len() > 0 && from is .Some(x) { amber_button(mut v, "fix", fix, fix_msg(x)) } else { row_note(mut v, if ok { full_details(p.pick) } else { "Unavailable" }, wide) }
+    icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
+}
+
+priv fn draw_row(s: State, mut v: ui.View<Msg>, r: ListRow, lit: bool, wide: f32) needs { Theme } {
+    let key = match r {
+        .Head(text) => "head-$text", .Mine(p) => "mine-${p.id}", .Offer { provider, model, .. } => "offer-$provider-$model", .Connect(p) => "connect-${p.slug}", .Company(company) => "company-$company", .Custom => "custom", .Another => "another",
+    }
+    if r is .Head(text) {
+        v.row(key, ui.Box { h: .Fixed(LIST_HEAD), align: .End, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 4.0 } }) { mut v => line_in(mut v, "text", text, 11.0, SANS, MUTED) }
+        return
+    }
+    let bg = if lit { edge_on(CARD, 0.06) } else { Option<ui.Color>.None }
+    v.row(key, ui.Box { h: .Fixed(LIST_ROW), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+        v.on_click(dialog_msg(r))
+        match r {
+            .Mine(p) => { v.describe(0, "Edit ${p.name}"); draw_my_row(s, mut v, p, wide) },
+            .Offer { provider, name, .. } => { draw_mark(s, mut v, provider, 16.0); line_in(mut v, "name", name, 13.0, SANS, TEXT) },
+            .Connect(p) => { draw_mark(s, mut v, p.slug, 16.0); line_in(mut v, "name", p.label, 13.0, SANS, TEXT); words_in(mut v, "note", connect_verb(p), 11.0, SANS, if is_lapsed(p) { WARNING } else { MUTED }) },
+            .Company(company) => draw_company(s, mut v, company, wide),
+            .Custom => { icon_in(s, mut v, "plug", "plug", 16.0, 0.6); line_in(mut v, "name", "OpenAI-compatible", 13.0, SANS, TEXT); words_in(mut v, "note", "Set up", 11.0, SANS, MUTED) },
+            .Another => { icon_in(s, mut v, "plus", "plus", 16.0, 0.6); line_in(mut v, "name", "Connect another provider", 13.0, SANS, MUTED) },
+            .Head(_) => (),
+        }
+    }
+}
+
+/// A company's name and how it is connected so far, or what to fix.
+priv fn draw_company(s: State, mut v: ui.View<Msg>, company: str, wide: f32) needs { Theme } {
+    draw_mark(s, mut v, company_mark(company), 16.0)
+    line_in(mut v, "name", company, 13.0, SANS, TEXT)
+    let ended = ways_of(s, company).find({ p => is_lapsed(p) })
+    if ended is .Some(p) { amber_button(mut v, "fix", "Sign in again", fix_msg(p)) } else { row_note(mut v, company_note(s, company), wide) }
+    icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
+}
+
+priv fn draw_ways(s: State, mut v: ui.View<Msg>, company: str) needs { Theme } {
+    let wide = std.num.min(MODELS_W, v.width() - 32.0) * 0.5
+    module_frame(s, mut v, company, "", MODELS_W, false, false, { mut v =>
+        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+            v.col("ways", ui.Box {}) { mut v =>
+                for p in ways_of(s, company) {
+                    let ready = is_set_up(p) && !is_lapsed(p)
+                    v.row("way-${p.slug}", ui.Box { h: .Fixed(LIST_ROW), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                        v.on_click(if ready { .Provider(.Open(p.slug.clone())) } else { fix_msg(p) })
+                        if p.kind == "key" { icon_in(s, mut v, "mark", "key_round", 16.0, 0.6) } else { draw_mark(s, mut v, p.slug, 16.0) }
+                        line_in(mut v, "name", way_name(p), 13.0, SANS, TEXT)
+                        if ready { row_note(mut v, if p.kind == "key" { "Saved" } else { provider_note(p) }, wide) } else { words_in(mut v, "note", connect_verb(p), 11.0, SANS, if is_lapsed(p) { WARNING } else { MUTED }) }
+                        icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
+                    }
+                }
+            }
+            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+        }
+    }) { mut v => () }
+}
+
+/// A search box over the dialog's rows. The list keeps its height while someone types.
+priv fn draw_finder(s: State, mut v: ui.View<Msg>, hint: str, none: str, around: f32) needs { Theme } {
+    let key = find_key(s.modal)
+    let typed = typed_in(s, key)
+    let rows = dialog_rows(s, typed)
+    let spot = marked(s)
+    let room = list_room(tall_of(dialog_rows(s, "")), v.height(), around)
+    let wide = std.num.min(MODELS_W, v.width() - 32.0) * 0.5
+    v.row("find", ui.Box {}) { mut v =>
+        field_in(mut v, "typed", hint, typed) { move text => Msg.TypeIn { key: key.clone(), text } }
+        v.on_key(.Enter, ui.Mods {}, .Models(.Enter))
+        v.on_key(.Down, ui.Mods {}, .Models(.Step { up: false }))
+        v.on_key(.Up, ui.Mods {}, .Models(.Step { up: true }))
+    }
+    v.scroll(key, ui.Box { h: .Fixed(room) }) { mut v =>
+        if rows.len() == 0 { v.row("none", ui.Box { h: .Fixed(LIST_ROW), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => words_in(mut v, "text", if typed.trim().len() > 0 { "No matches." } else { none }, 13.0, SANS, MUTED) } }
+        for i in 0..rows.len() { draw_row(s, mut v, rows[i], spot == .Some(i), wide) }
+    }
+}
+
+priv fn draw_mine(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let connect = needs_connecting(s)
+    if connect && s.set.presets.len() == 0 {
+        module_frame(s, mut v, "Your models", "", MODELS_W, false, true, { mut v =>
+            v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+                wrapped(mut v, "says", "Models come from an AI provider, like Claude, ChatGPT or your own server. Connect one first, then pick your models.")
+                if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+            }
+        }) { mut v => big_button(mut v, "add", "Connect a provider", PRIMARY, true, .Models(.Add(""))) }
+        return
+    }
+    module_frame(s, mut v, "Your models", "", MODELS_W, false, true, { mut v =>
+        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+            draw_finder(s, mut v, "Search your models", "No models yet.", 206.0)
+            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+        }
+    }) { mut v => big_button(mut v, "add", if connect { "Connect a provider" } else { "Add model" }, PRIMARY, true, .Models(.Add(""))) }
+}
+
+priv fn draw_pick(s: State, mut v: ui.View<Msg>, only: str) needs { Theme } {
+    let connect = only.len() == 0 && needs_connecting(s)
+    let title: str = if only.len() > 0 { provider_title(s, only) } else if connect { "Connect a provider" } else { "Add a model" }
+    let none: str = if connect { "Loading…" } else { no_offers(s) }
+    module_frame(s, mut v, title, "", MODELS_W, false, false, { mut v =>
+        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+            draw_finder(s, mut v, if connect { "Search providers" } else { "Search models" }, none, 152.0)
+            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+        }
+    }) { mut v => () }
+}
+
+priv fn draw_add_provider(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    module_frame(s, mut v, "Connect a provider", "", MODELS_W, false, false, { mut v =>
+        v.col("all", ui.Box { gap: 10.0 }) { mut v => draw_finder(s, mut v, "Search providers", "Nothing to connect.", 152.0) }
+    }) { mut v => () }
+}
+
+priv fn provider_note(p: Provider) -> str {
+    let accounts = p.accounts ?? []
+    if p.kind == "custom" { return "OpenAI-compatible" }
+    if p.kind == "key" { return "API key" }
+    if accounts.any({ a => !a.signed_in }) { return "needs sign-in" }
+    if accounts.len() > 1 { "${accounts.len()} accounts" } else if accounts.len() == 1 && accounts[0].email.len() > 0 { accounts[0].email.clone() } else { "signed in" }
+}
+
+priv fn draw_provider_list(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    // A company has one row, whichever ways it is connected.
+    let all: Vec<Provider> = []
+    for p in ai_providers(s, true) { let company = company_of(p.slug); if company.len() == 0 || !all.any({ a => company_of(a.slug) == company }) { all.push(p.clone()) } }
+    module_frame(s, mut v, "AI providers", "", MODELS_W, false, true, { mut v =>
+        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+            if s.set.providers is .None { draw_waiting(mut v, 3, false, std.num.min(MODELS_W, v.width() - 32.0) - 40.0) } else if all.len() == 0 { words_in(mut v, "none", "Nothing connected yet.", 13.0, SANS, MUTED) } else {
+                let wide = std.num.min(MODELS_W, v.width() - 32.0) * 0.5
+                v.scroll("rows", ui.Box { h: .Fixed(list_room(all.len().to_f32() * LIST_ROW, v.height(), 162.0)) }) { mut v =>
+                    for p in all {
+                        v.row("provider-${p.slug}", ui.Box { h: .Fixed(LIST_ROW), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                            let company = company_of(p.slug)
+                            if company.len() > 0 { v.on_click(.Models(.Ways(company.clone()))); draw_company(s, mut v, company, wide); return }
+                            v.on_click(.Provider(if p.kind == "custom" { .Custom(p.slug.clone()) } else { .Open(p.slug.clone()) }))
+                            draw_mark(s, mut v, p.slug, 16.0)
+                            line_in(mut v, "name", p.label, 13.0, SANS, TEXT)
+                            if is_lapsed(p) { amber_button(mut v, "fix", "Sign in again", fix_msg(p)) } else { row_note(mut v, provider_note(p), std.num.min(MODELS_W, v.width() - 32.0) * 0.5) }
+                            icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
+                        }
+                    }
+                }
+            }
+            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+        }
+    }) { mut v => big_button(mut v, "add", "Connect a provider", PRIMARY, true, .Provider(.Add)) }
+}
+
+pub fn draw_models_dialog(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    match s.modal {
+        .Presets => draw_mine(s, mut v),
+        .EditPreset => draw_preset_editor(s, mut v),
+        .PickModel { only, .. } => draw_pick(s, mut v, only),
+        .Providers => draw_provider_list(s, mut v),
+        .ProviderWays(company) => draw_ways(s, mut v, company),
+        .AddProvider => draw_add_provider(s, mut v),
+        _ => draw_provider_dialog(s, mut v),
+    }
+}

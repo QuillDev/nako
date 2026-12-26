@@ -1,4 +1,4 @@
-/// Settings > Providers: what is connected, API keys, and removing a member's sign-ins.
+/// Settings > Models > AI providers: what is connected, API keys, and removing a member's sign-ins.
 namespace nako_agent.model
 
 @derive(std.Json)

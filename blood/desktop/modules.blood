@@ -288,7 +288,8 @@ priv fn run_box(mut s: State, mut w: Widths, mut sh: ui.Window, mut b: TextBox, 
 pub fn run_boxes(mut s: State, mut w: Widths, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock } {
     if s.modal is .EditPreset {
         let b = s.set.preset.note.clone()
-        let changed = run_box(mut s, mut w, mut sh, mut b)
+        let changed = run_box(mut s, mut w, mut sh, mut b, note_room(s.window_w))
+        if b.text != s.set.preset.note.text { note_typed(mut s) }
         s.set.preset.note = move b
         return changed
     }
@@ -537,6 +538,9 @@ priv fn plain_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, m
 pub fn module_frame(s: State, mut v: ui.View<Msg>, title: str, note: str, w: f32, back: bool, footed: bool, body: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) needs { Theme } {
     // What the body leaves room for: 16 points above and below the panel, its head and its foot. The preview's foot holds small icons, the others full buttons.
     let around: f32 = 32.0 + if note.len() > 0 { 66.0 } else { 54.0 } + if !footed { 0.0 } else if s.modal is .Preview { .. } { 58.0 } else { 68.0 }
+    // A dialog opened from another one has both: Back to that one, and close.
+    let deep = s.set.trail.len() > 0
+    let steps = back || deep
     v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5) }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CloseModal)
         v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
@@ -545,8 +549,8 @@ pub fn module_frame(s: State, mut v: ui.View<Msg>, title: str, note: str, w: f32
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed(std.num.min(w, v.width() - 32.0)), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
                 v.key(.Escape, ui.Mods {}, .CloseModal)
-                v.row("head", ui.Box { gap: if back { 8.0 } else { 12.0 }, align: if note.len() > 0 { .Start } else { .Center }, pad: ui.Insets { left: if back { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 13.0 } }) { mut v =>
-                    if back { icon_button(s, mut v, "back", "arrow_left", "Back", .CloseModal) }
+                v.row("head", ui.Box { gap: if steps { 8.0 } else { 12.0 }, align: if note.len() > 0 { .Start } else { .Center }, pad: ui.Insets { left: if steps { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 13.0 } }) { mut v =>
+                    if steps { icon_button(s, mut v, "back", "arrow_left", "Back", if deep { .Models(.Back) } else { .CloseModal }) }
                     v.col("words", ui.Box { gap: 3.5 }) { mut v =>
                         line_in(mut v, "title", title, 13.0, SANS_MEDIUM, TEXT)
                         if note.len() > 0 { line_in(mut v, "note", note, 13.0, SANS, MUTED) }

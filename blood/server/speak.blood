@@ -116,7 +116,10 @@ pub fn speech_words(chars: Vec<nako_agent.model.SpokenChar>, offset: f64) -> Vec
 }
 
 /// The provider and key a worker needs, read before the request leaves the database thread. An empty key means none is saved.
-pub struct VoiceTicket { priv provider: VoiceProvider, priv key: str }
+/// `delivery` is how a module's voice talks, and `line` is what it has to word.
+pub struct VoiceTicket { priv provider: VoiceProvider, priv key: str, priv delivery: str = "", priv line: Option<LineAsk> = .None }
+
+priv struct LineAsk { session: str, moment: str, system: str, about: str, model: Option<nako_agent.model.TurnModel> }
 
 @derive(std.Json)
 priv struct SpeakText { text: str }
@@ -135,11 +138,56 @@ pub fn admit_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, route: Route, 
     realm.with_mutex { mut r => r.voices.insert(request, ticket.clone()) }
 }
 
+/// Reads the voice from the module's own settings, so it needs no voice provider in Settings.
+pub fn admit_module_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, req: http.Request, request: u64, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let missing = Refused { status: 404, message: "This module has no voice" }
+    let one = (listed_modules(site.home).find({ l => l.spec.name == name }) ?? fail missing).clone()
+    let m = one.own.clone() ?? fail missing
+    let c = m.client.clone() ?? fail missing
+    let config = model_config()?
+    if !c.can.contains("voice") || !shares_client(m, config, vault_names(site.home) ?? [], site.home)? { fail missing }
+    let set = try { read_settings(one.spec, nako_gateway.json_get(saved_module(config, name), "settings"))? } catch { BadValue { why } => fail refuse(why) }
+    let voice = nako_gateway.json_text(set, "voice_id") ?? ""
+    if !nako_gateway.text_matches("[a-zA-Z0-9]+", voice) { fail refuse("Enter an ElevenLabs voice ID in ${m.title}'s settings") }
+    let key = nako_agent.vault.read_secret(site.home, VOICE_KEY) ?? fail Refused { status: 500, message: "The saved API key couldn't be read" }
+    let provider = VoiceProvider { id: "", kind: "elevenlabs", secret: VOICE_KEY.clone(), model: "", voice, voice_name: "" }
+    let ticket = VoiceTicket { provider, key: key ?? "", delivery: voice_words(nako_gateway.json_text(set, "voice_delivery") ?? ""), line: line_ask(realm, req, nako_gateway.json_text(set, "voice_model") ?? "", config, site)? }
+    realm.with_mutex { mut r => r.voices.insert(request, ticket.clone()) }
+}
+
+/// None when work hasn't started, so there is nothing to say yet.
+priv fn line_ask(realm: std.sync.Shared<std.sync.Mutex<Realm>>, req: http.Request, preset: str, config: std.json.Value, site: Site) -> Option<LineAsk>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let id = query_value(req, "session") ?? ""
+    let moment = query_value(req, "moment") ?? ""
+    if !known_moment(moment) { fail refuse(NOTHING_TO_SAY) }
+    let row = nako_agent.db.get_session(id)? ?? fail Refused { status: 404, message: "No such chat" }
+    if row.source != "portal" { fail Refused { status: 404, message: "No such chat" } }
+    let (busy, asked) = realm.with_mutex { mut r =>
+        let open = r.hub.requests_for(id)
+        (match r.hub.live_turn(id) { .Some(t) => t.tools.len() > 0, .None => false }, if open.len() > 0 { "${open[0].method} ${open[0].params}" } else { "" })
+    }
+    // A reply that needs no work is its own answer, so it gets no word ahead.
+    if moment == "start" && !busy { return .None }
+    let window = nako_agent.db.message_window(id, .Newest, VOICE_ROWS, .Spoken)?
+    let rows: Vec<(str, str)> = [(r.role.clone(), r.content.clone() ?? "") for r in window.rows]
+    try {
+        let about = nako_agent.vault.redact(voice_about(rows, moment, asked), nako_agent.vault.read_secrets(site.home)?)
+        let model = nako_gateway.voice_model(site.reach, id, preset)?
+        .Some(LineAsk { session: id.clone(), moment: moment.clone(), system: nako_agent.prompts.prompt(config, "voice.line"), about, model })
+    } catch {
+        nako_agent.vault.BadToken { why } => fail refuse(why),
+        nako_gateway.Refused { why } => fail refuse(why),
+        err => fail err,
+    }
+}
+
 priv fn voice_refusal(why: str, refused: bool) -> Refused { Refused { status: if refused { 400 } else { 500 }, message: why.clone() } }
 
 /// Runs on a worker, since it waits for the voice provider.
 pub fn answer_speak(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
 {
     let ticket = realm.with_mutex({ mut r => r.voices.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let call = std.tasks.CancelSource.new()
@@ -150,6 +198,14 @@ pub fn answer_speak(route: Route, req: http.Request, request: u64, realm: std.sy
         if route is .VoiceOptions {
             if ticket.key == "" { fail refuse(NO_VOICE_KEY) }
             return json_reply(nako_agent.model.voice_options(site.reach, ticket.key, call.token())?)
+        }
+        if route is .ModuleSpeak {
+            if ticket.key == "" { fail refuse(NO_VOICE_KEY) }
+            let ask = ticket.line.clone() ?? { return http.Response.bytes(200, []).with_content_type("audio/pcm") }
+            let said: Option<str> = if ask.model is .Some(m) { provide { nako_gateway.ReplyModel.Live } { nako_gateway.word_line(m, ask.session, ask.system, ask.about, HELPERS_OVER) } } else { .None }
+            let words = voice_line(said, ask.moment)
+            let line = if ticket.delivery == "" { words } else { "[${ticket.delivery}] $words" }
+            return http.Response.bytes(200, nako_agent.model.speak_line(site.reach, ticket.key, ticket.provider.voice, line, call.token())?).with_content_type("audio/pcm")
         }
         json_reply(speak(ticket, read_body<SpeakText>(req, NOTHING_TO_SAY)?.text, site, call.token())?)
     } catch {

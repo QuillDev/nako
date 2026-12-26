@@ -44,6 +44,12 @@ pub fn note_size(s: State) -> ui.app.Size {
     ui.app.Size { w: w + 2.0 * panel_margin(), h: h + 2.0 * panel_margin() }
 }
 
+/// What the bubble says while someone talks to the figure.
+priv fn talk_note(s: State) -> Option<ChatNews> {
+    let body = match s.aloud.wake { .Hearing => "I’m listening.", .Reading => "One second.", _ => return .None }
+    .Some(ChatNews { session: program_here(s, teller(s) ?? return .None).session, title: "Nako", body, asks: false })
+}
+
 pub fn shows_note(s: State) -> bool { s.notes.bubble is .Some(_) || s.notes.tally != Tally {} }
 
 pub fn hear_news(mut s: State, session: str, title: str, body: str) {
@@ -96,7 +102,7 @@ pub fn prepare_note(mut s: State, mut w: Widths, mut lw: ui.app.WindowSlot<Win, 
     // News waits while the figure's panel is open, which would be under it.
     if s.notes.queue.len() == 0 || s.notes.queue[0].session != first || s.panel.of.len() > 0 { s.notes.since = 0 } else if s.notes.since == 0 { s.notes.since = now } else if now - s.notes.since > NOTE_NS { let _ = try s.notes.queue.remove(0); s.notes.since = 0 }
 
-    let bubble: Option<Bubble> = if s.notes.queue.len() > 0 && s.panel.of.len() == 0 { .Some(bubble_of(mut w, lw.sh, s.notes.queue[0])) } else { .None }
+    let bubble: Option<Bubble> = if talk_note(s) is .Some(n) && s.panel.of.len() == 0 { .Some(bubble_of(mut w, lw.sh, n)) } else if s.notes.queue.len() > 0 && s.panel.of.len() == 0 { .Some(bubble_of(mut w, lw.sh, s.notes.queue[0])) } else { .None }
     let t = tally(s)
     let tally_w: f32 = 2.0 + 2.0 * 11.0 - 11.0
     for (_, n, _, _) in counts_of(t) { tally_w += 7.0 + 6.0 + std.f32.ceil(width_of(mut w, lw.sh, "$n", TITLE_PT, SANS_MEDIUM)) + 11.0 }

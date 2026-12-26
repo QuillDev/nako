@@ -316,7 +316,7 @@ pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, 
             if route_of(meta) is .SaveCustom { return .Reply(answer_custom(req, meta.request_id, realm, site)?) }
             if route_of(meta) is .SetModule | .ModuleAccount { return .Reply(answer_module(route_of(meta), req, meta.request_id, realm)?) }
             if route_of(meta) is .Usage | .UseReset { return .Reply(answer_usage(route_of(meta), req, meta.request_id, realm, site)?) }
-            if route_of(meta) is .Speak | .VoiceOptions { return .Reply(answer_speak(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .Speak | .ModuleSpeak | .VoiceOptions { return .Reply(answer_speak(route_of(meta), req, meta.request_id, realm, site)?) }
             if route_of(meta) is .ViewMachine { return .Reply(answer_machine_view(req, meta.request_id, realm)?) }
             if route_of(meta) is .LocalLocation { return .Reply(answer_locate(meta.request_id, realm)?) }
             if route_of(meta) is .LogFilters { return .Reply(answer_filters(meta.request_id, realm)?) }

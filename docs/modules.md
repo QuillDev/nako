@@ -69,6 +69,10 @@ A module can carry a program for your computers. Turning the module on lets your
 - It writes lines: `at X Y` whenever its 560-point square picture moves, also while it is dragged, `click` when clicked, and `bye` before it closes.
 - With `chat`, a click opens the app in a small panel beside it, with an open chat of its own. **Chat with Nako** there is the program's own chat.
 - With `chats`, it reads a line `chat {"id", "title", "status", "own"}` for each chat when it starts, and again when one changes. `status` is `working`, `needs you`, `done`, `failed` or null. `own` marks the chat in its panel.
+- With `voice`, the app talks about messages sent from the panel or by voice while the module's `speak` switch is on: a few words once work starts, then the outcome or what is blocking it. A model words each line from the chat, and the reply itself is never read out. `voice_model` can name the preset that does it, else the chat's own model does. The voice is the ElevenLabs one in `voice_id`, with optional directions in `voice_delivery`, and uses the ElevenLabs key saved in Nako. Only the Windows app can play it.
+- With `wake`, the Windows app listens for a phrase while the module's `wake` switch is on and dictation is ready. The module brings `wake.dll` and what it needs in `files`. The app hears the phrase on this computer and sends no sound before it. What you say next is transcribed by your server and sent to the module's own chat, so this needs `chat` too.
+- `wake.dll` exports `wake_open(folder)`, which takes a UTF-8 path and returns 1 when ready, `wake_hear(samples, count)`, which takes 16 kHz 16-bit mono sound and returns 1 when the phrase was said, and `wake_close()`.
+- Declare the settings you use in `settings`, with `speak` and `wake` as switches.
 - Ignore lines you don't know, so newer apps can say more.
 
 #### Channels

@@ -42,6 +42,20 @@ pub shareable extern service C {
     priv fn mic_read(ms: i32, mut into: [u8]) -> i64 = "nako_windows_mic_read";
     @target(os: "windows")
     priv fn mic_close() = "nako_windows_mic_close";
+    /// Plays 48 kHz 16-bit mono sound behind what is playing. Returns 0 when it can't, or when `round` is from before the last hush.
+    @target(os: "windows")
+    priv fn say(round: i64, pcm: [u8]) -> i32 = "nako_windows_say";
+    /// Stops the sound, and refuses what still comes from rounds before `round`.
+    @target(os: "windows")
+    priv fn hush(round: i64) = "nako_windows_hush";
+    /// Loads the `wake.dll` in a folder. Returns 1 when it can listen.
+    @target(os: "windows")
+    priv fn wake_open(folder: [u8]) -> i32 = "nako_windows_wake_open";
+    /// Hears 16 kHz 16-bit mono sound. Returns 1 when the phrase was just said.
+    @target(os: "windows")
+    priv fn wake_hear(pcm: [u8]) -> i32 = "nako_windows_wake_hear";
+    @target(os: "windows")
+    priv fn wake_close() = "nako_windows_wake_close";
     /// The running program's path. Returns its length, or 0.
     @target(os: "windows")
     priv fn program(mut into: [u8]) -> i64 = "nako_windows_program";
@@ -112,6 +126,14 @@ pub fn read_mic(ms: u64, mut pcm: std.bytes.Bytes) -> bool needs { C } {
     if n > 0 { pcm.push_bytes(into.view_of()[0..n.to_u64()]) }
     n >= 0
 }
+
+pub fn say(round: u64, pcm: Vec<u8>) -> bool needs { C } { std.os.target() is .Windows && C.say(round.to_i64(), pcm) == 1 }
+pub fn hush(round: u64) needs { C } { if std.os.target() is .Windows { C.hush(round.to_i64()) } }
+
+/// The thread that records also listens for the phrase.
+pub fn open_wake(folder: str) -> bool needs { C } { std.os.target() is .Windows && C.wake_open(std.bytes.of_str(folder)) == 1 }
+pub fn hear_wake(pcm: [u8]) -> bool needs { C } { std.os.target() is .Windows && C.wake_hear(pcm) == 1 }
+pub fn close_wake() needs { C } { if std.os.target() is .Windows { C.wake_close() } }
 
 pub enum Copied { Files(Vec<str>), Png(Vec<u8>), Picture { w: u32, h: u32, rgba: Vec<u8> } }
 

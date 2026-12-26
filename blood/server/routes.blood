@@ -8,7 +8,7 @@ pub enum Route {
     LoginOptions, LoginFinish, RegisterOptions, RegisterFinish, Logout, DesktopLink, DesktopSession, Passkeys, RemovePasskey, SetName,
     Errors, Timings, Timeline, Votes, Vote, Inbox, PushSubscribe, Picks, SavePreset, RemovePreset, ToggleFavorite,
     Location, ReportLocation, ClearLocation, Log, LogFilters, LogMessage, LogContext,
-    MachineLoad, Voice, PutVoice, RemoveVoice, VoiceActive, VoiceSpeed, VoiceClip, Speak, VoiceOptions, File, Docs, DocItem, DocAsset, DocSearch, ModuleFile,
+    MachineLoad, Voice, PutVoice, RemoveVoice, VoiceActive, VoiceSpeed, VoiceClip, Speak, VoiceOptions, File, Docs, DocItem, DocAsset, DocSearch, ModuleFile, ModuleSpeak,
     Requests, RequestCount, RequestLines, AnswerRequest, InstructRequest,
     Secrets, ReadSecret, PutSecret, CreateSecret, RemoveSecret, Processes, ProcessLog, Environments, StopEnvironment, Commands,
     GetModel, SetModel, ModelOptions, DefaultModel, SetDefaultModel, RefreshModels, SlackJudge, SetSlackJudge, CommentJudge, SetCommentJudge,
@@ -27,7 +27,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 212] = [
+priv const ROUTES: [(http.Method, str, Route); 213] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -158,6 +158,7 @@ priv const ROUTES: [(http.Method, str, Route); 212] = [
     (.Get, "/api/modules/{name}/client/{file}", .ModuleFile),
     (.Post, "/api/modules/{name}", .SetModule),
     (.Post, "/api/modules/{name}/account", .ModuleAccount),
+    (.Post, "/api/modules/{name}/speak", .ModuleSpeak),
     (.Get, "/api/usage", .Usage),
     (.Post, "/api/usage/reset", .UseReset),
     (.Get, "/api/dictation", .Dictation),
@@ -560,7 +561,7 @@ priv fn changes(at: u64) -> bool { !(ROUTES[at].0 is .Get) || ROUTES[at].2 is .D
 pub fn route_of(meta: http.RequestMeta) -> Route { ROUTES[meta.route_id.to_u64()].2 }
 
 /// On a shared home, sends may have to ask another server, which blocks.
-priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_shared_route(route)) || is_desktop_route(route) || is_work_route(route) || route is .ReviewEvent | .AddCommentWatch | .WakeTest | .LocalRing | .Release | .StartRelease | .Send | .Create | .File | .SendNow | .RefreshModels | .Search | .Errors | .LogFilters | .LocalLocation | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .StartDevice | .SetModule | .ModuleAccount | .Usage | .UseReset | .Speak | .VoiceOptions | .ViewMachine | .Docs | .DocItem | .DocAsset | .DocSearch | .Environments | .StopEnvironment | .Dictation | .UpdateDictation | .Transcribe | .McpTest | .McpSignIn | .McpCallback | .VaultUnlock | .SetMaster | .ImportLogins || takes_desk_token(route) }
+priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_shared_route(route)) || is_desktop_route(route) || is_work_route(route) || route is .ReviewEvent | .AddCommentWatch | .WakeTest | .LocalRing | .Release | .StartRelease | .Send | .Create | .File | .SendNow | .RefreshModels | .Search | .Errors | .LogFilters | .LocalLocation | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .StartDevice | .SetModule | .ModuleAccount | .Usage | .UseReset | .Speak | .ModuleSpeak | .VoiceOptions | .ViewMachine | .Docs | .DocItem | .DocAsset | .DocSearch | .Environments | .StopEnvironment | .Dictation | .UpdateDictation | .Transcribe | .McpTest | .McpSignIn | .McpCallback | .VaultUnlock | .SetMaster | .ImportLogins || takes_desk_token(route) }
 
 /// What a worker route needs settled before it leaves the main thread.
 priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
@@ -601,6 +602,7 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
     if route is .LogFilters { admit_filters(realm, request_id, site)? }
     if route is .Usage | .UseReset { admit_usage(realm, request_id, by.account.account_id, site)? }
     if route is .Speak | .VoiceOptions { admit_voice(realm, route, req, request_id, site)? }
+    if route is .ModuleSpeak { admit_module_voice(realm, path_param(req), req, request_id, site)? }
     if route is .ViewMachine { admit_machine(realm, request_id, path_param(req), by, site)? }
     if route is .SetModule | .ModuleAccount { admit_module(realm, request_id, path_param(req), Proof.of(req, site), site)? }
 }

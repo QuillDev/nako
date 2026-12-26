@@ -5,6 +5,8 @@ namespace nako_desktop
 pub struct Corner { pub x: i64, pub y: i64 }
 
 pub enum ProgramNews {
+    /// Its files are up to date and it runs.
+    Started,
     Clicked,
     Moved(Corner),
     /// It couldn't start, or closed by itself.

@@ -169,6 +169,10 @@ pub enum News {
     Speaking { id: u64, secs: u64, level: f32 },
     Heard { id: u64, text: str },
     NotHeard { id: u64, error: str },
+    /// How the listener for a module's phrase stands, and what was asked after it, empty when nothing was.
+    Woken(Wake),
+    Asked { text: str },
+    NotSaid { name: str, error: str },
     Instructed { inbox: Option<RequestInbox>, error: str },
     TabFailed { path: str, error: str },
     SignInUrl { url: str },

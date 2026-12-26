@@ -1,0 +1,21 @@
+/// A quick model that words what is said out loud about a chat.
+namespace nako_gateway
+
+/// The picked preset, else what the chat runs on, thinking little. None when no model may be asked.
+pub fn voice_model(reach: nako_agent.model.Reach, session: str, preset: str) -> Option<nako_agent.model.TurnModel>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused, nako_agent.vault.BadToken }
+{
+    let row = nako_agent.db.get_session(session)? ?? { return .None }
+    let own = nako_agent.model.session_pin(row, nako_agent.model.Pin {})
+    let pick = nako_agent.model.Pin { provider: own.provider.clone(), model: own.model.clone(), effort: "low" }
+    for p in nako_agent.model.read_presets()? { if p.id == preset { pick = nako_agent.model.Pin { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone() } } }
+    let routes = judge_routes(reach, get_config()?, pick)?
+    if routes.len() == 0 { .None } else { .Some(nako_agent.model.TurnModel { routes, effort: pick.effort.clone() }) }
+}
+
+/// None when no model answered in time.
+pub fn word_line(model: nako_agent.model.TurnModel, session: str, system: str, about: str, over: str) -> Option<str>
+    needs { ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    run_judge(model, session, "voice", system, about, over, { => true }).text
+}

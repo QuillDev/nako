@@ -1,0 +1,68 @@
+namespace nako_android
+
+@repr(C) @derive(Copy) struct Attributes { words: [u64; 7] = [0; 7] }
+extern service Threads {
+    @c_symbol("nako_android_run") fn runner() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("nako_android_log") fn logger() -> std.ffi.CFn<fn(u64) -> u64>
+    fn start() -> i32 = "nako_android_main";
+    fn exit(code: i32) = "_exit";
+    fn set(name: std.ffi.CStr, value: u64, overwrite: i32) -> i32 = "setenv";
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    fn redirect(from: i32, to: i32) -> i32 = "dup2";
+    fn read(fd: i32, mut data: [u8]) -> i64 = "read";
+    fn log(level: i32, tag: std.ffi.CStr, @ptr line: [u8]) -> i32 = "__android_log_write";
+    fn result(level: i32, tag: std.ffi.CStr, format: std.ffi.CStr, code: i32) -> i32 = "__android_log_print";
+    fn init(mut attr: Attributes) -> i32 = "pthread_attr_init";
+    fn stack(mut attr: Attributes, size: u64) -> i32 = "pthread_attr_setstacksize";
+    fn destroy(mut attr: Attributes) -> i32 = "pthread_attr_destroy";
+    fn create(mut thread: u64, attr: Attributes, entry: u64, arg: u64) -> i32 = "pthread_create";
+}
+
+@c_fn("nako_android_log") pub fn logger(fd: u64) -> u64 needs { Threads } {
+    let line: [u8; 1024] = [0; 1024]
+    let buf: [u8; 1024] = [0; 1024]
+    let n: u64 = 0
+    loop {
+        let count = Threads.read(fd.to_i32(), mut buf)
+        if count <= 0 { return 0 }
+        for i in 0..count.to_u64() {
+            if buf[i] != 10 && n < 1023 { line[n] = buf[i]; n += 1; continue }
+            line[n] = 0
+            let _ = Threads.log(4, c"NakoBlood", line)
+            n = 0
+        }
+    }
+}
+@c_fn("nako_android_run") pub fn run(_arg: u64) -> u64 needs { Threads } {
+    let status = Threads.start()
+    let _ = Threads.result(4, c"NakoBlood", c"the app ended with %d", status)
+    Threads.exit(0)
+    0
+}
+priv fn set(env: u64, name: std.ffi.CStr, value: u64) -> bool needs { std.Unsafe, Jni, Threads } {
+    let text = Jni.utf(slot(env, 169), env, value, 0)
+    if text == 0 { return false }
+    let ok = Threads.set(name, text, 1) == 0
+    Jni.release(slot(env, 170), env, value, text)
+    ok
+}
+@export("Java_bot_nako_blood_Phone_start")
+pub fn launch(env: u64, _class: u64, home: u64, temp: u64, fonts: u64, version: u64) {
+    provide { std.Unsafe } { provide { Activity, Jni, Threads } {
+        let started = phone { mut p => let old = p.started; p.started = true; old }
+        if started { return }
+        if !set(env, c"HOME", home) || !set(env, c"NAKO_CONFIG_DIR", home) || !set(env, c"TMPDIR", temp) ||
+            !set(env, c"NAKO_BLOOD_FONTS", fonts) || !set(env, c"NAKO_BLOOD_VERSION", version) { return }
+        let thread: u64 = 0
+        let ends: [i32; 2] = [0, 0]
+        let attr = Attributes {}
+        let _ = Threads.init(mut attr)
+        defer { let _ = Threads.destroy(mut attr) }
+        if Threads.pipe(mut ends) == 0 && Threads.create(mut thread, attr, Threads.logger().raw(), ends[0].to_u64()) == 0 {
+            let _ = Threads.redirect(ends[1], 1)
+            let _ = Threads.redirect(ends[1], 2)
+        }
+        let _ = Threads.stack(mut attr, 16 << 20)
+        let _ = Threads.create(mut thread, attr, Threads.runner().raw(), 0)
+    } }
+}

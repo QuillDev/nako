@@ -1,0 +1,217 @@
+/// The activity can be recreated. Its VM, class reference and app thread live for the process.
+namespace nako_android
+
+const JNI_VERSION: i32 = 0x00010006
+
+@repr(C) @derive(Copy)
+struct Phone {
+    vm: u64, class: u64, leaving: i32
+    started: bool, front: i32, light: i32, backs: i32
+}
+
+extern service Activity {
+    // Address only. The first 40 bytes are Bionic's zero-initialized LP64 pthread_mutex_t.
+    @c_symbol("nako_android_phone") fn base() -> std.ffi.CFn<fn()>
+    @c_symbol("nako_android_detach") fn detach() -> std.ffi.CFn<fn(u64)>
+    fn lock(mu: u64) -> i32 = "pthread_mutex_lock";
+    fn unlock(mu: u64) -> i32 = "pthread_mutex_unlock";
+    fn key(mut key: i32, destructor: u64) -> i32 = "pthread_key_create";
+    fn remember(key: i32, env: u64) -> i32 = "pthread_setspecific";
+    fn surface(env: u64, obj: u64) -> u64 = "ANativeWindow_fromSurface";
+    fn release(win: u64) = "ANativeWindow_release";
+}
+fn phone<R>(f: (mut Phone) -> R) -> R needs { std.Unsafe, Activity } {
+    assert std.mem.size_of<Phone>() <= 128 - 40
+    let mu = Activity.base().raw()
+    let p = std.ffi.MutPtr.from_raw<Phone>(mu + 40)
+    let _ = Activity.lock(mu)
+    let data = p.read()
+    let r = f(mut data)
+    p.write(data)
+    let _ = Activity.unlock(mu)
+    r
+}
+
+/// JNI 1.6 function tables. The A calls take one eight-byte jvalue per argument.
+extern service Jni {
+    @indirect fn get_env(f: u64, vm: u64, mut env: u64, version: i32) -> i32;
+    @indirect fn attach(f: u64, vm: u64, mut env: u64, args: u64) -> i32;
+    @indirect fn detach(f: u64, vm: u64) -> i32;
+    @indirect fn find(f: u64, env: u64, name: std.ffi.CStr) -> u64;
+    @indirect fn global(f: u64, env: u64, local: u64) -> u64;
+    @indirect fn exception(f: u64, env: u64) -> u8;
+    @indirect fn describe(f: u64, env: u64);
+    @indirect fn clear(f: u64, env: u64);
+    @indirect fn push(f: u64, env: u64, cap: i32) -> i32;
+    @indirect fn pop(f: u64, env: u64, result: u64) -> u64;
+    @indirect fn method(f: u64, env: u64, class: u64, name: std.ffi.CStr, signature: std.ffi.CStr) -> u64;
+    @indirect fn call_void(f: u64, env: u64, class: u64, method: u64, @ptr args: [u64]);
+    @indirect fn call_int(f: u64, env: u64, class: u64, method: u64, @ptr args: [u64]) -> i32;
+    @indirect fn call_bool(f: u64, env: u64, class: u64, method: u64, @ptr args: [u64]) -> u8;
+    @indirect fn call_object(f: u64, env: u64, class: u64, method: u64, @ptr args: [u64]) -> u64;
+    @indirect fn array(f: u64, env: u64, n: i32) -> u64;
+    @indirect fn length(f: u64, env: u64, arr: u64) -> i32;
+    @indirect fn put(f: u64, env: u64, arr: u64, start: i32, n: i32, @ptr bytes: [u8]);
+    @indirect fn get(f: u64, env: u64, arr: u64, start: i32, n: i32, @ptr mut bytes: [u8]);
+    @indirect fn utf(f: u64, env: u64, value: u64, copied: u64) -> u64;
+    @indirect fn release(f: u64, env: u64, value: u64, text: u64);
+}
+fn slot(owner: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(owner).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+@export("JNI_OnLoad") pub fn load(vm: u64, _reserved: u64) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } {
+        let env: u64 = 0
+        if Jni.get_env(slot(vm, 6), vm, mut env, JNI_VERSION) != 0 { return -1 }
+        let found = Jni.find(slot(env, 6), env, c"bot/nako/blood/Phone")
+        if found == 0 { return -1 }
+        let class = Jni.global(slot(env, 21), env, found)
+        let leaving: i32 = 0
+        if class == 0 || Activity.key(mut leaving, Activity.detach().raw()) != 0 { return -1 }
+        phone { mut p => p.vm = vm; p.class = class; p.leaving = leaving }
+        JNI_VERSION
+    } }
+}
+
+@c_fn("nako_android_detach") pub fn detach(vm: u64) {
+    provide { std.Unsafe } { provide { Jni } { let _ = Jni.detach(slot(vm, 5), vm) } }
+}
+
+@derive(Copy) struct Call { env: u64, class: u64, method: u64 }
+priv fn threw(env: u64) -> bool needs { std.Unsafe, Jni } {
+    if Jni.exception(slot(env, 228), env) == 0 { return false }
+    Jni.describe(slot(env, 16), env)
+    Jni.clear(slot(env, 17), env)
+    true
+}
+priv fn call(name: std.ffi.CStr, signature: std.ffi.CStr) -> Option<Call> needs { std.Unsafe, Activity, Jni } {
+    let p = phone { mut data => data }
+    let env: u64 = 0
+    if Jni.get_env(slot(p.vm, 6), p.vm, mut env, JNI_VERSION) != 0 {
+        if Jni.attach(slot(p.vm, 4), p.vm, mut env, 0) != 0 { return .None }
+        if Activity.remember(p.leaving, p.vm) != 0 { let _ = Jni.detach(slot(p.vm, 5), p.vm); return .None }
+    }
+    let method = Jni.method(slot(env, 113), env, p.class, name, signature)
+    if threw(env) || method == 0 { return .None }
+    .Some(Call { env, class: p.class, method })
+}
+priv fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+priv fn notify(name: std.ffi.CStr, on: bool) -> i32 needs { std.Unsafe, Activity, Jni } {
+    let .Some(c) = call(name, c"(Z)V") else { return 0 }
+    Jni.call_void(slot(c.env, 143), c.env, c.class, c.method, [flag(on)])
+    if threw(c.env) { 0 } else { 1 }
+}
+priv fn array(env: u64, bytes: [u8]) -> u64 needs { std.Unsafe, Jni } {
+    if bytes.len() > std.i32.MAX.to_u64() { return 0 }
+    let n = bytes.len().to_i32()
+    let a = Jni.array(slot(env, 176), env, n)
+    if a != 0 && n != 0 { Jni.put(slot(env, 208), env, a, 0, n, bytes) }
+    if threw(env) { 0 } else { a }
+}
+priv fn send(name: std.ffi.CStr, bytes: [u8], second: [u8], two: bool) -> i32 needs { std.Unsafe, Activity, Jni } {
+    let .Some(c) = call(name, if two { c"([B[B)Z" } else { c"([B)Z" }) else { return 0 }
+    let env = c.env
+    if Jni.push(slot(env, 19), env, 8) != 0 { let _ = threw(env); return 0 }
+    defer { let _ = Jni.pop(slot(env, 20), env, 0) }
+    let a = array(env, bytes)
+    if a == 0 { return 0 }
+    let b = if two { array(env, second) } else { 0 }
+    if two && b == 0 { return 0 }
+    let ok = Jni.call_bool(slot(env, 119), env, c.class, c.method, [a, b])
+    if threw(env) { 0 } else { ok.to_i32() }
+}
+priv fn receive(name: std.ffi.CStr, on: bool, mut out: [u8], paste: bool) -> i32 needs { std.Unsafe, Activity, Jni } {
+    let .Some(c) = call(name, c"(Z)[B") else { return 0 }
+    let env = c.env
+    if Jni.push(slot(env, 19), env, 8) != 0 { let _ = threw(env); return 0 }
+    defer { let _ = Jni.pop(slot(env, 20), env, 0) }
+    let a = Jni.call_object(slot(env, 116), env, c.class, c.method, [flag(on)])
+    if threw(env) || a == 0 { return 0 }
+    let n = Jni.length(slot(env, 171), env, a)
+    if threw(env) || n <= 0 || (paste && n > 1_048_576) { return 0 }
+    if paste && out.len() == 0 { return n }
+    if n.to_u64() > out.len() { return 0 }
+    Jni.get(slot(env, 200), env, a, 0, n, mut out)
+    if threw(env) { 0 } else { n }
+}
+
+// Native methods of Phone. The VM resolves their names from the existing Kotlin declarations.
+@export("Java_bot_nako_blood_Phone_window")
+pub fn window(env: u64, _class: u64, surface: u64, w: i32, h: i32, scale: f32) {
+    provide { std.Unsafe } { provide { Activity, android_host.Native } {
+        let win = if surface == 0 { 0 } else { Activity.surface(env, surface) }
+        android_host.window(win, w.to_u32(), h.to_u32(), scale)
+        if win != 0 { Activity.release(win) }
+    } }
+}
+@export("Java_bot_nako_blood_Phone_event")
+pub fn event(_env: u64, _class: u64, kind: i32, mods: i32, a: i32, b: i32) {
+    provide { std.Unsafe } { provide { android_host.Native } { android_host.event(kind.to_u32(), mods.to_u32(), a, b) } }
+}
+@export("Java_bot_nako_blood_Phone_front") pub fn front(_env: u64, _class: u64, on: u8) {
+    provide { std.Unsafe } { provide { Activity } { phone { mut p => p.front = on.to_i32() } } }
+}
+@export("Java_bot_nako_blood_Phone_light") pub fn light(_env: u64, _class: u64, on: u8) {
+    provide { std.Unsafe } { provide { Activity } { phone { mut p => p.light = on.to_i32() } } }
+}
+@export("Java_bot_nako_blood_Phone_back") pub fn back(_env: u64, _class: u64) {
+    provide { std.Unsafe } { provide { Activity } { phone { mut p => p.backs += 1 } } }
+}
+
+@export("ui_android_on_field") pub fn field(active: bool) {
+    provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"onField", active) } }
+}
+@export("ui_android_on_theme") pub fn theme(on: bool) {
+    provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"onTheme", on) } }
+}
+@export("ui_android_on_raise") pub fn raise() {}
+@export("ui_android_on_renew") pub fn renew() {
+    provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"renew", true) } }
+}
+@export("ui_android_clipboard_read") pub fn paste(mut out: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { Activity, Jni } { receive(c"pasted", false, mut out, true).to_u64() } }
+}
+@export("ui_android_clipboard_write") pub fn copy(text: [u8]) -> bool {
+    provide { std.Unsafe } { provide { Activity, Jni } { send(c"copy", text, [], false) != 0 } }
+}
+
+@export("nako_phone_here") pub fn here() -> i32 { 1 }
+@export("nako_phone_open") pub fn open(url: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { send(c"open", url, [], false) } }
+}
+@export("nako_phone_pick") pub fn pick(picture: i32, mut out: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { receive(c"pick", picture != 0, mut out, false) } }
+}
+@export("nako_phone_save") pub fn save(name: [u8], bytes: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { send(c"save", name, bytes, true) } }
+}
+@export("nako_phone_microphone") pub fn microphone(on: i32) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } {
+        let .Some(c) = call(c"microphone", c"(Z)I") else { return 0 }
+        let r = Jni.call_int(slot(c.env, 131), c.env, c.class, c.method, [flag(on != 0)])
+        if threw(c.env) { 0 } else { r }
+    } }
+}
+@export("nako_phone_hear") pub fn hear(mut out: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { receive(c"hear", true, mut out, false) } }
+}
+@export("nako_phone_install") pub fn install(path: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { send(c"install", path, [], false) } }
+}
+@export("nako_phone_typing") pub fn typing(on: i32) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { notify(c"onTyping", on != 0) } }
+}
+@export("nako_phone_leave") pub fn leave() -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { notify(c"leave", true) } }
+}
+@export("nako_phone_light") pub fn is_light() -> i32 {
+    provide { std.Unsafe } { provide { Activity } { phone { mut p => p.light } } }
+}
+@export("nako_phone_front") pub fn is_front() -> i32 {
+    provide { std.Unsafe } { provide { Activity } { phone { mut p => p.front } } }
+}
+@export("nako_phone_backs") pub fn backs() -> i32 {
+    provide { std.Unsafe } { provide { Activity } { phone { mut p => p.backs } } }
+}

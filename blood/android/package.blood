@@ -1,4 +1,4 @@
-/// The desktop app on Android. `build.sh` makes the APK; `host/` is the window, and `src/` the activity around it.
+/// The desktop app on Android. `build.sh` makes the APK; `host/` connects the window, and `src/` the activity around it.
 Package {
     name: "nako_android"
     version: "0.1.0"
@@ -14,6 +14,10 @@ Package {
         Dep { name: "android_host", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
-    // The host supplies JNI and fonts. Blood talks directly to the NDK.
-    ffi: Ffi { symbols: ["nako_android_*"], common: Link { libs: ["nako_host", "android", "dl"], lib_dirs: ["dist/lib"] } }
+    ffi: Ffi {
+        symbols: ["nako_android_*", "nako_phone_*", "ui_android_*", "JNI_OnLoad", "Java_bot_nako_blood_Phone_*", "@indirect",
+            "pthread_*", "ANativeWindow_fromSurface", "ANativeWindow_release", "setenv", "pipe", "dup2", "read", "_exit", "__android_log_*",
+            "uname", "syscall", "getaddrinfo", "freeaddrinfo", "dlopen", "dlsym", "dlclose", "posix_spawn_file_actions_addchdir_np"]
+        common: Link { libs: ["nako_native", "android", "log", "dl"], lib_dirs: ["dist/lib"] }
+    }
 }

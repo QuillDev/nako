@@ -6,7 +6,7 @@ Nako is a personal agent that can use tools, search past conversations and docum
 
 ## Install
 
-Use the [Windows app](https://github.com/QuillDev/nako/releases/tag/blood-windows-nightly), [Android app](https://github.com/QuillDev/nako/releases/tag/blood-android-nightly) or the web app on your Nako server. The apps check for their own updates.
+Use the [Windows installer](https://github.com/QuillDev/nako/releases/download/blood-windows-nightly/Nako-Setup.exe), [Android app](https://github.com/QuillDev/nako/releases/tag/blood-android-nightly) or the web app on your Nako server. The apps check for their own updates.
 
 The [Linux server release](https://github.com/QuillDev/nako/releases/tag/blood-nightly) includes the web app. Its updater expects an existing service configuration. For a local sandbox see [development](docs/development.md). The old shell and PowerShell installers download the legacy TypeScript release, not Blood.
 

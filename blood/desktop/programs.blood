@@ -67,9 +67,9 @@ pub fn set_here(mut s: State, name: str, on: bool) {
     sync_programs(mut s)
 }
 
-/// Starts what the server offers and is on here, and stops the rest. A phone and a browser run none.
+/// Starts what the server offers and is on here, and stops the rest. A phone, a browser and the panel run none.
 pub fn sync_programs(mut s: State) {
-    if s.on_phone || s.in_tab { return }
+    if s.on_phone || s.in_tab || s.beside { return }
     let wanted: Vec<ProgramStart> = []
     for m in s.offered {
         if !is_on_here(s, m.name) { continue }
@@ -90,7 +90,7 @@ pub fn sync_programs(mut s: State) {
 /// Applies what a program said.
 pub fn heard_program(mut s: State, name: str, what: ProgramNews) -> Vec<Ask> needs { std.sys.Clock } {
     match what {
-        .Clicked => return click_program(mut s, name),
+        .Clicked => click_program(mut s, name),
         .Moved(at) => { let p = program_here(s, name); p.at = .Some(at); s.prefs.programs.insert(name.clone(), p) },
         .Ended(why) => { s.programs.running.retain { n => n != name }; s.programs.errors.insert(name.clone(), why.clone()) },
     }

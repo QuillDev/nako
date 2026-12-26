@@ -425,7 +425,7 @@ pub fn draw_group_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let tall: f32 = if main.len() > 0 { 147.0 } else { 119.0 }
     overlay(mut v, "menu", CARD, 0.0, s.menu.x, std.num.min(s.menu.y, v.height() - tall - 8.0), 206.0, .CloseMenu, 0.0) { mut v =>
         v.col("items", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
-            if main.len() > 0 { context_item(s, mut v, "open", "message_square", "Open main chat", TEXT, if s.panel.menus { .Panel(.Show(main.clone())) } else { .Pick(main.clone()) }) }
+            if main.len() > 0 { context_item(s, mut v, "open", "message_square", "Open main chat", TEXT, .Pick(main.clone())) }
             context_item(s, mut v, "rename", "pencil", "Rename group", TEXT, .StartGroupRename(id.clone()))
             v.row("colors", ui.Box { h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                 for color in GROUP_COLORS {

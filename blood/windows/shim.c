@@ -150,8 +150,8 @@ int64_t nako_windows_pick(int32_t pictures, uint8_t *into, size_t cap) {
     return n;
 }
 
-// What the last look at the clipboard found, until it is copied out. Only one thread pastes.
-static uint8_t *held; static size_t held_n;
+// What the last look at the clipboard found, until it is copied out. Each window pastes on a thread of its own.
+static _Thread_local uint8_t *held; static _Thread_local size_t held_n;
 
 static int hold(const void *p, size_t n) {
     free(held);

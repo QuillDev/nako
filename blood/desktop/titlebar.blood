@@ -2,11 +2,11 @@
 namespace nako_desktop
 
 pub fn drags_window(s: State, mut v: ui.View<Msg>) {
-    if !s.in_tab && !s.on_phone { nako.ui.drag_window(mut v, s.grabbed, { op => Msg.Frame(op) }) }
+    if !s.in_tab && !s.on_phone && !s.beside { nako.ui.drag_window(mut v, s.grabbed, { op => Msg.Frame(op) }) }
 }
 
 pub fn draw_captions(s: State, mut v: ui.View<Msg>, below: f32 = 0.0) needs { Theme } {
-    if s.in_tab || s.on_phone { return }
+    if s.in_tab || s.on_phone || s.beside { return }
     let look = nako.ui.Captions {
         ink: ink(MUTED), hover: veil(0.06), close_hover: ink(0xe81123)
         close: s.icons.lookup("window_close") ?? ui.ImageId.none(), opacity: dim(0.6), below
@@ -21,5 +21,6 @@ pub fn draw_titlebar(s: State, mut v: ui.View<Msg>) needs { Theme } {
 }
 
 pub fn draw_edges(s: State, mut v: ui.View<Msg>) {
+    if s.beside { return }
     nako.ui.window_edges(mut v, s.window, { op => Msg.Frame(op) })
 }

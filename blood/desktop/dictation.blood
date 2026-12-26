@@ -158,7 +158,8 @@ pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
     heard.transcript.clone()
 }
 
-pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>)
+/// `mic` is held while recording, since two windows share the microphone.
+pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>)
     needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process, nako_windows.C }
 {
     while (try asks.recv()).ok() is .Some(ask) {
@@ -166,7 +167,7 @@ pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
         let server = server_on(line)
         let pcm = std.bytes.Bytes.new()
         let item = try {
-            let how = if nako_phone.C.here() == 1 { record_on_phone(id, mut pcm, asks, news)? } else { record(id, mut pcm, asks, news)? }
+            let how = mic.with { mut _held => if nako_phone.C.here() == 1 { record_on_phone(id, mut pcm, asks, news)? } else { record(id, mut pcm, asks, news)? } }
             if how is .Cancelled { continue }
             News.Heard { id, text: transcribe(server, pcm)? }
         } catch {

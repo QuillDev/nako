@@ -1,4 +1,4 @@
-/// The chat beside a module's program: a small window of its own, with a transcript and a message box.
+/// The window beside a module's program: the app itself on a small card, with an open chat of its own.
 namespace nako_desktop
 
 /// The app's windows.
@@ -6,177 +6,111 @@ namespace nako_desktop
 pub enum Win { Main, Panel, Note }
 
 pub enum PanelOp {
-    /// Puts the cursor in the message box.
-    Type,
-    Edit(EditOp), Send, Close, Full,
-    /// Shows one chat, or the list for none.
-    Show(str),
-    /// A menu from its list. The dialogs that follow open in the panel too.
-    Menu(Menu),
+    /// Opens the program's own chat, or a new one that becomes it.
+    Own,
+    /// Shows the open chat in the main window.
+    Full,
+    Close,
 }
 
+/// What the main window knows of the panel.
 pub struct Panel {
     /// The module whose panel is open, or empty.
     pub of: str = "",
-    /// The chat it shows, `OWN` for the one with the program itself, or empty for the list.
+    /// The chat to open in it next, or empty for the list.
+    pub show: Option<str> = .None,
+    /// The chat in view there.
     pub chat: str = "",
-    /// What was typed for each and not sent.
-    pub drafts: Map<str, str> = Map.new(),
-    pub box: TextBox = TextBox { edit: Editor { plain: true } },
-    pub blocks: Vec<Block> = [],
-    pub renamed: Vec<(str, str)> = [],
-    pub error: str = "",
-    /// Set while the first message starts the chat.
-    pub starting: bool = false,
-    pub stale: bool = false,
     pub origin: Corner = Corner { x: 0, y: 0 },
     pub focused: bool = false,
+    /// When it was last opened and closed.
+    pub opened: u64 = 0,
     pub left: u64 = 0,
-    pub icons_light: Option<bool> = .None,
-    /// Whether the open menu or dialog is the panel's.
-    pub menus: bool = false,
 }
 
-priv const PANEL_ROOM: f32 = CARD_W - 28.0
-/// The room for text in the message box: the card without its borders, the space around the box and the box's own.
-priv const PANEL_BOX_ROOM: f32 = CARD_W - 2.0 - 20.0 - 2.0 - 8.0 - 2.0 * EDIT_PAD
-pub const PANEL_BOX: str = "module panel"
-pub const OWN: str = "own"
-/// Stands for the chat until the server has made it.
-priv const STARTING: str = "starting"
 /// Clicking the program takes the keyboard from the panel first, so that click must not open it again.
-priv const SAME_CLICK_NS: u64 = 600_000_000
+pub const SAME_CLICK_NS: u64 = 600_000_000
+/// Where the panel's numbers start. One player serves both windows, and tells files apart by number.
+priv const PANEL_REVS: u64 = 1_000_000_000_000
 
-pub fn panel_size() -> ui.app.Size { ui.app.Size { w: CARD_W + 2.0 * panel_margin(), h: CARD_H + 2.0 * panel_margin() } }
+/// Whether the shared player means the panel by `id`.
+pub fn is_panels(s: State, id: u64) -> bool { !s.beside && id >= PANEL_REVS }
 
 pub fn can_here(s: State, name: str, what: str) -> bool { s.offered.any({ m => m.name == name && m.client is .Some(c) && c.can.contains(what) }) }
 
 /// Whether the window should exist, shown or not.
 pub fn has_panel(s: State) -> bool { s.programs.running.any({ n => can_here(s, n, "chat") }) }
 
-/// The chat the panel shows, or empty for the list.
-pub fn panel_session(s: State) -> str {
-    if s.panel.of.len() == 0 { return "" }
-    if s.panel.chat != OWN { return s.panel.chat.clone() }
-    if s.panel.starting { STARTING } else { program_here(s, s.panel.of).session }
-}
+/// Whether the panel has this chat in view.
+pub fn in_panel(s: State, id: str) -> bool { id.len() > 0 && id == s.panel.chat }
 
-/// Whether what is typed goes to the program's own chat.
-priv fn is_to_own(s: State) -> bool { s.panel.chat.len() == 0 || s.panel.chat == OWN }
-
-pub fn panel_page(s: State) -> Page {
-    let id = panel_session(s)
-    if id == STARTING { return Page { session: id, running: true, ..empty_page() } }
-    if s.minis.lookup(id) is .Some(m) { m.page.clone() } else { empty_page() }
-}
-
-pub fn read_panel(s: State) -> Vec<Ask> {
-    let session = panel_session(s)
-    if session.len() == 0 || session == STARTING { return [] }
-    let since: Option<i64> = if s.minis.lookup(session) is .Some(m) { m.page.refresh_from } else { .None }
-    [Ask.OpenMini { session, since }]
+/// Opens it on the chat `id`, or on the list for none.
+pub fn open_panel(mut s: State, name: str, id: str) needs { std.sys.Clock } {
+    s.panel.opened = std.sys.Clock.now()
+    if s.panel.of.len() == 0 { s.panel.of = name.clone(); s.panel.focused = false }
+    s.panel.show = .Some(id.clone())
 }
 
 pub fn close_panel(mut s: State) needs { std.sys.Clock } {
     if s.panel.of.len() == 0 { return }
     s.panel.of = ""
+    s.panel.chat = ""
     s.panel.focused = false
-    if s.panel.menus { s.menu = Menu {}; s.modal = .None; s.panel.menus = false }
     s.panel.left = std.sys.Clock.now()
 }
 
-/// Opens it on the list, or shows the list in one that is open.
-pub fn open_panel(mut s: State, name: str) {
-    if s.panel.of.len() == 0 { s.panel.of = name.clone(); s.panel.focused = false }
-    let _ = show_in_panel(mut s, "")
+pub fn click_program(mut s: State, name: str) needs { std.sys.Clock } {
+    if s.panel.of.len() > 0 { close_panel(mut s); return }
+    if !can_here(s, name, "chat") || std.sys.Clock.now() - s.panel.left < SAME_CLICK_NS { return }
+    open_panel(mut s, name, "")
 }
 
-pub fn show_in_panel(mut s: State, id: str) -> Vec<Ask> {
-    if s.panel.menus { s.menu = Menu {} }
-    s.panel.drafts.insert(s.panel.chat.clone(), s.panel.box.text.clone())
-    s.panel.chat = if id.len() > 0 && id == program_here(s, s.panel.of).session { OWN.clone() } else { id.clone() }
-    let text = (s.panel.drafts.lookup(s.panel.chat) ?? "").clone()
-    s.panel.box = TextBox { text: text.clone(), edit: Editor { plain: true, focused: s.panel.box.edit.focused, caret: text.len(), anchor: text.len() } }
-    s.panel.error = ""
-    s.panel.stale = true
-    let session = panel_session(s)
-    for c in mut s.chats { if c.id == session { c.finished = false } }
-    if s.minis.lookup(session) is .Some(m) { s.minis.insert(session, MiniThread { follow: true, ..m.clone() }) }
-    read_panel(s)
-}
+/// Whether the open chat is the program's, or will be once it starts.
+pub fn is_own(s: State) -> bool { s.beside && (s.own_new || (s.open.len() > 0 && s.open == s.own)) }
 
-pub fn click_program(mut s: State, name: str) -> Vec<Ask> needs { std.sys.Clock } {
-    if s.panel.of.len() > 0 { close_panel(mut s); return [] }
-    if !can_here(s, name, "chat") || std.sys.Clock.now() - s.panel.left < SAME_CLICK_NS { return [] }
-    open_panel(mut s, name)
-    []
-}
-
-pub fn act_panel(mut s: State, move op: PanelOp) -> Vec<Ask> needs { std.sys.Clock } {
-    match move op {
-        .Type => (),
-        .Edit(op) => s.panel.box.edit.ops.push(move op),
-        .Send => s.panel.box.edit.ops.push(.Send),
-        .Close => close_panel(mut s),
-        .Show(id) => return show_in_panel(mut s, id),
-        .Menu(m) => { s.modal = .None; s.panel.menus = true; s.menu = Menu { x: m.x - panel_margin(), y: m.y - panel_margin(), ..m } },
-        .Full => {
-            let id = panel_session(s)
-            if id.len() == 0 || id == STARTING { return [] }
-            close_panel(mut s)
-            s.raise = .Some("")
-            return open_target(mut s, .Chat(id))
-        },
-    }
-    []
-}
-
-priv fn say_in_panel(mut s: State) -> Vec<Ask> needs { std.sys.Clock } {
-    let text = s.panel.box.text.trim()
-    // A second message waits until there is a chat to send it to.
-    if text.len() == 0 || (s.panel.starting && is_to_own(s)) { return [] }
-    let name = s.panel.of.clone()
-    // What is said on the list is for the program, so its chat opens.
-    if s.panel.chat.len() == 0 { s.panel.chat = OWN.clone(); let _ = s.panel.drafts.remove("") }
-    let session = panel_session(s)
-    s.panel.box = TextBox { edit: Editor { plain: true, focused: s.panel.box.edit.focused } }
-    s.panel.error = ""
-    s.sends += 1
-    let at = now_secs()
-    let id = "blood-${(at * 1000.0).to_u64()}-${s.sends}"
-    if session.len() == 0 { s.panel.starting = true }
-    s.outbox.push(Outgoing { session: if session.len() == 0 { STARTING } else { session.clone() }, id: id.clone(), text: text.clone(), at })
-    s.panel.stale = true
-    if is_to_own(s) { [Ask.TellProgram { name, session, id, text }] } else { [Ask.Send { session, id, text, files: [] }] }
-}
-
-/// A message that didn't go out returns to the box it came from.
-pub fn return_to_panel(mut s: State, text: str, error: str) {
-    s.panel.error = "That didn’t send. $error"
-    s.panel.stale = true
-    if s.panel.box.text.len() > 0 { return }
-    s.panel.box.text = text.clone()
-    s.panel.box.edit.caret = text.len()
-    s.panel.box.edit.anchor = text.len()
-}
-
-/// `error` is empty when it went through.
-pub fn program_told(mut s: State, name: str, id: str, session: str, row: Option<i64>, error: str) -> Vec<Ask> {
-    s.panel.starting = false
-    s.panel.stale = true
-    if error.len() > 0 {
-        for o in s.outbox { if o.id == id && s.panel.box.text.len() == 0 { s.panel.box.text = o.text.clone(); s.panel.box.edit.caret = o.text.len(); s.panel.box.edit.anchor = o.text.len() } }
-        s.outbox.retain { o => o.id != id }
-        s.panel.error = "That didn’t send. $error"
-        return []
-    }
-    for o in mut s.outbox { if o.id == id { o.session = session.clone(); o.sent = true; o.row_id = row } }
-    let p = program_here(s, name)
-    p.session = session.clone()
-    s.prefs.programs.insert(name.clone(), p)
-    let asks = read_panel(s)
-    asks.push(Ask.List)
+pub fn act_panel(mut s: State, op: PanelOp) -> Vec<Ask> needs { std.sys.Clock } {
+    if !(op is .Own) { return [] }
+    if s.own.len() > 0 { return act(mut s, .Pick(s.own.clone())) }
+    let asks = act(mut s, .NewChat)
+    s.own_new = true
     asks
+}
+
+/// Keeps the panel's app on the main window's login and look. It saves nothing itself, so the saved settings stay the main window's.
+pub fn sync_panel(main: State, mut s: State) needs { std.sys.Clock } {
+    let server = if has_panel(main) { main.server.clone() } else { Server {} }
+    if s.server.turn != server.turn {
+        clear_login(mut s)
+        s.beside = true
+        s.hidden = true
+        s.revs = std.num.max(s.revs, PANEL_REVS)
+        s.part = main.part.clone()
+        s.server = server
+        s.origin = main.origin.clone()
+        s.test_tls = main.test_tls
+        s.app_version = main.app_version.clone()
+        s.screen = .Main
+        s.prefs = Prefs { side_open: true, files_open: false, alerts: false, last_chat: "", programs: Map.new(), ..main.prefs.clone() }
+    }
+    s.system_light = main.system_light
+    s.prefs.theme = main.prefs.theme.clone()
+    if s.prefs.nest_chats != main.prefs.nest_chats { s.prefs.nest_chats = main.prefs.nest_chats; s.rows = build_rows(s.chats, s.prefs.nest_chats) }
+    if main.panel.of.len() > 0 { s.panel.of = main.panel.of.clone() }
+    if s.panel.of.len() > 0 { s.own = program_here(main, s.panel.of).session }
+    let hidden = main.panel.of.len() == 0
+    if hidden && !s.hidden {
+        cancel_dictation(mut s)
+        s.menu = Menu {}
+        s.picking = false
+        let _ = act(mut s, .CloseModal)
+    }
+    s.hidden = hidden
+}
+
+/// Whether the main window does this for the panel: settings, documents and desktops need the room.
+pub fn is_for_main(s: State, msg: Msg) -> bool {
+    if msg is .OpenLink(url) { return target_of(url, s.origin) is .Some(t) && (t is .Page(_) || t is .Doc { .. }) }
+    msg is .Tab(_) || msg is .TabList || msg is .OpenDesktop { .. }
 }
 
 /// Tells programs that may use `chats` what changed since they last heard.
@@ -194,126 +128,5 @@ pub fn tell_programs(mut s: State) {
         }
         for id in was.keys() { if now.lookup(id) is .None { s.programs.asks.push(.Line { name: name.clone(), text: "chat ${std.json.encode(ProgramChat { id: id.clone(), title: "", status: .None, own: false })}" }) } }
         s.programs.told.insert(name.clone(), now)
-    }
-}
-
-priv fn panel_messages() -> ui.Id { ui.Id.root().child("panel").child("card").child("body").child("messages") }
-
-/// Runs the panel's message box and lays out its chat. Returns whether anything changed, and what to ask for.
-pub fn prepare_panel(mut s: State, mut w: Widths, mut lw: ui.app.WindowSlot<Win, Msg>, spot: Option<ui.DisplayMetrics>) -> (bool, Vec<Ask>) needs { ui.WindowHost, std.sys.Clock, Place } {
-    let changed = false
-    let asks: Vec<Ask> = []
-    if s.panel.icons_light != .Some(is_light(s)) { copy_icons(s, mut lw.sh); s.panel.icons_light = .Some(is_light(s)); changed = true }
-    if s.panel.of.len() == 0 { return (changed, asks) }
-    if spot is .Some(d) {
-        let area = d.visible_rect()
-        let at = place_panel(program_here(s, s.panel.of).at, area.x, area.y, area.w, area.h)
-        if at != s.panel.origin { s.panel.origin = at; changed = true }
-    }
-    // Enter sends, so what was typed before it goes in first.
-    let waiting = std.mem.replace(mut s.panel.box.edit.ops, [])
-    for op in waiting {
-        if !(op is .Enter) && !(op is .Send) { s.panel.box.edit.ops.push(op.clone()); continue }
-        if s.panel.box.edit.ops.len() > 0 { let b = s.panel.box.clone(); let _ = run_box(mut s, mut w, mut lw.sh, mut b, PANEL_BOX_ROOM); s.panel.box = move b }
-        asks.append_move(say_in_panel(mut s))
-        changed = true
-    }
-    let b = s.panel.box.clone()
-    if run_box(mut s, mut w, mut lw.sh, mut b, PANEL_BOX_ROOM) { changed = true }
-    s.panel.box = move b
-    if s.panel.stale {
-        s.panel.stale = false
-        let had = std.mem.replace(mut s.panel.blocks, [])
-        let was = [(b.key.clone(), b.text.clone()) for b in had]
-        s.panel.blocks = blocks_of(s, panel_page(s), move had)
-        s.panel.renamed = saved_as(was, [(b.key.clone(), b.text.clone()) for b in s.panel.blocks])
-        changed = true
-    }
-    let blocks = std.mem.replace(mut s.panel.blocks, [])
-    if lay_blocks(mut s, mut w, lw.sh, mut blocks, PANEL_ROOM) { changed = true }
-    s.panel.blocks = move blocks
-    if follow_panel(mut s, mut lw.session.scene) { changed = true }
-    (changed, asks)
-}
-
-/// Keeps the newest message in view until the user scrolls up.
-priv fn follow_panel(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
-    let id = panel_messages()
-    let session = panel_session(s)
-    let m = (s.minis.lookup(session) ?? MiniThread {}).clone()
-    let .Some(range) = scene.scroll_range_for(id.bits) else { scene.hold_end(id); return false }
-    let at = scene.scroll_of(id)
-    if at < m.bottom - 2.0 { m.follow = false }
-    if at >= range.most - 2.0 { m.follow = true }
-    let column = id.child("column")
-    if m.follow { scene.hold_end(id) } else { scene.hold_place(id, column, [(column.child(was), column.child(now)) for (was, now) in s.panel.renamed]) }
-    let moved = m.follow && at < range.most
-    m.bottom = range.most
-    if s.minis.contains(session) { s.minis.insert(session, move m) }
-    moved
-}
-
-pub fn panel_box_id() -> ui.Id { ui.Id.root().child("panel").child("card").child("body").child("entry").child("pill").child("draft") }
-
-/// Every chat, as in the sidebar, under the one with the program.
-priv fn draw_list(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let own = program_here(s, s.panel.of).session
-    if own.len() > 0 {
-        v.row("own", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
-            v.on_click(.Panel(.Show(own.clone())))
-            icon_in(s, mut v, "icon", "message_square", 16.0, 0.6)
-            line_in(mut v, "title", "Chat with Nako", 13.0, SANS, MUTED)
-        }
-        v.spacer("under", .Fill, .Fixed(2.0))
-    }
-    draw_rows(s, mut v, true, own)
-}
-
-pub fn draw_panel(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let session = panel_session(s)
-    let listing = s.panel.chat.len() == 0
-    let title: str = if s.panel.chat == OWN { "Chat with Nako" } else { "Nako" }
-    if !is_to_own(s) { for c in s.chats { if c.id == session { title = c.title.clone() } } }
-    let page = panel_page(s)
-    v.col("panel", ui.Box { h: .Fill, pad: ui.Insets.all(panel_margin()) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .Panel(.Close))
-        v.stack("card", ui.Box { w: .Fixed(CARD_W), h: .Fixed(CARD_H), style: v.style(ui.Style { bg: ink(BG), radius: if panel_margin() > 0.0 { 20.0 } else { 0.0 }, border_w: 1.0, border: edge_on(BG, 0.14), clip_children: true, shadow_blur: 7.0, shadow_dy: 3.0, shadow_alpha: 0.4 }) }) { mut v =>
-            v.col("body", ui.Box { h: .Fill }) { mut v =>
-                v.row("head", ui.Box { h: .Fixed(44.0), gap: 6.0, align: .Center, pad: ui.Insets { left: if listing { 18.0 } else { 10.0 }, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
-                    if !listing { icon_button(s, mut v, "back", "chevron_left", "Back to the list", .Panel(.Show(""))) }
-                    line_in(mut v, "title", title, 14.0, SANS_MEDIUM, TEXT)
-                    if session.len() > 0 && session != STARTING { icon_button(s, mut v, "full", "arrow_up_right", "Open full chat", .Panel(.Full)) }
-                }
-                if listing { v.scroll("list", ui.Box { h: .Fill }) { mut v => v.col("column", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v => draw_list(s, mut v) } } } else {
-                    v.scroll("messages", ui.Box { h: .Fill }) { mut v =>
-                        v.col("column", ui.Box { pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
-                            if session.len() > 0 && page.session.len() == 0 {
-                                if s.minis.lookup(session) is .Some(m) && m.error.len() > 0 { block(mut v, "failed", m.error, 13.0, DANGER, 18.0, PANEL_ROOM) } else { draw_bones(mut v, 2, PANEL_ROOM) }
-                            }
-                            let blocks = s.panel.blocks.clone()
-                            for i in 0..blocks.len() {
-                                let b = blocks[i].clone()
-                                if i > 0 { v.spacer("above-${b.key}", .Fill, .Fixed(if is_live(b) && is_live(blocks[i - 1]) { 10.0 } else { 12.0 })) }
-                                v.col_rev(b.key, block_rev(s, b), ui.Box { gap: block_gap(b) }) { mut v => draw_block(s, mut v, b) }
-                            }
-                            if page.requests.len() > 0 {
-                                v.spacer("above-asked", .Fill, .Fixed(12.0))
-                                ghost_button(mut v, "asked", "Needs you. Open the full chat", true, .Panel(.Full))
-                            } else { draw_working(mut v, page, blocks, blocks.len(), 12.0) }
-                        }
-                    }
-                }
-                if s.panel.error.len() > 0 { v.col("error", ui.Box { pad: ui.Insets.xy(14.0, 6.0) }) { mut v => block(mut v, "text", s.panel.error, 12.0, DANGER, 16.0, PANEL_ROOM) } }
-                v.col("entry", ui.Box { pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 } }) { mut v =>
-                    v.col("pill", ui.Box { style: v.style(ui.Style { bg: ink(CARD), radius: 22.0, border_w: 1.0, border: if s.panel.box.edit.focused { typing_edge() } else { field_edge() }, pad: ui.Insets.all(4.0) }) }) { mut v =>
-                        draw_text_box(s, mut v, "draft", PANEL_BOX, s.panel.box.text, s.panel.box.edit, if is_to_own(s) { "Tell me anything" } else { "Reply" }, false)
-                        v.row("foot", ui.Box { h: .Fixed(34.0), justify: .End, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-                            draw_send(s, mut v, "send", "Send message", s.panel.box.text.trim().len() > 0 && !(s.panel.starting && is_to_own(s)), .Panel(.Send))
-                        }
-                    }
-                }
-            }
-            if s.panel.menus { draw_menu(s, mut v); draw_modal(s, mut v) }
-        }
     }
 }

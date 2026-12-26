@@ -18,8 +18,8 @@ priv const TITLE_H: f32 = 20.0
 priv const TITLE_DOT: f32 = 14.0
 priv const TALLY_H: f32 = 26.0
 
-/// Whether the owner has the open chat in front of them. A phone and a browser don't say.
-pub fn is_looking(s: State) -> bool { s.focused || s.on_phone || s.in_tab }
+/// Whether the owner has the open chat in front of them. A phone and a browser don't say, and in the panel the list covers it.
+pub fn is_looking(s: State) -> bool { (s.focused && !(s.beside && s.prefs.side_open)) || s.on_phone || s.in_tab }
 
 /// The running program that hears of chats.
 pub fn teller(s: State) -> Option<str> {
@@ -47,7 +47,7 @@ pub fn note_size(s: State) -> ui.app.Size {
 pub fn shows_note(s: State) -> bool { s.notes.bubble is .Some(_) || s.notes.tally != Tally {} }
 
 pub fn hear_news(mut s: State, session: str, title: str, body: str) {
-    if teller(s) is .None || (s.panel.of.len() > 0 && session == panel_session(s)) { return }
+    if teller(s) is .None || in_panel(s, session) { return }
     let asks = s.chats.any({ c => c.id == session && ((c.status ?? "") == "needs you" || (c.status ?? "") == "failed") })
     let first = if s.notes.queue.len() > 0 { s.notes.queue[0].session.clone() } else { "" }
     add_news(mut s.notes.queue, ChatNews { session: session.clone(), title: title.clone(), body: body.clone(), asks })
@@ -63,10 +63,9 @@ pub fn act_note(mut s: State, move op: NoteOp) -> Vec<Ask> needs { std.sys.Clock
             s.notes.since = 0
             // A program without a panel leaves the chat to the app.
             if !panel { s.raise = .Some(""); return open_target(mut s, .Chat(id)) }
-            open_panel(mut s, name)
-            return show_in_panel(mut s, id)
+            open_panel(mut s, name, id)
         },
-        .List => { if panel { return click_program(mut s, name) }; s.raise = .Some("") },
+        .List => { if panel { click_program(mut s, name) } else { s.raise = .Some("") } },
     }
     []
 }

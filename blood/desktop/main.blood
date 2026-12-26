@@ -20,8 +20,8 @@ priv fn ask_all(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, move 
 }
 
 /// Keeps the transcript at its newest message until the user scrolls up. Returns its bottom offset.
-priv fn follow_newest(mut r: ui.app.Runner<Win, Msg>, mut s: State, was: f32) -> f32 {
-    let .Some(slot) = r.find_slot(Win.Main) else { return was }
+priv fn follow_newest(mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: State, was: f32) -> f32 {
+    let .Some(slot) = r.find_slot(win) else { return was }
     let leased = r.take_slot(slot)
     // Nothing is shown behind a settings page, so start over at the newest message after it.
     let bottom: f32 = 0.0
@@ -56,13 +56,12 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let to_draft = msg is .FocusDraft
     let dialog = msg is .OpenSearch || msg is .FocusTyped || msg is .StartRename(_) || msg is .NewDesktop || msg is .StartGroupRename(_) || msg is .StartMove(_)
     let screen = msg is .OpenDesktop { .. } || msg is .SizeViewer
-    let chat = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Edit(.Take(_)) || msg is .PickPreset(_) || msg is .ResetModel || msg is .PickRoute { .. } || msg is .ClosePicker
+    let chat = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Edit(.Take(_)) || msg is .PickPreset(_) || msg is .ResetModel || msg is .PickRoute { .. } || msg is .ClosePicker || msg is .Panel(.Own)
     let reply = msg is .ReplyTo(_)
     let dive_box = msg is .Dive(.Send) || msg is .Dive(.Private(_))
     let dive_out = msg is .Dive(.Leave)
     let picker = msg is .OpenPicker
     let find = msg is .ToggleFind
-    let panel_box = msg is .Panel(.Type) || msg is .Panel(.Show(_))
     let look = msg is .View { .. }
     let film = msg is .PlayFile { .. } || msg is .Play(.Step(_)) || msg is .Play(.Rate(_))
     let eye = msg is .ShowSecret || msg is .Keep(.Replace(_)) || msg is .Provider(.OpenPage)
@@ -74,7 +73,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let server = msg is .EditServer
     let new_secret = msg is .Module(.NewSecret(_)) || msg is .Keep(.New)
     // Opening something takes a narrow window from the chat list.
-    let opens = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Tab(_) || msg is .TabList
+    let opens = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Tab(_) || msg is .TabList || msg is .Panel(.Own)
     ask_all(asks, pages, act(mut s, move msg))
     if opens && narrow(s.window_w) { s.prefs.side_open = false; s.files_docked = false }
     // A dialog opened from the loop isn't declared until the next draw, so focus it after that.
@@ -89,11 +88,10 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if stepped { cmds.after(std.time.millis(40), .FocusRow) }
     if to_row { cmds.focus(open_row_id(s)) }
     if dialog {
-        let panel = (if s.panel.menus { ui.Id.root().child("panel").child("card") } else { ui.Id.root().child("all") }).child("modal").child("place").child("panel")
+        let panel = ui.Id.root().child("all").child("modal").child("place").child("panel")
         cmds.focus(if s.modal is .MoveChat { .. } { panel.child("body").child("all").child("make").child("row").child("typed") } else if s.modal is .NewDesktop { panel.child("body").child("all").child("typed") } else { panel.child(if s.modal is .Search { "bar" } else { "body" }).child("typed") })
     }
     if screen { cmds.focus(screen_id()) }
-    if panel_box { cmds.focus(panel_box_id()) }
     if look { cmds.focus(look_id()) }
     if film { cmds.focus(film_id()) }
     if dive_box { cmds.focus(dive_field_id(s)) }
@@ -110,8 +108,9 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
 }
 
 /// Rebuilds changed messages and breaks them into lines at the window's current width. Returns whether anything changed.
-priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: Widths) -> bool needs { ui.WindowHost, std.sys.Clock, Place } {
-    let .Some(slot) = r.find_slot(Win.Main) else { return false }
+priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: State, mut w: Widths) -> bool needs { ui.WindowHost, std.sys.Clock, Place } {
+    // A window's pictures go with it.
+    let .Some(slot) = r.find_slot(win) else { s.icons = Map.new(); s.dropped = []; return false }
     let leased = r.take_slot(slot)
     let changed = false
     if move leased is .Some(lw) {
@@ -280,21 +279,6 @@ priv fn load_icons(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, Place
     s.icons_light = light
 }
 
-/// Gives another window the icons, under the numbers they have in the main one.
-pub fn copy_icons(s: State, mut sh: ui.Window) needs { ui.WindowHost } {
-    let light = is_light(s)
-    for icon in icons() {
-        put_icon(s, mut sh, icon.name, if light { icon.body.replace("#ececef", "#18181b").replace("#f87171", "#dc2626").replace("#f59e0b", "#d97706").replace("#10b981", "#059669") } else { icon.body })
-        for name in ON_COLOR { if name == icon.name { put_icon(s, mut sh, "white $name", icon.body.replace("#ececef", "#ffffff")) } }
-    }
-}
-
-priv fn put_icon(s: State, mut sh: ui.Window, name: str, body: str) needs { ui.WindowHost } {
-    let .Some(id) = s.icons.lookup(name) else { return }
-    let .Some(art) = (try svg.render("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">$body</svg>", 64, 64)).ok() else { return }
-    let _ = sh.replace_image(id, art.pixels, 64, 64)
-}
-
 /// Draws an icon over the one it had under that name.
 priv fn load_icon(mut s: State, mut sh: ui.Window, name: str, body: str) needs { ui.WindowHost } {
     let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">$body</svg>"
@@ -341,6 +325,11 @@ pub struct Kept {
     looked: u64 = 0, unseen: u64 = 0, hidden: bool = false, counted: u64 = 0, prepared: u64 = 0, bottom: f32 = 0.0,
 }
 
+/// The app in the main window, and the one in the panel beside a program.
+pub struct Apps { pub main: State, pub beside: State, pub kept: Kept }
+
+pub fn Apps.new(move main: State) -> Apps { Apps { main, beside: State { beside: true, hidden: true }, kept: Kept { first: (CARD_W, CARD_H) } } }
+
 /// Picks the server to start with: `given`, or the saved one.
 priv fn choose_server(mut s: State, given: str, token: str, test_tls: bool) {
     s.test_tls = test_tls
@@ -384,29 +373,62 @@ priv fn say_no_window(log: str) needs { std.sys.Fs, nako_windows.C } {
     nako_windows.alert("Nako couldn’t open its window.\n\n${if lines.len() > 0 { std.text.join(lines, "\n") } else { "Windows gave no reason." }}\n\nThis is also in $log")
 }
 
-/// The panel beside a module's program. Returns whether anything changed.
-priv fn turn_panel(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: Widths) -> bool needs { ui.WindowHost, std.sys.Clock, Place } {
-    tell_programs(mut s)
-    let .Some(slot) = r.find_slot(Win.Panel) else { s.panel.icons_light = .None; if s.panel.of.len() > 0 { close_panel(mut s) }; return false }
-    let focused = r.focused(Win.Panel)
+/// Opens, places and closes the panel beside a module's program, and keeps its app in step with the main one. Returns whether anything changed.
+priv fn turn_panel(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    tell_programs(mut a.main)
+    if std.mem.replace(mut a.beside.owns, .None) is .Some(id) {
+        let p = program_here(a.main, a.beside.panel.of)
+        p.session = id.clone()
+        a.main.prefs.programs.insert(a.beside.panel.of.clone(), p)
+    }
+    sync_panel(a.main, mut a.beside)
+    if r.find_slot(Win.Panel) is .None { close_panel(mut a.main); return false }
+    if a.main.panel.of.len() == 0 { return false }
     let changed = false
-    if s.panel.of.len() > 0 && focused != s.panel.focused {
-        // It loses the keyboard when something else is clicked.
-        if focused {
-            s.panel.focused = true
-            let _ = r.send(mut s, Win.Panel, .Panel(.Type)) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
-        } else { close_panel(mut s) }
+    if std.mem.replace(mut a.main.panel.show, .None) is .Some(id) {
+        a.beside.prefs.side_open = id.len() == 0
+        if id.len() > 0 { ask_all(l.asks, l.pages, act(mut a.beside, .Pick(id.clone()))) }
         changed = true
     }
+    // After the file picker the panel comes forward, and stays open until it has the keyboard again.
+    if a.beside.raise is .Some(_) { a.main.panel.focused = false }
+    let focused = r.focused(Win.Panel)
+    if focused && !a.main.panel.focused {
+        a.main.panel.focused = true
+        if !a.beside.prefs.side_open { let _ = r.send(mut a, Win.Panel, .FocusDraft) { mut a, move msg, mut cmds => update(l.asks, l.pages, mut a.beside, move msg, mut cmds) } }
+        changed = true
+    } else if !focused && a.main.panel.focused && !a.beside.choosing {
+        // The bubble that opened it goes away just after, and the system may then hand the keyboard to the main window.
+        if std.sys.Clock.now() - a.main.panel.opened < SAME_CLICK_NS { a.main.panel.focused = false; a.beside.raise = .Some(""); return changed }
+        // It loses the keyboard when something else is clicked. The file picker is its own.
+        close_panel(mut a.main)
+        return true
+    }
+    a.main.panel.chat = if a.beside.prefs.side_open { "" } else { a.beside.open.clone() }
     let spot: Option<ui.DisplayMetrics> = .None
     let _ = r.with_window(Win.Main) { mut sh => spot = sh.window_display() }
-    if move r.take_slot(slot) is .Some(lw) {
-        defer r.restore_slot(slot, move lw)
-        let (moved, asks) = prepare_panel(mut s, mut w, mut lw, spot)
-        if moved { changed = true }
-        ask_all(l.asks, l.pages, move asks)
+    if spot is .Some(d) {
+        let area = d.visible_rect()
+        let at = place_panel(program_here(a.main, a.main.panel.of).at, area.x, area.y, area.w, area.h)
+        if at != a.main.panel.origin { a.main.panel.origin = at; changed = true }
     }
     changed
+}
+
+/// Applies an action from the panel. What needs the room goes to the main window.
+priv fn update_panel(main: Lines, l: Lines, mut a: Apps, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let full: Option<Msg> = if msg is .Panel(.Full) { .Some(Msg.Pick(a.beside.open.clone())) } else if is_for_main(a.beside, msg) { .Some(msg.clone()) } else { .None }
+    if full is .Some(go) {
+        close_panel(mut a.main)
+        a.main.raise = .Some("")
+        ask_all(main.asks, main.pages, act(mut a.main, go.clone()))
+    } else if msg is .Panel(.Close) { close_panel(mut a.main) } else { update(l.asks, l.pages, mut a.beside, move msg, mut cmds) }
+}
+
+/// There is one microphone and one player, so what one window starts ends the other's.
+priv fn take_turns(from: State, mut other: State) {
+    if from.voice_asks.any({ ask => ask is .Start { .. } }) { cancel_dictation(mut other) }
+    if from.media_asks.any({ ask => ask is .Open { .. } }) { let_go_of_player(mut other) }
 }
 
 /// The window over a module's figure. Returns whether anything changed.
@@ -417,40 +439,61 @@ priv fn turn_note(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: Widths) -
     prepare_note(mut s, mut w, mut lw)
 }
 
-/// One turn of the window's loop. Returns the exit code once it is over.
-pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k: Kept) -> Option<u8> needs { ui.WindowHost, std.sys.Clock, Place } {
-    let going = r.next(mut s,
-        { s, mut sh =>
+/// One turn of the windows' loop. `beside` are the panel's lines. Returns the exit code once it is over.
+pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: Kept) -> Option<u8> needs { ui.WindowHost, std.sys.Clock, Place } {
+    let going = r.next(mut a,
+        { a, mut sh =>
+            let s = a.main
             // The installer finds a running app by this title, so no other window here has it.
             sh.window_with(Win.Main, "Nako", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .Standard { initial_size: ui.app.Size { w: k.first.0, h: k.first.1 }, frame: false } })
             if has_panel(s) {
-                sh.window_with(Win.Panel, "Nako chat", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: panel_size(), origin: .Some(ui.app.Point { x: s.panel.origin.x.to_f32(), y: s.panel.origin.y.to_f32() }), focus: .Activating, visible: s.panel.of.len() > 0 } })
+                sh.window_with(Win.Panel, "Nako chat", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: ui.app.Size { w: CARD_W, h: CARD_H }, origin: .Some(ui.app.Point { x: s.panel.origin.x.to_f32(), y: s.panel.origin.y.to_f32() }), focus: .Activating, visible: s.panel.of.len() > 0 } })
             }
             if teller(s) is .Some(_) {
                 sh.window_with(Win.Note, "Nako status", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: note_size(s), origin: .Some(ui.app.Point { x: s.notes.origin.x.to_f32(), y: s.notes.origin.y.to_f32() }), focus: .NoKey, visible: shows_note(s) } })
             }
         },
-        { id, s, mut v => provide { Theme.Of(is_light(s)) } { if id == Win.Panel { draw_panel(s, mut v) } else if id == Win.Note { draw_note(s, mut v) } else { draw(s, mut v) } } },
-        { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) })
-    if !going { return .Some(if s.relaunch { RELAUNCH } else { 0 }) }
+        { id, a, mut v => provide { Theme.Of(is_light(a.main)) } { if id == Win.Panel { draw(a.beside, mut v) } else if id == Win.Note { draw_note(a.main, mut v) } else { draw(a.main, mut v) } } },
+        { id, mut a, move msg, mut cmds => if id == .Some(Win.Panel) { update_panel(l, beside, mut a, move msg, mut cmds) } else { update(l.asks, l.pages, mut a.main, move msg, mut cmds) } })
+    if !going { return .Some(if a.main.relaunch { RELAUNCH } else { 0 }) }
     if !k.opened {
         if !r.is_open(Win.Main) { return .Some(NO_WINDOW) }
         k.opened = true
     }
-    s.focused = r.focused(Win.Main)
+    take_turns(a.main, mut a.beside)
+    take_turns(a.beside, mut a.main)
+    let changed = turn_app(l, mut r, Win.Main, mut a.main, mut k)
+    // Once more after it is gone, to end its connection.
+    if (has_panel(a.main) || a.kept.wired != 0) && turn_app(beside, mut r, Win.Panel, mut a.beside, mut a.kept) { changed = true }
+    for item in move std.mem.replace(mut a.main.for_panel, []) { let _ = beside.news.send(move item) }
+    if turn_panel(beside, mut r, mut a) { changed = true }
+    if turn_note(mut r, mut a.main, mut k.widths) { changed = true }
+    // The loop looks for frames this often, which is every one of a 60 a second video.
+    r.set_idle_wait_ms(if shows_film(a.main) || shows_film(a.beside) { 6 } else { 33 })
+    if changed { r.invalidate_all() }
+    k.bottom = follow_newest(mut r, Win.Main, mut a.main, k.bottom)
+    a.kept.bottom = follow_newest(mut r, Win.Panel, mut a.beside, a.kept.bottom)
+    .None
+}
+
+priv fn shows_film(s: State) -> bool { s.player is .Some(p) && p.on && is_video(p.file.path) || s.viewer is .Some(_) }
+
+/// One turn of the app in `win`. Returns whether anything changed.
+priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: State, mut k: Kept) -> bool needs { ui.WindowHost, std.sys.Clock, Place } {
+    s.focused = r.focused(win) && !s.hidden
     let changed = false
     let drag = ui.FileDrag { over: false, x: 0.0, y: 0.0 }
     let dropped: Option<str> = .None
     let pinch: Option<ui.Pinch> = .None
     let stands = s.window
-    let _ = r.with_window(Win.Main) { mut sh => drag = sh.file_drag(); dropped = sh.take_drop(); pinch = sh.take_pinch(); for what in std.mem.replace(mut s.window_asks, []) { sh.act(what) }; if std.mem.replace(mut s.raise, .None) is .Some(token) { sh.raise(token) }; stands = sh.state() }
+    let _ = r.with_window(win) { mut sh => drag = sh.file_drag(); dropped = sh.take_drop(); pinch = sh.take_pinch(); for what in std.mem.replace(mut s.window_asks, []) { sh.act(what) }; if std.mem.replace(mut s.raise, .None) is .Some(token) { sh.raise(token) }; stands = sh.state() }
     if stands != s.window { s.window = stands; changed = true }
     if s.closing { r.request_quit() }
     if pinch is .Some(p) && take_pinch(mut s, p) { changed = true }
     let had = s.attached.len()
     if follow_drag(mut s, drag, dropped) { changed = true }
     if s.attached.len() > had {
-        let _ = r.send(mut s, Win.Main, .TookDrop) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
+        let _ = r.send(mut s, win, .TookDrop) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
     }
     loop {
         if s.server.turn != k.wired {
@@ -458,51 +501,53 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
             l.line.with_mutex { mut now => now = s.server.clone() }
             empty_out(l.asks); empty_out(l.pages); empty_out(l.files); empty_out(l.tabs); empty_out(l.desks); empty_out(l.news)
             let _ = l.voice.send(.Cancel)
-            let _ = l.views.send(.Close)
+            // Desktops open in the main window only.
+            if !s.beside { let _ = l.views.send(.Close) }
             k.wired = s.server.turn
             changed = true
         }
         let .Ok(item) = l.news.try_recv() else { break }
+        // The main window's connection says when a login has ended.
+        if s.beside && item is .SignedOut { continue }
         ask_all(l.asks, l.pages, learn(mut s, move item))
         changed = true
     }
-    while l.looks.try_recv() is .Ok(light) { s.system_light = light; changed = true }
+    if !s.beside { while l.looks.try_recv() is .Ok(light) { s.system_light = light; changed = true } }
     for ask in std.mem.replace(mut s.sign_asks, []) { let _ = l.signs.send(ask.clone()) }
     for alert in std.mem.replace(mut s.alerts, []) { let _ = l.alerts.send(alert.clone()) }
     if s.ask_path {
-        let _ = r.send(mut s, Win.Main, .TypePath) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
+        let _ = r.send(mut s, win, .TypePath) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
     }
     if s.code_shown {
         s.code_shown = false
-        let _ = r.send(mut s, Win.Main, .Provider(.CodeShown)) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
+        let _ = r.send(mut s, win, .Provider(.CodeShown)) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
     }
     let now = std.sys.Clock.now()
     if s.viewer is .None { k.unseen = 0; k.hidden = false } else if now - k.looked > LOOK_NS {
         // Blood has no event for a hidden window, but a Wayland desktop never takes its frames.
         k.looked = now
         let taken: u64 = 0
-        let _ = r.with_window(Win.Main) { mut sh => taken = sh.last_gpu_us }
+        let _ = r.with_window(win) { mut sh => taken = sh.last_gpu_us }
         k.unseen = if taken == 0 { k.unseen + 1 } else { 0 }
         // The next look reads how this redraw went.
         changed = true
         if k.hidden != (k.unseen > 1) { k.hidden = k.unseen > 1; hide_viewer(mut s, k.hidden) }
     }
-    if s.linked && (k.counted == 0 || now - k.counted > COUNT_NS) { k.counted = now; if !has_connections(s) { s.tab_asks.push(.Read { part: "pending", path: "/api/owner-requests/count" }) }
+    if s.linked && (k.counted == 0 || now - k.counted > COUNT_NS) { k.counted = now; if !has_connections(s) && !s.beside { s.tab_asks.push(.Read { part: "pending", path: "/api/owner-requests/count" }) }
         if s.dictation is .None { s.tab_asks.push(.Read { part: "dictation", path: "/api/dictation" }) }
     }
     if s.linked && dictation_preparing(s) && now - k.prepared > PREPARING_NS { k.prepared = now; s.tab_asks.push(.Read { part: "dictation", path: "/api/dictation" }) }
-    if now - k.saved_at > SAVE_NS { k.saved_at = now; write_saved(mut s, mut k.written) }
-    let beside = dive_session(s)
-    let in_panel = panel_session(s)
-    let watching = if s.panel.focused && s.chats.any({ c => c.id == in_panel }) { OpenChat { session: in_panel, looking: true } } else { OpenChat { session: if beside.len() > 0 { beside } else { s.open.clone() }, looking: is_looking(s) } }
+    if !s.beside && now - k.saved_at > SAVE_NS { k.saved_at = now; write_saved(mut s, mut k.written) }
+    let dive = dive_session(s)
+    let watching = OpenChat { session: if dive.len() > 0 { dive } else { s.open.clone() }, looking: is_looking(s) }
     if watching != k.watched { k.watched = watching; let _ = l.watch.send(k.watched.clone()) }
     if s.link is .Some(url) { let _ = l.links.send(url.clone()); s.link = .None }
-    if prepare(l.asks, l.pages, mut r, mut s, mut k.widths) { changed = true }
+    if prepare(l.asks, l.pages, mut r, win, mut s, mut k.widths) { changed = true }
     for ask in std.mem.replace(mut s.file_asks, []) { if ask is .Save { .. } { let _ = l.saves.send(ask.clone()) } else { let _ = l.files.send(ask.clone()) } }
     for ask in std.mem.replace(mut s.tab_asks, []) { let _ = l.tabs.send(ask.clone()) }
     ask_all(l.asks, l.pages, poll_group(mut s))
     let due: Vec<Ask> = []
-    if poll_foot(mut s, mut due) { changed = true }
+    if !s.beside && poll_foot(mut s, mut due) { changed = true }
     ask_all(l.asks, l.pages, move due)
     poll_desks(mut s)
     poll_machines(mut s)
@@ -521,8 +566,6 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
     for ask in std.mem.replace(mut s.programs.asks, []) { let _ = l.programs.send(ask.clone()) }
     for ask in std.mem.replace(mut s.update_asks, []) { let _ = l.updates.send(ask.clone()) }
     for ask in std.mem.replace(mut s.media_asks, []) { let _ = l.media.send(ask.clone()) }
-    // The loop looks for frames this often, which is every one of a 60 a second video.
-    r.set_idle_wait_ms(if s.player is .Some(p) && p.on && is_video(p.file.path) || s.viewer is .Some(_) { 6 } else { 33 })
     if s.look.ease is .Some(_) || s.live.slide is .Some(_) { r.wake_now() }
     for ask in std.mem.replace(mut s.desk_asks, []) { let _ = l.desks.send(ask.clone()) }
     for ask in std.mem.replace(mut s.view_asks, []) { let _ = l.views.send(ask.clone()) }
@@ -531,26 +574,22 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
         ask_all(l.asks, l.pages, act(mut s, .Older))
         if s.loading_older { changed = true }
     }
-    if turn_panel(l, mut r, mut s, mut k.widths) { changed = true }
-    if turn_note(mut r, mut s, mut k.widths) { changed = true }
-    if changed { r.invalidate_all() }
-    k.bottom = follow_newest(mut r, mut s, k.bottom)
-    .None
+    changed
 }
 
 /// What the phone was last told about the keyboard, and how many times Back was pressed.
 priv struct PhoneKeys { typing: bool = false, backs: i32 = 0 }
 
 /// Passes on Back, and tells the phone when a box wants its keyboard.
-priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako_phone.C } {
-    let typing = s.edit.focused || s.set.preset.note.edit.focused || s.set.module.boxes.values_view().any({ b => b.edit.focused })
+priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako_phone.C } {
+    let typing = a.main.edit.focused || a.main.set.preset.note.edit.focused || a.main.set.module.boxes.values_view().any({ b => b.edit.focused })
     if typing != k.typing { k.typing = typing; let _ = nako_phone.C.typing(if typing { 1 } else { 0 }) }
     let backs = nako_phone.C.backs()
     while k.backs < backs {
         k.backs += 1
-        let _ = r.send(mut s, Win.Main, .Back) { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) }
+        let _ = r.send(mut a, Win.Main, .Back) { mut a, move msg, mut cmds => update(l.asks, l.pages, mut a.main, move msg, mut cmds) }
     }
-    if s.leaving { s.leaving = false; let _ = nako_phone.C.leave() }
+    if a.main.leaving { a.main.leaving = false; let _ = nako_phone.C.leave() }
 }
 
 /// How often to look whether the window can be seen while it shows a desktop.
@@ -560,6 +599,73 @@ priv const LOOK_NS: u64 = 500_000_000
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
 pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, std.sys.ProcSys } { run_app() } }
+
+/// The panel's lines to workers of its own, so it follows its own chat. The rest it shares with the main window.
+priv linear struct PanelLines {
+    line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, news: std.sync.Channel<News>, watch: std.sync.Channel<OpenChat>,
+    files: std.sync.Channel<FileAsk>, saves: std.sync.Channel<FileAsk>, tabs: std.sync.Channel<TabAsk>, desks: std.sync.Channel<DeskAsk>, voice: std.sync.Channel<VoiceAsk>,
+}
+
+priv fn PanelLines.new() -> PanelLines {
+    PanelLines {
+        line: std.sync.Shared.new_mutex(Server {}), asks: std.sync.Channel.new(0), pages: std.sync.Channel.new(0), news: std.sync.Channel.new(0), watch: std.sync.Channel.new(0)
+        files: std.sync.Channel.new(0), saves: std.sync.Channel.new(0), tabs: std.sync.Channel.new(0), desks: std.sync.Channel.new(0), voice: std.sync.Channel.new(0)
+    }
+}
+
+priv fn PanelLines.lines(p: PanelLines, main: Lines) -> Lines {
+    Lines { line: p.line, asks: p.asks, pages: p.pages, news: p.news, watch: p.watch, files: p.files, saves: p.saves, tabs: p.tabs, desks: p.desks, voice: p.voice, signs: main.signs, alerts: main.alerts, links: main.links, views: main.views, looks: main.looks, media: main.media, updates: main.updates, programs: main.programs }
+}
+
+priv fn PanelLines.close(p: PanelLines) {
+    p.asks.close()
+    p.pages.close()
+    p.files.close()
+    p.saves.close()
+    p.tabs.close()
+    p.desks.close()
+    p.voice.close()
+}
+
+priv fn PanelLines.release(move p: PanelLines) {
+    let PanelLines { line, asks, pages, news, watch, files, saves, tabs, desks, voice } = move p
+    std.sync.Shared.release_mutex(move line)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move pages)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move watch)
+    std.sync.Channel.release(move files)
+    std.sync.Channel.release(move saves)
+    std.sync.Channel.release(move tabs)
+    std.sync.Channel.release(move desks)
+    std.sync.Channel.release(move voice)
+}
+
+/// Answers the panel until its lines close and `stop`. They wait while there is no panel.
+priv fn serve_panel(test_ca: str, here: Folders, p: Lines, mic: std.sync.Mutex<bool>, stop: std.tasks.CancelToken)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, nako_tls.C, nako_phone.C, nako_windows.C }
+{
+    scope {
+        let caller = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(p.line, p.asks, p.news) } }
+        let loader_a = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(p.line, p.pages, p.news) } }
+        let loader_b = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(p.line, p.pages, p.news) } }
+        let follower = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { follow_events(p.line, p.news, p.watch, stop) } }
+        let filer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(p.line, p.files, p.news) } }
+        let saver = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(p.line, p.saves, p.news) } }
+        let tabber = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_tabs(p.line, p.tabs, p.news) } }
+        let desker = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_desks(p.line, p.desks, p.news) } }
+        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(p.line, p.voice, p.news, mic) } }
+        caller.join_ok()
+        loader_a.join_ok()
+        loader_b.join_ok()
+        follower.join_ok()
+        filer.join_ok()
+        saver.join_ok()
+        tabber.join_ok()
+        desker.join_ok()
+        listener.join_ok()
+    }
+}
 
 /// Runs the app until its window closes.
 pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, std.sys.ProcSys } {
@@ -608,6 +714,10 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     defer std.sync.Channel.release(move video)
     let played: std.sync.Channel<VideoSaid> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move played)
+    let panel = PanelLines.new()
+    defer PanelLines.release(move panel)
+    let mic = std.sync.Mutex.new(false)
+    defer { let _ = std.sync.Mutex.into_inner(move mic) }
     let own = this_install(test_ca.len() > 0)
     let desktop = this_desktop()
     let here = this_machine()
@@ -618,6 +728,8 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         let _ = nako_windows.start_log(log)
         unpack(here)
     }
+    let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, saves, tabs, desks, views, voice, looks, media, updates, programs }
+    let beside_lines = panel.lines(l)
     let code = scope {
         let stop = std.tasks.scope_token()
         let caller = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, asks, news) } }
@@ -637,7 +749,8 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         let screener = fork { answer_video(line, test_ca, video, news, played) }
         let player = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_media(line, media, news) } }
         let caller_sound = fork { answer_calls(calls, heard) }
-        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, voice, news) } }
+        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, voice, news, mic) } }
+        let beside = fork { serve_panel(test_ca, here, beside_lines, mic, stop) }
         let signer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_signs(signs, news) } }
         let updater = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_updates(own, updates, news) } }
         let programmer = fork { provide { nako_tls.OpenSsl(test_ca) } { answer_programs(line, here.config, programs, news) } }
@@ -651,12 +764,12 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
             s.on_phone = phone
             s.app_version = own.version.clone()
             choose_server(mut s, std.sys.Env.var("NAKO_BLOOD_URL") ?? "", std.sys.Env.var("NAKO_BLOOD_TOKEN") ?? "", test_ca.len() > 0)
-            let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, saves, tabs, desks, views, voice, looks, media, updates, programs }
+            let a = Apps.new(move s)
             let done: Option<u8> = .None
             let keys = PhoneKeys {}
-            while done is .None { done = turn_window(l, mut r, mut s, mut k); if phone { turn_phone(l, mut r, mut s, mut keys) } }
+            while done is .None { done = turn_window(l, beside_lines, mut r, mut a, mut k); if phone { turn_phone(l, mut r, mut a, mut keys) } }
             if done == .Some(NO_WINDOW) { say_no_window(log) }
-            write_saved(mut s, mut k.written)
+            write_saved(mut a.main, mut k.written)
             done ?? 0
         }
         signs.close()
@@ -673,6 +786,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         media.close()
         updates.close()
         programs.close()
+        panel.close()
         stop.cancel()
         caller.join_ok()
         loader_a.join_ok()
@@ -699,6 +813,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         tray.join_ok()
         alerter.join_ok()
         watcher.join_ok()
+        beside.join_ok()
         code
     }
     if code == RELAUNCH {

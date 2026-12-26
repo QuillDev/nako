@@ -53,6 +53,14 @@ pub fn open_player(mut s: State, move file: FileRef, move reel: Vec<FileRef>) ne
 
 priv fn drop_player_picture(mut s: State) { if s.player is .Some(p) && p.picture is .Some(had) { s.dropped.push(had.id) } }
 
+/// Closes the player without stopping it, because another window has it now.
+pub fn let_go_of_player(mut s: State) {
+    if s.player is .None { return }
+    drop_player_picture(mut s)
+    s.player = .None
+    if s.modal is .Player { s.modal = .None }
+}
+
 /// Stops the player once its dialog is gone.
 pub fn poll_player(mut s: State) {
     if s.player is .None || s.modal is .Player { return }

@@ -94,13 +94,16 @@ pub enum ListStep { Up, Down, First, Last }
 
 pub fn in_list(key: str) -> bool { key == "requests" || key == "desktops" }
 
+/// The program's own chat has a place of its own above the list.
+pub fn is_own_row(s: State, r: Row) -> bool { s.beside && r is .Chat { ix, .. } && ix < s.chats.len() && s.chats[ix].id == s.own }
+
 /// The rows of the chat list in order, as `tab:`, `chat:` or `group:` and what they open.
 fn list_rows(s: State) -> Vec<str> {
     let out: Vec<str> = []
-    let placed = false
+    let placed = s.beside
     for r in s.rows {
         let bell = r is .Chat { ix, .. } && ix < s.chats.len() && s.chats[ix].notifications
-        if bell && has_connections(s) { continue }
+        if bell && has_connections(s) || is_own_row(s, r) { continue }
         if !placed && !bell { placed = true; if !has_connections(s) { out.push("tab:requests") }; out.push("tab:desktops") }
         match r { .Chat { ix, .. } => if ix < s.chats.len() { out.push("chat:${s.chats[ix].id}") }, .Group { open, .. } => out.push("group:$open"), .Label { .. } => () }
     }
@@ -123,7 +126,7 @@ fn open_row(s: State) -> Option<str> {
 
 /// Tab stops once for the whole list, at the open row or else the first.
 pub fn list_stop(s: State, row: str) -> ui.TabStop {
-    if row == "tab:new" || row == "tab:find" || row == "tab:snoozed" { return .Auto }
+    if row == "tab:own" || row == "tab:new" || row == "tab:find" || row == "tab:snoozed" { return .Auto }
     let at: str = if open_row(s) is .Some(r) { r } else { let all = list_rows(s); if all.len() > 0 { all[0].clone() } else { "" } }
     if row == at { .Auto } else { .Skip }
 }

@@ -221,7 +221,7 @@ pub enum Msg {
     /// Something done in the Users page's dialogs.
     Access(AccessOp),
     Module(ModuleOp),
-    /// In the chat beside a module's program.
+    /// In the panel beside a module's program.
     Panel(PanelOp),
     Note(NoteOp),
     Service(ServiceOp),
@@ -425,6 +425,17 @@ pub struct State {
     pub offered: Vec<ModuleInfo> = [],
     pub programs: Programs = Programs {},
     pub panel: Panel = Panel {},
+    /// Whether this is the app in the panel beside a program, and whether that is closed.
+    pub beside: bool = false,
+    pub hidden: bool = false,
+    /// The program's own chat, whether the next new chat becomes it, and the one that just did.
+    pub own: str = "",
+    pub own_new: bool = false,
+    pub owns: Option<str> = .None,
+    /// What the shared player said about a file the panel plays.
+    pub for_panel: Vec<News> = [],
+    /// Whether the system's file picker is open.
+    pub choosing: bool = false,
     pub notes: Notes = Notes {},
     /// Set when `blocks` no longer match the page, so the window rebuilds them before drawing.
     pub stale: bool = true,
@@ -944,6 +955,7 @@ priv fn open_chat(mut s: State, move id: str) -> Vec<Ask> {
     keep_draft(mut s)
     if s.dock.mini.len() > 0 { s.dock.mini = ""; s.dock.open = false }
     s.open = move id
+    s.own_new = false
     s.files_docked = false
     find_file(mut s, "")
     s.prefs.last_chat = s.open.clone()
@@ -987,7 +999,6 @@ priv fn sent_to(s: State, id: str, asked: str) -> str {
 priv fn prune_outbox(mut s: State) {
     prune_for(mut s, s.page.clone())
     prune_for(mut s, mini_page(s))
-    prune_for(mut s, panel_page(s))
 }
 
 priv fn prune_for(mut s: State, page: Page) {
@@ -1014,6 +1025,7 @@ priv fn prune_for(mut s: State, page: Page) {
 priv fn take_page(mut s: State, move page: Page, read: PageRead) -> Vec<Ask> {
     // A chat that went on in a new thread opens there, with what was still being sent.
     if page.moved_to.len() > 0 && page.moved_to != page.session {
+        if page.session == s.own { s.owns = .Some(page.moved_to.clone()) }
         for item in mut s.outbox { if item.session == page.session { item.session = page.moved_to.clone() } }
         let asks: Vec<Ask> = if page.session == s.open { open_chat(mut s, page.moved_to.clone()) } else { [] }
         asks.push(Ask.List)
@@ -1074,14 +1086,6 @@ priv fn on_event(mut s: State, session: str, kind: str, move p: Payload) -> Vec<
         if live_event(mut now.page, kind, p) { s.minis.insert(session.clone(), move now); s.stale = true }
     }
     let more: Vec<Ask> = if beside && (kind == "message.complete" || kind == "message.steered") { refresh_dive(s) } else { [] }
-    if session.len() > 0 && session == panel_session(s) {
-        if !beside && s.minis.lookup(session) is .Some(m) {
-            let now = m.clone()
-            if live_event(mut now.page, kind, p) { s.minis.insert(session.clone(), move now) }
-        }
-        s.panel.stale = true
-        if kind == "message.complete" || kind == "message.steered" { more.append_move(read_panel(s)) }
-    }
     if s.page.session != session { return more }
     s.stale = true
     if !live_event(mut s.page, kind, p) {
@@ -1112,7 +1116,6 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
             let known = s.chats.find_index({ c => c.id == f.session })
             // A new chat isn't listed yet, and a group moves up when one of its chats does.
             let asks: Vec<Ask> = if known is .Some(i) && s.chats[i].group is .None { [] } else { [Ask.List] }
-            if s.panel.of.len() > 0 && f.session == panel_session(s) { asks.append_move(read_panel(s)) }
             if f.session == dive_session(s) { asks.push(read_dive(s, f.session)); return asks }
             // The server sends a chat's own events only to a window that has it open, so this is how the thread in the box hears of them.
             if s.dock.mini.len() > 0 && f.session == s.dock.mini { asks.append_move([read_mini(s), Ask.Overview { group: s.dock.group.clone() }]); return asks }
@@ -1131,11 +1134,11 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
         "alert" => {
             hear_news(mut s, f.session, f.title, f.body)
-            if s.prefs.alerts && !s.focused && (s.panel.of.len() == 0 || f.session != panel_session(s)) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
+            if s.prefs.alerts && !s.focused && !in_panel(s, f.session) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
         },
         "session.moved" => {
             for item in mut s.outbox { if item.session == f.from { item.session = f.to.clone() } }
-            for name in s.prefs.programs.keys() { let p = program_here(s, name); if p.session == f.from { p.session = f.to.clone(); s.prefs.programs.insert(name.clone(), p); s.panel.stale = true } }
+            for name in s.prefs.programs.keys() { let p = program_here(s, name); if p.session == f.from { p.session = f.to.clone(); s.prefs.programs.insert(name.clone(), p) } }
             if s.open == f.from {
                 // What was being typed moves along.
                 close_reply(mut s)
@@ -1182,10 +1185,16 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Snoozed { chats } => s.snoozed = move chats,
         .Archived { chats } => { s.archived = move chats; if s.modal is .Search { find_rows(mut s) } },
         .Opened { page, read } => return take_page(mut s, move page, read),
+        .ChatGone { session, error } => {
+            // The program's chat was deleted, so its next one starts here.
+            if is_own(s) && session == s.own { s.own = ""; s.owns = .Some(""); s.loading = false; return act_panel(mut s, .Own) }
+            s.error = move error
+            s.loading = false
+        },
         .Watched { session } => return reread(s.pages.watched(s.open, s.page, session)),
         .NotAnswered { request, error } => return reread(s.pages.not_answered(s.open, s.page, request, mut s.error, move error)),
-        .MiniOpened { page, since } => { take_mini(mut s, move page, since); prune_outbox(mut s); s.panel.stale = true },
-        .MiniNotOpened { session, error } => { s.minis.insert(session, MiniThread { error }); s.stale = true; s.panel.stale = true },
+        .MiniOpened { page, since } => { take_mini(mut s, move page, since); prune_outbox(mut s) },
+        .MiniNotOpened { session, error } => { s.minis.insert(session, MiniThread { error }); s.stale = true },
         .Older { page, before } => {
             s.loading_older = false
             if s.page.session == page.session && (s.page.cursor ?? s.page.start) == before {
@@ -1234,12 +1243,10 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             prune_outbox(mut s)
             s.stale = true
             if mini { return [read_mini(s), Ask.Overview { group: s.dock.group.clone() }] }
-            if session == panel_session(s) { s.panel.stale = true; return read_panel(s) }
         },
         .NotSent { session: asked, id, text, files, error } => {
             let session = sent_to(s, id, asked)
             s.outbox.retain { o => o.id != id }
-            if s.panel.of.len() > 0 && session == panel_session(s) { return_to_panel(mut s, text, error); return [] }
             if session == answering(s) { put_back(mut s, move text, move files) }
             s.error = move error
             s.stale = true
@@ -1247,6 +1254,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .SentNow { session, error } => { let _ = s.hurried.remove(session); if error.len() > 0 { s.error = move error } },
         .Created { delivery } => {
             if created_chat(s.open, delivery) is .Some(session) {
+                if s.own_new { s.owns = .Some(session.clone()) }
                 let asks = open_chat(mut s, session.clone())
                 asks.push(Ask.List)
                 return asks
@@ -1283,14 +1291,18 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         },
         .Full { path, art } => if s.modal is .Picture { files, at } && at < files.len() && files[at].path == path { s.look.full_px = .Some(move art) },
         .Paper { path, at, pages, art, no_tool } => learn_paper(mut s, path, at, pages, move art, no_tool),
-        .Playing { id, now } => heard_player(mut s, id, now),
-        .Film { id, art } => if s.player is .Some(p) && p.id == id { s.film_px = .Some(move art) },
+        .Playing { id, now } => if is_panels(s, id) { s.for_panel.push(.Playing { id, now }) } else { heard_player(mut s, id, now) },
+        .Film { id, art } => if is_panels(s, id) { s.for_panel.push(.Film { id, art: move art }) } else if s.player is .Some(p) && p.id == id { s.film_px = .Some(move art) },
         .Previewed { path, sheet, page } => if s.modal is .Preview { file } && file.path == path && s.preview.sheet == sheet { s.preview = Preview { failed: page is .None, page, sheet } },
         .Sized { path, size } => heard_size(mut s, path, size),
         .Loading { path, got, size } => heard_load(mut s, path, got, size),
         .Saved { path, to } => heard_saved(mut s, path, to),
         .NotSaved { path, error, gone } => heard_not_saved(mut s, path, error, gone),
-        .Picked { paths } => if s.files_for == box_name(s) { attach(mut s, paths) },
+        .Picked { paths } => {
+            s.choosing = false
+            if s.beside { s.raise = .Some("") }
+            if s.files_for == box_name(s) { attach(mut s, paths) }
+        },
         .Wave { path, levels } => { redraw_file(mut s, path); s.waves.insert(path, levels) },
         .Peeked { path, text } => { redraw_file(mut s, path); s.snippets.insert(path, text) },
         .Pasted { files, text } => if s.files_for != box_name(s) { () } else if files.len() > 0 { attach(mut s, files) } else if text.len() > 0 { s.edit.ops.push(.Insert(text)) },
@@ -1371,7 +1383,6 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .AppUpdated(update) => heard_update(mut s, move update),
         .Relaunch => { s.relaunch = true; s.closing = true },
         .Groups { groups } => s.groups = move groups,
-        .ProgramTold { name, id, session, row, error } => return program_told(mut s, name, id, session, row, error),
         .Program { name, what } => return heard_program(mut s, name, what),
         .Idle { group, result } => {
             if group != s.dock.group { return [] }
@@ -1406,7 +1417,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             if (s.tab == "models" && path.len() > 0) || path == "/api/voice" || path == "/api/dictation" { s.set.failed.insert(path, error); return [] }
             if path.len() == 0 && s.set.doing.len() > 0 { let key = s.set.doing.clone(); unflip_tool(mut s, key); settle(mut s, key, error) } else { s.set.wrong_at = ""; s.set.error = move error }
         },
-        .NoPicker => s.ask_path = true,
+        .NoPicker => { s.choosing = false; s.ask_path = true },
         .SignInUrl { url } => if s.signing_in { s.link = .Some(url) },
         .NotOpened { url } => if sign_in_not_opened(mut s, url) { return [] } else if s.signing_in { s.auth_error = "Open this link in your browser: $url" } else if s.set.accounts.pending is .Some(_) { service_not_opened(mut s) } else { s.error = "Couldn't open $url" },
         .SignedIn { origin, cookie } => take_login(mut s, move origin, move cookie),
@@ -1563,7 +1574,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             leave_tab(mut s)
             return open_chat(mut s, move id)
         },
-        .NewChat => { leave_tab(mut s); return open_chat(mut s, "") },
+        .NewChat => { leave_tab(mut s); s.own_new = false; return open_chat(mut s, "") },
         .Edit(op) => if !s.reply_sending || s.replying.len() == 0 || op is .Focus(_) || op is .Release { s.edit.ops.push(move op) },
         .Select(op) => s.sel.ops.push(move op),
         .OpenPicker => { s.picking = true; s.preset_query = ""; s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" }) },
@@ -1646,10 +1657,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Copy(text) => s.copy = .Some(text),
         .OpenOutside(url) => s.link = .Some(url),
         .OpenLink(url) => {
-            if target_of(url, s.origin) is .Some(target) {
-                if s.panel.of.len() > 0 { close_panel(mut s); s.raise = .Some("") }
-                return open_target(mut s, target)
-            }
+            if target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) }
             s.link = .Some(url)
         },
         .Older => {
@@ -1679,7 +1687,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             s.tab_asks.push(.Reset { key, body })
         },
         .AddPasskey => s.link = .Some("${s.origin}/#/settings/account"),
-        .Attach => { s.files_for = box_name(s); s.file_asks.push(.Pick) },
+        .Attach => { s.files_for = box_name(s); s.choosing = true; s.file_asks.push(.Pick) },
         .OpenPage(file) => s.modal = .Page { file },
         .FocusTyped | .TookDrop | .FocusDraft => (),
         .TypePath => { s.ask_path = false; s.typed = ""; s.modal = .Attach },
@@ -1760,7 +1768,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Access(op) => act_access(mut s, move op),
         .Service(op) => act_service(mut s, move op),
         .Module(op) => return act_module(mut s, move op),
-        .Panel(op) => return act_panel(mut s, move op),
+        .Panel(op) => return act_panel(mut s, op),
         .Note(op) => return act_note(mut s, move op),
         .Unfold(key) => {
             s.set.unfolded = if s.set.unfolded == key { "" } else { key }

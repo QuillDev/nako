@@ -21,9 +21,9 @@ priv const LIVE_W: f32 = 304.0
 priv const LIVE_BAR: f32 = 44.0
 priv const SLIDE_NS: u64 = 340_000_000
 
-/// The desktop the chat is using now, unless its picture was dismissed.
+/// The desktop the chat is using now, unless its picture was dismissed. The panel beside a program has no room for one.
 pub fn live_desk(s: State) -> Option<DesktopInfo> {
-    if s.tab.len() > 0 || s.desks.of != s.open || s.desks.active.len() == 0 { return .None }
+    if s.beside || s.tab.len() > 0 || s.desks.of != s.open || s.desks.active.len() == 0 { return .None }
     for d in s.desks.rows ?? [] {
         if d.name == s.desks.active && d.state == "running" { return if s.prefs.dismissed.lookup(s.open) == .Some(run_of(d)) { .None } else { .Some(d.clone()) } }
     }

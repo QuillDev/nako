@@ -212,6 +212,10 @@ pub fn draw_head_buttons(s: State, mut v: ui.View<Msg>) needs { Theme } {
         icon_button(s, mut v, "refresh", "refresh", "Refresh chat", .RefreshChat)
     }
     if both_fit(s) && !files_shown(s) { draw_files_button(s, mut v) }
+    if s.beside {
+        if s.open.len() > 0 { icon_button(s, mut v, "full", "arrow_up_right", "Open full chat", .Panel(.Full)) }
+        return
+    }
     icon_button(s, mut v, "browser", "external", "Open in browser", .OpenOutside("${s.origin}/#/${if s.open.len() > 0 { "c/${s.open}" } else { "new" }}"))
 }
 

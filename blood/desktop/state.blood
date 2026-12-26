@@ -963,11 +963,28 @@ priv fn reread(read: Option<PageRead>) -> Vec<Ask> {
 
 priv fn open_chat(mut s: State, move id: str) -> Vec<Ask> {
     if s.opening_spoken.len() > 0 { s.opening_spoken = ""; s.loading = false; s.stale = true }
-    if id == s.open && s.page.session == id { return [] }
+    if id == s.open { return if s.page.session == id { [] } else { [refresh(s)] } }
     close_reply(mut s)
     cancel_dictation(mut s)
     keep_draft(mut s)
     if s.dock.mini.len() > 0 { s.dock.mini = ""; s.dock.open = false }
+    s.attached = []
+    s.attached_from = 0
+    let asks = load_chat(mut s, move id)
+    restore_draft(mut s)
+    asks
+}
+
+/// A handoff changes the thread, not the message box. Keep the microphone and any words still on their way.
+priv fn continue_chat(mut s: State, move id: str) -> Vec<Ask> {
+    if s.dock.mini.len() > 0 { return open_chat(mut s, move id) }
+    close_reply(mut s)
+    let _ = s.drafts.remove(draft_key(s))
+    s.opening_spoken = ""
+    load_chat(mut s, move id)
+}
+
+priv fn load_chat(mut s: State, move id: str) -> Vec<Ask> {
     s.open = move id
     s.own_new = false
     s.files_docked = false
@@ -987,9 +1004,6 @@ priv fn open_chat(mut s: State, move id: str) -> Vec<Ask> {
     s.revealed = Map.new()
     s.secret_shown = false
     s.secret_dots = ui.TextField {}
-    restore_draft(mut s)
-    s.attached = []
-    s.attached_from = 0
     for p in s.pictures.values_view() { s.dropped.push(p.id) }
     s.pictures = Map.new()
     s.thumbs = Map.new()
@@ -1036,14 +1050,20 @@ priv fn prune_for(mut s: State, page: Page) {
     }
 }
 
+priv fn moved_chat(mut s: State, from: str, to: str) -> Vec<Ask> {
+    for item in mut s.outbox { if item.session == from { item.session = to.clone() } }
+    for name in s.prefs.programs.keys() { let p = program_here(s, name); if p.session == from { p.session = to.clone(); s.prefs.programs.insert(name.clone(), p) } }
+    if s.aloud.session == from { s.aloud.session = to.clone() }
+    let asks: Vec<Ask> = if s.open == from { continue_chat(mut s, to.clone()) } else { [] }
+    asks.push(Ask.List)
+    asks
+}
+
 priv fn take_page(mut s: State, move page: Page, read: PageRead) -> Vec<Ask> {
-    // A chat that went on in a new thread opens there, with what was still being sent.
-    if page.moved_to.len() > 0 && page.moved_to != page.session {
-        if page.session == s.own { s.owns = .Some(page.moved_to.clone()) }
-        for item in mut s.outbox { if item.session == page.session { item.session = page.moved_to.clone() } }
-        let asks: Vec<Ask> = if page.session == s.open { open_chat(mut s, page.moved_to.clone()) } else { [] }
-        asks.push(Ask.List)
-        return asks
+    // A refreshed page may tell us about the handoff before the socket does. Its session can already be the new one.
+    if page.moved_to.len() > 0 && page.moved_to != read.session {
+        if read.session == s.own { s.owns = .Some(page.moved_to.clone()) }
+        return moved_chat(mut s, read.session, page.moved_to)
     }
     if page.session != s.open { return [] }
     s.loading = false
@@ -1121,7 +1141,7 @@ priv fn take_spoken(mut s: State, note: SpokenNote, delivery: Delivery) -> Vec<A
     s.stale = true
     if s.opening_spoken == note.id {
         if s.own_new { s.owns = .Some(session.clone()) }
-        let asks = open_chat(mut s, session.clone())
+        let asks = continue_chat(mut s, session.clone())
         s.page = Page { session, spoken: [held], ..empty_page() }
         asks.push(Ask.List)
         return asks
@@ -1206,20 +1226,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
             hear_news(mut s, f.session, f.title, f.body)
             if s.prefs.alerts && !s.focused && !speaks_for(s, f.session) && !in_panel(s, f.session) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
         },
-        "session.moved" => {
-            for item in mut s.outbox { if item.session == f.from { item.session = f.to.clone() } }
-            for name in s.prefs.programs.keys() { let p = program_here(s, name); if p.session == f.from { p.session = f.to.clone(); s.prefs.programs.insert(name.clone(), p) } }
-            if s.aloud.session == f.from { s.aloud.session = f.to.clone() }
-            if s.open == f.from {
-                // What was being typed moves along.
-                close_reply(mut s)
-                s.drafts.insert(f.to.clone(), s.draft.clone())
-                let asks = open_chat(mut s, f.to.clone())
-                asks.push(Ask.List)
-                return asks
-            }
-            return [Ask.List]
-        },
+        "session.moved" => return moved_chat(mut s, f.from, f.to),
         "hub.connected" => {
             s.me.connected = true
             if f.hermes is .Some(build) { s.agent = .Some(build.clone()) }
@@ -1328,7 +1335,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             if created_chat(s.open, delivery) is .Some(session) {
                 if s.own_new { s.owns = .Some(session.clone()) }
                 if s.beside { s.aloud.sent = .Some(session.clone()) }
-                let asks = open_chat(mut s, session.clone())
+                let asks = if s.loading { continue_chat(mut s, session.clone()) } else { open_chat(mut s, session.clone()) }
                 asks.push(Ask.List)
                 return asks
             }

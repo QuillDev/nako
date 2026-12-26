@@ -102,7 +102,7 @@ What the Rust desktop app at `d75c799d:clients/` does, and where the Blood app s
 | Hide or show a secret while typing it | Real server | Browser app on the TypeScript server, desktop app on both servers. Undo does nothing while it is hidden |
 | Saved secret card: reveal and copy | Real server | Desktop app on the TypeScript server, with a made-up secret |
 | Background processes and their logs | Real server | Desktop app on both servers. One job that ran and ended, with its log. A failed job was not tried there |
-| System notices, handoff notes and moved chats | Real server | Desktop app on both servers, with made-up rows. The chat was already moved when it was opened |
+| System notices, handoff notes and moved chats | Real server | Desktop app on both servers, with made-up rows. The chat was already moved when it was opened. Also checked a live handoff on the Blood server with a stand-in microphone and speech program: dictation finished in the new draft, and a second recording kept going across another handoff and sent once |
 | Day dividers and times | Real server | Desktop app on the TypeScript server. Only Today was seen |
 | Pictures in messages | Real server | Desktop app on the TypeScript server |
 | Full-size picture viewer | Real server | Desktop app on both servers |

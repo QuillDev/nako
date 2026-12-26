@@ -39,6 +39,9 @@ pub struct SpeechDesk {
     /// Requests from the owner, who alone sees the model list.
     priv owners: Set<u64>,
     pub closing: bool = false,
+    /// Recordings to transcribe and send, oldest first.
+    priv spoken: Vec<Spoken> = [],
+    priv admitting: Set<str> = Set.new(),
     /// Asks the database thread to read the settings.
     pub unread: bool = false,
 }
@@ -48,6 +51,9 @@ pub fn SpeechDesk.new() -> SpeechDesk { SpeechDesk { owners: Set.new() } }
 priv const MAX_AUDIO: u64 = 26_214_400
 priv const MAX_CLIPS: u64 = 8
 priv const START_NS: u64 = 15_000_000_000
+
+/// `text` is what was typed before the recording.
+priv struct Spoken { id: str, session: str, text: str, files: Vec<Upload>, sound: Vec<u8>, voice: bool, proof: Proof }
 
 priv struct HexTrouble { why: str }
 
@@ -468,4 +474,57 @@ pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.s
             json_reply(speech_state(realm, site.hex, owner && query_value(req, "models") == .Some("1")))
         }
     }
+}
+
+/// Takes a recording to send as a message, and answers before it is transcribed.
+pub fn take_spoken(route: Route, req: http.Request, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { std.sys.Clock } fails { Refused }
+{
+    if site.hex.is_none() { fail refuse("Hex is not installed on this server") }
+    if !realm.with_mutex({ mut r => r.speech.settings.enabled }) { fail refuse("Dictation is turned off in Settings > Modules") }
+    let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
+    if !is_wav(form.speech) { fail refuse("Expected WAV audio") }
+    let id = form.id.clone() ?? fail refuse("The message has no id")
+    let admitted = realm.with_mutex { mut r =>
+        r.hub.spoken.len() + r.speech.admitting.len() < MAX_CLIPS && !r.hub.spoken.any({ s => s.1.id == id }) && r.speech.admitting.insert(id.clone())
+    }
+    if !admitted { fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." } }
+    defer realm.with_mutex { mut r => let _ = r.speech.admitting.remove(id) }
+    let proof = Proof.of(req, site)
+    let session = if route is .SendSpoken { session_param(req)? } else {
+        let new = MessageForm { model: form.model.clone(), temporary: form.temporary, voice: form.voice }
+        match ask_desk(line, PeerFrom { route: .Create, proof: proof.clone() }, .Start { form: new }) {
+            .Opened { session, .. } => session.clone(),
+            .Failed { status, message } => fail Refused { status, message: message.clone() },
+            _ => fail offline(),
+        }
+    }
+    let message = QueuedMessage { id: id.clone(), text: nako_agent.text.trim(form.text), timestamp: nako_agent.db.now() }
+    realm.with_mutex { mut r =>
+        r.speech.spoken.push(Spoken { id: id.clone(), session: session.clone(), text: message.text.clone(), files: form.files.clone(), sound: form.speech.clone(), voice: form.voice, proof: proof.clone() })
+        r.hub.hearing(session, message)
+    }
+    json_reply(CreatedDelivery { session, sent: DeliveryFields { status: "hearing", id: .Some(id.clone()), row_id: .None, timestamp: .Some(message.timestamp) } })
+}
+
+/// Sends recordings as words, one at a time, until the server stops.
+pub fn keep_spoken(realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    while !is_closing(realm) {
+        let waiting = realm.with_mutex { mut r => std.mem.replace(mut r.speech.spoken, []) }
+        if waiting.len() == 0 { std.sys.Clock.sleep(std.time.millis(25)); continue }
+        for one in waiting {
+            try {
+                let (words, row_id) = send_spoken(one, realm, line, site)?
+                realm.with_mutex { mut r => r.hub.heard(one.id, words, row_id) }
+            } catch { Refused { message, .. } => realm.with_mutex { mut r => r.hub.unheard(one.id, message) } }
+        }
+    }
+}
+
+priv fn send_spoken(one: Spoken, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) -> (str, Option<i64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let words = transcribe_queued(realm, site.hex, one.sound)?.transcript
+    if words == "" { fail refuse("No speech detected") }
+    let text = if one.text == "" { words } else { "${one.text} $words" }
+    let step = settle_ask(line, PeerFrom { route: .SendSpoken, proof: one.proof.clone(), voice: one.voice }, .Say { session: one.session.clone(), text: text.clone(), files: one.files.clone(), id: .Some(one.id.clone()), from: .None })?
+    (text, if step is .Sent { how: .Started { row_id, .. } } { row_id } else { .None })
 }

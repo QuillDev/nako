@@ -45,7 +45,7 @@ pub struct Block {
     pub rev: u64 = 0,
 }
 
-pub struct Outgoing { pub session: str, pub id: str, pub text: str, pub at: f64, pub files: Vec<str> = [], pub row_id: Option<i64> = .None, pub sent: bool = false }
+pub struct Outgoing { pub session: str, pub id: str, pub text: str, pub at: f64, pub files: Vec<str> = [], pub row_id: Option<i64> = .None, pub sent: bool = false, pub spoken: bool = false }
 
 pub enum Modal {
     None,
@@ -421,6 +421,8 @@ pub struct State {
     pub pages: PageSync = PageSync.new(),
     pub loading_older: bool = false,
     pub outbox: Vec<Outgoing> = [],
+    /// Which recording, if any, should open its new chat once uploaded.
+    pub opening_spoken: str = "",
     /// The queued message being put into each chat's running turn.
     pub hurried: Map<str, str> = Map.new(),
     pub blocks: Vec<Block> = [],
@@ -907,7 +909,7 @@ priv fn blocks_of(s: State, page: Page, move had: Vec<Block>) -> Vec<Block> need
         flush_steps(mut out, mut steps, mut step_key)
         for p in printed[shown..printed.len()] { out.push(Block { key: p.key.clone(), body: .Printed, text: p.text.clone() }) }
         for item in s.outbox {
-            if item.session == page.session && item.sent { out.push(Block { key: "out-${item.id}", body: .User { note: "" }, text: item.text.clone(), files: item.files.clone(), time: clock_time(item.at) }) }
+            if item.session == page.session && item.sent && !item.spoken { out.push(Block { key: "out-${item.id}", body: .User { note: "" }, text: item.text.clone(), files: item.files.clone(), time: clock_time(item.at) }) }
         }
         add_live(mut out, page)
         for q in page.queued {
@@ -916,8 +918,13 @@ priv fn blocks_of(s: State, page: Page, move had: Vec<Block>) -> Vec<Block> need
             out.push(Block { key: "q-${q.id}", body: .User { note: "Queued" }, text, files })
         }
         for item in s.outbox {
-            if item.session == page.session && !item.sent { out.push(Block { key: "out-${item.id}", body: .User { note: "Sending" }, text: item.text.clone(), files: item.files.clone() }) }
+            if item.session == page.session && (!item.sent || item.spoken) { out.push(Block { key: "out-${item.id}", body: .User { note: if item.spoken { "Transcribing" } else { "Sending" } }, text: item.text.clone(), files: item.files.clone() }) }
         }
+        for m in page.spoken {
+            if !s.outbox.any({ o => o.id == m.id }) { out.push(Block { key: "out-${m.id}", body: .User { note: "Transcribing" }, text: m.text.clone() }) }
+        }
+    } else if s.opening_spoken.len() > 0 {
+        for item in s.outbox { if item.id == s.opening_spoken { out.push(Block { key: "out-${item.id}", body: .User { note: "Transcribing" }, text: item.text.clone(), files: item.files.clone() }) } }
     }
     let old: Map<str, Block> = Map.new()
     for b in move had { old.insert(b.key.clone(), b.clone()) }
@@ -955,6 +962,7 @@ priv fn reread(read: Option<PageRead>) -> Vec<Ask> {
 }
 
 priv fn open_chat(mut s: State, move id: str) -> Vec<Ask> {
+    if s.opening_spoken.len() > 0 { s.opening_spoken = ""; s.loading = false; s.stale = true }
     if id == s.open && s.page.session == id { return [] }
     close_reply(mut s)
     cancel_dictation(mut s)
@@ -1022,7 +1030,7 @@ priv fn prune_for(mut s: State, page: Page) {
     }
     let session = page.session.clone()
     s.outbox.retain { item =>
-        if item.session != session { true } else if queued.contains(item.id) { false } else if item.row_id is .Some(row) {
+        if item.session != session { true } else if queued.contains(item.id) { false } else if item.spoken { !item.sent || page.spoken.any({ m => m.id == item.id }) } else if item.row_id is .Some(row) {
             !rows.contains(row) && row > (first ?? 0)
         } else { !item.sent }
     }
@@ -1069,6 +1077,10 @@ priv fn live_event(mut page: Page, kind: str, p: Payload) -> bool {
         // The reply to the send may have added it already.
         if !page.queued.any({ q => q.id == p.id }) { page.queued.push(Queued { id: p.id.clone(), text: p.text.clone(), timestamp: p.timestamp }) }
         page.running = true
+    } else if kind == "message.hearing" {
+        if !page.spoken.any({ m => m.id == p.id }) { page.spoken.push(Queued { id: p.id.clone(), text: p.text.clone(), timestamp: p.timestamp }) }
+    } else if kind == "message.heard" || kind == "message.unheard" {
+        page.spoken.retain { m => m.id != p.id }
     } else if kind == "message.steered" {
         page.queued.retain { q => q.id != p.id }
     } else if kind == "turn.synced" {
@@ -1082,10 +1094,60 @@ priv fn live_event(mut page: Page, kind: str, p: Payload) -> bool {
     true
 }
 
+/// Shows a recording's words until its saved copy arrives. One that was queued is shown as that already.
+priv fn show_heard(mut s: State, session: str, p: Payload) {
+    let files: Vec<str> = []
+    for o in s.outbox { if o.id == p.id { files = o.files.clone() } }
+    s.outbox.retain { o => o.id != p.id }
+    if p.row_id.is_some() && s.page.session == session { s.outbox.push(Outgoing { session: session.clone(), id: p.id.clone(), text: p.text.clone(), at: p.timestamp, files, row_id: p.row_id, sent: true }) }
+}
+
+/// Gives back what was typed and attached with a recording that wasn't sent.
+priv fn drop_spoken(mut s: State, note: SpokenNote) {
+    s.outbox.retain { o => o.id != note.id }
+    s.stale = true
+    if note.session == answering(s) { put_back(mut s, note.text.clone(), note.files.clone()) } else if note.text.len() > 0 {
+        let key = if note.session.len() == 0 { "new" } else { note.session.clone() }
+        if !s.drafts.contains(key) { s.drafts.insert(key, note.text.clone()) }
+    }
+}
+
+/// The server has the recording, so its page says from now on whether it is still being transcribed.
+priv fn take_spoken(mut s: State, note: SpokenNote, delivery: Delivery) -> Vec<Ask> {
+    let session = if note.session.len() == 0 { delivery.session.clone() } else { sent_to(s, note.id, note.session) }
+    let held = Queued { id: note.id.clone(), text: note.text.clone(), timestamp: delivery.timestamp }
+    for o in mut s.outbox { if o.id == note.id { o.session = session.clone(); o.sent = true } }
+    if s.beside { s.aloud.sent = .Some(session.clone()) }
+    s.stale = true
+    if s.opening_spoken == note.id {
+        if s.own_new { s.owns = .Some(session.clone()) }
+        let asks = open_chat(mut s, session.clone())
+        s.page = Page { session, spoken: [held], ..empty_page() }
+        asks.push(Ask.List)
+        return asks
+    }
+    if session == s.page.session {
+        if !s.page.spoken.any({ m => m.id == note.id }) { s.page.spoken.push(held) }
+        // The words may have come before this did.
+        return [refresh(s)]
+    }
+    if session == s.dock.mini { return [read_mini(s)] }
+    s.outbox.retain { o => o.id != note.id }
+    if note.session.len() == 0 { [Ask.List] } else { [] }
+}
+
 priv fn on_event(mut s: State, session: str, kind: str, move p: Payload) -> Vec<Ask> {
     if kind == "session.title" {
         for c in mut s.chats { if c.id == session { c.title = p.title.clone() } }
     }
+    if kind == "message.unheard" {
+        let lost: Option<Outgoing> = .None
+        for o in s.outbox { if o.id == p.id { lost = .Some(o.clone()) } }
+        if lost is .Some(o) { drop_spoken(mut s, SpokenNote { session: session.clone(), id: o.id.clone(), text: o.text.clone(), files: o.files.clone() }) }
+        else if p.text.len() > 0 && session != answering(s) && !s.drafts.contains(session) { s.drafts.insert(session.clone(), p.text.clone()) }
+        s.error = "Voice message not sent: ${p.message}"
+    }
+    if kind == "message.heard" { show_heard(mut s, session, p) }
     let beside = session.len() > 0 && session == dive_session(s)
     if beside && s.minis.lookup(session) is .Some(m) {
         let now = m.clone()
@@ -1100,7 +1162,7 @@ priv fn on_event(mut s: State, session: str, kind: str, move p: Payload) -> Vec<
     prune_outbox(mut s)
     // The live copy stays up until the saved reply arrives, so nothing flashes away.
     if kind == "message.complete" { more.append_move([refresh(s), Ask.Jobs { session: session.clone() }]) }
-    if kind == "message.steered" { more.push(refresh(s)) }
+    if kind == "message.steered" || kind == "message.heard" { more.push(refresh(s)) }
     if kind == "message.start" { more.push(Ask.Jobs { session: session.clone() }) }
     more
 }
@@ -1132,6 +1194,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         },
         "sessions.changed" => {
             let asks: Vec<Ask> = [Ask.List, Ask.Snoozed]
+            if mini_page(s).spoken.len() > 0 { asks.push(read_mini(s)) }
             if s.open.len() > 0 && s.page.session == s.open && !s.page.running { asks.push(refresh(s)) }
             return asks
         },
@@ -1407,6 +1470,13 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             if level != s.speech.level { s.speech.falling = level < s.speech.level; s.speech.level = level }
         },
         .Heard { id, text } => if id == s.speech.id && s.speech.phase is .Transcribing { if take_words(mut s, text) { return act(mut s, .Submit) } },
+        .Recorded { note, wav } => return [Ask.Speak { note, wav }],
+        .Spoken { note, delivery } => return take_spoken(mut s, note, delivery),
+        .NotSpoken { note, error } => {
+            if s.opening_spoken == note.id { s.opening_spoken = ""; s.loading = false; s.new_model = note.model.clone(); s.new_temporary = note.temporary }
+            drop_spoken(mut s, SpokenNote { session: sent_to(s, note.id, note.session), ..note.clone() })
+            s.error = move error
+        },
         .Woken(how) => { if how is .Hearing { hush(mut s) }; s.aloud.wake = how },
         .Asked { text } => heard_question(mut s, text),
         .NotSaid { name, error } => s.programs.errors.insert(name, error),
@@ -1511,11 +1581,15 @@ pub fn can_send(s: State) -> bool {
     (s.draft.trim().len() > 0 || s.attached.len() > 0) && !(s.open.len() == 0 && s.loading) && !read_only(s) && !needs_model(s)
 }
 
+pub fn new_send_id(mut s: State) -> str needs { std.sys.Clock } {
+    s.sends += 1
+    "blood-${(now_secs() * 1000.0).to_u64()}-${s.sends}"
+}
+
 /// Shows a message as on its way to a chat, and asks for it to be sent.
 pub fn send_to(mut s: State, to: str, text: str, files: Vec<str>) -> Ask needs { std.sys.Clock } {
-    s.sends += 1
     let at = now_secs()
-    let id = "blood-${(at * 1000.0).to_u64()}-${s.sends}"
+    let id = new_send_id(mut s)
     s.outbox.push(Outgoing { session: to.clone(), id: id.clone(), text: text.clone(), at, files: files.clone() })
     s.stale = true
     Ask.Send { session: to.clone(), id, text: text.clone(), files: files.clone(), voice: s.beside && to == s.own }
@@ -1643,7 +1717,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Master(op) => act_master(mut s, move op),
         .ShowSecret => { s.secret_shown = !s.secret_shown; show_dots(mut s) },
         .Submit => {
-            if s.speech.phase is .Recording { finish_dictation(mut s, true); return [] }
+            if s.speech.phase is .Recording { if sends_sound(s) { send_recording(mut s) } else { finish_dictation(mut s, true) }; return [] }
             if s.replying.len() > 0 { send_reply(mut s); return [] }
             if needs_model(s) && s.speech.phase is .Idle && (s.draft.trim().len() > 0 || s.attached.len() > 0) {
                 if needs_provider(s) { return act(mut s, .Models(.Start)) }

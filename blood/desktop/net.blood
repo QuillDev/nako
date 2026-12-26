@@ -41,6 +41,8 @@ pub enum Ask {
     Search { query: str },
     /// `voice` marks the chat a module's figure talks in.
     Send { session: str, id: str, text: str, files: Vec<str>, voice: bool },
+    /// Sends a recording, which the server turns into the message.
+    Speak { note: SpokenNote, wav: Vec<u8> },
     /// Puts a queued message into the running turn.
     SendNow { session: str, id: str, timestamp: f64 },
     Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool, voice: bool },
@@ -91,6 +93,9 @@ pub enum News {
     NotAnswered { request: str, error: str },
     Sent { session: str, id: str, delivery: Delivery },
     NotSent { session: str, id: str, text: str, files: Vec<str>, error: str },
+    /// The server has the recording.
+    Spoken { note: SpokenNote, delivery: Delivery },
+    NotSpoken { note: SpokenNote, error: str },
     /// `error` is empty when it went through.
     SentNow { session: str, error: str },
     Created { delivery: Delivery },
@@ -169,6 +174,8 @@ pub enum News {
     Idle { group: str, result: IdleResult },
     Speaking { id: u64, secs: u64, level: f32 },
     Heard { id: u64, text: str },
+    /// The sound of a message that was sent while recording.
+    Recorded { note: SpokenNote, wav: Vec<u8> },
     NotHeard { id: u64, error: str },
     /// How the listener for a module's phrase stands, and what was asked after it, empty when nothing was.
     Woken(Wake),
@@ -315,8 +322,10 @@ pub fn segment(id: str) -> str {
     out
 }
 
+priv const UPLOAD_MS: u64 = 120_000
+
 /// Posts a message as multipart/form-data, with each of `files` read from disk.
-pub fn send_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>) -> str
+pub fn send_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>, wav: Vec<u8> = []) -> str
     needs { Place, Wire, std.sys.Clock } fails { Refused }
 {
     let form = std.bytes.Bytes.new()
@@ -332,8 +341,14 @@ pub fn send_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>
         form.push_bytes(bytes)
         form.push_str("\r\n")
     }
+    if wav.len() > 0 {
+        form.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"speech\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+        form.push_bytes(wav)
+        form.push_str("\r\n")
+    }
     form.push_str("--$BOUNDARY--\r\n")
     let request = http.ClientRequest.post("${server.url}$path").with_bytes_body(std.bytes.Bytes.into_vec(move form))
+    if wav.len() > 0 { request = request.with_timeout(http.ClientTimeout { headers_ms: UPLOAD_MS, total_ms: UPLOAD_MS, idle_ms: UPLOAD_MS }) }
     let typed = try { request.with_header("Content-Type", "multipart/form-data; boundary=$BOUNDARY")? } catch {
         _ => fail Refused { message: "Can't build the request" },
     }
@@ -399,6 +414,20 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                 match move sent {
                     .Ok(delivery) => .Some(News.Sent { session: session.clone(), id: id.clone(), delivery }),
                     .Err(e) => .Some(News.NotSent { session: session.clone(), id: id.clone(), text: text.clone(), files: files.clone(), error: e.message }),
+                }
+            },
+            .Speak { note, wav } => {
+                let parts: Vec<(str, str)> = [("text", note.text.clone()), ("id", note.id.clone())]
+                if note.model is .Some(m) { parts.push(("model", std.json.encode(m))) }
+                if note.temporary { parts.push(("temporary", "true")) }
+                if note.voice { parts.push(("voice", "true")) }
+                let path = if note.session.len() == 0 { "/api/dictation/send" } else { "/api/sessions/${segment(note.session)}/spoken" }
+                try {
+                    let said = send_form(server, path, parts, note.files, wav)?
+                    .Some(News.Spoken { note: note.clone(), delivery: std.json.decode<Delivery>(said)? })
+                } catch {
+                    Refused { message, .. } => .Some(News.NotSpoken { note: note.clone(), error: message }),
+                    std.json.Bad { .. } => .Some(News.NotSpoken { note: note.clone(), error: "The server sent a bad reply" }),
                 }
             },
             .SendNow { session, id, timestamp } => {

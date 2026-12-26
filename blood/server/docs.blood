@@ -327,6 +327,7 @@ pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, 
             if takes_desk_token(route_of(meta)) { return .Reply(answer_desk_token(route_of(meta), req, meta.request_id, realm, site)?) }
             if route_of(meta) is .VaultUnlock | .SetMaster | .ImportLogins { return .Reply(answer_slow_vault(route_of(meta), req, realm, site)?) }
             if route_of(meta) is .Dictation | .UpdateDictation | .Transcribe { return .Reply(answer_speech(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .SendSpoken | .CreateSpoken { return .Reply(take_spoken(route_of(meta), req, line, realm, site)?) }
             if route_of(meta) is .Environments | .StopEnvironment { return .Reply(answer_environments(route_of(meta), req, realm, site)?) }
             answer_docs(route_of(meta), req, meta.request_id, realm, site)?
         } catch {

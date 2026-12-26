@@ -88,3 +88,27 @@ test "an owner's window is told the server's version, and a member's isn't" {
     let member = h.join(false)
     assert frames(mut h, member).contains(r#"{"kind":"hub.connected","hermes":null}"#)
 }
+
+test "a recording shows as being transcribed until its words are sent, also after the chat moved" {
+    let h = Hub.new()
+    let near = h.join()
+    h.watch(near, .Some("s1"))
+    h.hearing("s1", QueuedMessage { id: "m1", text: "typed", timestamp: 1.0 })
+    assert frames(mut h, near).contains("message.hearing") && h.spoken_in("s1").len() == 1
+    h.move_viewers("s1", "s2")
+    assert h.spoken_in("s1").len() == 0 && h.spoken_in("s2").len() == 1
+    h.heard("m1", "typed and said", .Some(7))
+    let sent = frames(mut h, near)
+    assert sent.contains("message.heard") && sent.contains("typed and said") && h.spoken_in("s2").len() == 0
+}
+
+test "a recording that couldn't be sent is told to windows showing another chat, with what was typed" {
+    let h = Hub.new()
+    let far = h.join()
+    h.watch(far, .Some("other"))
+    h.hearing("s1", QueuedMessage { id: "m1", text: "typed", timestamp: 1.0 })
+    h.owed = []
+    h.unheard("m1", "No speech detected")
+    let sent = frames(mut h, far)
+    assert sent.contains("message.unheard") && sent.contains("typed") && sent.contains("No speech detected") && h.spoken_in("s1").len() == 0
+}

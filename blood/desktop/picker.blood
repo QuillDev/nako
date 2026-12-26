@@ -34,7 +34,7 @@ priv const MOST_COMMANDS: u64 = 7
 priv const MENTION_ROWS: u64 = 6
 priv const PICKER_W: f32 = 320.0
 
-priv fn is_owner(s: State) -> bool { s.me.role == "owner" }
+pub fn is_owner(s: State) -> bool { s.me.role == "owner" }
 
 /// What the message box needs from the server besides chats.
 pub fn load_offers(mut s: State) {

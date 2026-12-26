@@ -4,8 +4,16 @@ namespace nako_desktop
 /// `id` names one recording, so what a cancelled one still sends can be told apart.
 pub enum VoiceAsk {
     Start { id: u64 }, Finish, Cancel,
+    /// Ends the recording and sends it.
+    Send(SpokenNote),
     /// Listens for a module's phrase, or for none. It pauses while something is dictated.
     Listen(Phrase),
+}
+
+/// A message sent while recording. `session` is empty for a new chat, and `text` was typed before.
+pub struct SpokenNote {
+    pub session: str = "", pub id: str = "", pub text: str = "", pub files: Vec<str> = [],
+    pub model: Option<ModelSelection> = .None, pub temporary: bool = false, pub voice: bool = false,
 }
 
 /// The module whose phrase to listen for, or empty, and whether she answers it out loud.
@@ -35,7 +43,7 @@ pub const MOST_BYTES: u64 = 19_200_000
 priv const TICK_NS: u64 = 80_000_000
 priv const TRANSCRIBE_MS: u64 = 120_000
 
-priv enum Stopped { Finished, Cancelled }
+priv enum Stopped { Finished, Cancelled, Sent(SpokenNote) }
 
 /// Gives soft speech more height without moving the -50 dB floor or the -10 dB peak.
 pub fn loudness(pcm: [u8], from: u64) -> f32 {
@@ -56,7 +64,7 @@ pub fn loudness(pcm: [u8], from: u64) -> f32 {
 priv fn told_to_stop(asks: std.sync.Channel<VoiceAsk>, mut wanted: Phrase) -> Option<Stopped> {
     match asks.try_recv() {
         .Ok(.Listen(phrase)) => { wanted = phrase.clone(); .None },
-        .Ok(ask) => .Some(if ask is .Finish { Stopped.Finished } else { Stopped.Cancelled }),
+        .Ok(ask) => .Some(match ask { .Finish => Stopped.Finished, .Send(note) => Stopped.Sent(note.clone()), _ => Stopped.Cancelled }),
         .Err(why) => if why is .Closed { .Some(Stopped.Cancelled) } else { .None },
     }
 }
@@ -97,7 +105,7 @@ priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAs
     }
 }
 
-priv fn wav_of(pcm: std.bytes.Bytes) -> Vec<u8> {
+pub fn wav_of(pcm: std.bytes.Bytes) -> Vec<u8> {
     let size = (pcm.len() - pcm.len() % 2).to_u32()
     let out = std.bytes.Bytes.with_capacity(pcm.len() + 44)
     out.push_str("RIFF")
@@ -138,13 +146,15 @@ pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, modules: str,
         let next: Option<VoiceAsk> = if wanted.name.len() > 0 { await_phrase(line, wanted, std.path.join(modules, wanted.name), asks, news, mic) } else { (try asks.recv()).ok() }
         let .Some(ask) = next else { return }
         if ask is .Listen(phrase) { wanted = phrase.clone() }
+        // The microphone stopped by itself before the message was sent.
+        if ask is .Send(note) { tell(line, server_on(line), news, News.NotSpoken { note: note.clone(), error: "The microphone stopped" }) }
         let .Start { id } = ask else { continue }
         let server = server_on(line)
         let pcm = std.bytes.Bytes.new()
         let item = try {
             let how = mic.with { mut _held => record(id, mut pcm, asks, news, mut wanted)? }
             if how is .Cancelled { continue }
-            News.Heard { id, text: transcribe(server, pcm)? }
+            if how is .Sent(note) { News.Recorded { note: note.clone(), wav: wav_of(pcm) } } else { News.Heard { id, text: transcribe(server, pcm)? } }
         } catch {
             Refused { message } => News.NotHeard { id, error: message },
         }
@@ -171,6 +181,29 @@ pub fn finish_dictation(mut s: State, send: bool) {
     s.speech.send = send
     s.speech.draft = s.draft.clone()
     s.voice_asks.push(.Finish)
+}
+
+/// Whether the server can turn a recording into the message, so nothing waits for the words here.
+pub fn sends_sound(s: State) -> bool { is_owner(s) && s.replying.len() == 0 && !needs_model(s) }
+
+/// Sends what was recorded, with what was typed before it, and frees the message box.
+pub fn send_recording(mut s: State) needs { std.sys.Clock } {
+    if !(s.speech.phase is .Recording) { return }
+    s.speech = Dictating { id: s.speech.id }
+    let to = answering(s)
+    let note = SpokenNote { session: to.clone(), id: new_send_id(mut s), text: s.draft.trim(), files: std.mem.replace(mut s.attached, []), voice: if to.len() == 0 { is_own(s) } else { s.beside && to == s.own } }
+    set_draft(mut s, "")
+    s.attached_from = 0
+    s.to_end = true
+    if to.len() == 0 {
+        s.loading = true
+        s.opening_spoken = note.id.clone()
+        note.model = std.mem.replace(mut s.new_model, .None)
+        note.temporary = std.mem.replace(mut s.new_temporary, false)
+    }
+    s.outbox.push(Outgoing { session: to, id: note.id.clone(), text: note.text.clone(), at: now_secs(), files: note.files.clone(), spoken: true })
+    s.stale = true
+    s.voice_asks.push(.Send(note))
 }
 
 /// Stops listening, and ignores whatever the recording still sends.

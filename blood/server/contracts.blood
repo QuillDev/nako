@@ -139,6 +139,8 @@ pub struct OpenSession {
     pub requests: Vec<PortalRequest>,
     @std.Json(omit_empty: true) pub live: Option<LiveTurn>,
     pub queued: Vec<QueuedMessage>,
+    /// Recordings still being transcribed. `text` is what was typed before them.
+    pub spoken: Vec<QueuedMessage>,
     pub gateway: bool,
     pub last_active: Option<f64>,
     @std.Json(omit_empty: true) pub prs: Option<Vec<PullLink>>,
@@ -178,6 +180,12 @@ pub struct AgentBuild { pub version: str, pub build: str, @std.Json(omit_empty: 
 
 @derive(std.Json)
 pub struct Completed { pub status: str }
+
+@derive(std.Json)
+pub struct HeardWords { pub id: str, pub text: str, pub timestamp: f64, @std.Json(omit_empty: true) pub row_id: Option<i64> }
+
+@derive(std.Json)
+pub struct Unheard { pub id: str, pub text: str, pub message: str }
 
 @derive(std.Json)
 pub struct Steered { pub id: str, @std.Json(omit_empty: true) pub row_id: Option<i64> }

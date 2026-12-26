@@ -240,9 +240,17 @@ priv fn take_media(ch: Channels, ask: nako_desktop.MediaAsk) needs { Js } {
 
 priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs { Js, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
     if ask is .Start { id } { m.rec = Recording { id }; Js.record(1); return }
-    if m.rec.id == 0 { return }
+    if m.rec.id == 0 {
+        if ask is .Send(note) { let _ = ch.news.send(nako_desktop.News.NotSpoken { note: note.clone(), error: "The microphone stopped" }) }
+        return
+    }
     Js.record(0)
     let had = std.mem.replace(mut m.rec, Recording {})
+    if ask is .Send(note) {
+        let sound = std.bytes.Bytes.new()
+        sound.push_bytes(had.pcm)
+        let _ = ch.news.send(nako_desktop.News.Recorded { note: note.clone(), wav: nako_desktop.wav_of(sound) })
+    }
     if ask is .Finish { take_job(ch, mut m, .Words { id: had.id, pcm: had.pcm.clone() }) }
 }
 

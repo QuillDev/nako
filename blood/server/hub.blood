@@ -32,6 +32,8 @@ pub struct Hub {
     /// Running chats whose turn another server has, by session, with what was last shown of each.
     pub mirrored: Map<str, str>,
     pub queued: Map<str, Vec<QueuedMessage>>,
+    /// Recordings still being transcribed, with their chats.
+    pub spoken: Vec<(str, QueuedMessage)>,
     pub requests: Map<str, Held>,
     pub command_turns: Set<str>,
     pub owed: Vec<Owed>,
@@ -51,7 +53,7 @@ pub struct Hub {
 
 pub fn Hub.new() -> Hub {
     Hub {
-        viewers: Map.new(), status: Map.new(), unread: Set.new(), titles: Map.new(), running: Set.new(), mirrored: Map.new(), queued: Map.new(),
+        viewers: Map.new(), status: Map.new(), unread: Set.new(), titles: Map.new(), running: Set.new(), mirrored: Map.new(), queued: Map.new(), spoken: [],
         requests: Map.new(), command_turns: Set.new(), owed: [], connected: true, build: .None, progress: Map.new(), turn_sessions: Map.new(),
         started_in: Map.new(), last_text: Map.new(), settling: [], sticker: .None, next_client: 1, phone_alerts: [],
     }
@@ -238,6 +240,37 @@ pub fn Hub.queue(mut h: Hub, session: str, message: QueuedMessage) {
     event(mut h, session, "message.queued", std.json.encode(message))
 }
 
+/// Shows a recording as being transcribed.
+pub fn Hub.hearing(mut h: Hub, session: str, message: QueuedMessage) {
+    h.spoken.push((session.clone(), message.clone()))
+    event(mut h, session, "message.hearing", std.json.encode(message))
+}
+
+/// A recording was sent as `words`.
+pub fn Hub.heard(mut h: Hub, id: str, words: str, row_id: Option<i64>) {
+    let (session, message) = take_hearing(mut h, id) ?? return
+    event(mut h, session, "message.heard", std.json.encode(HeardWords { id: id.clone(), text: words.clone(), timestamp: message.timestamp, row_id }))
+    h.broadcast(Frame.SessionsChanged)
+}
+
+/// A recording couldn't be sent. Every window hears of it, since the one that sent it may show another chat by now.
+pub fn Hub.unheard(mut h: Hub, id: str, why: str) {
+    let (session, message) = take_hearing(mut h, id) ?? return
+    let payload = std.json.encode(Unheard { id: id.clone(), text: message.text, message: why.clone() })
+    owe(mut h, h.viewers.keys(), Frame.Event { session: session.clone(), r#type: "message.unheard", payload }, [session.clone()])
+    h.notify(session, "Your voice message wasn't sent: $why")
+    h.broadcast(Frame.SessionsChanged)
+}
+
+priv fn take_hearing(mut h: Hub, id: str) -> Option<(str, QueuedMessage)> {
+    let at = h.spoken.find_index({ s => s.1.id == id }) ?? return .None
+    let found = h.spoken[at].clone()
+    h.spoken.retain { s => s.1.id != id }
+    .Some(found)
+}
+
+pub fn Hub.spoken_in(h: Hub, session: str) -> Vec<QueuedMessage> { [s.1.clone() for s in h.spoken if s.0 == session] }
+
 priv fn end_turn(mut h: Hub, session: str) {
     let _ = h.running.shift_remove(session)
     let _ = h.progress.shift_remove(session)
@@ -250,6 +283,7 @@ pub fn Hub.move_viewers(mut h: Hub, from: str, to: str) {
         let viewer = h.viewers.lookup(client) ?? Viewer {}
         if viewer.watching == .Some(from.clone()) { h.watch(client, .Some(to.clone())) }
     }
+    for s in mut h.spoken { if s.0 == from { s.0 = to.clone() } }
     h.broadcast(Frame.SessionMoved { from: from.clone(), to: to.clone() })
 }
 

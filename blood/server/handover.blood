@@ -114,7 +114,7 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
         if moved == 0 || now < moved + 1_000_000_000 { return action }
         send_windows_on(realm)
         if left == 0 { return action }
-        if Gateway.busy().len() > 0 { realm.with_mutex { mut r => r.handover.busy_at = now } }
+        if Gateway.busy().len() > 0 || realm.with_mutex({ mut r => r.hub.spoken.len() > 0 }) { realm.with_mutex { mut r => r.handover.busy_at = now } }
         let done = now >= left + LINGER_NS && now >= realm.with_mutex({ mut r => r.handover.busy_at }) + LAST_WORDS_NS && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat) && nako_gateway.turns_idle(drive_turns)
         if done { std.sys.Stdio.eprintln("handover: done here, stopping"); http.TickAction.Stop } else { action }
     }

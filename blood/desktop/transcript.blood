@@ -215,7 +215,7 @@ priv fn draw_block(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
             if b.earlier.len() > 0 { draw_earlier(s, mut v, b, open) }
             if b.speaker.len() > 0 { v.row("speaker", ui.Box { w: .Hug, h: .Fixed(19.5), align: .Center }) { mut v => words_in(mut v, "text", b.speaker, 13.0, SANS, MUTED) } }
             let bubble = v.style(ui.Style { bg: if waits { laid_on(BG, shade(BUBBLE), 0.75) } else { ink(BUBBLE) }, radius: 18.0, border_w: if is_found(s, b) { 1.5 } else { 0.0 }, border: ink(PRIMARY), pad: ui.Insets.xy(14.0, 10.0) })
-            v.col("bubble", ui.Box { w: .Fixed((if can_send_now(s, b) { std.num.max(bubble_width(b), STATUS_W) } else { bubble_width(b) }) + 28.0), gap: if waits { 4.0 } else { 8.0 }, style: bubble }) { mut v =>
+            v.col("bubble", ui.Box { w: .Fixed((if can_send_now(s, b) { std.num.max(bubble_width(b), STATUS_W) } else if waits { std.num.max(bubble_width(b), NOTE_W) } else { bubble_width(b) }) + 28.0), gap: if waits { 4.0 } else { 8.0 }, style: bubble }) { mut v =>
                 draw_laid(s, mut v, b.laid, TEXT, if has_links(b.laid) { LINE_H } else { 21.0 }, BUBBLE)
                 draw_files(s, mut v, b)
                 if can_send_now(s, b) {
@@ -418,6 +418,8 @@ priv fn draw_page(mut v: ui.View<Msg>, path: str, start: str, size: ui.Size) nee
 
 /// The room "Queued" and its button take.
 priv const STATUS_W: f32 = 118.0
+/// The room "Transcribing" takes.
+priv const NOTE_W: f32 = 66.0
 
 priv fn can_send_now(s: State, b: Block) -> bool { b.key.starts_with("q-") && b.of == s.page.session && can_hurry(s) }
 
@@ -455,7 +457,7 @@ pub fn draw_transcript(s: State, mut v: ui.View<Msg>) needs { Theme } {
         }
     }
     v.col("column", ui.Box { max_w: 780.0, pad: ui.Insets { left: 24.0, top: if more { 0.0 } else { 16.0 }, right: 24.0, bottom: 19.0 } }) { mut v =>
-        if s.page.session.len() == 0 {
+        if s.page.session.len() == 0 && s.blocks.len() == 0 {
             if s.loading && s.open.len() > 0 { draw_bones(mut v, 3, column_room(v.width() - side_width(s, v.width()) - files_width(s, v.width()))) }
             return
         }
@@ -478,7 +480,7 @@ pub fn draw_transcript(s: State, mut v: ui.View<Msg>) needs { Theme } {
 }
 
 /// Whether a message hasn't reached Nako's turn yet.
-priv fn is_waiting(b: Block) -> bool { b.body is .User { note } && (note == "Queued" || note == "Sending") }
+priv fn is_waiting(b: Block) -> bool { b.body is .User { note } && (note == "Queued" || note == "Sending" || note == "Transcribing") }
 
 pub fn is_live(b: Block) -> bool { b.key.starts_with("live-") }
 

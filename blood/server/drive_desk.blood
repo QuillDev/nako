@@ -12,9 +12,7 @@ priv const SENT_KEPT_MS: i64 = 7_776_000_000
 /// A file to check. `home` is its chosen chat, or "" for a chat of its own.
 priv struct CommentFile { id: str, name: str, mime: str, home: str, added_at: f64,
     /// Set for a file Nako made or was asked to watch: comments since then are judged even when they don't name her.
-    all_since: Option<f64> = .None,
-    /// The owner's email, or "" for a file in a shared drive.
-    owner: str = "" }
+    all_since: Option<f64> = .None }
 
 /// A new comment as the log keeps it. `outcome` is "turn", "replied", "notify", "judge skip" or "ignored".
 priv struct KeptComment { id: str, thread: str, text: str, author: str, addressed: bool, outcome: str, reason: Option<str> }
@@ -53,8 +51,8 @@ priv enum DriveAsk {
     Send { id: str },
     /// `why` is empty once the chat has it.
     Sent { id: str, why: str },
-    /// The company's own Google domains, from the settings.
-    Domains,
+    /// The emails and domains whose comments may ask for something, from the settings.
+    Allowed,
     Watches,
     Watch { file: WatchedFile },
     Unwatch { id: str },
@@ -237,9 +235,9 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
         .Waiting => return .Ids { ids: waiting_messages(CHANNEL)? },
         .Send { id } => return send_waiting(id, mut posted)?,
         .Sent { id, why } => if why == "" { end_message(id)? } else { give_up(id, why, mut posted)? },
-        .Domains => {
-            let settings = nako_gateway.json_get(nako_gateway.get_config()?.module("google"), "settings")
-            return .Ids { ids: [std.text.lower(d) for d in nako_gateway.string_list(nako_gateway.json_get(settings, "workspace_domains")) ?? []] }
+        .Allowed => {
+            let settings = nako_gateway.json_get(nako_gateway.get_config()?.module(CHANNEL), "settings")
+            return .Ids { ids: nako_gateway.string_list(nako_gateway.json_get(settings, "allowed_emails")) ?? [] }
         }
         .Watches => return .Watches { files: shown_watches()? },
         .Watch { file } => return .Watching { file: save_watch(file)? },

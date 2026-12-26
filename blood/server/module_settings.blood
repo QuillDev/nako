@@ -17,7 +17,7 @@ pub layer ModuleSyntax.Live: ModuleSyntax {
 }
 
 pub enum FieldRule {
-    Text, Flag, Names, Domains, Providers, AgentName, Topic, WebUrl, Origin,
+    Text, Flag, Names, Domains, Emails, Providers, AgentName, Topic, WebUrl, Origin,
     /// Text that can't be empty. `why` is also what a wrong type says.
     Pick { why: str }, Filled { why: str },
     /// The name of a vault secret, or null.
@@ -96,6 +96,7 @@ pub fn shipped_modules() -> Vec<ModuleSpec> {
             FieldSpec { setup: TOPIC_SETUP.clone(), ..field("events_topic", "Dedicated Pub/Sub topic (projects/…/topics/…)", "text", .Topic, "\"\"") },
             FieldSpec { setup: WEBHOOK_SETUP.clone(), ..field("changes_url", "Drive changes webhook (HTTPS, optional)", "text", .WebUrl, "\"\"") },
             field("interval_seconds", "Backup check every (seconds)", "number", .AtLeast { min: 30 }, "120"),
+            field("allowed_emails", "Who can ask Nako (emails, or whole domains like @example.com)", "list", .Emails, "[]"),
         ] },
         ModuleSpec { name: "drive_sync", title: "Google Drive Document Sync", fields: document_fields() },
         ModuleSpec { name: "erp", title: "ERP", fields: erp_fields() },
@@ -181,6 +182,16 @@ priv fn module_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Val
                 let source = "^(?:[a-z0-9][a-z0-9-]*\\.)+[a-z]{2,}$$"
                 if !fits(source, domain) { fail bad_pattern(source) }
                 out.push(domain)
+            }
+            nako_gateway.json_strings(out)
+        }
+        .Emails => {
+            let out: Vec<str> = []
+            for one in texts_in(v)? {
+                let entry = std.text.lower(nako_agent.text.trim(one))
+                let source = "^(?:[^@\\s]*@)?(?:[a-z0-9][a-z0-9-]*\\.)+[a-z]{2,}$$"
+                if !fits(source, entry) { fail bad_pattern(source) }
+                out.push(entry)
             }
             nako_gateway.json_strings(out)
         }

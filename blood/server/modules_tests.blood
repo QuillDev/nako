@@ -47,6 +47,8 @@ test "module settings are cleaned up or refused as the TypeScript does" {
         assert checked(.AgentName, "\"a@b\"").starts_with("Invalid string")
         assert checked(.Domains, "[\" A.com \"]") == "[\"a.com\"]"
         assert checked(.Domains, "[\"localhost\"]").starts_with("Invalid string")
+        assert checked(.Emails, "[\" @A.com \",\"b.com\",\"Ann@c.com\"]") == "[\"@a.com\",\"b.com\",\"ann@c.com\"]"
+        assert checked(.Emails, "[\"ann\"]").starts_with("Invalid string")
         assert checked(.WebUrl, "\"http://a.test\"") == "Invalid URL"
         assert checked(.AtLeast { min: 15 }, "14") == "Too small: expected number to be >=15"
         assert checked(.Pick { why: "Pick a preset" }, "3") == "Pick a preset"

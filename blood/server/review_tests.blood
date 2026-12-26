@@ -140,6 +140,17 @@ test "the owner's tag starts a review, and a private member's own pull request d
     assert candidate(s, "pull_request", event, .Replaced)?.is_none()
 }
 
+test "owner wildcards match whole owners in repos and skip_repos" {
+    let p = read_review_pull(nako_gateway.parse_json(pull_text(PullRoom {}))?)?
+    let skipped = ReviewSettings { skip_repos: ["Acme/*"], ..test_settings() }
+    assert !is_eligible(skipped, "acme/app", p) && !is_eligible(skipped, "ACME/other", p)
+    assert is_eligible(skipped, "acme2/app", p) && is_eligible(skipped, "beta/app", p)
+    assert candidate(skipped, "pull_request", opened(PullRoom {}))?.is_none()
+    let listed = ReviewSettings { repos: ["Beta/*"], ..test_settings() }
+    assert is_eligible(listed, "beta/app", p) && !is_eligible(listed, "beta2/app", p) && !is_eligible(listed, "acme/app", p)
+    assert candidate(listed, "pull_request", opened(PullRoom {}))?.is_none()
+}
+
 test "GitHub's signature must match the body" {
     let body = std.bytes.of_str("Hello, World!")
     // The example in GitHub's own documentation.

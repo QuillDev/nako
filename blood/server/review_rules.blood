@@ -37,12 +37,24 @@ priv fn is_review_owner(s: ReviewSettings, user: Option<GitHubUser>) -> bool {
     match user { .Some(u) => u.kind == "User" && u.id > 0 && "${u.id}" == s.owner_id, .None => false }
 }
 
-priv fn is_skipped_repo(s: ReviewSettings, repo: str) -> bool { s.skip_repos.any({ name => std.text.lower(name) == std.text.lower(repo) }) }
+priv fn matches_repo(pattern: str, repo: str) -> bool {
+    let p = std.text.lower(pattern)
+    let r = std.text.lower(repo)
+    if p.ends_with("/*") { r.starts_with(p[..p.len() - 1].clone()) } else { p == r }
+}
+
+priv fn is_listed_repo(s: ReviewSettings, repo: str) -> bool {
+    s.repos.len() == 0 || s.repos.any({ name => matches_repo(name, repo) })
+}
+
+priv fn is_skipped_repo(s: ReviewSettings, repo: str) -> bool {
+    s.skip_repos.any({ name => matches_repo(name, repo) })
+}
 
 /// Whether this pull request may start a review thread.
 priv fn is_eligible(s: ReviewSettings, repo: str, p: ReviewPull) -> bool {
     if !is_repo(repo) || p.number <= 0 || !nako_gateway.text_matches("[0-9a-f]+", p.sha) { return false }
-    if (s.repos.len() > 0 && !s.repos.contains(repo)) || is_skipped_repo(s, repo) { return false }
+    if !is_listed_repo(s, repo) || is_skipped_repo(s, repo) { return false }
     let author = p.user ?? return false
     if author.kind != "User" || author.id <= 0 || !nako_gateway.text_matches("[A-Za-z0-9_-]+", author.login) || s.skip_authors.contains(author.login) { return false }
     if !is_review_owner(s, p.user) && stranger(p.user, p.association) != "" { return false }

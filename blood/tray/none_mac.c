@@ -1,4 +1,4 @@
-// Windows has no tray icon yet, so opening says there is none.
+// macOS has no tray icon yet, so opening says there is none.
 #include <stddef.h>
 #include <stdint.h>
 

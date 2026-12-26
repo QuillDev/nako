@@ -1,168 +1,73 @@
-/// What the desktop app asks of Windows itself. Text is UTF-8.
+/// What the desktop asks of Windows. The sound devices live for one run of the app.
 namespace nako_windows
 
-pub shareable extern service C {
-    /// Lets only this user open a file or folder, then reads that back. Makes a folder that isn't there; its parent must exist. Returns 1 when nobody but the user, the system and administrators can open it.
-    @target(os: "windows")
-    priv fn make_private(path: [u8], folder: i32) -> i32 = "nako_windows_make_private";
-    @target(os: "windows")
-    priv fn is_private(path: [u8]) -> i32 = "nako_windows_is_private";
-    /// Sends what would be printed as errors to a file, started over each time.
-    @target(os: "windows")
-    priv fn start_log(path: [u8]) -> i32 = "nako_windows_start_log";
-    /// Shows a message box, and waits until it is closed.
-    @target(os: "windows")
-    priv fn alert(text: [u8]) -> i32 = "nako_windows_alert";
-    /// Opens a web address in the user's browser. Returns 1 when it did.
-    @target(os: "windows")
-    priv fn open_link(url: [u8]) -> i32 = "nako_windows_open_link";
-    /// Asks for files. Fills in their paths, one per line, and returns how many bytes that took, 0 when none were picked, or less when it can't ask.
-    @target(os: "windows")
-    priv fn pick(pictures: i32, mut into: [u8]) -> i64 = "nako_windows_pick";
-    /// Looks for files or a picture on the clipboard, and holds what it finds. 1 is files, one path a line, 2 a PNG, 3 a picture as RGBA of `size`, 0 neither, and -1 a clipboard that won't open.
-    @target(os: "windows")
-    priv fn look_at_clipboard(mut size: [i32]) -> i32 = "nako_windows_look_at_clipboard";
-    /// How many bytes the last look found.
-    @target(os: "windows")
-    priv fn clipboard_size() -> i64 = "nako_windows_clipboard_size";
-    /// Copies them out and lets them go.
-    @target(os: "windows")
-    priv fn take_clipboard(mut into: [u8]) -> i32 = "nako_windows_take_clipboard";
-    /// Shows a file in its folder. Returns 1 when it did.
-    @target(os: "windows")
-    priv fn show_file(path: [u8]) -> i32 = "nako_windows_show_file";
-    /// The user's downloads folder. Returns its length, or 0.
-    @target(os: "windows")
-    priv fn downloads(mut into: [u8]) -> i64 = "nako_windows_downloads";
-    /// Starts recording the microphone as 16-bit mono sound. Returns 1 when it did.
-    @target(os: "windows")
-    priv fn mic_open(rate: i32) -> i32 = "nako_windows_mic_open";
-    /// Waits up to `ms` for sound. Returns how many bytes came, 0 for none yet, or less when the microphone is gone.
-    @target(os: "windows")
-    priv fn mic_read(ms: i32, mut into: [u8]) -> i64 = "nako_windows_mic_read";
-    @target(os: "windows")
-    priv fn mic_close() = "nako_windows_mic_close";
-    /// Plays 48 kHz 16-bit mono sound behind what is playing. Returns 0 when it can't, or when `round` is from before the last hush.
-    @target(os: "windows")
-    priv fn say(round: i64, pcm: [u8]) -> i32 = "nako_windows_say";
-    /// Stops the sound, and refuses what still comes from rounds before `round`.
-    @target(os: "windows")
-    priv fn hush(round: i64) = "nako_windows_hush";
-    /// How loud the sound playing now is, up to 32768, or -1 when nothing plays.
-    @target(os: "windows")
-    priv fn voice() -> i32 = "nako_windows_voice";
-    /// Loads the `wake.dll` in a folder. Returns 1 when it can listen.
-    @target(os: "windows")
-    priv fn wake_open(folder: [u8]) -> i32 = "nako_windows_wake_open";
-    /// Hears 16 kHz 16-bit mono sound. Returns 1 when the phrase was just said.
-    @target(os: "windows")
-    priv fn wake_hear(pcm: [u8]) -> i32 = "nako_windows_wake_hear";
-    @target(os: "windows")
-    priv fn wake_close() = "nako_windows_wake_close";
-    /// The running program's path. Returns its length, or 0.
-    @target(os: "windows")
-    priv fn program(mut into: [u8]) -> i64 = "nako_windows_program";
-    /// Copies out a file built into the program, or with too little room only returns its size. 0 when there is none.
-    @target(os: "windows")
-    priv fn built_in(name: [u8], mut into: [u8]) -> i64 = "nako_windows_built_in";
-    /// Puts a copy of `from` where this program is. Returns 1 when it did.
-    @target(os: "windows")
-    priv fn swap(from: [u8]) -> i32 = "nako_windows_swap";
-    /// Removes the program the last swap replaced. Returns 1 once it is gone.
-    @target(os: "windows")
-    priv fn tidy() -> i32 = "nako_windows_tidy";
-    /// Starts the program now at this one's path. Returns 1 when it did.
-    @target(os: "windows")
-    priv fn start_again() -> i32 = "nako_windows_start_again";
-    /// 1 when apps should be light, 0 when dark.
-    @target(os: "windows")
-    priv fn light() -> i32 = "nako_windows_light";
+pub bundle C = { Win, Sound.Live }
+
+fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
 }
 
-pub fn private_folder(path: str) -> bool needs { C } { std.os.target() is .Windows && C.make_private(std.bytes.of_str(path), 1) == 1 }
-pub fn private_file(path: str) -> bool needs { C } { std.os.target() is .Windows && C.make_private(std.bytes.of_str(path), 0) == 1 }
-pub fn is_private(path: str) -> bool needs { C } { std.os.target() is .Windows && C.is_private(std.bytes.of_str(path)) == 1 }
-pub fn start_log(path: str) -> bool needs { C } { std.os.target() is .Windows && C.start_log(std.bytes.of_str(path)) == 1 }
-pub fn alert(text: str) needs { C } { if std.os.target() is .Windows { let _ = C.alert(std.bytes.of_str(text)) } }
-pub fn open_link(url: str) -> bool needs { C } { std.os.target() is .Windows && C.open_link(std.bytes.of_str(url)) == 1 }
-pub fn show_file(path: str) -> bool needs { C } { std.os.target() is .Windows && C.show_file(std.bytes.of_str(path)) == 1 }
-pub fn light() -> bool needs { C } { std.os.target() is .Windows && C.light() == 1 }
+fn valid(text: str) -> bool { text.len() > 0 && text.len() <= 32000 && !text.contains("\0") }
 
-pub fn swap(from: str) -> bool needs { C } { std.os.target() is .Windows && C.swap(std.bytes.of_str(from)) == 1 }
-pub fn tidy() -> bool needs { C } { !(std.os.target() is .Windows) || C.tidy() == 1 }
-pub fn start_again() -> bool needs { C } { std.os.target() is .Windows && C.start_again() == 1 }
-
-/// A file `build.sh` put inside the program.
-pub fn built_in(name: str) -> Option<Vec<u8>> needs { C } {
-    if !(std.os.target() is .Windows) { return .None }
-    let nothing: Vec<u8> = []
-    let size = C.built_in(std.bytes.of_str(name), mut nothing)
-    if size <= 0 { return .None }
-    let into: Vec<u8> = Vec.filled(size.to_u64(), 0)
-    if C.built_in(std.bytes.of_str(name), mut into) == size { .Some(into) } else { .None }
+/// Without a console, stderr and Blood's crash notes both go here.
+pub fn start_log(path: str) -> bool needs { Win } {
+    if !(std.os.target() is .Windows) || !valid(path) { return false }
+    let log = Win.redirect(wide(path), wide("w"), Win.stream(2))
+    if log == 0 { return false }
+    let _ = Win.buffering(log, 0, 4, 0)
+    Win.set_standard(-12, Win.handle(Win.fileno(log))) != 0
 }
 
-pub fn program() -> str needs { C } {
-    if !(std.os.target() is .Windows) { return "" }
-    let into: Vec<u8> = Vec.filled(4096, 0)
-    let n = C.program(mut into)
-    if n > 0 { std.text.from_utf8_lossy(into.view_of()[0..n.to_u64()]) } else { "" }
+pub fn alert(text: str) needs { Win } {
+    if std.os.target() is .Windows && valid(text) {
+        let bytes = std.bytes.of_str("$text\n")
+        let _ = Win.log(bytes, 1, bytes.len(), Win.stream(2))
+        let _ = Win.message(0, wide(text), wide("Nako"), 0x10010)
+    }
 }
 
-/// The downloads folder, wherever the user keeps it.
-pub fn downloads() -> Option<str> needs { C } {
-    if !(std.os.target() is .Windows) { return .None }
-    let into: Vec<u8> = Vec.filled(4096, 0)
-    let n = C.downloads(mut into)
-    if n > 0 { .Some(std.text.from_utf8_lossy(into.view_of()[0..n.to_u64()])) } else { .None }
-}
-
-/// Only one thread may record, and it closes the microphone when done.
-pub fn open_mic(rate: u64) -> bool needs { C } { std.os.target() is .Windows && C.mic_open(rate.to_i32()) == 1 }
-pub fn close_mic() needs { C } { if std.os.target() is .Windows { C.mic_close() } }
-
-/// Adds the sound that came within `ms` to `pcm`. False when the microphone is gone.
-pub fn read_mic(ms: u64, mut pcm: std.bytes.Bytes) -> bool needs { C } {
+pub fn light() -> bool needs { Win } {
     if !(std.os.target() is .Windows) { return false }
-    let into: Vec<u8> = Vec.filled(65_536, 0)
-    let n = C.mic_read(ms.to_i32(), mut into)
-    if n > 0 { pcm.push_bytes(into.view_of()[0..n.to_u64()]) }
-    n >= 0
+    let value: [u32; 1] = [1]
+    let size: [u32; 1] = [4]
+    let path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+    Win.setting(0xffffffff80000001, path, wide("AppsUseLightTheme"), 16, 0, mut value, mut size) != 0 || value[0] != 0
 }
 
-pub fn say(round: u64, pcm: Vec<u8>) -> bool needs { C } { std.os.target() is .Windows && C.say(round.to_i64(), pcm) == 1 }
-pub fn hush(round: u64) needs { C } { if std.os.target() is .Windows { C.hush(round.to_i64()) } }
-/// How loud what is being said is right now, from 0 to 1. `.None` when nothing is.
-pub fn voice() -> Option<f64> needs { C } {
-    let loud = if std.os.target() is .Windows { C.voice() } else { -1 }
-    if loud < 0 { .None } else { .Some(loud.to_f64() / 32768.0) }
+pub fn open_link(url: str) -> bool needs { Win } {
+    if !(std.os.target() is .Windows) || !valid(url) { return false }
+    if !((url.starts_with("https://") && url.len() > 8) || (url.starts_with("http://") && url.len() > 7)) { return false }
+    let com = Win.com(0, 6)
+    defer { if com >= 0 { Win.done() } }
+    Win.shell(0, wide("open"), wide(url), 0, 0, 1) > 32
 }
 
-/// The thread that records also listens for the phrase.
-pub fn open_wake(folder: str) -> bool needs { C } { std.os.target() is .Windows && C.wake_open(std.bytes.of_str(folder)) == 1 }
-pub fn hear_wake(pcm: [u8]) -> bool needs { C } { std.os.target() is .Windows && C.wake_hear(pcm) == 1 }
-pub fn close_wake() needs { C } { if std.os.target() is .Windows { C.wake_close() } }
+pub fn show_file(path: str) -> bool needs { Win } {
+    if !(std.os.target() is .Windows) || !valid(path) { return false }
+    let com = Win.com(0, 6)
+    defer { if com >= 0 { Win.done() } }
+    let item = Win.item(wide(path))
+    if item == 0 { return false }
+    defer Win.release(item)
+    Win.reveal(item, 0, 0, 0) >= 0
+}
 
-pub enum Copied { Files(Vec<str>), Png(Vec<u8>), Picture { w: u32, h: u32, rgba: Vec<u8> } }
+fn read_path(at: u64, cap: u64) -> Option<str> needs { Win } {
+    let n = Win.length(at, cap)
+    if n == 0 || n == cap { return .None }
+    let units: Vec<u16> = Vec.filled(n, 0)
+    let _ = Win.read_wide(mut units, at, n * 2)
+    (try std.sys.utf16_slice_to_utf8(units)).ok()
+}
 
-/// The files or the picture on the clipboard. Only one thread may ask.
-pub fn copied() -> Option<Copied> needs { C } {
+pub fn downloads() -> Option<str> needs { Win } {
     if !(std.os.target() is .Windows) { return .None }
-    let size: [i32; 2] = [0, 0]
-    let kind = C.look_at_clipboard(mut size)
-    if kind <= 0 { return .None }
-    let bytes: Vec<u8> = Vec.filled(C.clipboard_size().to_u64(), 0)
-    if C.take_clipboard(mut bytes) != 1 { return .None }
-    if kind == 1 { return .Some(Copied.Files([line.clone() for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") if line.len() > 0])) }
-    if kind == 2 { return .Some(Copied.Png(bytes)) }
-    .Some(Copied.Picture { w: size[0].to_u32(), h: size[1].to_u32(), rgba: bytes })
-}
-
-/// `.None` when the picker couldn't open.
-pub fn pick(pictures: bool) -> Option<Vec<str>> needs { C } {
-    if !(std.os.target() is .Windows) { return .None }
-    let into: Vec<u8> = Vec.filled(262_144, 0)
-    let n = C.pick(if pictures { 1 } else { 0 }, mut into)
-    if n < 0 { return .None }
-    .Some([line.clone() for line in std.text.from_utf8_lossy(into.view_of()[0..n.to_u64()]).split("\n") if line.len() > 0])
+    // FOLDERID_Downloads, in little-endian memory order.
+    let id: [u32; 4] = [0x374de290, 0x4565123f, 0xc4396491, 0x7b465e92]
+    let path: [u64; 1] = [0]
+    if Win.folder(id, 0, 0, mut path) < 0 || path[0] == 0 { return .None }
+    defer Win.com_free(path[0])
+    read_path(path[0], 32768)
 }

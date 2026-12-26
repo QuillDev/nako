@@ -1,0 +1,78 @@
+namespace nako_windows
+
+pub enum Copied { Files(Vec<str>), Png(Vec<u8>), Picture { w: u32, h: u32, rgba: Vec<u8> } }
+
+/// Copy before closing the clipboard. Two windows can paste without sharing a scratch buffer.
+pub fn copied() -> Option<Copied> needs { Win } {
+    if !(std.os.target() is .Windows) { return .None }
+    for _ in 0..20 {
+        if Win.open_clipboard(0) != 0 {
+            defer Win.close_clipboard()
+            let drop = Win.clipboard(15)
+            if drop != 0 {
+                let files = dropped_files(drop)
+                if files is .Some(_) { return files }
+            }
+            // Prefer PNG over a bitmap to keep transparency from browsers and editors.
+            let png = Win.format(wide("PNG"))
+            if png != 0 {
+                let image = copied_png(Win.clipboard(png))
+                if image is .Some(_) { return image }
+            }
+            return picture(Win.clipboard(2))
+        }
+        Win.sleep(25)
+    }
+    .None
+}
+
+fn dropped_files(drop: u64) -> Option<Copied> needs { Win } {
+    let count = Win.count(drop, 0xffffffff, 0, 0)
+    let paths: Vec<str> = []
+    let path: Vec<u16> = Vec.filled(32768, 0)
+    for i in 0..count {
+        let n = Win.dropped(drop, i, mut path, 32768).to_u64()
+        if n > 0 && n < 32768 && (try std.sys.utf16_slice_to_utf8(path.view_of()[0..n])).ok() is .Some(name) { paths.push(name.clone()) }
+    }
+    if paths.len() == 0 { .None } else { .Some(Copied.Files(paths)) }
+}
+
+fn copied_png(h: u64) -> Option<Copied> needs { Win } {
+    if h == 0 { return .None }
+    let n = Win.global_size(h)
+    if n <= 8 || n > 268435456 { return .None }
+    let data = Win.global_lock(h)
+    if data == 0 { return .None }
+    defer Win.global_unlock(h)
+    let signature: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    let head: [u8; 8] = [0; 8]
+    let _ = Win.copy_out(mut head, data, 8)
+    for i in 0..8u64 { if head[i] != signature[i] { return .None } }
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    let _ = Win.copy_out(mut bytes, data, n)
+    .Some(Copied.Png(bytes))
+}
+
+@repr(C) @derive(Copy)
+struct Bitmap { kind: i32 = 0, width: i32 = 0, height: i32 = 0, stride: i32 = 0, planes: u16 = 0, depth: u16 = 0, bits: u64 = 0 }
+
+/// Ask GDI for top-down BGRX, regardless of the source layout or depth.
+fn picture(bitmap: u64) -> Option<Copied> needs { Win } {
+    let info = Bitmap {}
+    if bitmap == 0 || Win.bitmap(bitmap, 32, mut info) == 0 || info.width <= 0 || info.height <= 0 { return .None }
+    let n = info.width.to_u64() * info.height.to_u64()
+    if n > 67108864 { return .None }
+    let dc = Win.dc(0)
+    if dc == 0 { return .None }
+    defer Win.release_dc(0, dc)
+    let header: [i32; 11] = [40, info.width, -info.height, 0x200001, 0, 0, 0, 0, 0, 0, 0]
+    let rgba: Vec<u8> = Vec.filled(n * 4, 0)
+    if Win.pixels(dc, bitmap, 0, info.height.to_u32(), mut rgba, mut header, 0) != info.height { return .None }
+    for i in 0..n {
+        let b = rgba[i * 4]
+        rgba[i * 4] = rgba[i * 4 + 2]
+        rgba[i * 4 + 2] = b
+        rgba[i * 4 + 3] = 255
+    }
+    .Some(Copied.Picture { w: info.width.to_u32(), h: info.height.to_u32(), rgba })
+}

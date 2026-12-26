@@ -1,0 +1,53 @@
+namespace nako_windows
+
+/// OPENFILENAMEW on Win64. The dialog writes a double-terminated list into `files`.
+@repr(C)
+struct FileDialog {
+    size: u32 = 152, owner: u64, instance: u64 = 0, filter: u64, custom: u64 = 0,
+    max_custom: u32 = 0, index: u32 = 0, files: u64, capacity: u32,
+    title: u64 = 0, max_title: u32 = 0, directory: u64 = 0, caption: u64 = 0,
+    flags: u32, offset: u16 = 0, extension: u16 = 0, default_ext: u64 = 0,
+    data: u64 = 0, hook: u64 = 0, template: u64 = 0, reserved: u64 = 0,
+    unused: u32 = 0, extra: u32 = 0,
+}
+
+/// Cancellation returns an empty list. `.None` means the dialog couldn't open.
+pub fn pick(pictures: bool) -> Option<Vec<str>> needs { Win } {
+    if !(std.os.target() is .Windows) { return .None }
+    let window = Win.foreground()
+    let pid: [u32; 1] = [0]
+    if window != 0 { let _ = Win.window_process(window, mut pid) }
+    let com = Win.com(0, 6)
+    defer { if com >= 0 { Win.done() } }
+    let filter = wide("Images\0*.png;*.jpg;*.jpeg;*.gif;*.webp\0")
+    let cap: u64 = 65536
+    let files = Win.alloc(cap + filter.len(), 2)
+    if files == 0 { return .None }
+    defer Win.free(files)
+    let spec = files + cap * 2
+    let _ = Win.copy_wide(spec, filter, filter.len() * 2)
+    let ask = FileDialog {
+        owner: if pid[0] == Win.process_id() { window } else { 0 },
+        filter: if pictures { spec } else { 0 }, files, capacity: cap.to_u32(),
+        // Explorer, existing files, no directory change, hide read-only. Allow many files except for pictures.
+        flags: if pictures { 0x8100c } else { 0x8120c },
+    }
+    if Win.pick(mut ask) == 0 { return if Win.dialog_error() == 0 { .Some([]) } else { .None } }
+    let units: Vec<u16> = Vec.filled(cap, 0)
+    let _ = Win.read_wide(mut units, files, cap * 2)
+    // A single selection is an absolute path. Otherwise the directory comes first.
+    let paths: Vec<str> = []
+    let folder: str = ""
+    let start: u64 = 0
+    for i in 0..cap {
+        if units[i] != 0 { continue }
+        if i == start { break }
+        let .Some(name) = (try std.sys.utf16_slice_to_utf8(units.view_of()[start..i])).ok() else { return .None }
+        if start == 0 { folder = name.clone() } else {
+            paths.push(if folder.ends_with("\\") { "$folder$name" } else { "$folder\\$name" })
+        }
+        start = i + 1
+    }
+    if paths.len() == 0 && folder.len() > 0 { paths.push(folder) }
+    .Some(paths)
+}

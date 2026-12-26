@@ -1,4 +1,4 @@
-/// A WebSocket that may be ws or wss. `http` makes the plain ones and `Wss` the secure ones, so Blood's own TLS is never used.
+/// A WebSocket that may be ws or wss. `http` makes the plain ones and `Wss` the secure ones through the configured TLS provider.
 namespace nako_tls
 
 pub linear enum Link { Plain { conn: http.WsConn }, Secure { conn: Wss } }

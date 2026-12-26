@@ -9,27 +9,31 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 
 - Keep the public JSON in `server/contracts.blood` and `desktop/core/contracts.blood` compatible with installed clients.
 - Run only against a copy of the data, on a free port, with test credentials. Never open the live database or call the live server.
-- Never use Blood's own TLS, which is unaudited. `tls/` makes https and wss connections with the system's OpenSSL. `desktop/` connects to any https server. With `NAKO_BLOOD_TEST_CA` set, which is for tests, it reaches only this machine. The server uses it only when `NAKO_BLOOD_HTTPS=1`, see TLS. Without that it dials `http://` only, and HTTPS goes through a local proxy.
+- Only the Windows desktop uses Blood's unaudited TLS and update signature verification. Other clients and the server use OpenSSL. With `NAKO_BLOOD_TEST_CA` set, which is for tests, it reaches only this machine. The server uses it only when `NAKO_BLOOD_HTTPS=1`, see TLS. Without that it dials `http://` only, and HTTPS goes through a local proxy.
 - Tests of `tls/` stay on this machine with made-up authorities.
 - The server's main thread owns the database. Slow work runs in other tasks and reports back through channels.
 - Only one server per home runs background work such as Slack, Discord and scheduled jobs. `NAKO_BLOOD_BACKGROUND=1` turns it on. That server holds `gateway-supervisor.lock` until it stops or hands over.
 - `android/` runs `desktop/` on a phone, as `bot.nako.blood`. `android/build.sh` makes the APK. `nako-blood-ui/android-host/` owns the Blood frame, images and native presenter. `nako-blood-ui/kit/ui/android/` passes it windows, input and shaped text. `phone/` is what the app asks of the phone. `release/android.sh` publishes it to `blood-android-nightly`, where the app finds its updates. It has dictation, but no notifications, alarms, calls or sound yet.
 - `macos/` reads the installed bundle and replaces it on Update. On Apple silicon with Command Line Tools, Blood and Homebrew OpenSSL, run `bash macos/build.sh 0.4.0-dev /tmp/build` from `blood/`. Open `Nako.dmg`, drag Nako into Applications, eject the image and open the copy. Local builds are ad hoc, not for distribution. The minimum system version follows the executable and bundled OpenSSL. Raw binaries have no update feed.
-- `windows/` is what `desktop/` asks of Windows, and `nako-blood-ui/renderer/host/` is its window. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
+- `windows/` calls Win32 directly from Blood. `nako-blood-ui/renderer/host/` owns its window, Vulkan renderer and CPU fallback. The app has no C sources. It still links Windows and runtime libraries and can load a module’s `wake.dll`. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
 - Pin Blood 0.0.23.
 - Run `bash scripts/setup.sh` from the repo root in each checkout and when the UI pins change. It checks out both submodules, fetches Blood packages and builds the verified SQLite source.
 - Outside the pinned UI packages, only `sqlite/`, `tls/`, `media/`, `tray/`, `macos/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
 
 ## TLS
 
-Open requests with `nako_tls.open` and sockets with `nako_tls.Link.open`, which takes ws and wss, under `nako_tls.OpenSsl("")`. A connection that outlives its call needs `OpenSsl.Over` with a table the caller keeps. `http.HttpStream.open` also works there, but can't be stopped while it connects and refuses IPv6. Building needs `libssl-dev` on Linux or Homebrew OpenSSL under `/opt/homebrew` on Apple silicon. The Mac app also needs those OpenSSL libraries at runtime.
+Open requests with `nako_tls.open` and sockets with `nako_tls.Link.open`, which takes ws and wss. The desktop provides one TLS layer across its workers.
+
+Windows uses `http.tls.Live` (TLS 1.3 only). Blood reads Windows' ROOT and Disallowed stores and checks the chain, dates and server name. In test mode `nako_tls.Loopback` checks the connected socket before either handshake entry point and `TestRoots` replaces the roots with the test PEM. There is no plaintext or older TLS fallback. The updater uses `std.crypto` to check both minisign signatures, over the BLAKE2b digest and over the signature and trusted comment. The pinned Blood TLS and crypto libraries are pre-alpha and unaudited.
+
+Elsewhere use `nako_tls.OpenSsl("")`. A connection that outlives its call needs `OpenSsl.Over` with a table the caller keeps. `http.HttpStream.open` also works there, but can't be stopped while it connects and refuses IPv6. Building needs `libssl-dev` on Linux or Homebrew OpenSSL under `/opt/homebrew` on Apple silicon. The Mac app also needs those OpenSSL libraries at runtime.
 
 - The certificate, its dates and the host are always checked, with TLS 1.2 or newer. Nothing falls back to http, and redirects are returned, not followed.
 - Trusted authorities come from the system's list at a fixed path. `OPENSSL_CONF`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are ignored. Without a list, every connection is refused.
 - `OpenSsl(path)` trusts one more authority, only when the peer is on this machine. It is for tests.
 - Revocation is not checked. The Rust app doesn't check it either, but it trusts the list built into rustls (`webpki-roots`), not the system's.
 
-`python3 tls_check/check.py` tests this in a sandbox with no network. After changing `tls/`, add `--breaks`, which also breaks each check and expects the tests to notice.
+`python3 tls_check/check.py` tests the OpenSSL provider in a sandbox with no network. After changing `tls/`, add `--breaks`, which also breaks each check and expects the tests to notice.
 
 `NAKO_BLOOD_HTTPS=1` lets the server reach providers over https itself: chat turns, usage and resets, and model lists. It also covers links the agent opens with `vision_analyze` and `web_extract`, and `web_search`. It is off by default, only that exact value turns it on, and nothing may turn it on by itself. Turning it on for a real home is Quill's decision. A provider proxy is still used when one is set. `NAKO_BLOOD_TEST_CA` names one more authority for tests, and provider requests then refuse any host but this machine. Members' custom providers don't use https yet.
 

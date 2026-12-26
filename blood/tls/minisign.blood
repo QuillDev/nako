@@ -1,4 +1,4 @@
-/// Checks a minisign signature with the system OpenSSL.
+/// Checks a minisign signature with Blood on Windows and OpenSSL elsewhere.
 namespace nako_tls
 
 /// A key or signature file, or the same in base64, as its lines.
@@ -8,7 +8,8 @@ priv fn sign_lines(text: str) -> Vec<str> {
         let .Some(raw) = (try std.enc.base64_decode_vec(std.bytes.of_str(plain), .Standard)).ok() else { return [] }
         plain = (try std.text.from_utf8(raw)).ok() ?? return []
     }
-    [line.trim().clone() for line in plain.trim().split("\n")]
+    // Preserve the signed comment verbatim, including spaces. Normalize only CRLF.
+    [line.clone() for line in plain.trim().replace("\r\n", "\n").split("\n")]
 }
 
 priv fn raw_line(lines: Vec<str>, i: u64, len: u64) -> Option<Vec<u8>> {
@@ -26,6 +27,42 @@ pub fn signed_note(data: [u8], signature: str, key: str) -> Option<str> needs { 
     let head = "trusted comment: "
     if !lines[2].starts_with(head) || k[0] != 'E' || k[1] != 'd' || s[0] != 'E' || s[1] != 'D' { return .None }
     for i in 2..10u64 { if k[i] != s[i] { return .None } }
-    let note = lines[2].replace(head, "")
-    if C.signed(data, k.view_of()[10..42], s.view_of()[10..74], whole.view_of(), std.bytes.of_str(note)) == 1 { .Some(note) } else { .None }
+    let note = std.text.from_utf8_lossy(std.bytes.of_str(lines[2]).view_of()[head.len()..])
+    let public = k.view_of()[10..42]
+    let sig = s.view_of()[10..74]
+    let valid = if std.os.target() is .Windows {
+        verified(data, public, sig, whole.view_of(), std.bytes.of_str(note))
+    } else {
+        C.signed(data, public, sig, whole.view_of(), std.bytes.of_str(note)) == 1
+    }
+    if valid { .Some(note) } else { .None }
+}
+
+/// Minisign signs the digest, then the raw signature and the trusted comment together.
+priv fn verified(data: [u8], public: [u8], sig: [u8], whole: [u8], note: [u8]) -> bool {
+    if public.len() != 32 || sig.len() != 64 || whole.len() != 64 || note.len() > 4096 { return false }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = public[i] }
+    let digest = std.crypto.blake2b_512(data)
+    if !(std.crypto.ed25519_verify_bytes(key, digest, sig) is .Valid) { return false }
+    let both = std.bytes.Bytes.with_capacity(64 + note.len())
+    both.push_bytes(sig)
+    both.push_bytes(note)
+    std.crypto.ed25519_verify_bytes(key, both.view_of(), whole) is .Valid
+}
+
+/// Signed once by the minisign CLI with a disposable key.
+test "an update needs both the signed bytes and the signed comment" {
+    let key = raw_line(["RWT5ecE4rS/P+WBXLNuf5VR3BgvpzKI8JIoa88bCO0dlLj+bdRnILwqW"], 0, 42) ?? []
+    let packet = raw_line(["RUT5ecE4rS/P+WxQ1TusBmj50AqmyBryqT4noqhzx4lCMNvzduzyExUm8s1qtkjDY2u21Z5HvpQEvp4IiJOdg92kOqYhazeRkA8="], 0, 74) ?? []
+    let whole = raw_line(["ud3zLaglmO4uxBosqDlK7/WBWtSAuQJvtuwkUG4gfBYDPo5PKbwWucrpOPwtlUMKKchW2F5nNpf1sRTiKR6bDA=="], 0, 64) ?? []
+    let data = std.bytes.of_str("update fixture")
+    let note = std.bytes.of_str("build 42")
+    let sig = packet.view_of()[10..74]
+    let public = key.view_of()[10..42]
+    assert verified(data, public, sig, whole, note)
+    assert !verified(std.bytes.of_str("other bytes"), public, sig, whole, note)
+    assert !verified(data, public, sig, whole, std.bytes.of_str("build 43"))
+    assert !verified(data, public, sig, sig, note)
+    assert !verified(data, sig[0..32], sig, whole, note)
 }

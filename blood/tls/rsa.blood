@@ -6,7 +6,35 @@ priv const MAX_SIGNATURE: u64 = 1024
 
 /// WebAuthn's RS256 signature of `data`, or nothing when `der` isn't a PKCS#8 RSA key that can make one.
 pub fn rsa_sha256_sign(der: [u8], data: [u8]) -> Option<Vec<u8>> needs { C } {
-    let sig: Vec<u8> = Vec.filled(MAX_SIGNATURE, 0)
-    let n = C.rsa_sign(der, data, mut sig)
-    if n > 0 { .Some(sig[0..n.to_u64()].to_vec()) } else { .None }
+    C.rsa_sign(der, data)
+}
+
+priv const EVP_PKEY_RSA: i32 = 6
+
+priv fn sign(der: [u8], data: [u8]) -> Option<Vec<u8>> needs { Native } {
+    if der.len() == 0 || der.len() > std.i32.MAX.to_u64() || !init() { return .None }
+    defer Native.clear()
+    let bio = Native.buffer(der, der.len().to_i32())
+    if bio == 0 { return .None }
+    let info = Native.pkcs8(bio, 0)
+    let _ = Native.free_buffer(bio)
+    if info == 0 { return .None }
+    let key = Native.private_key(info)
+    Native.free_info(info)
+    if key == 0 { return .None }
+    defer Native.free_key(key)
+    if Native.key_type(key) != EVP_PKEY_RSA { return .None }
+    let size = Native.key_size(key)
+    if size <= 0 || size.to_u64() > MAX_SIGNATURE { return .None }
+    // A damaged key can still sign. Check the whole key first.
+    let whole = Native.key_context(key, 0)
+    if whole == 0 { return .None }
+    defer Native.free_key_context(whole)
+    if Native.check_key(whole) != 1 { return .None }
+    let ctx = Native.new_digest()
+    if ctx == 0 { return .None }
+    defer Native.free_digest(ctx)
+    let sig: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let n: [u64; 1] = [sig.len()]
+    if Native.sign_init(ctx, 0, Native.sha256(), 0, key) == 1 && Native.sign(ctx, mut sig, mut n, data) == 1 && n[0] == sig.len() { .Some(sig) } else { .None }
 }

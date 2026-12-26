@@ -2,19 +2,6 @@
 /// Revocation is not checked.
 namespace nako_tls
 
-/// The library itself. Safe to share between threads: a session is only used by one caller at a time.
-pub shareable extern service C {
-    priv fn open(fd: i32, host: [u8], test_ca: [u8], mut session: [u64]) -> i32 = "nako_tls_open";
-    @target(os: "windows")
-    fn peer(socket: u64, @ptr mut address: [u8], @ptr mut size: [i32]) -> i32 = "getpeername";
-    priv fn handshake(h: u64, wait_ms: i64) -> i32 = "nako_tls_handshake";
-    priv fn read(h: u64, mut into: [u8], wait_ms: i64) -> i64 = "nako_tls_read";
-    priv fn write(h: u64, data: [u8], wait_ms: i64) -> i64 = "nako_tls_write";
-    priv fn signed(data: [u8], key: [u8], sig: [u8], whole: [u8], note: [u8]) -> i32 = "nako_tls_signed";
-    priv fn rsa_sign(der: [u8], data: [u8], mut sig: [u8]) -> i64 = "nako_tls_rsa_sign";
-    priv fn free(h: u64, polite: i32) -> i32 = "nako_tls_free";
-}
-
 priv const TIMED_OUT: i64 = -1
 priv const SLICE_MS: u64 = 50
 priv const DEFAULT_HANDSHAKE_MS: u64 = 15_000
@@ -149,11 +136,12 @@ priv fn start(store: std.sync.Shared<std.sync.Mutex<Table>>, fd: u64, config: ht
     if fd > std.i32.MAX.to_u64() { fail refuse(config.server_name, .Handshake, "bad socket") }
     let sock = std.os.from_raw(fd.to_i32())
     let calm = (try std.sys.Net.set_nonblocking(sock, true)).ok() is .Some(_)
-    let session: [u64; 1] = [0]
-    let got: i32 = if !calm { -8 } else { C.open(fd.to_i32(), std.bytes.of_str(config.server_name), std.bytes.of_str(test_ca), mut session) }
     let _ = std.os.into_raw(move sock)
-    if got <= 0 { fail why(got.to_i64(), config.server_name) }
-    let h = session[0]
+    if !calm { fail why(-8, config.server_name) }
+    let h = match C.open(fd.to_i32(), config.server_name, test_ca) {
+        .Ok(h) => h,
+        .Err(code) => fail why(code, config.server_name),
+    }
     let ms = if config.timeout_ms > 0 { config.timeout_ms } else { DEFAULT_HANDSHAKE_MS }
     let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000))
     let name = config.server_name.clone()
@@ -250,7 +238,7 @@ priv fn shake(f: Found, asked: Option<u64>) -> Option<http.TlsAlpn> needs { C, s
     let until = if asked is .Some(at) { std.num.min(at, f.deadline) } else { f.deadline }
     let code = TIMED_OUT
     while code == TIMED_OUT {
-        code = C.handshake(f.h, next_wait(.Some(until))?).to_i64()
+        code = C.handshake(f.h, next_wait(.Some(until))?)
         if code != TIMED_OUT || !is_over(.Some(until)) { continue }
         if std.sys.Clock.now() < f.deadline { return .None }
         fail refuse(f.name, .Handshake, "the TLS handshake timed out")
@@ -267,7 +255,7 @@ priv fn abandon(store: std.sync.Shared<std.sync.Mutex<Table>>, move s: http.TlsS
     let h: u64 = store.with_mutex { mut t =>
         if ix < t.slots.len() && t.slots[ix].gen == gen { std.mem.replace(mut t.slots[ix].h, 0) } else { 0 }
     }
-    if h == 0 { .None } else { .Some(C.free(h, if polite { 1 } else { 0 })) }
+    if h == 0 { .None } else { .Some(C.free(h, polite)) }
 }
 
 pub fn new_table() -> Table { Table { cap: http.TlsIssuer.next(), slots: [] } }
@@ -279,5 +267,5 @@ priv fn shut_down(store: std.sync.Shared<std.sync.Mutex<Table>>) needs { C, std.
         for i in 0..t.slots.len() { let h = std.mem.replace(mut t.slots[i].h, 0); if h != 0 { out.push(h) } }
         out
     }
-    for h in left { std.sys.Net.close(std.os.from_raw(C.free(h, 1))) ?? () }
+    for h in left { std.sys.Net.close(std.os.from_raw(C.free(h, true))) ?? () }
 }

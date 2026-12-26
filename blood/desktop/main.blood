@@ -626,7 +626,7 @@ priv const LOOK_NS: u64 = 500_000_000
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako.platform.MediaApi, nako.platform.Media.Live, nako.platform.Bus, nako_phone.C.Desktop, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound.Live, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } } }
+pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), nako.platform.MediaApi, nako.platform.Media.Live, nako.platform.Bus, nako_phone.C.Desktop, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound.Live, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } } }
 
 /// The panel's lines to workers of its own, so it follows its own chat. The rest it shares with the main window.
 priv linear struct PanelLines {

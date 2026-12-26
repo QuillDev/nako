@@ -1,4 +1,4 @@
-/// Windows test mode. Never load a test authority for a connection to another machine.
+/// Never load a test authority for a connection to another machine.
 namespace nako_tls
 
 pub layer TestRoots(path: str): std.sys.TlsRoots needs { std.sys.Fs } {
@@ -7,12 +7,15 @@ pub layer TestRoots(path: str): std.sys.TlsRoots needs { std.sys.Fs } {
     }
 }
 
-priv fn local_socket(socket: u64) -> bool needs { C } {
+priv fn local_socket(socket: u64) -> bool needs { Native } {
     let addr: [u8; 128] = [0; 128]
     let size: [i32; 1] = [128]
-    if C.peer(socket, mut addr, mut size) != 0 || addr[1] != 0 { return false }
-    if addr[0] == 2 { return size[0] >= 16 && addr[4] == 127 }
-    if addr[0] != 23 || size[0] < 28 { return false }
+    let result = if std.os.target() is .Windows { Native.win_peer(socket, mut addr, mut size) } else { Native.peer(socket.to_i32(), mut addr, mut size) }
+    if result != 0 { return false }
+    // Darwin puts the length before the family. The others have a little-endian u16.
+    let family = if std.os.target() is .MacOs { addr[1].to_i32() } else { addr[0].to_i32() + 256 * addr[1].to_i32() }
+    if family == std.os.AF_INET { return size[0] >= 16 && addr[4] == 127 }
+    if family != std.os.AF_INET6 || size[0] < 28 { return false }
     // IPv6 ::1 or IPv4 mapped into IPv6.
     for i in 8..18u64 { if addr[i] != 0 { return false } }
     if addr[18] == 255 && addr[19] == 255 { return addr[20] == 127 }
@@ -23,7 +26,7 @@ priv fn local_socket(socket: u64) -> bool needs { C } {
 priv fn require_local(fd: u64) needs { C } fails { http.ClientError } {
     if std.os.target() is .Windows && fd <= std.i32.MAX.to_u64() {
         let sock = std.os.from_raw(fd.to_i32())
-        let ok = std.os.with_win32_socket(sock.borrow(), { socket => local_socket(socket) }) ?? false
+        let ok = std.os.with_win32_socket(sock.borrow(), { socket => C.local(socket) }) ?? false
         let _ = std.os.into_raw(move sock)
         if ok { return }
     }

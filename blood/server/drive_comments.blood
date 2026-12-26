@@ -267,7 +267,7 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     let config = std.json.Value.Null
     if items.any({ c => c.judged }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
     let chat = ChatRule { on: desk_ask(.MayAsk { file: file.id.clone() })? is .Removed { yes: true } }
-    if chat.on && items.any({ c => c.judged && !is_mine(c.item) }) && desk_ask(.Allowed)? is .Ids { ids: allowed } && allowed.len() > 0 { chat.allowed = allowed.clone(); chat.people = file_people(file)? }
+    if chat.on && items.any({ c => c.judged && !is_mine(c.item) }) && desk_ask(.Allowed)? is .Ids { ids: allowed } && allowed.len() > 0 { chat.allowed = allowed.clone(); chat.people = others_on(file_people(file)?, account_email()?) }
     let (kept, messages, requests) = comment_batch(file, name, email, config, items, chat, { c =>
         let verdict: Option<nako_gateway.SlackVerdict> = .None
         if model is .Some(m) {
@@ -301,12 +301,26 @@ priv fn is_allowed(email: str, allowed: Vec<str>) -> bool {
     allowed.any({ one => let entry = std.text.lower(nako_agent.text.trim(one)); entry == "${at[0]}@${at[1]}" || entry == at[1] || entry == "@${at[1]}" })
 }
 
-/// Google gives a comment only its author's name. Everyone on the file with that name must be allowed. Someone who isn't named there came
-/// in through a group or a domain, so then everything the file is shared with must be.
+/// Without the connected account, whose own comments Google marks. Someone else can have the same name.
+priv fn others_on(people: Vec<std.json.Value>, mine: str) -> Vec<std.json.Value> {
+    [p.clone() for p in people if std.text.lower(nako_gateway.json_text(p, "emailAddress") ?? "") != std.text.lower(mine)]
+}
+
+/// Whether this person could have written a comment signed `name`. For some people Google shows only the start of their email, so theirs
+/// could be any name.
+priv fn could_be(p: std.json.Value, name: str) -> bool {
+    if nako_gateway.json_text(p, "type") != .Some("user") { return false }
+    let shown = nako_gateway.json_text(p, "displayName") ?? ""
+    let email = nako_gateway.json_text(p, "emailAddress") ?? ""
+    shown == name || shown == "" || shown == email.split("@")[0]
+}
+
+/// Google gives a comment only its author's name. Everyone on the file who could have it must be allowed. When nobody is shown with that
+/// name, the author may have come in through a group or a domain, so then everything the file is shared with must be.
 priv fn may_comment(name: str, people: Vec<std.json.Value>, allowed: Vec<str>) -> bool {
     let on: Vec<std.json.Value> = [p.clone() for p in people if !nako_gateway.json_flag(p, "deleted")]
-    let named = [p.clone() for p in on if name != "" && nako_gateway.json_text(p, "type") == .Some("user") && nako_gateway.json_text(p, "displayName") == .Some(name.clone())]
-    let asked = if named.len() > 0 { named } else { on }
+    let known = name != "" && on.any({ p => nako_gateway.json_text(p, "type") == .Some("user") && nako_gateway.json_text(p, "displayName") == .Some(name.clone()) })
+    let asked = if known { [p.clone() for p in on if could_be(p, name)] } else { on }
     asked.len() > 0 && asked.all({ p => is_allowed(if nako_gateway.json_text(p, "type") == .Some("domain") { "any@${nako_gateway.json_text(p, "domain") ?? ""}" } else { nako_gateway.json_text(p, "emailAddress") ?? "" }, allowed) })
 }
 

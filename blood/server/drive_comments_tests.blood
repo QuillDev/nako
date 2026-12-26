@@ -132,3 +132,15 @@ test "a commenter is allowed by address or domain, and never by a name an outsid
     let open = json_items(nako_gateway.parse_json(r#"[{"type":"domain","displayName":"Example","domain":"example.test"},{"type":"anyone"}]"#)?)
     assert !may_comment("Bob", open, ["example.test"]) && may_comment("Bob", [open[0].clone()], ["example.test"]) && !may_comment("Ann", [], ["example.test"])
 }
+
+test "an outsider whose name Google hides can't pass as an allowed person or as the connected account" {
+    // As Google lists a real file: the outsider's own name is missing, though their comments are signed with it.
+    let people = json_items(nako_gateway.parse_json(r#"[{"type":"user","displayName":"Alex Roe","emailAddress":"alex@example.test"},{"type":"user","displayName":"Ann","emailAddress":"ann@example.test"},{"type":"user","displayName":"alex.other","emailAddress":"alex.other@mail.test"}]"#)?)
+    let others = others_on(people, "Alex@Example.test")
+    assert others.len() == 2 && !may_comment("Alex Roe", others, ["example.test"]) && !may_comment("Ann", others, ["example.test"])
+    // Once that person is allowed too, or isn't on the file, a coworker may ask.
+    assert may_comment("Ann", others, ["example.test", "alex.other@mail.test"]) && may_comment("Ann", [others[0].clone()], ["example.test"])
+    // A coworker whose name is hidden is no reason to refuse another one.
+    let quiet = nako_gateway.parse_json(r#"{"type":"user","displayName":"bob","emailAddress":"bob@example.test"}"#)?
+    assert may_comment("Ann", [others[0].clone(), quiet], ["example.test"])
+}

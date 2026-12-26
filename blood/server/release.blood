@@ -161,8 +161,8 @@ pub fn start_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) 
     claim_release(realm)?
     defer free_release(realm)
     let now = look_at_release(root, false, realm, site)
-    if now.updating { return json_reply(now) }
-    if !now.available { fail Refused { status: 409, message: "Already up to date" } }
+    if now.latest.is_none() { fail Refused { status: 503, message: "Couldn't check for updates" } }
+    if now.updating || !now.available { return json_reply(now) }
     let why = try {
         let ran = run_program(["systemctl", "--user", "start", "--no-block", update_unit(root)], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576, realm)?
         if ran.code == "0" { "" } else { let said = nako_agent.text.trim(std.text.from_utf8_lossy(ran.out)); if said == "" { FAILED_START.clone() } else { "$FAILED_START: $said" } }

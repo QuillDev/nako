@@ -32,6 +32,6 @@ The model can look up a literal phrase from the current request. Up to three log
 
 ## GitHub reviews
 
-Use review settings to choose eligible repositories and exclusions. For automatic review, the PR must be open, out of draft and not a cutover. GitHub must identify the human author as an owner, member or collaborator, or the author must be the configured human owner. The author or configured owner can trigger review by opening, reopening or marking the PR ready.
+Use review settings to choose eligible repositories and exclusions. Both lists accept exact `owner/repo` names or `owner/*` wildcards. For automatic review, the PR must be open, out of draft and not a cutover. GitHub must identify the human author as an owner, member or collaborator, or the author must be the configured human owner. The author or configured owner can trigger review by opening, reopening or marking the PR ready.
 
 Set the owner's numeric GitHub ID in review settings. Only that person can request a review by tagging the bot in a PR comment. Watched automatic reviews check new heads. Ordinary comments, Slack replies and CI results can send notifications without starting a review.

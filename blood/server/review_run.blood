@@ -272,7 +272,7 @@ priv fn handle_delivery(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: Review
 }
 
 priv fn delivery_review(s: ReviewSettings, event: str, d: GitHubEvent) -> (Vec<Touched>, Option<ReviewPull>) needs { ReviewWeb } fails { ReviewFault } {
-    if d.repo == "" || (s.repos.len() > 0 && !s.repos.contains(d.repo)) { return ([], .None) }
+    if d.repo == "" || !is_listed_repo(s, d.repo) { return ([], .None) }
     let touched = touched_by(event, d)
     if is_skipped_repo(s, d.repo) { return (touched, .None) }
     if event == "pull_request" && (d.action == "opened" || d.action == "reopened" || d.action == "ready_for_review") {

@@ -1,55 +1,41 @@
 #!/usr/bin/env bash
-# On Apple silicon: build.sh <version> <output folder> [--release]. Local builds are ad hoc only.
+# Builds the Apple silicon app on Linux: build.sh <version> <output folder>. Leaves an unsigned Nako.app there.
+# Needs clang, lld, Pillow and a macOS SDK, which MAC_SDK names.
 set -euo pipefail
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
 cd "$(dirname "$0")/.."
 version=$1
-[[ $(uname -sm) == 'Darwin arm64' && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
-sign=(--force --sign -)
-case ${3:-} in
-  --release)
-    : "${NAKO_MAC_IDENTITY:?Developer ID Application identity required}" "${NAKO_MAC_NOTARY_PROFILE:?notarytool profile required}"
-    [[ $NAKO_MAC_IDENTITY == 'Developer ID Application: '* ]] || exit 1
-    sign=(--force --sign "$NAKO_MAC_IDENTITY" --options runtime --timestamp) ;;
-  '') ;;
-  *) exit 1 ;;
-esac
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
+export MAC_SDK=${MAC_SDK:-$HOME/.local/share/mac-cross/MacOSX26.1.sdk}
+[[ -d $MAC_SDK ]] || { echo "no macOS SDK at $MAC_SDK" >&2; exit 1; }
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-app=$work/image/Nako.app
-contents=$app/Contents
-exe=$contents/MacOS/Nako
-resources=$contents/Resources
-libs=$contents/Frameworks
-icons=$work/Nako.iconset
-mkdir -p "$contents/MacOS" "$resources/fonts" "$libs" "$icons"
-"${BLOOD:-blood}" build desktop -o "$exe"
-cp desktop/fonts/{*.ttf,*LICENSE.txt} "$resources/fonts/"
-cp desktop/{nako,antigravity}.png "$resources/"
-cp /opt/homebrew/opt/openssl/LICENSE.txt "$resources/OpenSSL-LICENSE.txt"
-for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" desktop/nako.png --out "$icons/icon_${size}x${size}.png" >/dev/null
-  sips -z $((2*size)) $((2*size)) desktop/nako.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$icons" -o "$resources/Nako.icns"
 
-# Homebrew's ssl library can refer to crypto through a different prefix than the executable.
-links() { otool -L "$1" | awk 'NR > 1 {print $1}'; }
-for lib in $(links "$exe" | grep '^/opt/homebrew/'); do
-  cp -L "$lib" "$libs/"
-  chmod 755 "$libs/${lib##*/}"
-  install_name_tool -id "@rpath/${lib##*/}" "$libs/${lib##*/}"
-done
-for file in "$libs"/*.dylib "$exe"; do
-  for dep in $(links "$file"); do
-    case $dep in
-      /opt/homebrew/*) test -f "$libs/${dep##*/}"; install_name_tool -change "$dep" "@executable_path/../Frameworks/${dep##*/}" "$file" ;;
-      /System/*|/usr/lib/*|@rpath/"${file##*/}") ;;
-      *) echo "unbundled library: $dep" >&2; exit 1 ;;
-    esac
-  done
-done
-minimum=$(for file in "$exe" "$libs"/*.dylib; do vtool -show-build "$file"; done | awk '/minos/ {if ($2+0>m) m=$2} END {print m}')
+# Homebrew's OpenSSL 4.1.1 for macOS 15. Only the static libraries are kept, so the app carries no others.
+sha=5113ce59c9aa7434c1bc3fd30e0c6d8d37454e345d1dba5fbe2d0492a88fc8b9
+export MAC_OPENSSL=${XDG_CACHE_HOME:-$HOME/.cache}/nako-mac-deps/$sha
+if [[ ! -d $MAC_OPENSSL ]]; then
+  curl -fsSL --retry 3 --max-time 300 -H 'Authorization: Bearer QQ==' -o "$work/openssl.tgz" "https://ghcr.io/v2/homebrew/core/openssl/4/blobs/sha256:$sha"
+  echo "$sha  $work/openssl.tgz" | sha256sum -c --quiet
+  mkdir "$work/bottle" "$work/openssl" "$work/openssl/lib"
+  tar xzf "$work/openssl.tgz" -C "$work/bottle" --strip-components 2
+  cp -r "$work/bottle/include" "$work/bottle/LICENSE.txt" "$work/openssl/"
+  cp "$work"/bottle/lib/lib{ssl,crypto}.a "$work/openssl/lib/"
+  mkdir -p "$(dirname "$MAC_OPENSSL")"
+  mv -T "$work/openssl" "$MAC_OPENSSL"
+fi
+
+export MAC_AVAILABLE=$work/available.o
+clang --target=arm64-apple-macosx15.0 -isysroot "$MAC_SDK" -O2 -Wall -Wextra -c macos/available.c -o "$MAC_AVAILABLE"
+install -m755 macos/cc.sh "$work/cc"
+contents=$work/Nako.app/Contents
+mkdir -p "$contents/MacOS" "$contents/Resources/fonts"
+SDKROOT=$MAC_SDK BLOOD_CC=$work/cc "${BLOOD:-blood}" build desktop --target macos-arm64 -o "$contents/MacOS/Nako"
+if llvm-otool -L "$contents/MacOS/Nako" | tail -n +2 | grep -vE '^\s+(/System/|/usr/lib/)'; then echo "unbundled library" >&2; exit 1; fi
+cp desktop/fonts/{*.ttf,*LICENSE.txt} "$contents/Resources/fonts/"
+cp desktop/{nako,antigravity}.png "$contents/Resources/"
+cp "$MAC_OPENSSL/LICENSE.txt" "$contents/Resources/OpenSSL-LICENSE.txt"
+python3 -I -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGBA").resize((1024, 1024)).save(sys.argv[2])' desktop/nako.png "$contents/Resources/Nako.icns"
 # Three numeric components, ordered to the nearest ten seconds.
 ticks=$(( ($(date -u +%s) - 1577836800) / 10 ))
 cat >"$contents/Info.plist" <<PLIST
@@ -64,29 +50,10 @@ cat >"$contents/Info.plist" <<PLIST
 <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
 <key>CFBundleVersion</key><string>$((ticks / 10000)).$((ticks / 100 % 100)).$((ticks % 100))</string>
 <key>NakoVersion</key><string>$version</string>
-<key>LSMinimumSystemVersion</key><string>$minimum</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-chmod -R a+rX "$app"
-for lib in "$libs"/*.dylib; do codesign "${sign[@]}" "$lib"; done
-codesign "${sign[@]}" "$app"
-codesign --verify --strict --deep "$app"
-notarize() {
-  xcrun notarytool submit "$1" --keychain-profile "$NAKO_MAC_NOTARY_PROFILE" --wait
-  xcrun stapler staple "$2"
-  xcrun stapler validate "$2"
-}
-if [[ ${3:-} == --release ]]; then
-  ditto -c -k --keepParent "$app" "$work/submit.zip"
-  notarize "$work/submit.zip" "$app"
-fi
-zip=nako-$version-blood-macos-arm64.zip
-ditto -c -k --keepParent "$app" "$work/$zip"
-ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -volname Nako -srcfolder "$work/image" -format UDZO "$work/Nako.dmg"
-if [[ ${3:-} == --release ]]; then
-  codesign --sign "$NAKO_MAC_IDENTITY" --timestamp "$work/Nako.dmg"
-  notarize "$work/Nako.dmg" "$work/Nako.dmg"
-fi
-mv "$work/$zip" "$work/Nako.dmg" "$out/"
+chmod -R a+rX "$work/Nako.app"
+rm -rf "$out/Nako.app"
+mv "$work/Nako.app" "$out/"

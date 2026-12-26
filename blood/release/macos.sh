@@ -1,34 +1,33 @@
 #!/usr/bin/env bash
-# The trusted Apple silicon builder signs and notarizes. The release host alone signs the update feed.
+# Builds, signs and publishes the Mac app as <version>. Installed apps update themselves from here.
+# People install from Nako-Mac.zip. It has our Developer ID but isn't notarized.
 set -euo pipefail
 umask 077
 version=$1 platform=blood-macos-arm64
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]+\.[a-f0-9]+$ ]] || exit 1
-work=$(realpath -e "${3:?missing staging directory}")
-zip=nako-$version-$platform.zip
-cd "$(dirname "$0")/.."
 export GH_REPO=QuillDev/nako RELEASE_TAG=blood-macos-nightly
+cd "$(dirname "$0")/.."
+work=$(realpath -e "${3:?missing staging directory}")
+# The app checks this name, which is part of what gets signed.
+zip=$work/nako-$version-$platform.zip
 case $2 in
+  --sign)
+    # Runs under `nako secret run`, so only this step sees the Apple key.
+    keys=$(mktemp -d); trap 'rm -rf "$keys"' EXIT
+    printf '%s\n' "$NAKO_MACOS_DEVELOPER_ID_KEY" >"$keys/key.pem"
+    printf '%s\n' "$NAKO_MACOS_DEVELOPER_ID_CERT" >"$keys/cert.pem"
+    rcodesign sign --pem-file "$keys/key.pem" --pem-file "$keys/cert.pem" --code-signature-flags runtime "$work/Nako.app" ;;
   --stage)
-    # Send just the checkout (including pinned UI sources), never the release host's environment.
-    git ls-files --recurse-submodules -z | tar --null --no-recursion -czf - -T - |
-      ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -- "${NAKO_MAC_BUILDER:?}" "
-        set -eu
-        dir=\$(mktemp -d)
-        trap 'rm -rf \"\$dir\"' EXIT
-        cd \"\$dir\"
-        tar xzf -
-        blood pkg fetch >&2
-        bash macos/build.sh '$version' out --release >&2
-        COPYFILE_DISABLE=1 tar -C out -cf - Nako.dmg '$zip'
-      " | tar -C "$work" -xf - Nako.dmg "$zip"
-    [[ -s $work/$zip && -s $work/Nako.dmg ]]
+    bash macos/build.sh "$version" "$work"
+    nako secret run NAKO_MACOS_DEVELOPER_ID_CERT -- nako secret run NAKO_MACOS_DEVELOPER_ID_KEY -- bash release/macos.sh "$version" --sign "$work"
+    (cd "$work" && zip -qry "$zip" Nako.app)
     mkdir -p release/dist
     echo "$version" >release/dist/macos ;;
   --publish)
-    [[ $(<release/dist/macos) == "$version" && -s $work/$zip && -s $work/Nako.dmg ]]
+    [[ -s $zip ]] || { echo "missing build: $zip" >&2; exit 1; }
+    gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" -R "$GH_REPO" --prerelease --latest=false --title "Nako Blood for Mac" --notes ""
     GH_TOKEN=$(gh auth token) VERSION=$version PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) NOTES=$(git log -1 --format='%s (%h)') \
-      nako secret run NAKO_UPDATER_KEY_PASSWORD -- nako secret run NAKO_UPDATER_KEY -- bash release/publish-app.sh "$platform=$work/$zip"
-    gh release upload "$RELEASE_TAG" -R "$GH_REPO" --clobber "$work/Nako.dmg" ;;
-  *) exit 1 ;;
+      nako secret run NAKO_UPDATER_KEY_PASSWORD -- nako secret run NAKO_UPDATER_KEY -- bash release/publish-app.sh "$platform=$zip"
+    cp "$zip" "$work/Nako-Mac.zip"
+    gh release upload "$RELEASE_TAG" -R "$GH_REPO" --clobber "$work/Nako-Mac.zip" ;;
+  *) echo "unexpected option: $2" >&2; exit 1 ;;
 esac

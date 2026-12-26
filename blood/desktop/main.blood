@@ -382,6 +382,12 @@ priv fn turn_panel(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps) -> boo
         a.main.prefs.programs.insert(a.beside.panel.of.clone(), p)
     }
     sync_panel(a.main, mut a.beside)
+    if std.mem.replace(mut a.main.aloud.heard, .None) is .Some(q) {
+        a.beside.panel.of = q.0.clone()
+        a.beside.own = program_here(a.main, q.0).session
+        ask_all(l.asks, l.pages, ask_own(mut a.beside, q.1))
+    }
+    if std.mem.replace(mut a.beside.aloud.sent, .None) is .Some(id) { follow_aloud(mut a.main, id) }
     if r.find_slot(Win.Panel) is .None { close_panel(mut a.main); return false }
     if a.main.panel.of.len() == 0 { return false }
     let changed = false
@@ -462,6 +468,7 @@ pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut 
     }
     take_turns(a.main, mut a.beside)
     take_turns(a.beside, mut a.main)
+    a.main.aloud.rest = a.beside.speech.phase is .Starting | .Recording
     let changed = turn_app(l, mut r, Win.Main, mut a.main, mut k)
     // Once more after it is gone, to end its connection.
     if (has_panel(a.main) || a.kept.wired != 0) && turn_app(beside, mut r, Win.Panel, mut a.beside, mut a.kept) { changed = true }
@@ -569,6 +576,7 @@ priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: Stat
     if s.look.ease is .Some(_) || s.live.slide is .Some(_) { r.wake_now() }
     for ask in std.mem.replace(mut s.desk_asks, []) { let _ = l.desks.send(ask.clone()) }
     for ask in std.mem.replace(mut s.view_asks, []) { let _ = l.views.send(ask.clone()) }
+    poll_wake(mut s)
     for ask in std.mem.replace(mut s.voice_asks, []) { let _ = l.voice.send(ask.clone()) }
     if s.near_top && !s.loading_older && !s.keep_place && s.error.len() == 0 && !s.stale {
         ask_all(l.asks, l.pages, act(mut s, .Older))
@@ -654,7 +662,7 @@ priv fn serve_panel(test_ca: str, here: Folders, p: Lines, mic: std.sync.Mutex<b
         let saver = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(p.line, p.saves, p.news) } }
         let tabber = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_tabs(p.line, p.tabs, p.news) } }
         let desker = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_desks(p.line, p.desks, p.news) } }
-        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(p.line, p.voice, p.news, mic) } }
+        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(p.line, std.path.join(here.config, "modules"), p.voice, p.news, mic) } }
         caller.join_ok()
         loader_a.join_ok()
         loader_b.join_ok()
@@ -698,6 +706,8 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     defer std.sync.Channel.release(move views)
     let voice: std.sync.Channel<VoiceAsk> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move voice)
+    let says: std.sync.Channel<SayAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move says)
     let looks: std.sync.Channel<bool> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move looks)
     let media: std.sync.Channel<MediaAsk> = std.sync.Channel.new(0)
@@ -749,8 +759,9 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         let screener = fork { answer_video(line, test_ca, video, news, played) }
         let player = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_media(line, media, news) } }
         let caller_sound = fork { answer_calls(calls, heard) }
-        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, voice, news, mic) } }
+        let listener = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, std.path.join(here.config, "modules"), voice, news, mic) } }
         let beside = fork { serve_panel(test_ca, here, beside_lines, mic, stop) }
+        let sayer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_says(line, says, news) } }
         let signer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_signs(signs, news) } }
         let updater = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_updates(own, updates, news) } }
         let programmer = fork { provide { nako_tls.OpenSsl(test_ca) } { answer_programs(line, here.config, programs, news) } }
@@ -767,7 +778,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
             let a = Apps.new(move s)
             let done: Option<u8> = .None
             let keys = PhoneKeys {}
-            while done is .None { done = turn_window(l, beside_lines, mut r, mut a, mut k); if phone { turn_phone(l, mut r, mut a, mut keys) } }
+            while done is .None { done = turn_window(l, beside_lines, mut r, mut a, mut k); turn_aloud(mut a.main, says); if phone { turn_phone(l, mut r, mut a, mut keys) } }
             if done == .Some(NO_WINDOW) { say_no_window(log) }
             write_saved(mut a.main, mut k.written)
             done ?? 0
@@ -783,6 +794,8 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         desks.close()
         views.close()
         voice.close()
+        says.close()
+        nako_windows.hush(1u64 << 62)
         media.close()
         updates.close()
         programs.close()
@@ -807,6 +820,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         calls.close()
         caller_sound.join_ok()
         listener.join_ok()
+        sayer.join_ok()
         signer.join_ok()
         updater.join_ok()
         programmer.join_ok()

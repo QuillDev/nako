@@ -35,6 +35,8 @@ pub struct ProgramChat { pub id: str, pub title: str, pub status: Option<str>, p
 
 pub struct Programs {
     pub running: Vec<str> = [],
+    /// The running ones whose files are in place. Windows can't replace a file that is in use.
+    pub ready: Vec<str> = [],
     /// Why one isn't running.
     pub errors: Map<str, str> = Map.new(),
     pub asks: Vec<ProgramAsk> = [],
@@ -76,11 +78,12 @@ pub fn sync_programs(mut s: State) {
         if program_of(m) is .Some(file) && m.client is .Some(c) { wanted.push(ProgramStart { name: m.name.clone(), file, files: c.files.clone(), at: program_here(s, m.name).at }) }
     }
     for name in s.programs.running.clone() {
-        if !wanted.any({ w => w.name == name }) { s.programs.asks.push(.Stop(name.clone())); s.programs.running.retain { n => n != name } }
+        if !wanted.any({ w => w.name == name }) { s.programs.asks.push(.Stop(name.clone())); s.programs.running.retain { n => n != name }; s.programs.ready.retain { n => n != name } }
     }
     for w in wanted {
         if s.programs.running.contains(w.name) { continue }
         s.programs.running.push(w.name.clone())
+        s.programs.ready.retain { n => n != w.name }
         let _ = s.programs.errors.remove(w.name)
         let _ = s.programs.told.remove(w.name)
         s.programs.asks.push(.Start(w.clone()))
@@ -90,9 +93,10 @@ pub fn sync_programs(mut s: State) {
 /// Applies what a program said.
 pub fn heard_program(mut s: State, name: str, what: ProgramNews) -> Vec<Ask> needs { std.sys.Clock } {
     match what {
+        .Started => if s.programs.running.contains(name) { s.programs.ready.push(name.clone()) },
         .Clicked => click_program(mut s, name),
         .Moved(at) => { let p = program_here(s, name); p.at = .Some(at); s.prefs.programs.insert(name.clone(), p) },
-        .Ended(why) => { s.programs.running.retain { n => n != name }; s.programs.errors.insert(name.clone(), why.clone()) },
+        .Ended(why) => { s.programs.running.retain { n => n != name }; s.programs.ready.retain { n => n != name }; s.programs.errors.insert(name.clone(), why.clone()) },
     }
     []
 }

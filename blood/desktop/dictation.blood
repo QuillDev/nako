@@ -2,7 +2,11 @@
 namespace nako_desktop
 
 /// `id` names one recording, so what a cancelled one still sends can be told apart.
-pub enum VoiceAsk { Start { id: u64 }, Finish, Cancel }
+pub enum VoiceAsk {
+    Start { id: u64 }, Finish, Cancel,
+    /// Listens for the phrase of a module by name, or for none. It pauses while something is dictated.
+    Listen(str),
+}
 
 pub enum Speaking { Idle, Starting, Recording, Transcribing }
 
@@ -57,8 +61,9 @@ pub fn loudness(pcm: [u8], from: u64) -> f32 {
 }
 
 /// What the owner asked for while recording, if anything.
-priv fn told_to_stop(asks: std.sync.Channel<VoiceAsk>) -> Option<Stopped> {
+priv fn told_to_stop(asks: std.sync.Channel<VoiceAsk>, mut wanted: str) -> Option<Stopped> {
     match asks.try_recv() {
+        .Ok(.Listen(name)) => { wanted = name.clone(); .None },
         .Ok(ask) => .Some(if ask is .Finish { Stopped.Finished } else { Stopped.Cancelled }),
         .Err(why) => if why is .Closed { .Some(Stopped.Cancelled) } else { .None },
     }
@@ -73,29 +78,29 @@ priv fn show_sound(id: u64, mut pcm: std.bytes.Bytes, from: u64, news: std.sync.
 }
 
 /// Records into `pcm` until told to stop.
-priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Stopped
+priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: str) -> Stopped
     needs { std.sys.Process, std.sys.Clock, nako_windows.C } fails { std.sys.IoError, Refused }
 {
     if std.os.target() is .Windows {
         if !nako_windows.open_mic(RATE) { fail Refused { message: "Could not open microphone" } }
         defer nako_windows.close_mic()
-        return hear_mic(id, mut pcm, asks, news) { mut pcm => nako_windows.read_mic(TICK_NS / 1_000_000, mut pcm) }?
+        return hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm => nako_windows.read_mic(TICK_NS / 1_000_000, mut pcm) }?
     }
     let mic = std.sys.spawn_stdout_raw(microphone(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
     defer std.sys.ReadPipeChild.abort(move mic)
-    hear_mic(id, mut pcm, asks, news) { mut pcm =>
+    hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm =>
         try { mic.read_within(mut pcm, TICK_NS)? > 0 } catch { e => e.kind is .TimedOut }
     }?
 }
 
 /// Has `read` add what it hears within a tick to `pcm`, until told to stop. `read` returns false when the microphone is gone.
-priv fn hear_mic(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, read: |mut std.bytes.Bytes| -> bool) -> Stopped
+priv fn hear_mic(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: str, read: |mut std.bytes.Bytes| -> bool) -> Stopped
     needs { std.sys.Clock } fails { Refused }
 {
     let told: u64 = 0
     let from: u64 = 0
     loop {
-        if told_to_stop(asks) is .Some(how) { return how }
+        if told_to_stop(asks, mut wanted) is .Some(how) { return how }
         let had = pcm.len()
         if !read(mut pcm) { fail Refused { message: "The microphone stopped" } }
         if pcm.len() == had { continue }
@@ -108,7 +113,7 @@ priv fn hear_mic(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<Voice
 }
 
 /// Records from the phone's own microphone. Each piece of sound is one tick long.
-priv fn record_on_phone(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Stopped
+priv fn record_on_phone(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: str) -> Stopped
     needs { nako_phone.C } fails { Refused }
 {
     let on = nako_phone.C.microphone(1)
@@ -118,7 +123,7 @@ priv fn record_on_phone(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channe
     let piece: Vec<u8> = Vec.zeroed_u8(8192)
     let from: u64 = 0
     loop {
-        if told_to_stop(asks) is .Some(how) { return how }
+        if told_to_stop(asks, mut wanted) is .Some(how) { return how }
         let got = nako_phone.C.hear(mut piece)
         if got <= 0 { fail Refused { message: "The microphone stopped" } }
         pcm.push_bytes(piece[0..got.to_u64()])
@@ -158,16 +163,21 @@ pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
     heard.transcript.clone()
 }
 
-/// `mic` is held while recording, since two windows share the microphone.
-pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>)
+/// `mic` is held while recording or listening, since two windows share the microphone. `modules` is where modules' files are kept.
+pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, modules: str, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>)
     needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process, nako_windows.C }
 {
-    while (try asks.recv()).ok() is .Some(ask) {
+    // The module whose phrase to listen for, or empty.
+    let wanted: str = ""
+    loop {
+        let next: Option<VoiceAsk> = if wanted.len() > 0 { await_phrase(line, wanted, std.path.join(modules, wanted), asks, news, mic) } else { (try asks.recv()).ok() }
+        let .Some(ask) = next else { return }
+        if ask is .Listen(name) { wanted = name.clone() }
         let .Start { id } = ask else { continue }
         let server = server_on(line)
         let pcm = std.bytes.Bytes.new()
         let item = try {
-            let how = mic.with { mut _held => if nako_phone.C.here() == 1 { record_on_phone(id, mut pcm, asks, news)? } else { record(id, mut pcm, asks, news)? } }
+            let how = mic.with { mut _held => if nako_phone.C.here() == 1 { record_on_phone(id, mut pcm, asks, news, mut wanted)? } else { record(id, mut pcm, asks, news, mut wanted)? } }
             if how is .Cancelled { continue }
             News.Heard { id, text: transcribe(server, pcm)? }
         } catch {

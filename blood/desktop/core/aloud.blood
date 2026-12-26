@@ -1,0 +1,48 @@
+/// When someone talking to a module's figure is done.
+namespace nako_desktop
+
+/// Follows how loud a room is, to tell when a question has ended. Every piece is `PIECE_MS` of sound.
+/// `floor` is below 0 until the first sound, since a muted room is truly 0.
+@derive(Copy)
+pub struct Listening { pub floor: f64 = -1.0, voiced: u64 = 0, quiet: u64 = 0, all: u64 = 0 }
+
+pub const PIECE_MS: u64 = 80
+/// Talk after the phrase before it counts as a question. The end of the phrase itself is shorter.
+priv const TALK_MS: u64 = 320
+priv const PAUSE_MS: u64 = 960
+priv const PATIENCE_MS: u64 = 6000
+priv const LONGEST_MS: u64 = 30_000
+
+@derive(Copy, std.Eq)
+pub enum Heed { Waiting, Asked, Nothing }
+
+/// Learns the room's own noise while nobody is spoken to. It falls at once and rises slowly, so talk doesn't count as noise.
+pub fn Listening.settle(mut l: Listening, rms: f64) { l.floor = if l.floor < 0.0 || rms < l.floor { rms } else { l.floor + (rms - l.floor) * 0.02 } }
+
+/// Hears one more piece after the phrase.
+pub fn Listening.hear(mut l: Listening, rms: f64) -> Heed {
+    l.all += PIECE_MS
+    if rms > std.num.max(l.floor * 3.0, 0.004) { l.voiced += PIECE_MS; l.quiet = 0 } else { l.quiet += PIECE_MS }
+    if l.voiced >= TALK_MS && (l.quiet >= PAUSE_MS || l.all >= LONGEST_MS) { return .Asked }
+    if l.voiced < TALK_MS && l.all >= PATIENCE_MS { return .Nothing }
+    .Waiting
+}
+
+priv fn listen_to(rms: Vec<f64>) -> (Heed, u64) {
+    let l = Listening {}
+    for _ in 0..20 { l.settle(0.002) }
+    for i in 0..rms.len() { let t = l.hear(rms[i]); if !(t is .Waiting) { return (t, i) } }
+    (.Waiting, rms.len())
+}
+
+test "a question ends at a pause, and silence after the phrase asks nothing" {
+    let asked: Vec<f64> = [0.05 for _ in 0..10]
+    for _ in 0..5 { asked.push(0.002) }
+    for _ in 0..10 { asked.push(0.05) }
+    for _ in 0..20 { asked.push(0.002) }
+    assert listen_to(asked) == (Heed.Asked, 36)
+    let tail: Vec<f64> = [0.05, 0.05]
+    for _ in 0..100 { tail.push(0.002) }
+    assert listen_to(tail).0 == .Nothing
+    assert listen_to([0.05 for _ in 0..500]).0 == .Asked
+}

@@ -68,3 +68,13 @@ pub fn speak_piece(reach: Reach, key: str, voice: str, model: str, text: str, ca
     }
     Spoken { audio, chars }
 }
+
+/// One line in the voice calls use, as 48 kHz mono sound of two bytes a sample. Words in square brackets direct it.
+pub fn speak_line(reach: Reach, key: str, voice: str, text: str, cancel: std.tasks.CancelToken) -> Vec<u8>
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { VoiceFailed }
+{
+    let ask = obj([("model_id", t("eleven_v4_turbo")), ("inputs", std.json.Value.parse("[${obj([("text", t(text)), ("voice_id", t(voice))]).encode()}]") ?? .Null), ("settings", obj([("stability", std.json.Value.from_f64(0.5))]))]).encode()
+    let said = ask_voice(reach, key, "v1/text-to-dialogue/with-timestamps?output_format=pcm_48000", .Some(ask), cancel)?
+    let sound = at(said, "audio_base64").as_str() ?? fail VoiceFailed { why: "malformed base64", refused: true }
+    std.enc.base64_decode_vec(std.bytes.of_str(sound), .Standard) ?? fail VoiceFailed { why: "malformed base64", refused: true }
+}

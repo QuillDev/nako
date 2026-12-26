@@ -1,0 +1,81 @@
+/// Listens for a module's phrase, and records the question after it. Nothing leaves this computer before the phrase.
+namespace nako_desktop
+
+/// How long until the microphone or the listener is tried again. Its files may still be downloading.
+priv const TRY_AGAIN_NS: u64 = 5_000_000_000
+priv const TRIES: u64 = 24
+
+/// Listens until something else is asked for, which it returns. `.None` once `asks` closes.
+pub fn await_phrase(line: std.sync.Shared<std.sync.Mutex<Server>>, name: str, folder: str, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>) -> Option<VoiceAsk>
+    needs { Wire, std.sys.Clock, nako_windows.C }
+{
+    let tries: u64 = 0
+    loop {
+        let ready = false
+        let next: Option<VoiceAsk> = mic.with { mut _held =>
+            ready = nako_windows.open_wake(folder) && nako_windows.open_mic(RATE)
+            let got: Option<VoiceAsk> = if ready { hear_room(line, asks, news) } else { .None }
+            nako_windows.close_mic()
+            nako_windows.close_wake()
+            got
+        }
+        if next is .Some(ask) { return .Some(ask.clone()) }
+        if asks.is_closed() { return .None }
+        tries = if ready { 0 } else { tries + 1 }
+        if tries == TRIES { tell(line, server_on(line), news, News.NotSaid { name: name.clone(), error: "Can't listen for “hey Nako”. Check your microphone." }) }
+        match asks.recv_timeout(TRY_AGAIN_NS) { .Ok(ask) => return .Some(ask), .Err(_) => () }
+    }
+}
+
+/// `.None` when the microphone is gone.
+priv fn hear_room(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Option<VoiceAsk>
+    needs { Wire, std.sys.Clock, nako_windows.C }
+{
+    let piece = PIECE_MS * RATE / 1000 * 2
+    let pcm = std.bytes.Bytes.new()
+    let clip = std.bytes.Bytes.new()
+    let room = Listening {}
+    let asking = false
+    defer { if asking { tell(line, server_on(line), news, News.Asked { text: "" }) } }
+    loop {
+        match asks.try_recv() { .Ok(ask) => return .Some(ask), .Err(why) => if why is .Closed { return .None } }
+        if !nako_windows.read_mic(PIECE_MS, mut pcm) { return .None }
+        while pcm.len() >= piece {
+            let heard = pcm.view_of()[0..piece].to_vec()
+            pcm.consume(piece)
+            let rms = rms_of(heard)
+            if !asking {
+                room.settle(rms)
+                if !nako_windows.hear_wake(heard) { continue }
+                asking = true
+                room = Listening { floor: room.floor }
+                clip.clear()
+                tell(line, server_on(line), news, News.Woken(.Hearing))
+                continue
+            }
+            clip.push_bytes(heard)
+            let part = room.hear(rms)
+            if part is .Waiting { continue }
+            asking = false
+            room = Listening { floor: room.floor }
+            let text = ""
+            if part is .Asked {
+                tell(line, server_on(line), news, News.Woken(.Reading))
+                text = (try transcribe(server_on(line), clip)).ok() ?? ""
+            }
+            tell(line, server_on(line), news, News.Asked { text })
+            // What was said meanwhile wasn't meant for her.
+            pcm.clear()
+        }
+    }
+}
+
+priv fn rms_of(pcm: Vec<u8>) -> f64 {
+    let sum = 0.0
+    for i in 0..pcm.len() / 2 {
+        let raw = pcm[i * 2].to_i64() + pcm[i * 2 + 1].to_i64() * 256
+        let x = (if raw > 32767 { raw - 65536 } else { raw }).to_f64() / 32768.0
+        sum += x * x
+    }
+    std.f64.sqrt(sum / (pcm.len() / 2).to_f64())
+}

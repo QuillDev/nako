@@ -437,6 +437,7 @@ pub struct State {
     /// Whether the system's file picker is open.
     pub choosing: bool = false,
     pub notes: Notes = Notes {},
+    pub aloud: Aloud = Aloud {},
     /// Set when `blocks` no longer match the page, so the window rebuilds them before drawing.
     pub stale: bool = true,
     pub expanded: Set<str> = Set.new(),
@@ -1116,6 +1117,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
             let known = s.chats.find_index({ c => c.id == f.session })
             // A new chat isn't listed yet, and a group moves up when one of its chats does.
             let asks: Vec<Ask> = if known is .Some(i) && s.chats[i].group is .None { [] } else { [Ask.List] }
+            aloud_status(mut s, f.session, f.status ?? "")
             if f.session == dive_session(s) { asks.push(read_dive(s, f.session)); return asks }
             // The server sends a chat's own events only to a window that has it open, so this is how the thread in the box hears of them.
             if s.dock.mini.len() > 0 && f.session == s.dock.mini { asks.append_move([read_mini(s), Ask.Overview { group: s.dock.group.clone() }]); return asks }
@@ -1134,11 +1136,12 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
         "alert" => {
             hear_news(mut s, f.session, f.title, f.body)
-            if s.prefs.alerts && !s.focused && !in_panel(s, f.session) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
+            if s.prefs.alerts && !s.focused && !speaks_for(s, f.session) && !in_panel(s, f.session) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
         },
         "session.moved" => {
             for item in mut s.outbox { if item.session == f.from { item.session = f.to.clone() } }
             for name in s.prefs.programs.keys() { let p = program_here(s, name); if p.session == f.from { p.session = f.to.clone(); s.prefs.programs.insert(name.clone(), p) } }
+            if s.aloud.session == f.from { s.aloud.session = f.to.clone() }
             if s.open == f.from {
                 // What was being typed moves along.
                 close_reply(mut s)
@@ -1226,6 +1229,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         },
         .Sent { session: asked, id, delivery } => {
             let session = sent_to(s, id, asked)
+            if s.beside && delivery.status != "stopped" { s.aloud.sent = .Some(session.clone()) }
             if delivery.status == "stopped" { s.outbox.retain { o => o.id != id } }
             for o in mut s.outbox {
                 if o.id == id { o.sent = delivery.status != "queued"; o.row_id = delivery.row_id }
@@ -1255,6 +1259,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Created { delivery } => {
             if created_chat(s.open, delivery) is .Some(session) {
                 if s.own_new { s.owns = .Some(session.clone()) }
+                if s.beside { s.aloud.sent = .Some(session.clone()) }
                 let asks = open_chat(mut s, session.clone())
                 asks.push(Ask.List)
                 return asks
@@ -1397,6 +1402,9 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             if level != s.speech.level { s.speech.falling = level < s.speech.level; s.speech.level = level }
         },
         .Heard { id, text } => if id == s.speech.id && s.speech.phase is .Transcribing { if take_words(mut s, text) { return act(mut s, .Submit) } },
+        .Woken(how) => { if how is .Hearing { hush(mut s) }; s.aloud.wake = how },
+        .Asked { text } => heard_question(mut s, text),
+        .NotSaid { name, error } => s.programs.errors.insert(name, error),
         .NotHeard { id, error } => if id == s.speech.id { s.speech = Dictating { id }; s.error = move error },
         .Instructed { inbox, error } => {
             s.reply_sending = false
@@ -1496,6 +1504,16 @@ pub fn can_send(s: State) -> bool {
     if s.speech.phase is .Recording { return !read_only(s) }
     if !(s.speech.phase is .Idle) { return false }
     (s.draft.trim().len() > 0 || s.attached.len() > 0) && !(s.open.len() == 0 && s.loading) && !read_only(s) && !needs_model(s)
+}
+
+/// Shows a message as on its way to a chat, and asks for it to be sent.
+pub fn send_to(mut s: State, to: str, text: str, files: Vec<str>) -> Ask needs { std.sys.Clock } {
+    s.sends += 1
+    let at = now_secs()
+    let id = "blood-${(at * 1000.0).to_u64()}-${s.sends}"
+    s.outbox.push(Outgoing { session: to.clone(), id: id.clone(), text: text.clone(), at, files: files.clone() })
+    s.stale = true
+    Ask.Send { session: to.clone(), id, text: text.clone(), files: files.clone() }
 }
 
 /// Returns an unsent message to the chat's box, unless something else was typed since.
@@ -1637,12 +1655,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             }
             let to = answering(s)
             if to == s.open && files.len() == 0 && is_command(s, text) { return [Ask.Run { session: s.open.clone(), text }] }
-            s.sends += 1
-            let at = now_secs()
-            let id = "blood-${(at * 1000.0).to_u64()}-${s.sends}"
-            s.outbox.push(Outgoing { session: to.clone(), id: id.clone(), text: text.clone(), at, files: files.clone() })
-            s.stale = true
-            return [Ask.Send { session: to, id, text, files }]
+            return [send_to(mut s, to, text, files)]
         },
         .SendNow(id) => {
             if s.hurried.contains(s.page.session) { return [] }

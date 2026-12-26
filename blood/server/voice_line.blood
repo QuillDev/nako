@@ -1,0 +1,58 @@
+/// What a module's figure says about a chat: that work started, then how it ended. The chat keeps the detail.
+namespace nako_server
+
+/// Lines of the chat the model sees, and how much of each.
+priv const VOICE_ROWS: i64 = 12
+priv const VOICE_ROW_CHARS: u64 = 6000
+/// The most she says at once, also when asked for more.
+priv const VOICE_LINE_CHARS: u64 = 600
+/// The most she says when work starts. Anything longer is an answer, which comes at the end.
+priv const VOICE_START_CHARS: u64 = 120
+
+priv fn known_moment(moment: str) -> bool { moment == "start" || moment == "done" || moment == "failed" || moment == "needs" }
+
+/// What the model reads: who said what, and what just happened. `asked` is what waits for the owner.
+priv fn voice_about(rows: Vec<(str, str)>, moment: str, asked: str) -> str {
+    let out = "[chat so far]\n"
+    for (role, text) in rows {
+        let short = nako_agent.text.head_chars(text, VOICE_ROW_CHARS)
+        out.push("${if role == "user" { "Owner" } else { "You" }}: $short\n\n")
+    }
+    out.push("[now]\n")
+    out.push(match moment {
+        "start" => "You just started working on the owner's last message and don't have the answer yet. Say only what you're checking, in under twelve words.",
+        "failed" => "Your work on the owner's last message stopped with an error.",
+        "needs" => "You can't go on until the owner answers this: $asked",
+        _ => "You finished. Your last message above is the full answer, and the owner can read it in the chat.",
+    })
+    out
+}
+
+/// The model's line, never the chat's own text. A plain sentence stands in when there is none.
+priv fn voice_line(said: Option<str>, moment: str) -> str {
+    let words = voice_words(said ?? "")
+    if words != "" && !(moment == "start" && nako_agent.text.count_chars(words) > VOICE_START_CHARS) {
+        if nako_agent.text.count_chars(words) <= VOICE_LINE_CHARS { return words }
+        let kept = nako_agent.text.trim(whole_sentences(nako_agent.text.head_chars(words, VOICE_LINE_CHARS)))
+        if kept != "" { return kept }
+    }
+    match moment { "start" => "On it.", "failed" => "That hit an error. It's in the chat.", "needs" => "I need you for a second. It's in the chat.", _ => "I've answered in the chat." }
+}
+
+test "the model is told what happened, and an open question reaches it" {
+    let rows: Vec<(str, str)> = [("user", "Is the build green?"), ("assistant", "Yes, all 40 checks passed.")]
+    let done = voice_about(rows, "done", "")
+    assert done.contains("Owner: Is the build green?") && done.contains("You: Yes, all 40 checks passed.") && done.contains("You finished.")
+    assert voice_about(rows, "needs", "Deploy it?").contains("Deploy it?")
+}
+
+test "a long or missing line never turns into a reading of the chat" {
+    assert voice_line(.Some("Yep, it's green."), "done") == "Yep, it's green."
+    assert voice_line(.None, "done") == "I've answered in the chat."
+    assert voice_line(.Some("  "), "start") == "On it."
+    assert voice_line(.Some("The biggest was the Boost one. ".repeat(5)), "start") == "On it."
+    let long = "It went fine. ".repeat(100)
+    let said = voice_line(.Some(long), "done")
+    assert said.len() <= 600 && said.ends_with("fine.")
+    assert voice_line(.Some("word ".repeat(300)), "failed") == "That hit an error. It's in the chat."
+}

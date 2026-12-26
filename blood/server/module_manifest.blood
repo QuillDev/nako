@@ -26,7 +26,7 @@ pub struct ClientProgram { pub platform: str, pub file: str }
 
 priv const CLIENT_PLATFORMS: [str; 3] = ["windows-x64", "macos-arm64", "linux-x64"]
 /// What a client part may ask the app for.
-priv const CLIENT_CAN: [str; 3] = ["chat", "chats", "channels"]
+priv const CLIENT_CAN: [str; 5] = ["chat", "chats", "channels", "voice", "wake"]
 
 pub struct Manifest { pub name: str, pub title: str, pub version: str, pub run: Vec<str>, pub can: Vec<str>, pub fields: Vec<FieldSpec>, pub tools: Vec<ModuleTool>, pub timers: Vec<ModuleTimer>, pub service: Option<ModuleService> = .None, pub client: Option<ModuleClient> = .None }
 

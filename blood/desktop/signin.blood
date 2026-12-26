@@ -233,6 +233,7 @@ priv fn clear_login(mut s: State) {
     if !(old.app is .Preparing) { s.app = old.app.clone() }
     s.app_version = old.app_version.clone()
     s.app_at = old.app_at
+    end_aloud(mut s, old.aloud)
     s.updates_on = old.updates_on
     s.server = Server { url: "", token: "", cookie: "", turn: old.server.turn + 1 }
     s.prefs = Prefs { origin: old.origin.clone(), cookie: "", last_chat: "", dismissed: Map.new(), ..old.prefs }

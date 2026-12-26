@@ -1,0 +1,136 @@
+/// The figure of a module talking: it says briefly how work goes in the module's voice, and hears its phrase.
+namespace nako_desktop
+
+/// When she speaks: once work is under way, and when it ends or needs the owner.
+pub enum Moment { Start, Done, Failed, Needs }
+
+/// `name` is the module whose voice it is. A line from before the last hush, by `round`, isn't played.
+pub struct SayAsk { pub name: str, pub round: u64, pub session: str, pub moment: Moment }
+
+pub enum Wake { Off, Waiting, Hearing, Reading }
+
+pub struct Aloud {
+    /// The chat last talked to through the figure, or empty.
+    pub session: str = "",
+    /// Whether its turn still owes an outcome.
+    pub open: bool = false,
+    pub round: u64 = 1,
+    /// Set when what is playing should stop.
+    pub hush: bool = false,
+    pub asks: Vec<SayAsk> = [],
+    pub wake: Wake = .Off,
+    /// Set while the panel records, which needs the microphone.
+    pub rest: bool = false,
+    /// What was asked out loud, and the module it was asked of, until the panel's app sends it.
+    pub heard: Option<(str, str)> = .None,
+    /// In the panel's app, the chat that just got a message.
+    pub sent: Option<str> = .None,
+    /// The folder last sent to the listener, or empty while it is off.
+    wake_in: str = "",
+}
+
+/// The running program that may do `what`, when its module's switch `setting` is on.
+priv fn turned_on(s: State, what: str, setting: str) -> Option<str> {
+    for n in s.programs.running {
+        if !can_here(s, n, what) { continue }
+        for m in s.offered { if m.name == n && m.settings.lookup(setting) is .Some(v) && v.as_bool() == .Some(true) { return .Some(n.clone()) } }
+    }
+    .None
+}
+
+/// Stops the voice.
+pub fn hush(mut s: State) {
+    s.aloud.round += 1
+    s.aloud.hush = true
+    s.aloud.asks = []
+}
+
+priv fn say_when(mut s: State, moment: Moment) {
+    if turned_on(s, "voice", "speak") is .Some(name) { s.aloud.asks.push(SayAsk { name, round: s.aloud.round, session: s.aloud.session.clone(), moment: moment.clone() }) }
+}
+
+/// Has her speak about what comes of the message `session` just got.
+pub fn follow_aloud(mut s: State, session: str) {
+    hush(mut s)
+    s.aloud.session = session.clone()
+    s.aloud.open = true
+    say_when(mut s, .Start)
+}
+
+/// Carries over what a new login must still turn off.
+pub fn end_aloud(mut s: State, old: Aloud) { s.aloud = Aloud { round: old.round + 1, hush: true, wake_in: old.wake_in.clone() } }
+
+/// Speaks once when a turn ends or stops for the owner, also a later one that picks up finished background work.
+pub fn aloud_status(mut s: State, session: str, status: str) {
+    if s.aloud.session.len() == 0 || session != s.aloud.session { return }
+    if status == "working" { s.aloud.open = true; return }
+    if !s.aloud.open { return }
+    s.aloud.open = false
+    match status { "done" => say_when(mut s, .Done), "failed" => say_when(mut s, .Failed), "needs you" => say_when(mut s, .Needs), _ => () }
+}
+
+/// Whether she speaks for this chat, so a notification would say it twice.
+pub fn speaks_for(s: State, session: str) -> bool { session.len() > 0 && session == s.aloud.session && turned_on(s, "voice", "speak").is_some() }
+
+/// Turns the listener on or off to match the settings.
+pub fn poll_wake(mut s: State) {
+    let name = if s.linked && dictation_ready(s) { turned_on(s, "wake", "wake") ?? "" } else { "" }
+    if s.aloud.rest || !s.programs.ready.contains(name) || !can_here(s, name, "chat") { name = "" }
+    if name == s.aloud.wake_in { return }
+    s.aloud.wake_in = name.clone()
+    s.aloud.wake = if name.len() > 0 { .Waiting } else { .Off }
+    s.voice_asks.push(.Listen(name))
+}
+
+/// Keeps what was asked out loud for the panel's app.
+pub fn heard_question(mut s: State, text: str) {
+    if !(s.aloud.wake is .Off) { s.aloud.wake = .Waiting }
+    let name = turned_on(s, "wake", "wake") ?? return
+    if text.trim().len() > 0 { s.aloud.heard = .Some((name, text.trim())) }
+}
+
+/// Sends what was asked out loud to the program's own chat, or starts that chat. For the panel's app.
+pub fn ask_own(mut s: State, text: str) -> Vec<Ask> needs { std.sys.Clock } {
+    // The chat is still being made.
+    if s.own.len() == 0 && s.own_new && s.loading { return [] }
+    let asks = act_panel(mut s, .Own)
+    if s.own.len() > 0 { let to = s.own.clone(); asks.push(send_to(mut s, to, text, [])); return asks }
+    s.loading = true
+    asks.push(Ask.Create { text: text.clone(), files: [], model: .None, temporary: false })
+    asks
+}
+
+/// Passes on what to say, and stops the sound when asked.
+pub fn turn_aloud(mut s: State, says: std.sync.Channel<SayAsk>) needs { nako_windows.C } {
+    if s.aloud.hush { s.aloud.hush = false; while says.try_recv() is .Ok(_) {}; nako_windows.hush(s.aloud.round) }
+    for ask in std.mem.replace(mut s.aloud.asks, []) { let _ = says.send(ask.clone()) }
+}
+
+/// How often to look whether work has started, and how many times.
+priv const START_LOOK_NS: u64 = 2_000_000_000
+priv const START_LOOKS: u64 = 150
+
+/// Fetches each line's sound and plays it. News that work started is dropped once something newer is to be said.
+pub fn answer_says(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<SayAsk>, news: std.sync.Channel<News>)
+    needs { Wire, std.sys.Clock, nako_windows.C }
+{
+    let looks: u64 = 0
+    let next: Option<SayAsk> = (try asks.recv()).ok()
+    while next is .Some(ask) {
+        let start = ask.moment is .Start
+        let again = false
+        if !(start && asks.len() > 0) {
+            let server = server_on(line)
+            try {
+                let moment = match ask.moment { .Start => "start", .Done => "done", .Failed => "failed", .Needs => "needs" }
+                let q = http.ClientRequest.post("${server.url}/api/modules/${segment(ask.name)}/speak?session=${segment(ask.session)}&moment=$moment")
+                let pcm = call_bytes(server, q)?
+                if pcm.len() == 0 { again = start && looks < START_LOOKS } else if !(start && asks.len() > 0) { let _ = nako_windows.say(ask.round, pcm) }
+            } catch { Refused { message, .. } => tell(line, server, news, News.NotSaid { name: ask.name.clone(), error: message }) }
+        }
+        if again {
+            looks += 1
+            match asks.recv_timeout(START_LOOK_NS) { .Ok(newer) => { looks = 0; next = .Some(newer) }, .Err(_) => { if asks.is_closed() { return } } }
+        } else { looks = 0; next = (try asks.recv()).ok() }
+    }
+}

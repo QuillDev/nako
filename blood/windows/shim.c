@@ -366,3 +366,72 @@ int32_t nako_windows_light(void) {
     LSTATUS r = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &on, &size);
     return r != ERROR_SUCCESS || on != 0;
 }
+
+// The speaker, for 48 kHz 16-bit mono sound. Lines queue behind each other. A line from before the last hush isn't played.
+typedef struct line { WAVEHDR head; struct line *next; } line;
+static SRWLOCK speaking = SRWLOCK_INIT; static HWAVEOUT speaker; static line *lines; static int64_t quiet_until;
+
+static void drop_played(void) {
+    while (lines && (lines->head.dwFlags & WHDR_DONE)) {
+        line *l = lines;
+        lines = l->next;
+        waveOutUnprepareHeader(speaker, &l->head, sizeof l->head);
+        free(l);
+    }
+}
+
+int32_t nako_windows_say(int64_t round, const uint8_t *pcm, size_t n) {
+    static const WAVEFORMATEX as = { WAVE_FORMAT_PCM, 1, 48000, 96000, 2, 16, 0 };
+    int ok = 0;
+    line *l = n && n < (1u << 28) ? calloc(1, sizeof *l + n) : NULL;
+    if (!l) return 0;
+    memcpy(l + 1, pcm, n);
+    l->head.lpData = (LPSTR)(l + 1);
+    l->head.dwBufferLength = (DWORD)n;
+    AcquireSRWLockExclusive(&speaking);
+    drop_played();
+    if (round >= quiet_until) {
+        // Opened anew after a pause, so it follows the speaker Windows uses now.
+        if (!lines && speaker) { waveOutClose(speaker); speaker = NULL; }
+        if (speaker || waveOutOpen(&speaker, WAVE_MAPPER, &as, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+            ok = waveOutPrepareHeader(speaker, &l->head, sizeof l->head) == MMSYSERR_NOERROR;
+            if (ok && waveOutWrite(speaker, &l->head, sizeof l->head) != MMSYSERR_NOERROR) { waveOutUnprepareHeader(speaker, &l->head, sizeof l->head); ok = 0; }
+        } else speaker = NULL;
+    }
+    if (ok) { line **end = &lines; while (*end) end = &(*end)->next; *end = l; }
+    ReleaseSRWLockExclusive(&speaking);
+    if (!ok) free(l);
+    return ok;
+}
+
+void nako_windows_hush(int64_t round) {
+    AcquireSRWLockExclusive(&speaking);
+    quiet_until = round;
+    if (speaker) { waveOutReset(speaker); drop_played(); }
+    ReleaseSRWLockExclusive(&speaking);
+}
+
+// A module's `wake.dll`, which hears one phrase. Only the thread that records uses it.
+static HMODULE ear; static int32_t (*ear_hear)(const int16_t *, int32_t); static void (*ear_close)(void);
+
+void nako_windows_wake_close(void) {
+    if (ear) { if (ear_close) ear_close(); FreeLibrary(ear); }
+    ear = NULL; ear_hear = NULL; ear_close = NULL;
+}
+
+int32_t nako_windows_wake_open(const uint8_t *folder, size_t n) {
+    wchar_t *at = wide(folder, n), file[2048];
+    nako_windows_wake_close();
+    // What it needs is looked for beside it first. Windows has an older onnxruntime.dll of its own.
+    if (at && swprintf(file, 2048, L"%ls\\wake.dll", at) > 0) ear = LoadLibraryExW(file, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    int32_t (*start)(const char *) = ear ? (int32_t (*)(const char *))(void *)GetProcAddress(ear, "wake_open") : NULL;
+    if (ear) { ear_hear = (int32_t (*)(const int16_t *, int32_t))(void *)GetProcAddress(ear, "wake_hear"); ear_close = (void (*)(void))(void *)GetProcAddress(ear, "wake_close"); }
+    char *plain = calloc(n + 1, 1);
+    if (plain) memcpy(plain, folder, n);
+    int ok = start && ear_hear && ear_close && plain && start(plain) == 1;
+    free(plain); free(at);
+    if (!ok) nako_windows_wake_close();
+    return ok;
+}
+
+int32_t nako_windows_wake_hear(const uint8_t *pcm, size_t n) { return ear_hear ? ear_hear((const int16_t *)(const void *)pcm, (int32_t)(n / 2)) : 0; }

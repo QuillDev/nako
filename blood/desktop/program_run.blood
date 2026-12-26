@@ -114,6 +114,7 @@ pub fn answer_programs(line: std.sync.Shared<std.sync.Mutex<Server>>, home: str,
                     let failed = try {
                         let folder = install_program(server, home, p)?
                         all.push_linear(start_program(folder, p, server.turn)?)
+                        tell(line, server, news, News.Program { name: p.name.clone(), what: .Started })
                         ""
                     } catch {
                         Refused { message, .. } => message,

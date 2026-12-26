@@ -45,7 +45,9 @@ pub struct Programs {
 }
 
 /// This computer, as a module names it.
-priv fn platform() -> str { if std.os.target() is .Windows { "windows-x64" } else { "linux-x64" } }
+priv fn platform() -> str {
+    match std.os.target() { .Windows => "windows-x64", .MacOs => "macos-arm64", _ => "linux-x64" }
+}
 
 /// The program a module that is on has for this computer.
 pub fn program_of(m: ModuleInfo) -> Option<str> {

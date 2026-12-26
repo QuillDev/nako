@@ -32,6 +32,7 @@ priv fn play_some(mut speaker: std.sys.IoChild, mut waiting: Vec<Vec<u8>>, mut a
 
 priv fn run_call(id: u64, asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process } fails { Refused } {
     if std.os.target() is .Windows { fail Refused { message: "Calls aren't available on Windows yet." } }
+    if std.os.target() is .MacOs { fail Refused { message: "Calls aren't available on macOS yet." } }
     let mic = try { std.sys.spawn_stdout_raw(listener(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })? } catch {
         _ => fail Refused { message: "Could not start pacat for microphone input." },
     }

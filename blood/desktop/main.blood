@@ -290,7 +290,7 @@ priv fn load_icon(mut s: State, mut sh: ui.Window, name: str, body: str) needs {
 priv fn open_link(url: str) -> bool needs { std.sys.Process, nako_windows.C } {
     if !url.starts_with("https://") && !url.starts_with("http://") { return false }
     if std.os.target() is .Windows { return nako_windows.open_link(url) }
-    let ran = (try std.sys.run_bytes(std.sys.Command { program: "xdg-open", args: [url.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
+    let ran = (try std.sys.run_bytes(std.sys.Command { program: if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, args: [url.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
     // A browser started by this call may still be running when the time is up.
     ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
 }

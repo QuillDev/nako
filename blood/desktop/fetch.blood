@@ -67,7 +67,7 @@ pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Pro
     }
     fn show(path: str) -> bool {
         if std.os.target() is .Windows { return nako_windows.show_file(path.replace("/", "\\")) }
-        let ran = (try std.sys.run_bytes(std.sys.Command { program: "xdg-open", args: [std.path.parent(path) ?? "."], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
+        let ran = (try std.sys.run_bytes(std.sys.Command { program: if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, args: [std.path.parent(path) ?? "."], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
         ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
     }
 }

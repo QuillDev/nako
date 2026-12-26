@@ -21,7 +21,7 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 
 ## TLS
 
-Open requests with `nako_tls.open` and sockets with `nako_tls.Link.open`, which takes ws and wss, under `nako_tls.OpenSsl("")`. A connection that outlives its call needs `OpenSsl.Over` with a table the caller keeps. `http.HttpStream.open` also works there, but can't be stopped while it connects and refuses IPv6. Building needs OpenSSL's headers (`libssl-dev`).
+Open requests with `nako_tls.open` and sockets with `nako_tls.Link.open`, which takes ws and wss, under `nako_tls.OpenSsl("")`. A connection that outlives its call needs `OpenSsl.Over` with a table the caller keeps. `http.HttpStream.open` also works there, but can't be stopped while it connects and refuses IPv6. Building needs `libssl-dev` on Linux or Homebrew OpenSSL under `/opt/homebrew` on Apple silicon. The Mac app also needs those OpenSSL libraries at runtime.
 
 - The certificate, its dates and the host are always checked, with TLS 1.2 or newer. Nothing falls back to http, and redirects are returned, not followed.
 - Trusted authorities come from the system's list at a fixed path. `OPENSSL_CONF`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are ignored. Without a list, every connection is refused.

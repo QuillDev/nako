@@ -1,0 +1,162 @@
+namespace nako_sqlite
+
+/// SQLite is built with SQLITE_THREADSAFE=1. Each connection sits behind a lock.
+pub shareable extern service C {
+    priv fn open_v2(path: std.ffi.CStr, mut db: i64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close(db: i64) -> i32 = "sqlite3_close_v2";
+    priv fn extended_codes(db: i64, on: i32) -> i32 = "sqlite3_extended_result_codes";
+    priv fn busy_timeout(db: i64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    priv fn sleep(ms: i32) -> i32 = "sqlite3_sleep";
+    priv fn exec(db: i64, query: std.ffi.CStr, callback: u64, arg: u64, error: u64) -> i32 = "sqlite3_exec";
+    priv fn prepare_v2(db: i64, query: std.ffi.CStr, n: i32, mut st: i64, mut tail: u64) -> i32 = "sqlite3_prepare_v2";
+    priv fn code(db: i64) -> i32 = "sqlite3_extended_errcode";
+    priv fn error_at(db: i64) -> i32 = "sqlite3_error_offset";
+    priv fn message(db: i64) -> u64 = "sqlite3_errmsg";
+    priv fn params(st: i64) -> i32 = "sqlite3_bind_parameter_count";
+    priv fn bind_null(st: i64, i: i32) -> i32 = "sqlite3_bind_null";
+    priv fn bind_int(st: i64, i: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    priv fn bind_real(st: i64, i: i32, v: f64) -> i32 = "sqlite3_bind_double";
+    priv fn bind_text(st: i64, i: i32, @ptr s: [u8], n: u64, destroy: i64, encoding: u8) -> i32 = "sqlite3_bind_text64";
+    priv fn bind_blob(st: i64, i: i32, @ptr s: [u8], n: u64, destroy: i64) -> i32 = "sqlite3_bind_blob64";
+    priv fn bind_zero(st: i64, i: i32, n: i32) -> i32 = "sqlite3_bind_zeroblob";
+    priv fn step(st: i64) -> i32 = "sqlite3_step";
+    priv fn finalize(st: i64) -> i32 = "sqlite3_finalize";
+    priv fn columns(st: i64) -> i32 = "sqlite3_column_count";
+    priv fn cell_type(st: i64, c: i32) -> i32 = "sqlite3_column_type";
+    priv fn cell_int(st: i64, c: i32) -> i64 = "sqlite3_column_int64";
+    priv fn cell_real(st: i64, c: i32) -> f64 = "sqlite3_column_double";
+    priv fn cell_size(st: i64, c: i32) -> i32 = "sqlite3_column_bytes";
+    priv fn cell_blob(st: i64, c: i32) -> u64 = "sqlite3_column_blob";
+    priv fn name(st: i64, c: i32) -> u64 = "sqlite3_column_name";
+    priv fn autocommit(db: i64) -> i32 = "sqlite3_get_autocommit";
+    priv fn changes(db: i64) -> i64 = "sqlite3_changes64";
+    priv fn total_changes(db: i64) -> i64 = "sqlite3_total_changes64";
+    priv fn authorizer(db: i64, callback: std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>, arg: u64) -> i32 = "sqlite3_set_authorizer";
+    priv fn progress(db: i64, steps: i32, callback: std.ffi.CFn<fn(i64) -> i32>, arg: i64) = "sqlite3_progress_handler";
+    @c_symbol("nako_sqlite_guard") priv fn guard() -> std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>
+    @c_symbol("nako_sqlite_past") priv fn past() -> std.ffi.CFn<fn(i64) -> i32>
+
+    priv fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod";
+    priv fn clock(id: i32, mut time: std.os.Timespec) -> i32 = "clock_gettime";
+    priv fn copy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn length(s: u64) -> u64 = "strlen";
+    priv fn compare(s: u64, other: std.ffi.CStr) -> i32 = "strcmp";
+}
+
+priv fn now_ms() -> i64 needs { C } {
+    let time = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = C.clock(std.os.CLOCK_MONOTONIC, mut time)
+    time.sec * 1000 + time.nsec / 1_000_000
+}
+
+@c_fn("nako_sqlite_past")
+pub fn past(end: i64) -> i32 { provide { C } { if now_ms() >= end { 1 } else { 0 } } }
+
+/// Deny ATTACH, DETACH and all but the data_version PRAGMA that FTS5 reads.
+@c_fn("nako_sqlite_guard")
+pub fn guard(_arg: u64, op: i32, name: u64, _value: u64, _db: u64, _via: u64) -> i32 {
+    if op == 24 || op == 25 { return 1 }
+    if op != 19 { return 0 }
+    provide { C } {
+        if name != 0 && C.compare(name, c"data_version") == 0 { 0 } else { 1 }
+    }
+}
+
+priv const READ_ONLY: i32 = 0x01
+priv const READ_WRITE_CREATE: i32 = 0x02 | 0x04
+priv const URI: i32 = 0x40
+priv const FULL_MUTEX: i32 = 0x10000
+
+/// Return a handle or the negative SQLite error, even if open allocated a handle before failing.
+priv fn opened(db: i64, code: i32) -> i64 needs { C } {
+    if code == 0 { return db }
+    let _ = C.close(db)
+    0 - code.to_i64()
+}
+
+/// Takes only the write lock, without waiting or changing journal mode. Close to release it.
+pub fn C.lock(path: [u8]) -> i64 needs { C } {
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_bytes(path) ?? return -14
+        let db: i64 = 0
+        let code = C.open_v2(file, mut db, READ_WRITE_CREATE | FULL_MUTEX, 0)
+        if code == 0 { code = exec(db, c"BEGIN IMMEDIATE") }
+        return opened(db, code)
+    }
+}
+
+priv fn exec(db: i64, query: std.ffi.CStr) -> i32 needs { C } { C.exec(db, query, 0, 0, 0) }
+
+/// SQLite can return busy immediately here. Retry before installing its own busy timeout.
+priv fn enable_wal(db: i64) -> i32 needs { C } {
+    let end = now_ms() + BUSY_MS.to_i64()
+    loop () {
+        let code = exec(db, c"PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL")
+        if code % 256 != 5 || now_ms() >= end { return code }
+        let _ = C.sleep(20)
+        continue()
+    }
+}
+
+priv fn open_db(path: str, read_only: bool) -> i64 needs { C } {
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) ?? return -14
+        let db: i64 = 0
+        let mode = if read_only { READ_ONLY } else { READ_WRITE_CREATE }
+        let code = C.open_v2(file, mut db, mode | FULL_MUTEX, 0)
+        if code != 0 { return opened(db, code) }
+        let _ = C.extended_codes(db, 1)
+        if read_only {
+            code = exec(db, c"PRAGMA query_only = ON")
+        } else if path != ":memory:" {
+            let _ = C.chmod(file, 0x180) // 0600
+            code = enable_wal(db)
+        }
+        if code == 0 { code = C.busy_timeout(db, BUSY_MS) }
+        if code == 0 { code = exec(db, c"PRAGMA foreign_keys = ON") }
+        return opened(db, code)
+    }
+}
+
+priv fn copy_bytes(src: u64, n: u64) -> Vec<u8> needs { C } {
+    let b = Vec.zeroed_u8(n)
+    if src != 0 && n != 0 { let _ = C.copy(mut b, src, n) }
+    b
+}
+
+priv fn copy_string(src: u64) -> Vec<u8> needs { C } {
+    if src == 0 { return [] }
+    copy_bytes(src, C.length(src))
+}
+
+priv fn column_name(st: i64, c: i32) -> str needs { C } {
+    std.text.from_utf8_lossy(copy_string(C.name(st, c)))
+}
+
+/// SQLite stops reading SQL at the first NUL.
+priv fn sql_text(query: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } {
+    let n = std.bytes.find_byte(query, 0, query.len(), 0)
+    std.ffi.CStr.from_str(query[0..n])?
+}
+
+/// Scratch searches use only the first statement; sql.Db requires that nothing
+/// but separators follow it, even after a NUL.
+priv fn prepare(db: i64, query: str, first_only: bool) -> i64 needs { C } {
+    if query.len() > 0x7fffffff { return 0 }
+    provide { std.mem.Arena } {
+        let text = sql_text(query) ?? return 0
+        let st: i64 = 0
+        let tail: u64 = 0
+        if C.prepare_v2(db, text, text.len().to_i32(), mut st, mut tail) != 0 { return 0 }
+        if !first_only {
+            let used = tail - text.as_ptr()
+            for i in used..query.len() {
+                match query.byte(i) {
+                    0 | 9 | 10 | 13 | 32 | 59 => {}
+                    _ => { let _ = C.finalize(st); return -1 }
+                }
+            }
+        }
+        return st
+    }
+}

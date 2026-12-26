@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds, tests and publishes the newest commit on develop, unless it is already out.
-# --dry-run stops before publishing.
+# --dry-run only builds the server and web bundle, without signing or publishing.
 set -euo pipefail
 umask 077
 source=${NAKO_BLOOD_SOURCE:-git@github.com:QuillDev/nako.git}
@@ -26,8 +26,33 @@ git submodule update --init --checkout -- nako-blood-ui blood-ui-windows
 bash sqlite/fetch.sh
 blood pkg fetch
 blood test
-blood build nako_server.main -o "$state/nako"
-bash web/build.sh
+
+# Only queue apps whose inputs have changed since their last successful upload.
+apps=()
+if [[ ${1:-} != --dry-run ]]; then
+  shared=(blood/{desktop,nako-blood-ui,blood-ui-windows,media,phone,tls,tray,package.lock,release/publish-app.sh})
+  if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app")" "$head" -- "${shared[@]}" blood/{android,release/android.sh}; then
+    apps+=(android)
+  fi
+  if [[ ! -f $state/windows ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/windows")" "$head" -- "${shared[@]}" blood/{windows,release/windows.sh}; then
+    apps+=(windows)
+  fi
+fi
+
+# Keep the release lock until every builder has stopped, including on failure.
+stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
+blood build nako_server.main -o "$state/nako" &
+pids=("$!")
+bash web/build.sh &
+pids+=("$!")
+for app in "${apps[@]}"; do
+  bash "release/$app.sh" "$version" --stage "$stage" &
+  pids+=("$!")
+done
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+if (( failed )); then echo "build failed, nothing published" >&2; exit 1; fi
+
 rm -rf "$state/out"
 bash release/package.sh "$state/nako" "$version" "$state/out"
 [[ ${1:-} == --dry-run ]] && { echo "built $state/out"; exit 0; }
@@ -37,17 +62,12 @@ gh release edit "$tag" -R "$gh_repo" --title "Nako Blood nightly $version" >/dev
 gh release view "$tag" -R "$gh_repo" --json assets -q '.assets[].name' | grep '^nako-blood-' | sort | head -n -3 |
   while read -r old; do gh release delete-asset "$tag" "$old" -R "$gh_repo" --yes; done
 echo "published $version"
-# The Android app goes out after the server, and only when something in it changed.
-app=(blood/{android,desktop,nako-blood-ui,blood-ui-windows,media,phone,tls,tray,package.lock,release/android.sh,release/publish-app.sh})
-if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app")" "$head" -- "${app[@]}"; then
-  bash release/android.sh "$version"
-  echo "$head" >"$state/app"
-  echo "published the Android app $version"
-fi
-# So does the Windows app.
-app=(blood/{desktop,nako-blood-ui,blood-ui-windows,media,phone,tls,tray,windows,package.lock,release/windows.sh,release/publish-app.sh})
-if [[ ! -f $state/windows ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/windows")" "$head" -- "${app[@]}"; then
-  bash release/windows.sh "$version"
-  echo "$head" >"$state/windows"
-  echo "published the Windows app $version"
-fi
+
+# Publish the staged apps only once their server is available.
+for app in "${apps[@]}"; do
+  bash "release/$app.sh" "$version" --publish "$stage"
+  marker=$app
+  if [[ $app == android ]]; then marker=app; fi
+  echo "$head" >"$state/$marker"
+  echo "published the ${app^} app $version"
+done

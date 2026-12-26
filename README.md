@@ -21,7 +21,7 @@ Nako is a personal AI agent that lives on your own machine. She uses tools, reme
 Run this in PowerShell (no admin rights needed):
 
 ```powershell
-irm https://raw.githubusercontent.com/QuillDev/nako/develop/blood/windows/install.ps1 | iex
+irm https://nako.bot/install.ps1 | iex
 ```
 
 Installs Nako, adds a Start menu shortcut, and opens it. Future updates happen automatically inside the app.

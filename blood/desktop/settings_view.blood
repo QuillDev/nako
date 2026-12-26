@@ -883,7 +883,7 @@ pub fn draw_settings(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let alone = narrow(v.width())
     v.col("settings", ui.Box { h: .Fill }) { mut v =>
         v.row("head", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
-            if !side_shown(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
+            if !side_docked(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
             if alone && !s.tab_list { icon_button(s, mut v, "list", "chevron_left", "All settings", .TabList) }
             line_in(mut v, "title", "Settings", 14.0, SANS_MEDIUM, TEXT)
             icon_button(s, mut v, "reload", "refresh", "Refresh settings page", .ReloadTab)

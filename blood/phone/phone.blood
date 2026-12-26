@@ -26,6 +26,8 @@ pub shareable service C {
     fn front() -> i32;
     /// How many times Back was pressed.
     fn backs() -> i32;
+    /// The last sideways swipe: how many there were, 0 while it goes on, 1 once lifted or 2 when taken away, how far it went in sixteenths of a point, and when in milliseconds.
+    fn swipe(mut out: [i32]);
 }
 
 pub layer C.Desktop: C {
@@ -41,6 +43,7 @@ pub layer C.Desktop: C {
     fn leave() -> i32 { 0 }
     fn front() -> i32 { 1 }
     fn backs() -> i32 { 0 }
+    fn swipe(mut _out: [i32]) {}
 }
 
 pub shareable extern service Native {
@@ -56,6 +59,7 @@ pub shareable extern service Native {
     pub fn leave() -> i32 = "nako_phone_leave";
     pub fn front() -> i32 = "nako_phone_front";
     pub fn backs() -> i32 = "nako_phone_backs";
+    pub fn swipe(mut out: [i32]) = "nako_phone_swipe";
 }
 
 pub layer C.Android: C needs { Native } {
@@ -71,4 +75,5 @@ pub layer C.Android: C needs { Native } {
     fn leave() -> i32 { Native.leave() }
     fn front() -> i32 { Native.front() }
     fn backs() -> i32 { Native.backs() }
+    fn swipe(mut out: [i32]) { Native.swipe(mut out) }
 }

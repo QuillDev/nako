@@ -7,6 +7,7 @@ const JNI_VERSION: i32 = 0x00010006
 struct Phone {
     vm: u64, class: u64, leaving: i32
     started: bool, front: i32, light: i32, backs: i32
+    swipe: [i32; 4]
 }
 
 extern service Activity {
@@ -159,6 +160,9 @@ pub fn event(_env: u64, _class: u64, kind: i32, mods: i32, a: i32, b: i32) {
 @export("Java_bot_nako_blood_Phone_back") pub fn back(_env: u64, _class: u64) {
     provide { std.Unsafe } { provide { Activity } { phone { mut p => p.backs += 1 } } }
 }
+@export("Java_bot_nako_blood_Phone_swipe") pub fn swiped(_env: u64, _class: u64, serial: i32, phase: i32, dx: i32, at: i32) {
+    provide { std.Unsafe } { provide { Activity } { phone { mut p => p.swipe = [serial, phase, dx, at] } } }
+}
 
 @export("ui_android_on_field") pub fn field(active: bool) {
     provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"onField", active) } }
@@ -214,4 +218,7 @@ pub fn event(_env: u64, _class: u64, kind: i32, mods: i32, a: i32, b: i32) {
 }
 @export("nako_phone_backs") pub fn backs() -> i32 {
     provide { std.Unsafe } { provide { Activity } { phone { mut p => p.backs } } }
+}
+@export("nako_phone_swipe") pub fn swipe(mut out: [i32]) {
+    provide { std.Unsafe } { provide { Activity } { let last = phone { mut p => p.swipe }; for i in 0..4u64 { out[i] = last[i] } } }
 }

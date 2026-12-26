@@ -333,6 +333,7 @@ pub struct State {
     pub media_asks: Vec<MediaAsk> = [],
     /// Whether the files panel is open in a narrow window.
     pub files_docked: bool = false,
+    pub drawer: Drawer = Drawer {},
     /// The divider being dragged.
     pub held: Option<Divider> = .None,
     /// The scroll bars of the pages in view, and the one being held.

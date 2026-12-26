@@ -63,6 +63,8 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
     private var lastX = 0f
     private var lastY = 0f
     private var sideways = false
+    private var undecided = false
+    private var swipes = 0
     private var flungX = 0
     private var flungY = 0
     private val press = Runnable {
@@ -77,6 +79,9 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
     private fun click(button: Int) { point(Phone.DOWN, button, fromX, fromY); point(Phone.UP, button, fromX, fromY) }
     private fun scroll(dx: Float, dy: Float) = Phone.event(Phone.SCROLL, PRECISE, if (sideways) wire(dx) else 0, if (sideways) 0 else wire(dy))
 
+    /** Tells the app of a sideways swipe, which slides the chat list. 0 while it goes on, 1 once lifted, 2 when Android took it. */
+    private fun swipe(phase: Int, e: MotionEvent) = Phone.swipe(swipes, phase, wire(e.x - fromX), (e.eventTime and 0x3fffffff).toInt())
+
     @Suppress("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         speed?.addMovement(e)
@@ -88,28 +93,33 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
                 fromX = e.x; fromY = e.y; lastX = e.x; lastY = e.y
                 // A finger that catches a moving list drags it at once, and doesn't press what is under it.
                 held = if (moving) Held.Scroll else Held.Down
+                sideways = false
+                undecided = true
                 point(Phone.MOVE, 0, e.x, e.y)
                 if (!moving) postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
             }
             MotionEvent.ACTION_MOVE -> {
-                if (held == Held.Down && maxOf(abs(e.x - fromX), abs(e.y - fromY)) > slop) {
-                    removeCallbacks(press)
-                    held = Held.Scroll
-                    // A thumb swipes in an arc, so only a clearly flat swipe goes sideways.
-                    sideways = abs(e.x - fromX) > abs(e.y - fromY) * 2
-                    // What it took to tell a swipe from a tap doesn't count, or the list would jump.
-                    lastX += (e.x - fromX).coerceIn(-slop.toFloat(), slop.toFloat())
-                    lastY += (e.y - fromY).coerceIn(-slop.toFloat(), slop.toFloat())
+                if (undecided && held != Held.Done && maxOf(abs(e.x - fromX), abs(e.y - fromY)) > slop) {
+                    undecided = false
+                    sideways = abs(e.x - fromX) > abs(e.y - fromY)
+                    if (sideways) swipes++
+                    if (held == Held.Down) {
+                        removeCallbacks(press)
+                        held = Held.Scroll
+                        // What it took to tell a swipe from a tap doesn't count, or the list would jump.
+                        lastX += (e.x - fromX).coerceIn(-slop.toFloat(), slop.toFloat())
+                        lastY += (e.y - fromY).coerceIn(-slop.toFloat(), slop.toFloat())
+                    }
                 }
-                if (held == Held.Scroll) { scroll(e.x - lastX, e.y - lastY); lastX = e.x; lastY = e.y }
+                if (held == Held.Scroll) { if (sideways) swipe(0, e); scroll(e.x - lastX, e.y - lastY); lastX = e.x; lastY = e.y }
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(press)
                 if (held == Held.Down) { click(LEFT); tapped() }
-                if (held == Held.Scroll) fling()
+                if (held == Held.Scroll) { if (sideways) swipe(1, e); fling() }
                 release()
             }
-            MotionEvent.ACTION_CANCEL -> { removeCallbacks(press); release() }
+            MotionEvent.ACTION_CANCEL -> { removeCallbacks(press); if (held == Held.Scroll && sideways) swipe(2, e); release() }
         }
         return true
     }

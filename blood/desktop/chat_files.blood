@@ -34,7 +34,7 @@ pub fn find_file(mut s: State, move text: str) {
 /// How wide a line of the open chat may be in a window `w` points wide.
 pub fn chat_room(s: State, w: f32) -> f32 {
     // The line beside the chat list takes a point too.
-    column_room(w - files_width(s, w) - side_width(s, w) - if side_shown(s, w) { 1.0 } else { 0.0 })
+    column_room(w - files_width(s, w) - side_width(s, w) - if side_docked(s, w) { 1.0 } else { 0.0 })
 }
 
 /// The chat's files, newest first: what Nako made, or what was sent to it.

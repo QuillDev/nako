@@ -380,7 +380,7 @@ pub fn draw_load(s: State, mut v: ui.View<Msg>) needs { Theme } {
 
 priv fn version_open(s: State, mut v: ui.View<Msg>) -> bool {
     let all = ui.Id.root().child("all")
-    s.foot.pinned || v.hover_within(all.child("root").child("side").child("foot").child("bar").child("version")) || v.hover_within(all.child("version").child("place").child("hold"))
+    s.foot.pinned || v.hover_within(side_id(s).child("foot").child("bar").child("version")) || v.hover_within(all.child("version").child("place").child("hold"))
 }
 
 priv struct Note { text: str, face: u8 = SANS, rgb: u32 = MUTED, top: f32 = 2.0, ruled: bool = false, cut: bool = false }

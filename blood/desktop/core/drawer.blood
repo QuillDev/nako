@@ -1,0 +1,95 @@
+/// How a finger drags the phone's chat list out and back.
+namespace nako_desktop
+
+/// A flick is this fast, in points a second, over this much of its end, and this long.
+priv const FLICK_SPEED: f32 = 150.0
+priv const FLICK_MS: i32 = 150
+priv const FLICK_LONG: f32 = 24.0
+/// A finger held still this long before it lifts didn't flick.
+priv const STILL_MS: i32 = 100
+/// Without a flick, how much of the way the list has to go to stay there.
+priv const FAR_ENOUGH: f32 = 1.0 / 3.0
+
+/// One sideways swipe. `offset` is how much of the list shows, and `seen` where it was and when, in milliseconds.
+pub struct DrawerDrag { pub was_open: bool, pub width: f32, pub offset: f32, pub engaged: bool = false, seen: Vec<(f32, i32)> = [] }
+
+pub fn drawer_width(window_w: f32) -> f32 { std.num.min(std.num.clamp(window_w * 0.85, 240.0, 384.0), window_w) }
+
+pub fn DrawerDrag.start(was_open: bool, width: f32, at: i32) -> DrawerDrag {
+    let offset: f32 = if was_open { width } else { 0.0 }
+    DrawerDrag { was_open, width, offset, seen: [(offset, at)] }
+}
+
+/// Follows the finger, `dx` points from where it landed. It takes hold once that is toward the other end.
+pub fn DrawerDrag.move_to(mut d: DrawerDrag, dx: f32, at: i32) {
+    if !d.engaged && (if d.was_open { dx >= 0.0 } else { dx <= 0.0 }) { return }
+    d.engaged = true
+    d.offset = std.num.clamp((if d.was_open { d.width } else { 0.0 }) + dx, 0.0, d.width)
+    d.seen.push((d.offset, at))
+}
+
+/// Points a second at the end of the swipe. A turn back counts once it is as long as a flick. A shorter one is the finger recoiling as it lifts.
+priv fn DrawerDrag.speed(d: DrawerDrag, lifted: i32) -> f32 {
+    let last = d.seen.len() - 1
+    let (end, ended) = d.seen[last]
+    if last == 0 || lifted - ended > STILL_MS { return 0.0 }
+    let first = last
+    let turn: Option<u64> = .None
+    let way: f32 = 0.0
+    let i = last
+    while i > 0 && ended - d.seen[i - 1].1 <= FLICK_MS {
+        i -= 1
+        let step = d.seen[i + 1].0 - d.seen[i].0
+        if turn is .None && step.abs() > 2.0 {
+            if way * step < 0.0 { turn = .Some(i + 1) }
+            way = step
+        }
+        first = i
+    }
+    if turn is .Some(t) && (end - d.seen[t].0).abs() >= FLICK_LONG { first = t }
+    // A quick swipe can be over before the app looks, so it never counts as shorter than a frame.
+    (end - d.seen[first].0) * 1000.0 / std.num.max(ended - d.seen[first].1, 16).to_f32()
+}
+
+/// Whether the list stays open once the finger lifts.
+pub fn DrawerDrag.stays_open(d: DrawerDrag, lifted: i32) -> bool {
+    if !d.engaged { return d.was_open }
+    let speed = d.speed(lifted)
+    if (d.offset - (if d.was_open { d.width } else { 0.0 })).abs() >= FLICK_LONG && speed.abs() > FLICK_SPEED { return speed > 0.0 }
+    d.offset > d.width * (if d.was_open { 1.0 - FAR_ENOUGH } else { FAR_ENOUGH })
+}
+
+/// Plays a finger over a list 330 points wide. `moves` are how far it is from where it landed, and the milliseconds since the last one.
+priv fn open_after(was_open: bool, moves: Vec<(f32, i32)>) -> bool {
+    let d = DrawerDrag.start(was_open, 330.0, 0)
+    let at: i32 = 0
+    for (dx, wait) in moves { at += wait; d.move_to(dx, at) }
+    d.stays_open(at + 8)
+}
+
+test "a short flick opens or shuts the chat list, and a nudge doesn't" {
+    assert open_after(false, [(20.0, 16), (40.0, 16), (52.0, 16), (58.0, 16), (60.0, 16), (61.0, 16)])
+    assert !open_after(true, [(-20.0, 16), (-40.0, 16), (-52.0, 16), (-58.0, 16), (-60.0, 16), (-61.0, 16)])
+    assert !open_after(false, [(12.0, 16), (14.0, 16)])
+    assert open_after(true, [(-12.0, 16), (-14.0, 16)])
+}
+
+test "a swipe seen only once still counts" {
+    assert open_after(false, [(100.0, 0)])
+    assert !open_after(true, [(-100.0, 0)])
+}
+
+test "a slow drag opens the chat list only a third of the way out" {
+    assert !open_after(false, [(20.0, 150), (40.0, 150), (60.0, 150), (60.0, 150)])
+    assert open_after(false, [(40.0, 300), (80.0, 300), (120.0, 300), (120.0, 200)])
+}
+
+test "the end of a swipe decides, but not the finger's recoil" {
+    assert open_after(false, [(50.0, 16), (100.0, 16), (96.0, 16)])
+    assert !open_after(false, [(100.0, 50), (200.0, 50), (180.0, 16), (150.0, 16), (120.0, 16)])
+}
+
+test "a swipe the wrong way changes nothing" {
+    assert !open_after(false, [(-60.0, 16), (-120.0, 16)])
+    assert open_after(true, [(60.0, 16), (120.0, 16)])
+}

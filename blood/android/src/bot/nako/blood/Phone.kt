@@ -34,6 +34,7 @@ object Phone {
     @JvmStatic external fun light(on: Boolean)
     @JvmStatic external fun front(on: Boolean)
     @JvmStatic external fun back()
+    @JvmStatic external fun swipe(serial: Int, phase: Int, dx: Int, at: Int)
 
     @Volatile var activity: BloodActivity? = null
     private val ui = Handler(Looper.getMainLooper())

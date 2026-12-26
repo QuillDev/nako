@@ -1,25 +1,35 @@
 /// The Google accounts that comment on Drive files. Each is saved when it first comes up, and belongs to the person the owner linked it to,
-/// or else to the one whose saved Google email it has.
+/// or else to the one whose saved Google email it has. It grants nothing.
 namespace nako_gateway
 
 pub const DRIVE_USERS: str = "drive:user:"
 
-/// `id` is Google's own number for the account. `emails` are the ones Google verified, and none for someone outside the company.
-pub struct DriveUser { pub id: str, pub name: str, pub emails: Vec<str> }
+/// `id` is Google's own number for the account. `emails` are the ones Google verified, and none for someone outside the company. `account` is
+/// the Portal account the owner chose for it, "" when they unlinked it, and none while its email decides.
+pub struct DriveUser { pub id: str, pub name: str, pub emails: Vec<str>, pub account: Option<str> = .None }
+
+/// A Drive user as the account it belongs to shows it. `label` is what people know it by.
+pub struct DriveLink { pub account_id: str, pub user_id: str, pub label: str }
 
 pub fn is_google_id(s: str) -> bool { is_digits(s, 1, 30) }
 
 priv fn read_drive_user(id: str, raw: str) -> DriveUser {
     let v = parse_json(raw) ?? std.json.Value.Null
-    DriveUser { id: id.clone(), name: json_text(v, "name") ?? "", emails: string_list(json_get(v, "emails")) ?? [] }
+    DriveUser { id: id.clone(), name: json_text(v, "name") ?? "", emails: string_list(json_get(v, "emails")) ?? [], account: json_text(v, "account") }
 }
 
-priv fn drive_users() -> Vec<DriveUser> needs { sql.Db } fails { sql.Error } {
+pub fn drive_users() -> Vec<DriveUser> needs { sql.Db } fails { sql.Error } {
     [read_drive_user(r.key[DRIVE_USERS.len()..].clone(), r.value) for r in nako_agent.db.kv_with_prefix(DRIVE_USERS)?]
 }
 
-/// A link names the account itself, so it wins over an email.
-pub fn drive_person(c: Config, u: DriveUser) -> Option<std.json.Value> {
+priv fn save_drive_user(u: DriveUser) needs { sql.Db } fails { sql.Error } {
+    let v = json_object(["name", "emails"], [json_str(u.name), json_strings(u.emails)])
+    if u.account is .Some(account) { v = json_with(v, "account", json_str(account)) }
+    nako_agent.db.set_kv("$DRIVE_USERS${u.id}", v.encode())?
+}
+
+/// The person whose profile names the account itself, or else has its email.
+priv fn profile_of(c: Config, u: DriveUser) -> Option<std.json.Value> {
     if person_for(c, "drive", u.id) is .Some(linked) { return .Some(linked) }
     let people = json_get(c.slack(), "people")
     for i in 0..people.len() {
@@ -32,9 +42,73 @@ pub fn drive_person(c: Config, u: DriveUser) -> Option<std.json.Value> {
     .None
 }
 
+/// The Portal account of a profile, its own or the one its Slack or Discord is connected to.
+priv fn account_of(links: Vec<Connection>, p: std.json.Value) -> Option<str> {
+    if json_text(p, "portal_account") is .Some(own) { return .Some(own) }
+    for l in links { if json_text(p, "${l.platform}_id") == Option<str>.Some(l.user_id.clone()) { return .Some(l.account_id.clone()) } }
+    .None
+}
+
+/// Who a Drive user is. The owner's choice in Portal wins over a profile.
+pub fn drive_person(c: Config, links: Vec<Connection>, u: DriveUser) -> Option<std.json.Value> {
+    let chosen = u.account ?? return profile_of(c, u)
+    if chosen == "" { return .None }
+    if person_for(c, "portal", chosen) is .Some(p) { return .Some(p) }
+    for l in links { if l.account_id == chosen && person_for(c, l.platform, l.user_id) is .Some(p) { return .Some(p) } }
+    if profile_of(c, u) is .Some(p) && account_of(links, p) is .None { return .Some(json_with(p, "portal_account", json_str(chosen))) }
+    .Some(json_object(["portal_account"], [json_str(chosen)]))
+}
+
+pub fn drive_label(u: DriveUser) -> str { if u.emails.len() > 0 { u.emails[0].clone() } else { u.id.clone() } }
+
+/// The one Drive user each Portal account has. A chosen one goes before one matched by its profile.
+pub fn drive_links(c: Config, links: Vec<Connection>, users: Vec<DriveUser>) -> Vec<DriveLink> {
+    let out: Vec<DriveLink> = []
+    for chosen in [true, false] {
+        for u in users {
+            if u.account.is_some() != chosen { continue }
+            let account = if u.account is .Some(own) { own.clone() } else { match profile_of(c, u) { .Some(p) => account_of(links, p) ?? "", .None => "" } }
+            if account != "" && !out.any({ l => l.account_id == account }) { out.push(DriveLink { account_id: account, user_id: u.id.clone(), label: drive_label(u) }) }
+        }
+    }
+    out
+}
+
+/// The Drive user the owner named by id or email, when neither it nor the account is linked yet.
+priv fn free_drive_user(linked: Vec<DriveLink>, users: Vec<DriveUser>, account: str, named: str) -> Option<DriveUser> {
+    let wanted = std.text.lower(nako_agent.text.trim(named))
+    let u = users.find({ u => u.id == wanted || u.emails.any({ e => std.text.lower(e) == wanted }) }) ?? return .None
+    if linked.any({ l => l.account_id == account || l.user_id == u.id }) { .None } else { .Some(u.clone()) }
+}
+
+/// False when there is no such Drive user, or one of the two is linked already.
+pub fn link_drive(account: str, named: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let users = drive_users()?
+        let free = free_drive_user(drive_links(get_config()?, connections(.None)?, users), users, account, named)
+        if free is .Some(u) { save_drive_user(DriveUser { account: .Some(account.clone()), ..u.clone() })? }
+        free.is_some()
+    } }?
+}
+
+/// It stays unlinked until the owner links it again, whatever its email.
+pub fn unlink_drive(account: str, id: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let users = drive_users()?
+        let mine = drive_links(get_config()?, connections(.None)?, users).any({ l => l.account_id == account && l.user_id == id })
+        if mine && users.find({ u => u.id == id }) is .Some(u) { save_drive_user(DriveUser { account: .Some(""), ..u.clone() })? }
+        mine
+    } }?
+}
+
+/// Forgets the owner's choice for the Drive users of an account, or for one by its id.
+pub fn forget_drive_choice(account: str, id: str) needs { sql.Db } fails { sql.Error } {
+    for u in drive_users()? { if u.id == id || (account != "" && u.account == Option<str>.Some(account.clone())) { save_drive_user(DriveUser { account: .None, ..u.clone() })? } }
+}
+
 /// How a commenter is named to the file's chat. It says who they are and grants nothing.
-priv fn describe_commenter(c: Config, u: DriveUser) -> str {
-    let p = drive_person(c, u) ?? return c.prompt("drive.stranger")
+priv fn describe_commenter(c: Config, links: Vec<Connection>, u: DriveUser) -> str {
+    let p = drive_person(c, links, u) ?? return c.prompt("drive.stranger")
     let ids = ["$k ${json_text(p, k) ?? ""}" for k in ["slack_id", "discord_id", "portal_account"] if json_text(p, k) is .Some(_)]
     c.prompt("drive.commenter", [("ids", std.text.join(ids, ", ")), ("context", json_str(json_text(p, "context") ?? "").encode())])
 }
@@ -42,19 +116,22 @@ priv fn describe_commenter(c: Config, u: DriveUser) -> str {
 /// Saves these accounts, and answers how each is named, by its id.
 pub fn meet_drive_users(users: Vec<DriveUser>) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error, Refused } {
     let c = get_config()?
+    let links = connections(.None)?
+    let known = drive_users()?
     let out: Vec<(str, str)> = []
-    for u in users {
-        if !is_google_id(u.id) { continue }
-        nako_agent.db.set_kv("$DRIVE_USERS${u.id}", json_object(["name", "emails"], [json_str(u.name), json_strings(u.emails)]).encode())?
-        out.push((u.id.clone(), describe_commenter(c, u)))
+    for given in users {
+        if !is_google_id(given.id) { continue }
+        let u = DriveUser { account: match known.find({ k => k.id == given.id }) { .Some(k) => k.account.clone(), .None => .None }, ..given.clone() }
+        save_drive_user(u)?
+        out.push((u.id.clone(), describe_commenter(c, links, u)))
     }
     out
 }
 
 /// How the owner's tool lists them. A name is only what they call themselves.
-priv fn shown_drive_user(c: Config, u: DriveUser) -> std.json.Value {
+priv fn shown_drive_user(c: Config, links: Vec<Connection>, u: DriveUser) -> std.json.Value {
     let out = json_object(["google_id", "untrusted_name", "emails"], [json_str(u.id), json_str(u.name), json_strings(u.emails)])
-    let p = drive_person(c, u) ?? return out
+    let p = drive_person(c, links, u) ?? return out
     for k in IDENTITIES.split(" ") { if k != "google_id" && json_text(p, k) is .Some(id) { out = json_with(out, k, json_str(id)) } }
-    json_with(out, "matched_by", json_str(if json_has(p, "google_id") { "link" } else { "google_email" }))
+    json_with(out, "matched_by", json_str(if u.account.is_some() || json_has(p, "google_id") { "link" } else { "google_email" }))
 }

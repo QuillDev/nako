@@ -1,4 +1,4 @@
-/// The Users settings page: who may use this portal, their roles, and the Slack and Discord accounts linked to them.
+/// The Users settings page: who may use this portal, their roles, and the Slack, Discord and Google Drive accounts linked to them.
 namespace nako_desktop
 
 @derive(std.Json)
@@ -7,15 +7,16 @@ pub struct ChatAccount { pub platform: str, pub user_id: str }
 @derive(std.Json)
 pub struct PortalUser { pub account_id: str, pub name: str, pub role: str, pub status: str, pub invite_connection: Option<ChatAccount> }
 
+/// `label` is what people know the account by, when its id says nothing.
 @derive(std.Json)
-pub struct ChatConnection { pub platform: str, pub user_id: str, pub account_id: str }
+pub struct ChatConnection { pub platform: str, pub user_id: str, pub account_id: str, pub label: Option<str> }
 
 @derive(std.Json)
 pub struct ChatConnections { pub connections: Vec<ChatConnection> }
 
-/// Someone Nako knows from Slack or Discord who has no portal account.
+/// Someone Nako knows from Slack, Discord or Drive comments who has no portal account. `drive` is a chat contact's own Google account.
 @derive(std.Json)
-pub struct ChatContact { pub platform: str, pub user_id: str, pub name: str }
+pub struct ChatContact { pub platform: str, pub user_id: str, pub name: str, pub drive: Option<str> }
 
 /// A missing list means the server doesn't offer it.
 @derive(std.Json)
@@ -44,7 +45,7 @@ pub enum AccessDialog {
     InviteLink { url: str },
     Revoke { user: PortalUser },
     /// Links an account to `user`, or unlinks `linked` when it isn't empty.
-    Link { user: PortalUser, role: str, platform: str, linked: str },
+    Link { user: PortalUser, role: str, platform: str, linked: str, label: str },
     Prompt { user: PortalUser, role: str, prompt: Option<UserPrompt>, tab: u64 },
 }
 
@@ -59,7 +60,7 @@ pub enum AccessOp {
     CloseMenu,
     Choose(str),
     Revoke,
-    Link { platform: str, linked: str },
+    Link { platform: str, linked: str, label: str },
     Prompt,
     PromptTab(u64),
     Submit,
@@ -68,7 +69,7 @@ pub enum AccessOp {
 priv const DIALOG_W: f32 = 390.0
 priv const MENU_W: f32 = 280.0
 
-priv fn platform_name(platform: str) -> str { if platform == "slack" { "Slack" } else { "Discord" } }
+priv fn platform_name(platform: str) -> str { match platform { "slack" => "Slack", "drive" => "Google Drive", _ => "Discord" } }
 
 priv fn role_name(role: str) -> str { match role { "owner" => "Owner", "admin" => "Admin", _ => "User" } }
 
@@ -154,7 +155,7 @@ priv fn step(now: AccessDialog, op: AccessOp) -> AccessDialog {
         (.Contact { contact, role, .. }, .Choose(id)) => .Contact { contact: contact.clone(), invite: false, target: id.clone(), role: role.clone() },
         (.Contact { contact, target, role, .. }, .ContactInvite(on)) => .Contact { contact: contact.clone(), invite: on, target: target.clone(), role: role.clone() },
         (.User { user: .Some(user), .. }, .Revoke) => .Revoke { user: user.clone() },
-        (.User { user: .Some(user), role }, .Link { platform, linked }) => .Link { user: user.clone(), role: role.clone(), platform: platform.clone(), linked: linked.clone() },
+        (.User { user: .Some(user), role }, .Link { platform, linked, label }) => .Link { user: user.clone(), role: role.clone(), platform: platform.clone(), linked: linked.clone(), label: label.clone() },
         (.User { user: .Some(user), role }, .Prompt) => .Prompt { user: user.clone(), role: role.clone(), prompt: .None, tab: 0 },
         (.Prompt { user, role, prompt, .. }, .PromptTab(tab)) => .Prompt { user: user.clone(), role: role.clone(), prompt: prompt.clone(), tab },
         _ => now.clone(),
@@ -298,14 +299,16 @@ priv fn draw_directory(s: State, mut v: ui.View<Msg>) needs { Theme } {
             let title = if u.role != "owner" { name } else if name.len() == 0 { "You" } else { "$name (you)" }
             let on: Vec<ChatAccount> = [ChatAccount { platform: c.platform.clone(), user_id: c.user_id.clone() } for c in links if c.account_id == u.account_id]
             if u.invite_connection is .Some(c) { on.insert(0, c.clone()) ?? () }
-            if !has(title, query) && !has("portal", query) && lower(u.account_id) != query && !on.any({ c => has(c.platform, query) || has(c.user_id, query) }) { continue }
+            if !has(title, query) && !has("portal", query) && lower(u.account_id) != query && !on.any({ c => has(c.platform, query) || has(c.user_id, query) }) && !links.any({ c => c.account_id == u.account_id && has(c.label ?? "", query) }) { continue }
             let open: Option<Msg> = if u.role == "owner" { .None } else { .Some(.Access(.Edit(u.clone()))) }
             draw_person(s, mut v, "user-${u.account_id}", title, if u.status == "active" && on.len() > 0 { "Portal" } else { u.status }, [c.platform.clone() for c in on], role_name(u.role), shown > 0, open)
             shown += 1
         }
         for c in all.contacts ?? [] {
-            if !has(c.name, query) && !has(c.platform, query) && !has(c.user_id, query) { continue }
-            draw_person(s, mut v, "contact-${c.platform}-${c.user_id}", c.name, "", [c.platform.clone()], "Not linked", shown > 0, .Some(.Access(.Contact(c.clone()))))
+            let on: Vec<str> = [c.platform.clone()]
+            if c.drive.is_some() { on.push("drive") }
+            if !has(c.name, query) && !on.any({ p => has(p, query) }) && !has(c.user_id, query) && !has(c.drive ?? "", query) { continue }
+            draw_person(s, mut v, "contact-${c.platform}-${c.user_id}", c.name, "", on, "Not linked", shown > 0, .Some(.Access(.Contact(c.clone()))))
             shown += 1
         }
     }
@@ -366,11 +369,11 @@ priv fn draw_invite_name(s: State, mut v: ui.View<Msg>) needs { Theme } {
     field_in(mut v, "name", "Display name", typed_in(s, "invite-name")) { move text => Msg.TypeIn { key: "invite-name", text } }
 }
 
-priv fn draw_connection(s: State, mut v: ui.View<Msg>, platform: str, linked: str) needs { Theme } {
+priv fn draw_connection(s: State, mut v: ui.View<Msg>, platform: str, linked: str, label: str) needs { Theme } {
     v.row("link-$platform", ui.Box { h: .Fixed(52.0), gap: 12.0, align: .Center }) { mut v =>
         icon_in(s, mut v, "mark", platform, 20.0, 1.0)
-        two_lines(mut v, platform_name(platform), if linked.len() > 0 { linked } else { "Not linked" })
-        small_button(mut v, "change", if linked.len() > 0 { "Unlink" } else { "Link" }, !s.set.busy, .Access(.Link { platform: platform.clone(), linked: linked.clone() }))
+        two_lines(mut v, platform_name(platform), if linked.len() > 0 { label } else { "Not linked" })
+        small_button(mut v, "change", if linked.len() > 0 { "Unlink" } else { "Link" }, !s.set.busy, .Access(.Link { platform: platform.clone(), linked: linked.clone(), label: label.clone() }))
     }
 }
 
@@ -387,13 +390,14 @@ priv fn draw_member(s: State, mut v: ui.View<Msg>, u: PortalUser, role: str) nee
         heading(mut v, "linked", "Connected accounts")
         if s.set.users is .Some(all) && all.connections is .Some(links) {
             v.col("links", ui.Box { gap: 2.0 }) { mut v =>
-                for platform in ["slack", "discord"] {
+                for platform in ["slack", "discord", "drive"] {
                     let linked: str = ""
-                    for c in links { if c.account_id == u.account_id && c.platform == platform { linked = c.user_id.clone() } }
-                    draw_connection(s, mut v, platform, linked)
+                    let label: str = ""
+                    for c in links { if c.account_id == u.account_id && c.platform == platform { linked = c.user_id.clone(); label = c.label ?? linked } }
+                    draw_connection(s, mut v, platform, linked, label)
                 }
             }
-        } else if s.set.error.len() == 0 { draw_waiting(mut v, 2, true, DIALOG_W - 40.0) }
+        } else if s.set.error.len() == 0 { draw_waiting(mut v, 3, true, DIALOG_W - 40.0) }
     }
     if u.status == "revoked" { quiet(mut v, "again", "Only invite the same person again. They’ll regain access to their chat history.") }
     if u.invite_connection is .Some(c) { quiet(mut v, "links-on", "Links ${platform_name(c.platform)} · ${c.user_id} on signup.") }
@@ -527,6 +531,11 @@ priv fn draw_body(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme 
             line_in(mut v, "url", url, 13.0, SANS, TEXT)
         },
         .Revoke { user } => quiet(mut v, "note", "Sign ${user.name} out on every device, unlink their accounts and cancel their invites. Their Portal chats will be kept."),
+        .Link { user, platform: "drive", linked, label, .. } => {
+            if linked.len() > 0 { quiet(mut v, "note", "Unlink $label from ${user.name}? Nako will no longer know their Drive comments are theirs."); return }
+            quiet(mut v, "note", "Verify that this Google account belongs to ${user.name}. Nako will know their Drive comments are theirs. Permissions stay the same.")
+            field_in(mut v, "id", "Google email or user ID", typed_in(s, "external-id")) { move text => Msg.TypeIn { key: "external-id", text } }
+        },
         .Link { user, platform, linked, .. } => {
             let name = platform_name(platform)
             if linked.len() > 0 { quiet(mut v, "note", "Unlink $name ID $linked from ${user.name}? This stops access through that account. Linking again starts a new chat history."); return }

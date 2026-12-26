@@ -21,3 +21,11 @@ test "an invite makes one member account, once, and only while it is open" {
     row.status = "active"
     assert made(invite_for(NewInvite { again: true, name: "Ann Lee", link: "link-d", ..ann }, [row], "")) == "Cannot re-invite this account"
 }
+
+test "a Drive user joins the chat contact of the same person, and one nobody knows stands alone" {
+    let config = nako_gateway.read_config(r#"{"slack":{"default_profile":{"team":"TEAM","permissions":"read"},"people":[{"slack_id":"UANN","google_email":"ann@example.test"}]}}"#)?
+    let users: Vec<nako_gateway.DriveUser> = [nako_gateway.DriveUser { id: "11", name: "Ann", emails: ["ann@example.test"] }, nako_gateway.DriveUser { id: "12", name: "Eve", emails: [] }]
+    let shown = with_drive(config, [], [], users, [nako_gateway.Contact { platform: "slack", user_id: "UANN", name: "Ann" }])
+    assert shown.len() == 2 && shown[0].drive == .Some("ann@example.test") && shown[1].platform == "drive" && shown[1].name == "Eve"
+    assert with_drive(config, [], [nako_gateway.DriveLink { account_id: "ann", user_id: "12", label: "12" }], users, []).len() == 1
+}

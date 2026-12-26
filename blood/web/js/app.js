@@ -80,6 +80,11 @@ const js = {
     reply = got.body
     return reply.length
   },
+  nako_web_typing(on) {
+    typed.inputMode = on ? 'text' : 'none'
+    if (on) typed.focus({ preventScroll: true })
+    else if (document.activeElement === typed) typed.blur()
+  },
   nako_web_pasted: (out, room) => hand(encoder.encode(host.held.files.join('\n')), out, room),
   nako_web_download(p, n, np, nn) { Object.assign(document.createElement('a'), { href: words(p, n), download: words(np, nn) }).click() },
   nako_web_link(p, n) {
@@ -95,7 +100,7 @@ const js = {
   nako_web_page(p, n, top) {
     document.querySelector('iframe')?.remove()
     const url = words(p, n)
-    if (!url.startsWith(`${location.origin}/api/file?`)) return typed.focus({ preventScroll: true })
+    if (!url.startsWith(`${location.origin}/api/file?`)) return
     const frame = document.createElement('iframe'), pdf = /\.pdf$/i.test(new URL(url).searchParams.get('path') ?? '')
     if (pdf && !navigator.pdfViewerEnabled) return
     // The file's own scripts run, but never as this site: no cookies, storage or requests with the login.
@@ -177,5 +182,5 @@ async function start() {
 }
 start().catch(e => {
   host?.stop(); console.error(e)
-  say(e.name === 'NotSupportedError' ? 'This browser has no WebGPU, which Nako needs to draw. Try a current Chrome or Edge.' : 'Nako could not start. Reload to try again.')
+  say('Nako could not start. Reload to try again.')
 })

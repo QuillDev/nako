@@ -591,12 +591,17 @@ priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: Stat
     changed
 }
 
+/// The app draws its own multiline editors. The kit handles single-line fields.
+pub fn editing_text(s: State) -> bool {
+    return s.edit.focused || s.set.preset.note.edit.focused || s.set.module.boxes.values_view().any({ b => b.edit.focused })
+}
+
 /// What the phone was last told about the keyboard, and how many times Back was pressed.
 priv struct PhoneKeys { typing: bool = false, backs: i32 = 0 }
 
 /// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
 priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako.native.Mobile } {
-    let typing = a.main.edit.focused || a.main.set.preset.note.edit.focused || a.main.set.module.boxes.values_view().any({ b => b.edit.focused })
+    let typing = editing_text(a.main)
     if typing != k.typing { k.typing = typing; let _ = nako.native.Mobile.typing(if typing { 1 } else { 0 }) }
     let backs = nako.native.Mobile.backs()
     while k.backs < backs {

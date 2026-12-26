@@ -51,7 +51,7 @@ pub enum Ask {
     /// `check` has the server look for a new one first.
     Release { turn: u64, check: bool },
     /// Starts installing the server's update.
-    Update { turn: u64 },
+    Update { turn: u64, login: u64 },
     SetModel { session: str, pick: ModelSelection },
     Run { session: str, text: str },
     Jobs { session: str },
@@ -158,7 +158,8 @@ pub enum News {
     Load { load: Option<MachineLoad>, missing: bool },
     CacheRates { rates: CacheRates },
     Release { release: Option<Release>, turn: u64, check: bool, missing: bool },
-    NotUpdated { error: str },
+    NotUpdated { turn: u64, error: str },
+    Prepared { login: u64, update: AppUpdate },
     AppUpdated(AppUpdate),
     /// The new build is in place, so close and start it.
     Relaunch,
@@ -465,11 +466,16 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                     .Err(e) => .Some(News.Release { release: .None, turn, check, missing: e.message == MISSING }),
                 }
             },
-            .Update { turn } => {
+            .Update { turn, login } => {
+                if login != server.turn { return .None }
                 let said = try call(server, http.ClientRequest.post("${server.url}/api/release/update").with_json_body("{}"))
                 match move said {
-                    .Ok(text) => .Some(News.Release { release: (try std.json.decode<Release>(text)).ok(), turn, check: false, missing: false }),
-                    .Err(e) => .Some(News.NotUpdated { error: e.message }),
+                    .Ok(text) => {
+                        let release = (try std.json.decode<Release>(text)).ok()
+                        if release.is_none() { return .Some(News.NotUpdated { turn, error: "Couldn't read the update status" }) }
+                        .Some(News.Release { release, turn, check: false, missing: false })
+                    },
+                    .Err(e) => .Some(News.NotUpdated { turn, error: e.message }),
                 }
             },
             .Groups { quiet } => {

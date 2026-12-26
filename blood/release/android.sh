@@ -16,7 +16,11 @@ apk=$work/nako-$version-$platform.apk
 if [[ ${2:-} != --publish ]]; then
   VERSION=$version nako secret run NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD -- nako secret run NAKO_RUNE_ANDROID_KEYSTORE -- bash android/build.sh
   cp android/dist/nako-blood.apk "$apk"
-  if [[ ${2:-} == --stage ]]; then exit 0; fi
+  if [[ ${2:-} == --stage ]]; then
+    mkdir -p release/dist
+    echo "$version" >release/dist/android
+    exit 0
+  fi
 fi
 [[ -s $apk ]] || { echo "missing build: $apk" >&2; exit 1; }
 gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" -R "$GH_REPO" --prerelease --latest=false --title "Nako Blood for Android" --notes ""

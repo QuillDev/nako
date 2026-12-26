@@ -18,13 +18,16 @@ priv const WINDOWS_PROGRAM: str = "Nako.exe"
 priv const PROGRAM: str = "nako-desktop-blood"
 priv const MOST_UPDATE: u64 = 268_435_456
 priv const FIRST_CHECK_NS: u64 = 5_000_000_000
+/// Releases upload their apps after the server. Give the upload three minutes, not the next periodic check.
+priv const UPLOAD_NS: u64 = 180_000_000_000
+priv const RETRY_UPLOAD_NS: u64 = 5_000_000_000
 priv const CHECK_EVERY_NS: u64 = 900_000_000_000
 /// What the window's exit code is when the new build should take over.
 pub const RELAUNCH: u8 = 75
 
-pub enum AppUpdate { Idle, Checking, Latest, Downloading, Ready { version: str, notes: str, path: str }, Installing { version: str, path: str }, Failed(str) }
+pub enum AppUpdate { Idle, Checking, Latest, Downloading, Ready { version: str, notes: str, path: str }, Preparing, Installing, Failed(str) }
 
-pub enum UpdateAsk { Check, Install { path: str } }
+pub enum UpdateAsk { Check, Prepare { login: u64, expected: str }, Install { path: str } }
 
 @derive(std.Json)
 priv struct Build { version: Option<str>, url: str, signature: str, size: Option<u64>, notes: Option<str> }
@@ -96,11 +99,11 @@ priv fn fetch(url: str, most: u64, test_tls: bool) -> Vec<u8> needs { std.sys.Ne
             let stream = nako_tls.open(ask, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) })?
             defer http.HttpStream.close(move stream)
             if stream.is_redirect() { stream.header("Location") ?? "" } else {
-                if !stream.is_ok() { fail Refused { message: "The update server answered HTTP ${stream.status()}" } }
+                if !stream.is_ok() { fail Refused { message: "The update server answered HTTP ${stream.status()}", status: stream.status().to_u32() } }
                 return stream.read_all_bytes()?
             }
         } catch {
-            Refused { message, .. } => fail Refused { message },
+            Refused { message, status } => fail Refused { message, status },
             _ => fail Refused { message: "Couldn't reach the update server" },
         }
         if next.starts_with("/") && !next.starts_with("//") {
@@ -163,16 +166,18 @@ priv fn tidy(folder: str, keep: str) needs { std.sys.Fs } {
 }
 
 /// Looks for a newer build. Downloads it, checks its signature and leaves it beside the program.
-priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: std.sync.Channel<News>) -> AppUpdate
+priv fn find_update(own: Install, manual: bool, expected: str, had: Option<AppUpdate>, news: std.sync.Channel<News>) -> AppUpdate
     needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
 {
-    let list = try { std.json.decode<BuildList>(std.text.from_utf8_lossy(fetch(own.list, 1_048_576, own.test_tls)?))? } catch {
-        Refused { message, .. } => fail Refused { message },
+    let url = if manual && (own.list == WINDOWS_LIST || own.list == PHONE_LIST) { "${own.list}?t=${std.sys.Clock.now()}" } else { own.list.clone() }
+    let list = try { std.json.decode<BuildList>(std.text.from_utf8_lossy(fetch(url, 1_048_576, own.test_tls)?))? } catch {
+        // Replacing latest.json briefly removes the old file.
+        Refused { message, status } => { if status == 404 && expected != "" { return .Latest }; fail Refused { message } },
         std.json.Bad { .. } => fail Refused { message: "The update server sent something unexpected" },
     }
     let .Some(build) = list.platforms.lookup(if own.phone { PHONE_PLATFORM } else if std.os.target() is .Windows { WINDOWS_PLATFORM } else { PLATFORM }) else { return .Latest }
     let version = (build.version ?? list.version).trim().clone()
-    if !is_newer(version, own.version) { return .Latest }
+    if !is_newer(version, own.version) || is_newer(expected, version) { return .Latest }
     let notes = build.notes ?? list.notes ?? ""
     if had is .Some(.Ready { version: old, path, .. }) && old == version && ((try std.sys.Fs.exists(path)).ok() ?? false) { return .Ready { version, notes, path: path.clone() } }
     let folder = std.path.parent(own.program) ?? fail Refused { message: "Couldn't find where this app is installed" }
@@ -209,10 +214,12 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
     let had: Option<AppUpdate> = .None
     let wait = FIRST_CHECK_NS
     let tidied = false
+    let retry: Option<UpdateAsk> = .None
+    let until: u64 = 0
     loop {
         let ask: Option<UpdateAsk> = match asks.recv_timeout(wait) {
-            .Ok(next) => .Some(next.clone()),
-            .Err(why) => if why is .Closed { return } else { .None },
+            .Ok(next) => { retry = .None; until = std.sys.Clock.now() + UPLOAD_NS; .Some(next.clone()) },
+            .Err(why) => if why is .Closed { return } else { std.mem.replace(mut retry, .None) },
         }
         wait = CHECK_EVERY_NS
         // The build this one replaced may take a moment to end.
@@ -230,9 +237,18 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
         }
         let manual = ask is .Some(_)
         if !manual && !own.auto { continue }
-        if manual { let _ = news.send(News.AppUpdated(AppUpdate.Checking)) }
-        let found = try { find_update(own, manual, had, news)? } catch { Refused { message, .. } => AppUpdate.Failed(message) }
+        if ask is .Some(.Check) { let _ = news.send(News.AppUpdated(AppUpdate.Checking)) }
+        let expected = if ask is .Some(.Prepare { expected, .. }) { expected.clone() } else { "" }
+        let found = try { find_update(own, manual, expected, had, news)? } catch { Refused { message, .. } => AppUpdate.Failed(message) }
         if found is .Ready { .. } { had = .Some(found.clone()) }
+        if ask is .Some(.Prepare { login, .. }) {
+            if expected != "" && found is .Latest {
+                if std.sys.Clock.now() < until { retry = ask.clone(); wait = RETRY_UPLOAD_NS; continue }
+                found = .Failed("The app update isn't available yet. Try again later.")
+            }
+            let _ = news.send(News.Prepared { login, update: move found })
+            continue
+        }
         // A check nobody asked for keeps quiet about what it couldn't do.
         if manual || found is .Ready { .. } { let _ = news.send(News.AppUpdated(move found)) } else { let _ = news.send(News.AppUpdated(AppUpdate.Idle)) }
     }
@@ -241,34 +257,37 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
 pub fn app_ready(s: State) -> bool { s.app is .Ready { .. } }
 
 pub fn check_app(mut s: State) {
-    if !s.updates_on || s.app is .Checking || s.app is .Downloading || s.app is .Installing { .. } || app_ready(s) { return }
+    if !s.updates_on || s.app is .Checking || s.app is .Downloading || s.app is .Preparing || s.app is .Installing || app_ready(s) { return }
     s.update_asks.push(.Check)
 }
 
 pub fn heard_update(mut s: State, move update: AppUpdate) needs { std.sys.Clock } {
-    if s.app is .Installing { .. } { if update is .Failed(why) { s.error = why.clone() } else if !s.on_phone || !s.app_sent { return } }
+    if s.app is .Preparing { return }
+    if s.app is .Installing && update is .Failed(why) { s.error = why.clone() }
+    s.app_at = std.sys.Clock.now()
+    s.app = move update
+    if s.modal is .Update && !any_ready(s) { s.modal = .None }
+}
+
+/// Only a fresh check for this click may install a build, never a periodic download.
+pub fn prepare_app(mut s: State, expected: str) {
+    s.app = .Preparing
+    s.update_asks.push(.Prepare { login: s.server.turn, expected: expected.clone() })
+}
+
+pub fn app_prepared(mut s: State, move update: AppUpdate) needs { std.sys.Clock } {
+    if !(s.app is .Preparing) { return }
+    if update is .Ready { path, .. } {
+        s.app = .Installing
+        s.update_asks.push(.Install { path: path.clone() })
+        return
+    }
+    if update is .Failed(why) { s.error = why.clone() }
     s.app_at = std.sys.Clock.now()
     s.app = move update
 }
 
-/// Starts putting the new build in place. A server update that began with it goes first.
-pub fn install_app(mut s: State) {
-    let .Ready { version, path, .. } = s.app else { return }
-    s.app = .Installing { version: version.clone(), path: path.clone() }
-    s.app_at = 0
-    s.app_sent = false
-}
-
 pub fn poll_app(mut s: State) -> bool needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if s.app is .Latest && now - s.app_at > 3_000_000_000 { s.app = .Idle; return true }
-    let .Installing { path, .. } = s.app else { return false }
-    if s.app_sent { return false }
-    if s.app_at == 0 { s.app_at = now; return true }
-    let spent = now - s.app_at
-    // The window says what is going on before it closes.
-    if spent < 300_000_000 || (server_busy(s) && spent < 90_000_000_000) { return false }
-    s.app_sent = true
-    s.update_asks.push(.Install { path: path.clone() })
+    if s.app is .Latest && std.sys.Clock.now() - s.app_at > 3_000_000_000 { s.app = .Idle; return true }
     false
 }

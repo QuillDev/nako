@@ -55,6 +55,6 @@ Keep shipped wording in [prompt defaults](../blood/agent/prompts/defaults.blood)
 
 Open a PR against `develop` and squash merge. Promotion from `develop` to `main` uses a PR with a merge commit. Never push to either branch directly.
 
-The release service runs [release.sh](../blood/release/release.sh) on `develop`. After tests pass, it builds the server, web app and any changed Android and Windows apps in parallel. If any build fails, nothing is published. Otherwise it publishes the server with the web app as `blood-nightly`, then publishes changed apps as `blood-android-nightly` and `blood-windows-nightly`. Don't publish by hand or edit an installed release.
+The release service runs [release.sh](../blood/release/release.sh) on `develop`. After tests pass, it builds the server, web app and any changed Android and Windows apps in parallel. If any build fails, nothing is published. Otherwise it publishes the server with the web app as `blood-nightly`, then publishes changed apps as `blood-android-nightly` and `blood-windows-nightly`. Each staged app records its version in `blood/release/dist/`. The server package lists only matching apps so the client knows which uploads to wait for. Don't publish by hand or edit an installed release.
 
 The TypeScript agent and Rune clients are retired. Their source and cross-runtime comparisons are in Git at `d75c799d`. An existing installation may still use the old CLI for [commands not yet supported in Blood](../blood/PORTING.md#the-nako-command). The legacy installers use the last published bundles.

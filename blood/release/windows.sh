@@ -18,7 +18,11 @@ if [[ ${2:-} != --publish ]]; then
   bash windows/build.sh "$version" "$work/Nako.exe"
   (cd "$work" && zip -q "$zip" Nako.exe)
   makensis -V2 -DPROGRAM="$work/Nako.exe" -DOUT="$setup" windows/installer.nsi
-  if [[ ${2:-} == --stage ]]; then exit 0; fi
+  if [[ ${2:-} == --stage ]]; then
+    mkdir -p release/dist
+    echo "$version" >release/dist/windows
+    exit 0
+  fi
   if [[ ${2:-} == --dry-run ]]; then cp "$zip" "$setup" "$3/"; echo "built $3/$(basename "$zip")"; exit 0; fi
 fi
 [[ -s $zip && -s $setup ]] || { echo "missing build in $work" >&2; exit 1; }

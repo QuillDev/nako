@@ -13,23 +13,31 @@ say() { printf 'nako: %s\n' "$*"; }
 die() { printf 'nako: %s\n' "$*" >&2; exit 1; }
 # GitHub can serve a replaced file from its cache for a while. A new query gets the current one.
 get() { curl -fsSL --retry 3 --max-time 300 "$from/$1?t=$(date +%s)"; }
-version=$(get VERSION) || die "couldn't read the newest release"
-[[ $version =~ ^[0-9A-Za-z.-]+$ ]] || die "the newest release has a bad version"
+latest() {
+  local found
+  found=$(get VERSION) || die "couldn't read the newest release"
+  [[ $found =~ ^[0-9A-Za-z.-]+$ ]] || die "the newest release has a bad version"
+  echo "$found"
+}
+version=$(latest)
 if [[ ${1:-} == --check ]]; then echo "$version"; exit 0; fi
 mkdir -p "$root/releases" "$units"
 exec 9>"$root/install.lock"; flock -n 9 || die "another update is running"
-dest=$root/releases/$version
-if [[ ! -d $dest ]]; then
-  stage=$(mktemp -d "$root/releases/.install.XXXXXX"); trap 'rm -rf "$stage"' EXIT
+old=; [[ -L $root/current ]] && old=$(readlink -f "$root/current")
+stage=
+download() {
+  dest=$root/releases/$version
+  [[ $old == "$dest" ]] && { say "already on $version"; exit 0; }
+  [[ -d $dest ]] && return 0
+  if [[ -z ${stage:-} ]]; then stage=$(mktemp -d "$root/releases/.install.XXXXXX"); trap 'rm -rf "$stage"' EXIT; fi
   file=nako-blood-$version.tar.gz
   get "$file" >"$stage/$file"; get SHA256SUMS >"$stage/SHA256SUMS"
   (cd "$stage" && grep -F "  $file" SHA256SUMS | sha256sum -c --quiet -) || die "checksum mismatch"
   mkdir "$stage/app"; tar -xzf "$stage/$file" -C "$stage/app"
   [[ -x $stage/app/nako && $(<"$stage/app/VERSION") == "$version" ]] || die "the release is incomplete"
   mv "$stage/app" "$dest"
-fi
-old=; [[ -L $root/current ]] && old=$(readlink -f "$root/current")
-[[ $old == "$dest" ]] && { say "already on $version"; exit 0; }
+}
+download
 use() {
   ln -sfn "$1" "$root/current.new" && mv -T "$root/current.new" "$root/current"
   cp "$1"/scripts/systemd/* "$units/"
@@ -61,6 +69,9 @@ update_pair() {
   if is_on a && is_on b; then
     if [[ $(serving) == "$(slot_ports a)" ]]; then was=b; else was=a; fi
     systemctl --user stop "nako-server@$was.service"
+    # A newer build may have landed while the old server finished its tools. Check once, not in a loop.
+    local next
+    if next=$(latest) && [[ $next != "$version" ]]; then version=$next; download; fi
   fi
   if is_on a; then new=b was=a; elif is_on b; then new=a was=b; else die "no server is running, so there is nothing to update beside"; fi
   fill_slot "$new" "$dest"

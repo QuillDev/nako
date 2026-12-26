@@ -13,5 +13,9 @@ cp -r "$repo/blood/web/dist" "$work/app/web"
 cp "$here/install.sh" "$work/app/scripts/"
 cp -r "$here/systemd" "$here/systemd-pair" "$work/app/scripts/"
 echo "$version" >"$work/app/VERSION"
+# Only builds staged for this release will follow it to the download server.
+for app in android windows; do
+  if [[ -f $here/dist/$app && $(<"$here/dist/$app") == "$version" ]]; then echo "$app" >>"$work/app/apps"; fi
+done
 tar -C "$work/app" -czf "$out/nako-blood-$version.tar.gz" .
 (cd "$out" && sha256sum "nako-blood-$version.tar.gz" >SHA256SUMS && echo "$version" >VERSION)

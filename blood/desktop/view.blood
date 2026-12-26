@@ -576,7 +576,6 @@ priv fn draw_pane(s: State, mut v: ui.View<Msg>) needs { Theme } {
 pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
     v.stack("all", ui.Box { h: .Fill }) { mut v =>
         if s.screen != .Main { draw_auth(s, mut v); draw_titlebar(s, mut v); draw_edges(s, mut v); return }
-        if updating(s) { draw_updating(s, mut v); draw_titlebar(s, mut v); draw_edges(s, mut v); return }
         v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: ink(BG) }) }) { mut v =>
             // A click on nothing closes the Context page's tag menu. Adding this only while the menu is open would take the keyboard from the box.
             if s.tab == "context" { v.on_click(.Context(.Cancel)); v.decorative() }

@@ -9,6 +9,9 @@ priv const VOICE_LINE_CHARS: u64 = 600
 /// The most she says when work starts. Anything longer is an answer, which comes at the end.
 priv const VOICE_START_CHARS: u64 = 120
 
+/// What she says when she hears her phrase. The app gets one ahead of time, so no model words it.
+priv const GREETINGS: [str; 4] = ["Yeah, what's up?", "Hey, what's up?", "Yeah?", "I'm listening."]
+
 priv fn known_moment(moment: str) -> bool { moment == "start" || moment == "done" || moment == "failed" || moment == "needs" }
 
 /// What the model reads: who said what, and what just happened. `asked` is what waits for the owner.

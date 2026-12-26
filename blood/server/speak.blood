@@ -159,8 +159,9 @@ pub fn admit_module_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: s
 priv fn line_ask(realm: std.sync.Shared<std.sync.Mutex<Realm>>, req: http.Request, preset: str, config: std.json.Value, site: Site) -> Option<LineAsk>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
-    let id = query_value(req, "session") ?? ""
     let moment = query_value(req, "moment") ?? ""
+    if moment == "heard" { return .Some(LineAsk { session: "", moment, system: "", about: "", model: .None }) }
+    let id = query_value(req, "session") ?? ""
     if !known_moment(moment) { fail refuse(NOTHING_TO_SAY) }
     let row = nako_agent.db.get_session(id)? ?? fail Refused { status: 404, message: "No such chat" }
     if row.source != "portal" { fail Refused { status: 404, message: "No such chat" } }
@@ -203,7 +204,7 @@ pub fn answer_speak(route: Route, req: http.Request, request: u64, realm: std.sy
             if ticket.key == "" { fail refuse(NO_VOICE_KEY) }
             let ask = ticket.line.clone() ?? { return http.Response.bytes(200, []).with_content_type("audio/pcm") }
             let said: Option<str> = if ask.model is .Some(m) { provide { nako_gateway.ReplyModel.Live } { nako_gateway.word_line(m, ask.session, ask.system, ask.about, HELPERS_OVER) } } else { .None }
-            let words = voice_line(said, ask.moment)
+            let words = if ask.moment == "heard" { GREETINGS[std.sys.Clock.now() / 1000 % GREETINGS.len()].clone() } else { voice_line(said, ask.moment) }
             let line = if ticket.delivery == "" { words } else { "[${ticket.delivery}] $words" }
             return http.Response.bytes(200, nako_agent.model.speak_line(site.reach, ticket.key, ticket.provider.voice, line, call.token())?).with_content_type("audio/pcm")
         }

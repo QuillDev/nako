@@ -45,6 +45,19 @@ test "a program's lines are read, and ones from a newer program are skipped" {
     for line in ["", "at 1", "at a b", "at 1 2 3", "dance"] { assert read_program_line(line) is .None }
 }
 
+/// What a program with a voice reads about the sound now playing. Speech is mostly between 0.02 and 0.25, and the root lifts its quiet parts.
+pub fn voice_word(loud: Option<f64>) -> str {
+    let x = loud ?? { return "quiet" }
+    "say ${(std.f64.sqrt(std.num.min(1.0, std.num.max(0.0, x - 0.01) / 0.24)) * 20.0 + 0.5).to_u64() * 5}"
+}
+
+test "a program hears how loud its voice is, and when it ends" {
+    assert voice_word(.None) == "quiet"
+    assert voice_word(.Some(0.0)) == "say 0"
+    assert voice_word(.Some(0.07)) == "say 50"
+    assert voice_word(.Some(0.9)) == "say 100"
+}
+
 priv fn program_site(scheme: str, host: str, port: Option<u16> = .None) -> Option<std.url.Url> {
     let suffix = if port is .Some(n) { ":$n" } else { "" }
     .Some(std.url.Url { text: "$scheme://$host$suffix/", scheme: scheme.clone(), host: host.clone(), port, userinfo: "", path: "/", query: .None, fragment: .None })

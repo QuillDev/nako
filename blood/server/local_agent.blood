@@ -212,6 +212,7 @@ priv fn turn_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str, s
     tools.retain { spec => !disabled.contains(spec.name) }
     let task = match nako_gateway.read_task_origin(row.id)? { .Some(o) => nako_gateway.describe_task_origin(settings, o), .None => "" }
     let place = match call { .Some(seat) => seat.guidance.clone(), .None => if row.source == "portal" { nako_gateway.platform_notes(settings, "portal") } else { "" } }
+    if nako_agent.db.get_kv(voice_chat_key(chat))? == .Some("1") { place = nako_agent.text.trim("$place\n\n${nako_agent.prompts.prompt(config, "voice.chat", [("chat", chat.clone())])}") }
     if work is .Some(w) {
         for spec in w.tools { tools.push(spec.clone()) }
         // Its result goes back through tools that only run on this thread, where Antigravity's calls don't arrive.

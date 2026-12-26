@@ -1513,7 +1513,7 @@ pub fn send_to(mut s: State, to: str, text: str, files: Vec<str>) -> Ask needs {
     let id = "blood-${(at * 1000.0).to_u64()}-${s.sends}"
     s.outbox.push(Outgoing { session: to.clone(), id: id.clone(), text: text.clone(), at, files: files.clone() })
     s.stale = true
-    Ask.Send { session: to.clone(), id, text: text.clone(), files: files.clone() }
+    Ask.Send { session: to.clone(), id, text: text.clone(), files: files.clone(), voice: s.beside && to == s.own }
 }
 
 /// Returns an unsent message to the chat's box, unless something else was typed since.
@@ -1651,7 +1651,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             s.to_end = true
             if s.open.len() == 0 {
                 s.loading = true
-                return [Ask.Create { text, files, model: std.mem.replace(mut s.new_model, .None), temporary: std.mem.replace(mut s.new_temporary, false) }]
+                return [Ask.Create { text, files, model: std.mem.replace(mut s.new_model, .None), temporary: std.mem.replace(mut s.new_temporary, false), voice: is_own(s) }]
             }
             let to = answering(s)
             if to == s.open && files.len() == 0 && is_command(s, text) { return [Ask.Run { session: s.open.clone(), text }] }

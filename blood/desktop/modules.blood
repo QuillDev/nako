@@ -215,7 +215,7 @@ pub fn act_module(mut s: State, move op: ModuleOp) -> Vec<Ask> needs { std.sys.C
             let asks = act(mut s, .NewChat)
             s.loading = true
             s.new_temporary = false
-            asks.push(Ask.Create { text: prompt, files: [], model: .None, temporary: false })
+            asks.push(Ask.Create { text: prompt, files: [], model: .None, temporary: false, voice: false })
             return asks
         },
         .NewSecret(field) => {

@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
+#include <math.h>
 #include <windows.h>
 #include <aclapi.h>
 #include <commdlg.h>
@@ -368,8 +369,9 @@ int32_t nako_windows_light(void) {
 }
 
 // The speaker, for 48 kHz 16-bit mono sound. Lines queue behind each other. A line from before the last hush isn't played.
-typedef struct line { WAVEHDR head; struct line *next; } line;
+typedef struct line { WAVEHDR head; struct line *next; DWORD from; } line;
 static SRWLOCK speaking = SRWLOCK_INIT; static HWAVEOUT speaker; static line *lines; static int64_t quiet_until;
+static DWORD queued; // Samples given to the speaker since it last started at 0.
 
 static void drop_played(void) {
     while (lines && (lines->head.dwFlags & WHDR_DONE)) {
@@ -393,12 +395,13 @@ int32_t nako_windows_say(int64_t round, const uint8_t *pcm, size_t n) {
     if (round >= quiet_until) {
         // Opened anew after a pause, so it follows the speaker Windows uses now.
         if (!lines && speaker) { waveOutClose(speaker); speaker = NULL; }
+        if (!speaker) queued = 0;
         if (speaker || waveOutOpen(&speaker, WAVE_MAPPER, &as, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
             ok = waveOutPrepareHeader(speaker, &l->head, sizeof l->head) == MMSYSERR_NOERROR;
             if (ok && waveOutWrite(speaker, &l->head, sizeof l->head) != MMSYSERR_NOERROR) { waveOutUnprepareHeader(speaker, &l->head, sizeof l->head); ok = 0; }
         } else speaker = NULL;
     }
-    if (ok) { line **end = &lines; while (*end) end = &(*end)->next; *end = l; }
+    if (ok) { l->from = queued; queued += (DWORD)(n / 2); line **end = &lines; while (*end) end = &(*end)->next; *end = l; }
     ReleaseSRWLockExclusive(&speaking);
     if (!ok) free(l);
     return ok;
@@ -407,8 +410,34 @@ int32_t nako_windows_say(int64_t round, const uint8_t *pcm, size_t n) {
 void nako_windows_hush(int64_t round) {
     AcquireSRWLockExclusive(&speaking);
     quiet_until = round;
-    if (speaker) { waveOutReset(speaker); drop_played(); }
+    if (speaker) { waveOutReset(speaker); drop_played(); queued = 0; }
     ReleaseSRWLockExclusive(&speaking);
+}
+
+// How loud the sound coming out now is, from 0 to 32768, or -1 when nothing plays.
+int32_t nako_windows_voice(void) {
+    int32_t loud = -1;
+    AcquireSRWLockExclusive(&speaking);
+    drop_played();
+    if (lines) {
+        MMTIME t = { .wType = TIME_SAMPLES };
+        loud = 0;
+        if (waveOutGetPosition(speaker, &t, sizeof t) == MMSYSERR_NOERROR && (t.wType == TIME_SAMPLES || t.wType == TIME_BYTES)) {
+            DWORD at = t.wType == TIME_BYTES ? t.u.cb / 2 : t.u.sample;
+            for (line *l = lines; l; l = l->next) {
+                DWORD n = l->head.dwBufferLength / 2;
+                if (at < l->from || at - l->from >= n) continue;
+                const int16_t *pcm = (const int16_t *)(const void *)l->head.lpData + (at - l->from);
+                DWORD left = n - (at - l->from), take = left < 1920 ? left : 1920;
+                double sum = 0;
+                for (DWORD i = 0; i < take; i++) sum += (double)pcm[i] * pcm[i];
+                loud = (int32_t)sqrt(sum / take);
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&speaking);
+    return loud;
 }
 
 // A module's `wake.dll`, which hears one phrase. Only the thread that records uses it.

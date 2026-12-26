@@ -359,7 +359,7 @@ priv fn answer(route: Route, req: http.Request, signed_in: bool, realm: std.sync
             let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
             if nako_agent.text.is_blank(form.text) && form.files.len() == 0 { fail refuse("Write something first") }
             let model = initial_model(form.model)?
-            let (session, sent) = create_chat(realm, form.text, form.files.clone(), NewChat { temporary: form.temporary, model }, site)?
+            let (session, sent) = create_chat(realm, form.text, form.files.clone(), NewChat { temporary: form.temporary, voice: form.voice, model }, site)?
             return json_reply(CreatedDelivery { session, sent: delivery_fields(sent) })
         }
         .Answer => {
@@ -377,6 +377,7 @@ priv fn answer(route: Route, req: http.Request, signed_in: bool, realm: std.sync
     match route {
         .Send => {
             let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
+            if form.voice && chat_of(id)? is .Some(chat) { nako_agent.db.set_kv(voice_chat_key(chat), "1")? }
             return json_reply(send_to_chat(realm, id, form.text, form.files.clone(), form.id, .None, signed_in)?)
         }
         .Stop => { let _ = send_to_chat(realm, id, "/stop", [], .None, .None, signed_in)? }

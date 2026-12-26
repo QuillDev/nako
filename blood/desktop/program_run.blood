@@ -1,7 +1,7 @@
 /// Installs the programs of modules on this computer and runs them. See "On your computers" in docs/modules.md.
 namespace nako_desktop
 
-priv linear struct RunningProgram { name: str, turn: u64, child: std.sys.IoChild, heard: std.bytes.Bytes, owed: std.bytes.Bytes }
+priv linear struct RunningProgram { name: str, turn: u64, voice: bool, told: str, child: std.sys.IoChild, heard: std.bytes.Bytes, owed: std.bytes.Bytes }
 
 priv const MOST_PROGRAM_FILE: u64 = 1_073_741_824
 /// A program that reads nothing for this long loses what it was told.
@@ -64,12 +64,12 @@ priv fn start_program(folder: str, p: ProgramStart, turn: u64) -> RunningProgram
     options.stdout = .Capture
     options.stderr = .Null
     let child = std.sys.spawn_io(cmd, options)?
-    RunningProgram { name: p.name.clone(), turn, child: move child, heard: std.bytes.Bytes.new(), owed: std.bytes.Bytes.new() }
+    RunningProgram { name: p.name.clone(), turn, voice: p.voice, told: "quiet", child: move child, heard: std.bytes.Bytes.new(), owed: std.bytes.Bytes.new() }
 }
 
 /// Closes its input, which asks it to leave, and ends it when it doesn't.
 priv fn end_program(move r: RunningProgram) needs { std.sys.Process } {
-    let RunningProgram { name: _, turn: _, child, heard: _, owed: _ } = move r
+    let RunningProgram { name: _, turn: _, voice: _, told: _, child, heard: _, owed: _ } = move r
     child.close_stdin()
     let _ = (try child.wait_within(LEAVE_NS)).ok()
     std.sys.IoChild.abort(move child)
@@ -132,6 +132,10 @@ pub fn answer_programs(line: std.sync.Shared<std.sync.Mutex<Server>>, home: str,
         let i: u64 = 0
         while i < all.len() {
             let stale = all[i].turn != server.turn
+            if all[i].voice {
+                let word = voice_word(nako_windows.voice())
+                if word != all[i].told { all[i].owed.push_str("$word\n"); all[i].told = word }
+            }
             let here = !stale && turn_program(mut all[i], PROGRAM_TURN_NS / all.len())
             let bye = false
             while take_program_line(mut all[i]) is .Some(said) {

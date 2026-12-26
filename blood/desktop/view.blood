@@ -583,7 +583,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
             // A click on nothing closes the Context page's tag menu. Adding this only while the menu is open would take the keyboard from the box.
             if s.tab == "context" { v.on_click(.Context(.Cancel)); v.decorative() }
             if side_docked(s, v.width()) {
-                draw_side(s, mut v)
+                // The list keeps its width while it slides, and keeps to its right edge.
+                v.row("slide", ui.Box { w: .Fixed(if narrow(v.width()) { v.width() } else { side_edge(s, v.width()) }), h: .Fill, justify: .End }) { mut v => draw_side(s, mut v) }
                 if narrow(v.width()) { return }
                 v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
             }

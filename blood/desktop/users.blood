@@ -69,7 +69,7 @@ pub enum AccessOp {
 priv const DIALOG_W: f32 = 390.0
 priv const MENU_W: f32 = 280.0
 
-priv fn platform_name(platform: str) -> str { match platform { "slack" => "Slack", "drive" => "Google Drive", _ => "Discord" } }
+priv fn platform_name(platform: str) -> str { match platform { "portal" => "Portal", "slack" => "Slack", "drive" => "Google Drive", _ => "Discord" } }
 
 priv fn role_name(role: str) -> str { match role { "owner" => "Owner", "admin" => "Admin", _ => "User" } }
 
@@ -229,10 +229,21 @@ pub fn draw_waiting(mut v: ui.View<Msg>, rows: u64, detail: bool, w: f32) needs 
     }
 }
 
-priv fn platform_label(s: State, mut v: ui.View<Msg>, platform: str) needs { Theme } {
-    v.row("on-$platform", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-        icon_in(s, mut v, "mark", platform, 12.0, 1.0)
-        words_in(mut v, "name", platform_name(platform), 11.0, SANS, MUTED)
+/// The marks of someone's accounts, each overlapping the one before it.
+priv fn draw_platforms(s: State, mut v: ui.View<Msg>, platforms: Vec<str>) needs { Theme } {
+    if platforms.len() == 0 { return }
+    let step: f32 = 15.0
+    v.stack("marks", ui.Box { w: .Fixed(20.0 + step * (platforms.len() - 1).to_f32()), h: .Fixed(20.0) }) { mut v =>
+        v.describe(0, std.text.join([platform_name(p) for p in platforms], ", "))
+        for i in 0..platforms.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(20.0), pad: ui.Insets { left: step * i.to_f32(), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("ring", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: ink(RAISED), radius: 10.0, border_w: 1.5, border: ink(BG) }) }) { mut v =>
+                    if platforms[i] == "portal" {
+                        v.stack("face", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), style: v.style(ui.Style { radius: 8.5, clip_children: true }) }) { mut v => icon_in(s, mut v, "mark", "nako", 17.0, 1.0) }
+                    } else { icon_in(s, mut v, "mark", platforms[i], 11.0, 1.0) }
+                }
+            }
+        }
     }
 }
 
@@ -243,7 +254,7 @@ priv fn first_letter(name: str) -> str {
     std.text.upper(cut(name, 0, end))
 }
 
-/// One person. `status` is empty for a contact, and `open` is missing for the owner.
+/// One person. `status` is empty for a contact or an active user, and `open` is missing for the owner.
 priv fn draw_person(s: State, mut v: ui.View<Msg>, key: str, title: str, status: str, platforms: Vec<str>, role: str, line: bool, open: Option<Msg>) needs { Theme } {
     if line { rule(mut v, "rule-$key") }
     v.row(key, ui.Box { h: .Fixed(if line { 65.0 } else { 66.0 }), gap: 12.0, align: .Center, style: v.style(ui.Style { hover_bg: if open is .Some(_) { veil(0.06) } else { .None } }) }) { mut v =>
@@ -253,10 +264,7 @@ priv fn draw_person(s: State, mut v: ui.View<Msg>, key: str, title: str, status:
             line_in(mut v, "name", title, 14.0, SANS_MEDIUM, TEXT)
             v.row("meta", ui.Box { gap: 4.0, align: .Center }) { mut v =>
                 if status.len() > 0 { words_in(mut v, "status", status, 11.0, SANS, MUTED) }
-                for i in 0..platforms.len() {
-                    if i > 0 || status.len() > 0 { words_in(mut v, "dot-$i", "·", 11.0, SANS, MUTED) }
-                    platform_label(s, mut v, platforms[i])
-                }
+                draw_platforms(s, mut v, platforms)
             }
         }
         words_in(mut v, "role", role, 13.0, SANS, MUTED)
@@ -294,14 +302,18 @@ priv fn draw_directory(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let links = links_of(s)
     let shown: u64 = 0
     v.col("people", ui.Box {}) { mut v =>
-        for u in all.users {
+        let people = [u.clone() for u in all.users if u.account_id == s.me.account_id]
+        for u in all.users { if u.account_id != s.me.account_id { people.push(u.clone()) } }
+        for u in people {
             let name = u.name.trim()
-            let title = if u.role != "owner" { name } else if name.len() == 0 { "You" } else { "$name (you)" }
+            let title = if u.account_id != s.me.account_id { name } else if name.len() == 0 { "You" } else { "$name (you)" }
             let on: Vec<ChatAccount> = [ChatAccount { platform: c.platform.clone(), user_id: c.user_id.clone() } for c in links if c.account_id == u.account_id]
             if u.invite_connection is .Some(c) { on.insert(0, c.clone()) ?? () }
             if !has(title, query) && !has("portal", query) && lower(u.account_id) != query && !on.any({ c => has(c.platform, query) || has(c.user_id, query) }) && !links.any({ c => c.account_id == u.account_id && has(c.label ?? "", query) }) { continue }
             let open: Option<Msg> = if u.role == "owner" { .None } else { .Some(.Access(.Edit(u.clone()))) }
-            draw_person(s, mut v, "user-${u.account_id}", title, if u.status == "active" && on.len() > 0 { "Portal" } else { u.status }, [c.platform.clone() for c in on], role_name(u.role), shown > 0, open)
+            let marks = [c.platform.clone() for c in on]
+            if u.status == "active" { marks.insert(0, "portal") ?? () }
+            draw_person(s, mut v, "user-${u.account_id}", title, if u.status == "active" { "" } else { u.status }, marks, role_name(u.role), shown > 0, open)
             shown += 1
         }
         for c in all.contacts ?? [] {

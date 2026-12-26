@@ -39,10 +39,11 @@ pub enum Ask {
     OpenMini { session: str, since: Option<i64> },
     Older { session: str, before: i64 },
     Search { query: str },
-    Send { session: str, id: str, text: str, files: Vec<str> },
+    /// `voice` marks the chat a module's figure talks in.
+    Send { session: str, id: str, text: str, files: Vec<str>, voice: bool },
     /// Puts a queued message into the running turn.
     SendNow { session: str, id: str, timestamp: f64 },
-    Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool },
+    Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool, voice: bool },
     ChatModel { session: str },
     Load,
     CacheRates,
@@ -391,8 +392,10 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                 .Some(News.Older { page: read<Page>(server, "/api/sessions/${segment(session)}?paging=1&before=$before")?, before }),
             .Search { query } =>
                 .Some(News.Found { query: query.clone(), hits: read<Vec<SearchHit>>(server, "/api/search?q=${segment(query)}")? }),
-            .Send { session, id, text, files } => {
-                let sent = try post_form(server, "/api/sessions/${segment(session)}/messages", [("text", text.clone()), ("id", id.clone())], files)
+            .Send { session, id, text, files, voice } => {
+                let parts: Vec<(str, str)> = [("text", text.clone()), ("id", id.clone())]
+                if voice { parts.push(("voice", "true")) }
+                let sent = try post_form(server, "/api/sessions/${segment(session)}/messages", parts, files)
                 match move sent {
                     .Ok(delivery) => .Some(News.Sent { session: session.clone(), id: id.clone(), delivery }),
                     .Err(e) => .Some(News.NotSent { session: session.clone(), id: id.clone(), text: text.clone(), files: files.clone(), error: e.message }),
@@ -429,10 +432,11 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                     .Err(e) => .Some(News.NotRevealed { name: name.clone(), error: e.message }),
                 }
             },
-            .Create { text, files, model, temporary } => {
+            .Create { text, files, model, temporary, voice } => {
                 let parts: Vec<(str, str)> = [("text", text.clone())]
                 if model is .Some(m) { parts.push(("model", std.json.encode(m))) }
                 if temporary { parts.push(("temporary", "true")) }
+                if voice { parts.push(("voice", "true")) }
                 let sent = try post_form(server, "/api/sessions", parts, files)
                 match move sent {
                     .Ok(delivery) => .Some(News.Created { delivery }),

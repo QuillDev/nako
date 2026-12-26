@@ -48,6 +48,9 @@ pub shareable extern service C {
     /// Stops the sound, and refuses what still comes from rounds before `round`.
     @target(os: "windows")
     priv fn hush(round: i64) = "nako_windows_hush";
+    /// How loud the sound playing now is, up to 32768, or -1 when nothing plays.
+    @target(os: "windows")
+    priv fn voice() -> i32 = "nako_windows_voice";
     /// Loads the `wake.dll` in a folder. Returns 1 when it can listen.
     @target(os: "windows")
     priv fn wake_open(folder: [u8]) -> i32 = "nako_windows_wake_open";
@@ -129,6 +132,11 @@ pub fn read_mic(ms: u64, mut pcm: std.bytes.Bytes) -> bool needs { C } {
 
 pub fn say(round: u64, pcm: Vec<u8>) -> bool needs { C } { std.os.target() is .Windows && C.say(round.to_i64(), pcm) == 1 }
 pub fn hush(round: u64) needs { C } { if std.os.target() is .Windows { C.hush(round.to_i64()) } }
+/// How loud what is being said is right now, from 0 to 1. `.None` when nothing is.
+pub fn voice() -> Option<f64> needs { C } {
+    let loud = if std.os.target() is .Windows { C.voice() } else { -1 }
+    if loud < 0 { .None } else { .Some(loud.to_f64() / 32768.0) }
+}
 
 /// The thread that records also listens for the phrase.
 pub fn open_wake(folder: str) -> bool needs { C } { std.os.target() is .Windows && C.wake_open(std.bytes.of_str(folder)) == 1 }

@@ -4,7 +4,7 @@ namespace nako_desktop
 /// Follows how loud a room is, to tell when a question has ended. Every piece is `PIECE_MS` of sound.
 /// `floor` is below 0 until the first sound, since a muted room is truly 0.
 @derive(Copy)
-pub struct Listening { pub floor: f64 = -1.0, voiced: u64 = 0, quiet: u64 = 0, all: u64 = 0 }
+pub struct Listening { pub floor: f64 = -1.0, voiced: u64 = 0, quiet: u64 = 0, all: u64 = 0, greeted: bool = false, echo: u64 = 0 }
 
 pub const PIECE_MS: u64 = 80
 /// Talk after the phrase before it counts as a question. The end of the phrase itself is shorter.
@@ -12,26 +12,82 @@ priv const TALK_MS: u64 = 320
 priv const PAUSE_MS: u64 = 960
 priv const PATIENCE_MS: u64 = 6000
 priv const LONGEST_MS: u64 = 30_000
+/// Quiet after the phrase before she answers it. A question in the same breath comes sooner.
+priv const GREET_MS: u64 = 560
+/// How long the microphone may still hear her after her voice ends, and the end of that, when only someone else can be heard.
+priv const ECHO_MS: u64 = 320
+priv const CLEAR_MS: u64 = 160
 
 @derive(Copy, std.Eq)
-pub enum Heed { Waiting, Asked, Nothing }
+pub enum Heed {
+    Waiting, Asked, Nothing,
+    /// Only the phrase was said, so she can answer it. Comes once.
+    Paused,
+    /// All that was heard so far was her own voice.
+    Hers,
+}
 
 /// Learns the room's own noise while nobody is spoken to. It falls at once and rises slowly, so talk doesn't count as noise.
 pub fn Listening.settle(mut l: Listening, rms: f64) { l.floor = if l.floor < 0.0 || rms < l.floor { rms } else { l.floor + (rms - l.floor) * 0.02 } }
 
-/// Hears one more piece after the phrase.
-pub fn Listening.hear(mut l: Listening, rms: f64) -> Heed {
+/// Hears one more piece after the phrase. `hers` is whether her own voice is playing, which the microphone hears too.
+pub fn Listening.hear(mut l: Listening, rms: f64, hers: bool) -> Heed {
+    if hers { l.echo = ECHO_MS; l.quiet = 0; return .Waiting }
+    let loud = rms > std.num.max(l.floor * 3.0, 0.004)
+    if l.echo > 0 {
+        l.echo -= PIECE_MS
+        // Someone who talked over her is still talking now.
+        if loud && l.echo < CLEAR_MS { l.voiced += PIECE_MS; l.echo = 0; return .Waiting }
+        if l.echo > 0 { return .Waiting }
+        l.voiced = 0
+        l.all = 0
+        return .Hers
+    }
     l.all += PIECE_MS
-    if rms > std.num.max(l.floor * 3.0, 0.004) { l.voiced += PIECE_MS; l.quiet = 0 } else { l.quiet += PIECE_MS }
+    if loud { l.voiced += PIECE_MS; l.quiet = 0 } else { l.quiet += PIECE_MS }
     if l.voiced >= TALK_MS && (l.quiet >= PAUSE_MS || l.all >= LONGEST_MS) { return .Asked }
     if l.voiced < TALK_MS && l.all >= PATIENCE_MS { return .Nothing }
+    if !l.greeted && l.voiced < TALK_MS && l.quiet >= GREET_MS { l.greeted = true; return .Paused }
     .Waiting
+}
+
+/// What she makes of a room, piece by piece, leaving out the pieces that only had her wait.
+priv fn heeds(heard: Vec<(f64, bool)>) -> Vec<Heed> {
+    let l = Listening {}
+    for _ in 0..20 { l.settle(0.002) }
+    let out: Vec<Heed> = []
+    for (rms, hers) in heard {
+        let t = l.hear(rms, hers)
+        if t is .Waiting { continue }
+        out.push(t)
+        if t is .Asked | .Nothing { break }
+    }
+    out
+}
+
+priv fn pieces(parts: Vec<(f64, bool, u64)>) -> Vec<(f64, bool)> {
+    let out: Vec<(f64, bool)> = []
+    for (rms, hers, n) in parts { for _ in 0..n { out.push((rms, hers)) } }
+    out
+}
+
+test "she answers the phrase alone, and her own answer isn't taken for the question" {
+    // The end of the phrase, a pause, her answer with its echo, then the question.
+    let alone = pieces([(0.05, false, 2), (0.002, false, 7), (0.05, true, 15), (0.05, false, 2), (0.002, false, 8), (0.05, false, 10), (0.002, false, 12)])
+    assert heeds(alone) == [Heed.Paused, Heed.Hers, Heed.Asked]
+    let nobody = pieces([(0.05, false, 2), (0.002, false, 7), (0.05, true, 15), (0.05, false, 2), (0.002, false, 100)])
+    assert heeds(nobody) == [Heed.Paused, Heed.Hers, Heed.Nothing]
+}
+
+test "a question in the same breath gets no answer first, and one said over her is kept" {
+    assert heeds(pieces([(0.05, false, 2), (0.002, false, 4), (0.05, false, 20), (0.002, false, 12)])) == [Heed.Asked]
+    assert heeds(pieces([(0.05, false, 2), (0.002, false, 7), (0.05, true, 15), (0.05, false, 12), (0.002, false, 12)])) == [Heed.Paused, Heed.Asked]
 }
 
 priv fn listen_to(rms: Vec<f64>) -> (Heed, u64) {
     let l = Listening {}
     for _ in 0..20 { l.settle(0.002) }
-    for i in 0..rms.len() { let t = l.hear(rms[i]); if !(t is .Waiting) { return (t, i) } }
+    for i in 0..rms.len() { let t = l.hear(rms[i], false); if t is .Asked | .Nothing { return (t, i) } }
     (.Waiting, rms.len())
 }
 

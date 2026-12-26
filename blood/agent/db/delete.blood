@@ -77,7 +77,7 @@ priv fn saved_keys(session: Session, ids: Vec<str>, root_home: str) -> Vec<str> 
         for key in ["member_model", "nako_prompt"] { keys.push(pair_key(key, account, id)) }
         for key in ["claude_cache", "claude_account", "codex_account"] { keys.push(pair_key(key, root_home, id)) }
     }
-    if session.chat_id is .Some(chat) && chat != "" { for key in ["yolo:${session.source}:$account:$chat", "worker-origin:$chat", "portal:google-history:$account:$chat"] { keys.push(key.clone()) } }
+    if session.chat_id is .Some(chat) && chat != "" { for key in ["yolo:${session.source}:$account:$chat", "worker-origin:$chat", "voice-chat:$chat", "portal:google-history:$account:$chat"] { keys.push(key.clone()) } }
     keys
 }
 

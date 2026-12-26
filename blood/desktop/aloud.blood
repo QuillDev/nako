@@ -25,8 +25,8 @@ pub struct Aloud {
     pub heard: Option<(str, str)> = .None,
     /// In the panel's app, the chat that just got a message.
     pub sent: Option<str> = .None,
-    /// The folder last sent to the listener, or empty while it is off.
-    wake_in: str = "",
+    /// What the listener was last told to hear.
+    wake_in: Phrase = Phrase {},
 }
 
 /// The running program that may do `what`, when its module's switch `setting` is on.
@@ -76,10 +76,11 @@ pub fn speaks_for(s: State, session: str) -> bool { session.len() > 0 && session
 pub fn poll_wake(mut s: State) {
     let name = if s.linked && dictation_ready(s) { turned_on(s, "wake", "wake") ?? "" } else { "" }
     if s.aloud.rest || !s.programs.ready.contains(name) || !can_here(s, name, "chat") { name = "" }
-    if name == s.aloud.wake_in { return }
-    s.aloud.wake_in = name.clone()
-    s.aloud.wake = if name.len() > 0 { .Waiting } else { .Off }
-    s.voice_asks.push(.Listen(name))
+    let phrase = Phrase { greets: name.len() > 0 && turned_on(s, "voice", "speak") == .Some(name.clone()), name }
+    if phrase == s.aloud.wake_in { return }
+    s.aloud.wake_in = phrase.clone()
+    s.aloud.wake = if phrase.name.len() > 0 { .Waiting } else { .Off }
+    s.voice_asks.push(.Listen(phrase))
 }
 
 /// Keeps what was asked out loud for the panel's app.
@@ -96,7 +97,7 @@ pub fn ask_own(mut s: State, text: str) -> Vec<Ask> needs { std.sys.Clock } {
     let asks = act_panel(mut s, .Own)
     if s.own.len() > 0 { let to = s.own.clone(); asks.push(send_to(mut s, to, text, [])); return asks }
     s.loading = true
-    asks.push(Ask.Create { text: text.clone(), files: [], model: .None, temporary: false })
+    asks.push(Ask.Create { text: text.clone(), files: [], model: .None, temporary: false, voice: true })
     asks
 }
 

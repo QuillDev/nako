@@ -4,7 +4,7 @@ namespace nako_server
 pub const MAX_BODY: u64 = 62_914_560
 priv const MAX_FILE: u64 = 26_214_400
 
-pub struct MessageForm { pub text: str = "", pub id: Option<str> = .None, pub model: Option<str> = .None, pub temporary: bool = false, pub files: Vec<Upload> = [] }
+pub struct MessageForm { pub text: str = "", pub id: Option<str> = .None, pub model: Option<str> = .None, pub temporary: bool = false, pub voice: bool = false, pub files: Vec<Upload> = [] }
 
 /// `key="value"` in a header line.
 priv fn quoted(line: str, key: str) -> Option<str> {
@@ -25,6 +25,7 @@ priv fn add_field(mut form: MessageForm, name: str, value: str) {
     else if name == "id" { let id = nako_agent.text.trim(value); form.id = if id == "" { .None } else { .Some(id.clone()) } }
     else if name == "model" { form.model = .Some(value.clone()) }
     else if name == "temporary" { form.temporary = value == "true" }
+    else if name == "voice" { form.voice = value == "true" }
 }
 
 priv fn find_bytes(body: [u8], needle: [u8], from: u64) -> Option<u64> {

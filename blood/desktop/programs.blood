@@ -20,7 +20,7 @@ pub struct Program {
     pub at: Option<Corner> = .None,
 }
 
-pub struct ProgramStart { pub name: str, pub file: str, pub files: Vec<str>, pub at: Option<Corner> }
+pub struct ProgramStart { pub name: str, pub file: str, pub files: Vec<str>, pub at: Option<Corner>, pub voice: bool }
 
 pub enum ProgramAsk {
     Start(ProgramStart),
@@ -75,7 +75,7 @@ pub fn sync_programs(mut s: State) {
     let wanted: Vec<ProgramStart> = []
     for m in s.offered {
         if !is_on_here(s, m.name) { continue }
-        if program_of(m) is .Some(file) && m.client is .Some(c) { wanted.push(ProgramStart { name: m.name.clone(), file, files: c.files.clone(), at: program_here(s, m.name).at }) }
+        if program_of(m) is .Some(file) && m.client is .Some(c) { wanted.push(ProgramStart { name: m.name.clone(), file, files: c.files.clone(), at: program_here(s, m.name).at, voice: c.can.contains("voice") }) }
     }
     for name in s.programs.running.clone() {
         if !wanted.any({ w => w.name == name }) { s.programs.asks.push(.Stop(name.clone())); s.programs.running.retain { n => n != name }; s.programs.ready.retain { n => n != name } }

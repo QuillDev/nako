@@ -439,7 +439,10 @@ pub fn send_to_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, raw:
     }
 }
 
-pub struct NewChat { pub title: Option<str> = .None, pub temporary: bool = false, pub from: Option<str> = .None, pub cwd: Option<str> = .None, pub archived: bool = false, pub yolo: bool = false, pub model: Option<nako_agent.model.ModelChange> = .None }
+/// Set for the chat a module's figure talks in. A handoff keeps the chat, so it stays set.
+pub fn voice_chat_key(chat: str) -> str { "voice-chat:$chat" }
+
+pub struct NewChat { pub title: Option<str> = .None, pub temporary: bool = false, pub from: Option<str> = .None, pub cwd: Option<str> = .None, pub archived: bool = false, pub yolo: bool = false, pub voice: bool = false, pub model: Option<nako_agent.model.ModelChange> = .None }
 
 pub fn create_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, text: str, move files: Vec<Upload>, new: NewChat, site: Site) -> (str, Delivery)
     needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
@@ -456,6 +459,7 @@ pub fn create_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, text: str, mov
         }
     }
     if new.archived { nako_agent.db.set_archived(row.id, true)? }
+    if new.voice { nako_agent.db.set_kv(voice_chat_key(chat), "1")? }
     if new.yolo { nako_agent.db.set_kv("yolo:portal:default:$chat", "1")? }
     let sent = send_to_chat(realm, row.id, text, move files, .None, new.from)?
     changed(realm)

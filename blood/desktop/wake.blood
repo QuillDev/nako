@@ -4,17 +4,24 @@ namespace nako_desktop
 /// How long until the microphone or the listener is tried again. Its files may still be downloading.
 priv const TRY_AGAIN_NS: u64 = 5_000_000_000
 priv const TRIES: u64 = 24
+/// Her answer to the phrase isn't part of a round, so only a later hush stops it.
+priv const GREETING_ROUND: u64 = (1u64 << 62) - 1
+priv const GREETING_MS: u64 = 5000
+/// Sound kept from before the phrase was noticed, since a question in the same breath has begun by then.
+priv const LEAD_BYTES: u64 = 400 * RATE / 1000 * 2
 
 /// Listens until something else is asked for, which it returns. `.None` once `asks` closes.
-pub fn await_phrase(line: std.sync.Shared<std.sync.Mutex<Server>>, name: str, folder: str, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>) -> Option<VoiceAsk>
+pub fn await_phrase(line: std.sync.Shared<std.sync.Mutex<Server>>, phrase: Phrase, folder: str, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>) -> Option<VoiceAsk>
     needs { Wire, std.sys.Clock, nako_windows.C }
 {
     let tries: u64 = 0
+    // Made ahead, since one made after the phrase would come too late.
+    let greeting = greeting_of(server_on(line), phrase)
     loop {
         let ready = false
         let next: Option<VoiceAsk> = mic.with { mut _held =>
             ready = nako_windows.open_wake(folder) && nako_windows.open_mic(RATE)
-            let got: Option<VoiceAsk> = if ready { hear_room(line, asks, news) } else { .None }
+            let got: Option<VoiceAsk> = if ready { hear_room(line, phrase, mut greeting, asks, news) } else { .None }
             nako_windows.close_mic()
             nako_windows.close_wake()
             got
@@ -22,13 +29,21 @@ pub fn await_phrase(line: std.sync.Shared<std.sync.Mutex<Server>>, name: str, fo
         if next is .Some(ask) { return .Some(ask.clone()) }
         if asks.is_closed() { return .None }
         tries = if ready { 0 } else { tries + 1 }
-        if tries == TRIES { tell(line, server_on(line), news, News.NotSaid { name: name.clone(), error: "Can't listen for “hey Nako”. Check your microphone." }) }
+        if tries == TRIES { tell(line, server_on(line), news, News.NotSaid { name: phrase.name.clone(), error: "Can't listen for “hey Nako”. Check your microphone." }) }
         match asks.recv_timeout(TRY_AGAIN_NS) { .Ok(ask) => return .Some(ask), .Err(_) => () }
     }
 }
 
+/// The sound of a short answer to the phrase, or nothing when she doesn't answer or it can't be made.
+priv fn greeting_of(server: Server, phrase: Phrase) -> Vec<u8> needs { Wire, std.sys.Clock } {
+    if !phrase.greets { return [] }
+    let q = http.ClientRequest.post("${server.url}/api/modules/${segment(phrase.name)}/speak?moment=heard")
+        .with_timeout(http.ClientTimeout { headers_ms: GREETING_MS, total_ms: GREETING_MS, idle_ms: GREETING_MS })
+    (try call_bytes(server, q)).ok() ?? []
+}
+
 /// `.None` when the microphone is gone.
-priv fn hear_room(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Option<VoiceAsk>
+priv fn hear_room(line: std.sync.Shared<std.sync.Mutex<Server>>, phrase: Phrase, mut greeting: Vec<u8>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Option<VoiceAsk>
     needs { Wire, std.sys.Clock, nako_windows.C }
 {
     let piece = PIECE_MS * RATE / 1000 * 2
@@ -46,16 +61,22 @@ priv fn hear_room(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.
             let rms = rms_of(heard)
             if !asking {
                 room.settle(rms)
+                clip.push_bytes(heard)
+                if clip.len() > LEAD_BYTES { clip.consume(clip.len() - LEAD_BYTES) }
                 if !nako_windows.hear_wake(heard) { continue }
                 asking = true
                 room = Listening { floor: room.floor }
-                clip.clear()
                 tell(line, server_on(line), news, News.Woken(.Hearing))
                 continue
             }
             clip.push_bytes(heard)
-            let part = room.hear(rms)
-            if part is .Waiting { continue }
+            let part = room.hear(rms, nako_windows.voice().is_some())
+            match part {
+                .Waiting => continue,
+                .Paused => { if greeting.len() > 0 { let _ = nako_windows.say(GREETING_ROUND, greeting.clone()) }; continue },
+                .Hers => { clip.clear(); continue },
+                _ => (),
+            }
             asking = false
             room = Listening { floor: room.floor }
             let text = ""
@@ -64,8 +85,10 @@ priv fn hear_room(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.
                 text = (try transcribe(server_on(line), clip)).ok() ?? ""
             }
             tell(line, server_on(line), news, News.Asked { text })
+            greeting = greeting_of(server_on(line), phrase)
             // What was said meanwhile wasn't meant for her.
             pcm.clear()
+            clip.clear()
         }
     }
 }

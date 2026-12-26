@@ -3,7 +3,7 @@ Package {
     name: "nako_macos"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["nako_macos_*"]
+        symbols: ["nako_macos_*", "_availability_version_check", "__isPlatformVersionAtLeast"]
         macos: Link { c_sources: ["bundle.m"], c_flags: ["-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["Foundation", "Security"] }
     }
 }

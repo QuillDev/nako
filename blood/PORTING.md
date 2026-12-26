@@ -14,10 +14,11 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 - The server's main thread owns the database. Slow work runs in other tasks and reports back through channels.
 - Only one server per home runs background work such as Slack, Discord and scheduled jobs. `NAKO_BLOOD_BACKGROUND=1` turns it on. That server holds `gateway-supervisor.lock` until it stops or hands over.
 - `android/` runs `desktop/` on a phone, as `bot.nako.blood`. `android/build.sh` makes the APK. `nako-blood-ui/kit/ui/android/` is its window, `phone/` is what the app asks of the phone. `release/android.sh` publishes it to `blood-android-nightly`, where the app finds its updates. It has dictation, but no notifications, alarms, calls or sound yet.
+- `macos/` reads the installed bundle and replaces it on Update. On Apple silicon with Command Line Tools, Blood and Homebrew OpenSSL, run `bash macos/build.sh 0.4.0-dev /tmp/build` from `blood/`. Open `Nako.dmg`, drag Nako into Applications, eject the image and open the copy. Local builds are ad hoc, not for distribution. The minimum system version follows the executable and bundled OpenSSL. Raw binaries have no update feed.
 - `windows/` is what `desktop/` asks of Windows, and `nako-blood-ui/renderer/host/` is its window. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
 - Pin Blood 0.0.23.
 - Run `bash scripts/setup.sh` from the repo root in each checkout and when the UI pins change. It checks out both submodules, fetches Blood packages and builds the verified SQLite source.
-- Outside the pinned UI packages, only `sqlite/`, `tls/`, `media/`, `tray/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
+- Outside the pinned UI packages, only `sqlite/`, `tls/`, `media/`, `tray/`, `macos/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
 
 ## TLS
 

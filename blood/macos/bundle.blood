@@ -1,0 +1,22 @@
+/// Only packaged builds have a version and resources.
+namespace nako_macos
+
+pub shareable extern service C {
+    @target(os: "macos")
+    priv fn info(resources: i32, mut into: [u8]) -> i64 = "nako_macos_info";
+    @target(os: "macos")
+    priv fn swap(zip: [u8], version: [u8]) -> i32 = "nako_macos_swap";
+    @target(os: "macos")
+    priv fn restart() -> i32 = "nako_macos_restart";
+}
+
+pub fn info(resources: bool) -> Option<str> needs { C } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let into: Vec<u8> = Vec.filled(4096, 0)
+    let n = C.info(if resources { 1 } else { 0 }, mut into)
+    if n > 0 { .Some(std.text.from_utf8_lossy(into.view_of()[0..n.to_u64()])) } else { .None }
+}
+
+/// Only called with the bytes covered by the release signature.
+pub fn swap(zip: [u8], version: str) -> bool needs { C } { std.os.target() is .MacOs && C.swap(zip, std.bytes.of_str(version)) == 1 }
+pub fn restart() -> bool needs { C } { std.os.target() is .MacOs && C.restart() == 1 }

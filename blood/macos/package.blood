@@ -1,0 +1,9 @@
+/// The installed Mac bundle. Source builds and other platforms don't update through it.
+Package {
+    name: "nako_macos"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["nako_macos_*"]
+        macos: Link { c_sources: ["bundle.m"], c_flags: ["-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["Foundation", "Security"] }
+    }
+}

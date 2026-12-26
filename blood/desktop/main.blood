@@ -606,7 +606,7 @@ priv const LOOK_NS: u64 = 500_000_000
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, std.sys.ProcSys } { run_app() } }
+pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } }
 
 /// The panel's lines to workers of its own, so it follows its own chat. The rest it shares with the main window.
 priv linear struct PanelLines {
@@ -676,7 +676,7 @@ priv fn serve_panel(test_ca: str, here: Folders, p: Lines, mic: std.sync.Mutex<b
 }
 
 /// Runs the app until its window closes.
-pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, std.sys.ProcSys } {
+pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
     let test_ca = std.sys.Env.var(TEST_CA) ?? ""
     let line = std.sync.Shared.new_mutex(Server {})
     defer std.sync.Shared.release_mutex(move line)
@@ -833,6 +833,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     if code == RELAUNCH {
         // The window is closed and what it kept is saved, so the new build takes this one's place.
         if std.os.target() is .Windows { return if nako_windows.start_again() { 0 } else { 1 } }
+        if std.os.target() is .MacOs { return if nako_macos.restart() { 0 } else { 1 } }
         let _ = try std.sys.exec_replace(own.program, [own.program.clone()], std.sys.Env.snapshot())
         return 1
     }

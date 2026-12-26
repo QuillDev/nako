@@ -2,7 +2,7 @@
 
 ## Local setup
 
-Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). Setup checks out `nako-ui` at `blood/nako-blood-ui`, including its pinned `renderer` submodule. Run it again after pulling a change to the pin. From the repository root:
+Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). Setup checks out `nako-native` at `blood/nako-native`, including its pinned `ui`, `platform` and `renderer` submodules. Run it again after pulling a change to the pin. From the repository root:
 
 ```bash
 bash scripts/setup.sh

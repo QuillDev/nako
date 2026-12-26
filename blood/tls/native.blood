@@ -1,0 +1,79 @@
+/// OpenSSL 3+ and the nonblocking socket it uses. Handles stay unsigned: Android tags the high bits.
+namespace nako_tls
+
+pub shareable extern service Native {
+    @target(os: "windows") priv fn win_peer(socket: u64, @ptr mut address: [u8], @ptr mut size: [i32]) -> i32 = "getpeername";
+    priv fn peer(fd: i32, @ptr mut address: [u8], @ptr mut size: [i32]) -> i32 = "getpeername";
+    priv fn parse_ip(family: i32, name: std.ffi.CStr, @ptr mut ip: [u8]) -> i32 = "inet_pton";
+    priv fn poll(mut p: std.os.PollFd, count: std.ffi.CNfds, ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    priv fn send(fd: i32, data: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
+    priv fn recv(fd: i32, data: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
+
+    @c_symbol("nako_tls_send") priv fn writer() -> std.ffi.CFn<fn(u64, u64, i32) -> i32>
+    @c_symbol("nako_tls_recv") priv fn reader() -> std.ffi.CFn<fn(u64, u64, i32) -> i32>
+    @c_symbol("nako_tls_ctrl") priv fn control() -> std.ffi.CFn<fn(u64, i32, i64, u64) -> i64>
+    priv fn index() -> i32 = "BIO_get_new_index";
+    priv fn method(kind: i32, name: std.ffi.CStr) -> u64 = "BIO_meth_new";
+    priv fn free_method(method: u64) = "BIO_meth_free";
+    priv fn set_write(method: u64, callback: u64) -> i32 = "BIO_meth_set_write";
+    priv fn set_read(method: u64, callback: u64) -> i32 = "BIO_meth_set_read";
+    priv fn set_ctrl(method: u64, callback: u64) -> i32 = "BIO_meth_set_ctrl";
+    priv fn bio(method: u64) -> u64 = "BIO_new";
+    priv fn set_data(bio: u64, fd: u64) = "BIO_set_data";
+    priv fn set_init(bio: u64, ready: i32) = "BIO_set_init";
+    priv fn data(bio: u64) -> u64 = "BIO_get_data";
+    priv fn clear_flags(bio: u64, flags: i32) = "BIO_clear_flags";
+    priv fn set_flags(bio: u64, flags: i32) = "BIO_set_flags";
+    priv fn test_flags(bio: u64, flags: i32) -> i32 = "BIO_test_flags";
+
+    priv fn init(flags: u64, settings: u64) -> i32 = "OPENSSL_init_ssl";
+    priv fn clear() = "ERR_clear_error";
+    priv fn client() -> u64 = "TLS_client_method";
+    priv fn context(method: u64) -> u64 = "SSL_CTX_new";
+    priv fn free_context(ctx: u64) = "SSL_CTX_free";
+    priv fn verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify";
+    priv fn security(ctx: u64, level: i32) = "SSL_CTX_set_security_level";
+    priv fn configure(ctx: u64, cmd: i32, arg: i64, data: u64) -> i64 = "SSL_CTX_ctrl";
+    priv fn trust(ctx: u64, path: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file";
+    priv fn session(ctx: u64) -> u64 = "SSL_new";
+    priv fn free(h: u64) = "SSL_free";
+    priv fn set_bio(h: u64, r: u64, w: u64) = "SSL_set_bio";
+    priv fn input(h: u64) -> u64 = "SSL_get_rbio";
+    priv fn params(h: u64) -> u64 = "SSL_get0_param";
+    priv fn check_ip(params: u64, name: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
+    priv fn host_flags(h: u64, flags: u32) = "SSL_set_hostflags";
+    priv fn check_host(h: u64, name: std.ffi.CStr) -> i32 = "SSL_set1_host";
+    priv fn ctrl(h: u64, cmd: i32, arg: i64, name: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    priv fn alpn(h: u64, @ptr protocols: [u8], n: u32) -> i32 = "SSL_set_alpn_protos";
+    priv fn connect(h: u64) = "SSL_set_connect_state";
+    priv fn handshake(h: u64) -> i32 = "SSL_do_handshake";
+    priv fn verified(h: u64) -> i64 = "SSL_get_verify_result";
+    priv fn certificate(h: u64) -> u64 = "SSL_get0_peer_certificate";
+    priv fn error(h: u64, result: i32) -> i32 = "SSL_get_error";
+    priv fn read(h: u64, @ptr mut into: [u8], n: i32) -> i32 = "SSL_read";
+    priv fn write(h: u64, @ptr data: [u8], n: i32) -> i32 = "SSL_write";
+    priv fn finished(h: u64) -> i32 = "SSL_is_init_finished";
+    priv fn shutdown(h: u64) -> i32 = "SSL_shutdown";
+
+    priv fn digest(data: [u8], @ptr mut hash: [u8], @ptr mut size: [u32], md: u64, engine: u64) -> i32 = "EVP_Digest";
+    priv fn blake2b() -> u64 = "EVP_blake2b512";
+    priv fn public_key(ctx: u64, kind: std.ffi.CStr, props: u64, bytes: [u8]) -> u64 = "EVP_PKEY_new_raw_public_key_ex";
+    priv fn new_digest() -> u64 = "EVP_MD_CTX_new";
+    priv fn free_digest(ctx: u64) = "EVP_MD_CTX_free";
+    priv fn verify_init(ctx: u64, pctx: u64, md: u64, engine: u64, key: u64) -> i32 = "EVP_DigestVerifyInit";
+    priv fn verify_data(ctx: u64, signature: [u8], data: [u8]) -> i32 = "EVP_DigestVerify";
+    priv fn free_key(key: u64) = "EVP_PKEY_free";
+    priv fn buffer(@ptr bytes: [u8], n: i32) -> u64 = "BIO_new_mem_buf";
+    priv fn free_buffer(bio: u64) -> i32 = "BIO_free";
+    priv fn pkcs8(bio: u64, out: u64) -> u64 = "d2i_PKCS8_PRIV_KEY_INFO_bio";
+    priv fn free_info(info: u64) = "PKCS8_PRIV_KEY_INFO_free";
+    priv fn private_key(info: u64) -> u64 = "EVP_PKCS82PKEY";
+    priv fn key_context(key: u64, engine: u64) -> u64 = "EVP_PKEY_CTX_new";
+    priv fn free_key_context(ctx: u64) = "EVP_PKEY_CTX_free";
+    priv fn key_type(key: u64) -> i32 = "EVP_PKEY_get_base_id";
+    priv fn key_size(key: u64) -> i32 = "EVP_PKEY_get_size";
+    priv fn check_key(ctx: u64) -> i32 = "EVP_PKEY_check";
+    priv fn sha256() -> u64 = "EVP_sha256";
+    priv fn sign_init(ctx: u64, pctx: u64, md: u64, engine: u64, key: u64) -> i32 = "EVP_DigestSignInit";
+    priv fn sign(ctx: u64, @ptr mut sig: [u8], @ptr mut n: [u64], data: [u8]) -> i32 = "EVP_DigestSign";
+}

@@ -33,7 +33,7 @@ pub fn signed_note(data: [u8], signature: str, key: str) -> Option<str> needs { 
     let valid = if std.os.target() is .Windows {
         verified(data, public, sig, whole.view_of(), std.bytes.of_str(note))
     } else {
-        C.signed(data, public, sig, whole.view_of(), std.bytes.of_str(note)) == 1
+        C.signed(data, public, sig, whole.view_of(), std.bytes.of_str(note))
     }
     if valid { .Some(note) } else { .None }
 }
@@ -65,4 +65,27 @@ test "an update needs both the signed bytes and the signed comment" {
     assert !verified(data, public, sig, whole, std.bytes.of_str("build 43"))
     assert !verified(data, public, sig, sig, note)
     assert !verified(data, sig[0..32], sig, whole, note)
+}
+
+priv fn check_signatures(data: [u8], key: [u8], sig: [u8], whole: [u8], note: [u8]) -> bool needs { Native } {
+    if key.len() != 32 || sig.len() != 64 || whole.len() != 64 || note.len() > 4096 || !init() { return false }
+    defer Native.clear()
+    let hash: [u8; 64] = [0; 64]
+    let size: [u32; 1] = [0]
+    if Native.digest(data, mut hash, mut size, Native.blake2b(), 0) != 1 || size[0] != 64 { return false }
+    let k = Native.public_key(0, c"ED25519", 0, key)
+    if k == 0 { return false }
+    defer Native.free_key(k)
+    if !ed25519(k, sig, hash) { return false }
+    let both = std.bytes.Bytes.with_capacity(64 + note.len())
+    both.push_bytes(sig)
+    both.push_bytes(note)
+    ed25519(k, whole, both.view_of())
+}
+
+priv fn ed25519(key: u64, sig: [u8], data: [u8]) -> bool needs { Native } {
+    let ctx = Native.new_digest()
+    if ctx == 0 { return false }
+    defer Native.free_digest(ctx)
+    Native.verify_init(ctx, 0, 0, 0, key) == 1 && Native.verify_data(ctx, sig, data) == 1
 }

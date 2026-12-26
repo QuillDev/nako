@@ -28,14 +28,14 @@ kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/
 "$bin/llvm-objcopy" --globalize-symbol ui_measure_note_face --globalize-symbol ui_measure_forget_text dist/obj/measure.o
 # Zero-initialized storage for the activity and the window, shared by all native threads.
 printf '.comm nako_android_phone,128,8\n.comm ui_android_state,256,8\n' | "$bin/clang" "--target=aarch64-linux-android$api" -x assembler -c - -o dist/obj/state.o
-"${cc[@]}" -std=gnu11 -I"$deps/include" -c ../tls/shim.c -o dist/obj/tls.o
 # The library shows only what the app calls. It leaves out the desktop libraries the text code asks Linux for.
 printf '{ global: ui_text_*; ui_measure_*; ui_android_state; nako_*; local: *; };\n' > dist/obj/names
 "$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/measure.o
 "$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/text.o
 for f in dist/obj/*.o; do "$bin/llvm-objcopy" --wildcard --set-symbol-visibility 'ui_*=default' --set-symbol-visibility 'nako_*=default' "$f"; done
 "$bin/clang++" "--target=aarch64-linux-android$api" -shared -static-libstdc++ -Wl,-soname,libnako_native.so -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -Wl,-s \
-  -Wl,--version-script=dist/obj/names dist/obj/*.o "$deps"/lib/lib{harfbuzz,freetype,ssl,crypto}.a -landroid -llog -ldl -lm -lz -o dist/lib/libnako_native.so
+  -Wl,--version-script=dist/obj/names dist/obj/*.o "$deps"/lib/lib{harfbuzz,freetype}.a -landroid -llog -ldl -lm -lz -o dist/lib/libnako_native.so
+cp "$deps"/lib/lib{ssl,crypto}.a dist/lib/
 (cd .. && "$BLOOD" build nako_android --target aarch64-linux-android --emit cdylib -o android/dist/lib/libnako_host.so)
 
 rm -rf dist/apk dist/dex && mkdir -p dist/apk/{lib/arm64-v8a,assets/things/fonts} dist/dex

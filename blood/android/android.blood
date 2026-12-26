@@ -2,5 +2,5 @@
 namespace nako_android
 
 @export("nako_android_main") pub fn start() -> i32 {
-    provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako.platform.MediaApi, nako.platform.Media.Live, nako.platform.Bus, nako_phone.Native, nako_phone.C.Android, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound.Live, nako_windows.C, nako_macos.C, std.sys.ProcSys } { nako_desktop.run_app().to_i32() } }
+    provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(true)), nako.platform.MediaApi, nako.platform.Media.Live, nako.platform.Bus, nako_phone.Native, nako_phone.C.Android, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound.Live, nako_windows.C, nako_macos.C, std.sys.ProcSys } { nako_desktop.run_app().to_i32() } }
 }

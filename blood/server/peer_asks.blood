@@ -78,8 +78,12 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
             if reviews.len() > 0 && reviews_rest(realm) { while (try reviews.pop_linear()).ok() is .Some(w) { w.join_ok() } }
             if plan_reviews(realm, site) { reviews.push_linear(fork { run_reviews(realm, site) }) }
             let (pass, hear) = plan_comments(realm, site)
-            if pass { checks.push_linear(fork { run_comments(realm, site, door) }) }
-            if hear { checks.push_linear(fork { hear_comments(realm, site, door) }) }
+            // One fork site keeps the shared TLS and task captures within Blood's limit.
+            for (start, listen) in [(pass, false), (hear, true)] {
+                if start {
+                    checks.push_linear(fork { if listen { hear_comments(realm, site, door) } else { run_comments(realm, site, door) } })
+                }
+            }
             if syncs.len() > 0 && !realm.with_mutex({ mut r => r.nakopass.syncing }) { while (try syncs.pop_linear()).ok() is .Some(w) { w.join_ok() } }
             if docs.is_due(realm, site) { syncs.push_linear(fork { run_documents(realm, site, calls) }) }
             // Both write one store, so they take turns.

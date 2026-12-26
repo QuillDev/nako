@@ -120,7 +120,7 @@ priv const STARTERS: u64 = 3
 priv const HELPERS_OVER: str = "helpers-over"
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, nako_tls.C, std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, nako_sqlite.C } {
+    provide { std.os.Libc, std.sys.Host, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), http.DnsLookup, std.tasks.PoolTasks, nako_sqlite.C } {
         let args = std.os.args()
         let asked = command_args(args)
         if is_command(asked) { provide { std.sys.ProcSys, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()) } { return run_cli(asked) } }
@@ -224,7 +224,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
                     let wires = std.sync.Shared.new_mutex(nako_tls.new_table())
                     defer std.sync.Shared.release_mutex(move wires)
                     let room = std.sync.Shared.new_mutex(nako_agent.tools.BrowserRoom.new())
-                    defer std.sync.Shared.release_with(move room, { move m => drop_room(move m, wires, setup.site.reach.secure.test_ca) })
+                    defer release_room(move room, wires, setup.site.reach.secure.test_ca)
                     let browser = browser_settings(nako_gateway.get_config()?.root, setup.site.home, setup.site.reach.secure)
                     provide { nako_agent.tools.HostTools.Local(room, wires, browser, setup.site, realm, host_calls) } {
                         serve_all(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, drive, chats, cron, run_jobs, crews, line)?
@@ -249,6 +249,12 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
         http.WorkerLimitExceeded { .. } => { std.sys.Stdio.eprintln("nako stopped: too many workers"); 1 }
         err => { std.sys.Stdio.eprintln("nako stopped: database error: ${std.text.show(err)}"); 1 }
     }
+}
+
+priv fn release_room(move room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, wires: std.sync.Shared<std.sync.Mutex<nako_tls.Table>>, test_ca: str)
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    std.sync.Shared.release_with(move room, { move m => drop_room(move m, wires, test_ca) })
 }
 
 /// Closes every browser. In its own function because a closure can't be given a layer.

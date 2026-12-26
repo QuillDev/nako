@@ -240,17 +240,19 @@ def build(w, name, edits=()):
 
 # What each break should make fail.
 BREAKS = {
-    "host not checked": (["https wrong host", "wss wrong host"], [("shim.c", "ok = SSL_set1_host(s, name) == 1 &&", "ok =")]),
-    "address not checked": (["https wrong address", "wss wrong IPv6 address"], [("shim.c", "ok = X509_VERIFY_PARAM_set1_ip_asc(v, name);", "ok = v != NULL;")]),
+    "host not checked": (["https wrong host", "wss wrong host"], [("openssl.blood", "Native.check_host(h, name) == 1 && ", "")]),
+    "address not checked": (["https wrong address", "wss wrong IPv6 address"], [("openssl.blood", "Native.check_ip(Native.params(h), name) == 1", "true")]),
     "authority not checked": (["https unknown authority", "wss unknown authority"], [
-        ("shim.c", "SSL_VERIFY_PEER", "SSL_VERIFY_NONE"), ("shim.c", "return SSL_get_verify_result(s) == X509_V_OK && SSL_get0_peer_certificate(s) ? 1 : T_BAD_CERT;", "return 1;")]),
-    "old TLS allowed": (["https TLS 1.1", "wss TLS 1.1"], [("shim.c", "c, TLS1_2_VERSION", "c, TLS1_VERSION"), ("shim.c", "SSL_CTX_set_security_level(c, 2)", 'SSL_CTX_set_cipher_list(c, "ALL:@SECLEVEL=0")')]),
-    "test authority anywhere": (["test authority away from this machine"], [("shim.c", "ca_len > 0 && peer_is_local(fd)", "ca_len > 0")]),
-    "trust variables used": (["SSL_CERT_FILE and SSL_CERT_DIR"], [("shim.c", "SSL_CTX_set_mode(c,", "SSL_CTX_set_default_verify_paths(c); SSL_CTX_set_mode(c,")]),
-    "settings file used": (["OPENSSL_CONF"], [("shim.c", "OPENSSL_INIT_NO_LOAD_CONFIG", "OPENSSL_INIT_LOAD_CONFIG")]),
-    "cut taken for an end": (["cut without a goodbye"], [("shim.c", "== SSL_ERROR_ZERO_RETURN) return 0;", "!= SSL_ERROR_WANT_READ) return 0;")]),
+        ("openssl.blood", "SSL_VERIFY_PEER: i32 = 1", "SSL_VERIFY_PEER: i32 = 0"), ("socket.blood", "Native.verified(h) == 0 && ", "")]),
+    "old TLS allowed": (["https TLS 1.1", "wss TLS 1.1"], [("openssl.blood", "TLS1_2_VERSION: i64 = 0x303", "TLS1_2_VERSION: i64 = 0x301"), ("openssl.blood", "Native.security(ctx, 2)", "Native.security(ctx, 0)")]),
+    "test authority anywhere": (["test authority away from this machine"], [("openssl.blood", " && local_socket(fd.to_u64())", "")]),
+    "trust variables used": (["SSL_CERT_FILE and SSL_CERT_DIR"], [
+        ("native.blood", "priv fn trust(", 'priv fn defaults(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths";\n    priv fn trust('),
+        ("openssl.blood", "Native.security(ctx, 2)", "let _ = Native.defaults(ctx); Native.security(ctx, 2)")]),
+    "settings file used": (["OPENSSL_CONF"], [("openssl.blood", "Native.init(OPENSSL_INIT_NO_LOAD_CONFIG, 0)", "Native.init(0x40, 0)")]),
+    "cut taken for an end": (["cut without a goodbye"], [("socket.blood", "error == ZERO_RETURN", "error != WANT_READ")]),
     "stop ignored": (["https stopped in the handshake", "stopped while reading"], [("tls.blood", "if std.tasks.scope_cancelled() {", "if false {")]),
-    "session not freed": (["leak https", "leak wss"], [("shim.c", "(void)SSL_shutdown(s);\n    SSL_free(s);", "(void)SSL_shutdown(s);")]),
+    "session not freed": (["leak https", "leak wss"], [("socket.blood", "Native.free(h)", "")]),
 }
 
 

@@ -1,7 +1,7 @@
 /// The window over a module's figure: a bubble with what just happened in a chat, and how many chats run or wait.
 namespace nako_desktop
 
-pub enum NoteOp { Open(str), App }
+pub enum NoteOp { Open(str), List }
 
 /// `bubble`, `tally` and `origin` are what the window shows. They change together, so it never draws one at the other's size.
 pub struct Notes { pub queue: Vec<ChatNews> = [], pub since: u64 = 0, pub origin: Corner = Corner { x: 0, y: 0 }, pub bubble: Option<Bubble> = .None, pub tally: Tally = Tally {}, pub tally_w: f32 = TALLY_H }
@@ -55,15 +55,18 @@ pub fn hear_news(mut s: State, session: str, title: str, body: str) {
 }
 
 pub fn act_note(mut s: State, move op: NoteOp) -> Vec<Ask> needs { std.sys.Clock } {
+    let name = teller(s) ?? return []
+    let panel = can_here(s, name, "chat")
     match move op {
         .Open(id) => {
-            close_panel(mut s)
             s.notes.queue.retain { n => n.session != id }
             s.notes.since = 0
-            s.raise = .Some("")
-            return open_target(mut s, .Chat(id))
+            // A program without a panel leaves the chat to the app.
+            if !panel { s.raise = .Some(""); return open_target(mut s, .Chat(id)) }
+            open_panel(mut s, name)
+            return show_in_panel(mut s, id)
         },
-        .App => s.raise = .Some(""),
+        .List => { if panel { return click_program(mut s, name) }; s.raise = .Some("") },
     }
     []
 }
@@ -148,7 +151,7 @@ pub fn draw_note(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if !shows_note(s) { return }
     v.col("note", ui.Box { h: .Fill, pad: ui.Insets.all(m) }) { mut v =>
         v.row("tally", ui.Box { h: .Fixed(TALLY_H), gap: 11.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: TALLY_H / 2.0, ..look }) }) { mut v =>
-            v.on_click(.Note(.App))
+            v.on_click(.Note(.List))
             for (key, n, rgb, label) in counts_of(s.notes.tally) {
                 v.row(key, ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
                     v.describe(0, "$n $label")

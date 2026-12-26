@@ -62,7 +62,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let dive_out = msg is .Dive(.Leave)
     let picker = msg is .OpenPicker
     let find = msg is .ToggleFind
-    let panel_box = msg is .Panel(.Type)
+    let panel_box = msg is .Panel(.Type) || msg is .Panel(.Show(_))
     let look = msg is .View { .. }
     let film = msg is .PlayFile { .. } || msg is .Play(.Step(_)) || msg is .Play(.Rate(_))
     let eye = msg is .ShowSecret || msg is .Keep(.Replace(_)) || msg is .Provider(.Replace(_)) || msg is .Provider(.OpenPage) || msg is .Provider(.FocusCode)
@@ -493,7 +493,8 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
     if s.linked && dictation_preparing(s) && now - k.prepared > PREPARING_NS { k.prepared = now; s.tab_asks.push(.Read { part: "dictation", path: "/api/dictation" }) }
     if now - k.saved_at > SAVE_NS { k.saved_at = now; write_saved(mut s, mut k.written) }
     let beside = dive_session(s)
-    let watching = OpenChat { session: if beside.len() > 0 { beside } else { s.open.clone() }, looking: is_looking(s) }
+    let in_panel = panel_session(s)
+    let watching = if s.panel.focused && s.chats.any({ c => c.id == in_panel }) { OpenChat { session: in_panel, looking: true } } else { OpenChat { session: if beside.len() > 0 { beside } else { s.open.clone() }, looking: is_looking(s) } }
     if watching != k.watched { k.watched = watching; let _ = l.watch.send(k.watched.clone()) }
     if s.link is .Some(url) { let _ = l.links.send(url.clone()); s.link = .None }
     if prepare(l.asks, l.pages, mut r, mut s, mut k.widths) { changed = true }

@@ -41,9 +41,9 @@ priv struct BuildList { version: str, notes: Option<str>, platforms: Map<str, Bu
 pub struct Install { pub list: str, pub key: str, pub program: str, pub version: str, pub phone: bool, pub auto: bool, pub test_tls: bool }
 
 /// The version `windows/build.sh` put inside the program.
-priv fn built_version() -> Option<str> needs { nako_windows.C } { if nako_windows.built_in("VERSION") is .Some(raw) { .Some(std.text.from_utf8_lossy(raw).trim()) } else { .None } }
+priv fn built_version() -> Option<str> needs { nako.platform.Win } { if nako.platform.built_in("VERSION") is .Some(raw) { .Some(std.text.from_utf8_lossy(raw).trim()) } else { .None } }
 
-pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, nako_windows.C, nako_macos.C, std.sys.Env, std.sys.Fs } {
+pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, nako.platform.Win, nako_macos.C, std.sys.Env, std.sys.Fs } {
     let bundle = nako_macos.info(false)
     let version = std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? bundle.clone() ?? built_version() ?? APP_VERSION.clone()
     if std.os.target() is .MacOs && bundle is .None {
@@ -221,7 +221,7 @@ priv fn find_update(own: Install, manual: bool, expected: str, had: Option<AppUp
 }
 
 pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<News>)
-    needs { nako_phone.C, nako_windows.C, nako_macos.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    needs { nako_phone.C, nako.platform.Win, nako_macos.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
 {
     if own.list.len() == 0 { return }
     tidy(std.path.parent(own.program) ?? return, "")
@@ -237,7 +237,7 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
         }
         wait = CHECK_EVERY_NS
         // The build this one replaced may take a moment to end.
-        if !tidied { tidied = nako_windows.tidy() }
+        if !tidied { tidied = nako.platform.remove_old_program() }
         if ask is .Some(.Install { path }) {
             if own.phone {
                 // The owner may still say no, so the build stays ready. Android stops the app when it replaces it.
@@ -257,7 +257,7 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
                 let _ = news.send(if ok { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't install the update. Make sure Nako is in a writable Applications folder and try again.")) })
                 continue
             }
-            let done = if std.os.target() is .Windows { nako_windows.swap(path) } else { (try std.sys.Fs.rename(path, own.program)).ok() is .Some(_) }
+            let done = if std.os.target() is .Windows { nako.platform.replace_program(path) } else { (try std.sys.Fs.rename(path, own.program)).ok() is .Some(_) }
             let _ = news.send(if done { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't put the update in place")) })
             continue
         }

@@ -23,16 +23,16 @@ pub service Place {
 /// Where this machine keeps the app's things.
 pub struct Folders { pub fonts: str, pub config: str, pub downloads: str, pub pasted: str }
 
-pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako_windows.C, nako_macos.C } {
+pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako.platform.Win, nako_macos.C } {
     let home = std.sys.home_dir() ?? "."
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     Folders {
-        fonts: font_folder(), config: config_folder(), downloads: if std.os.target() is .Windows && nako_windows.downloads() is .Some(at) { at } else { std.path.join(home, "Downloads") }
+        fonts: font_folder(), config: config_folder(), downloads: if std.os.target() is .Windows && nako.platform.downloads() is .Some(at) { at } else { std.path.join(home, "Downloads") }
         pasted: if std.os.target() is .Windows { std.path.join(config_folder(), "pasted") } else { std.path.join(if runtime.len() > 0 { runtime } else { std.path.join(home, ".cache") }, "nako-blood-paste") }
     }
 }
 
-pub layer Place.Machine(move at: Folders): Place needs { nako_phone.C, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_windows.C } {
+pub layer Place.Machine(move at: Folders): Place needs { nako_phone.C, std.sys.Fs, std.sys.Process, std.sys.Clock, nako.platform.Win, nako.desktop.Dialogs } {
     fn fonts() -> str { at.fonts.clone() }
     fn asset(name: str) -> Option<Vec<u8>> { (try std.sys.Fs.read(std.path.join(std.path.parent(at.fonts) ?? ".", name))).ok() }
     fn kept(name: str) -> Option<str> { (try std.sys.Fs.read_text(std.path.join(at.config, name))).ok() }
@@ -41,7 +41,7 @@ pub layer Place.Machine(move at: Folders): Place needs { nako_phone.C, std.sys.F
     fn pick(what: Picking) -> Option<Vec<str>> {
         if nako_phone.C.here() == 1 { return .Some(pick_on_phone(what)) }
         // The rest of the app splits paths at "/", which Windows takes too.
-        if std.os.target() is .Windows { return if nako_windows.pick(what is .Picture) is .Some(paths) { .Some([p.replace("\\", "/") for p in paths]) } else { .None } }
+        if std.os.target() is .Windows { return if nako.desktop.pick(what is .Picture) is .Some(paths) { .Some([p.replace("\\", "/") for p in paths]) } else { .None } }
         if std.os.target() is .MacOs { return .None }
         (try run_picker(if what is .Picture { ["--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp"] } else { ["--multiple", "--separator=\n"] })).ok()
     }
@@ -56,7 +56,7 @@ priv fn pick_on_phone(what: Picking) -> Vec<str> needs { nako_phone.C } {
 }
 
 /// Windows reads fonts from files, so the ones inside the program are put in its folder.
-pub fn unpack(at: Folders) needs { std.sys.Fs, nako_windows.C } {
+pub fn unpack(at: Folders) needs { std.sys.Fs, nako.platform.Win } {
     if !(std.os.target() is .Windows) { return }
     let _ = try std.sys.Fs.make_dir_all(at.fonts)
     let app = std.path.parent(at.fonts) ?? return
@@ -64,14 +64,14 @@ pub fn unpack(at: Folders) needs { std.sys.Fs, nako_windows.C } {
     for name in ["InstrumentSerif-normal.ttf", "InstrumentSerif-italic.ttf", "Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Oblique.ttf", "Inter-SemiBoldOblique.ttf", "Inter-LICENSE.txt"] { unpack_one(name, std.path.join(at.fonts, name)) }
 }
 
-priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako_windows.C } {
-    let .Some(bytes) = nako_windows.built_in(name) else { return }
+priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako.platform.Win } {
+    let .Some(bytes) = nako.platform.built_in(name) else { return }
     if (try std.sys.Fs.read(to)).ok() is .Some(had) && had == bytes { return }
     let _ = try std.sys.Fs.write_atomic(to, bytes)
 }
 
 /// The fonts sit in a folder beside the program, or in Windows with the app's things.
-priv fn font_folder() -> str needs { std.sys.Env, std.sys.Fs, nako_windows.C, nako_macos.C } {
+priv fn font_folder() -> str needs { std.sys.Env, std.sys.Fs, nako_macos.C } {
     let given = std.sys.Env.var("NAKO_BLOOD_FONTS") ?? ""
     if given.len() > 0 { return given }
     if nako_macos.info(true) is .Some(resources) { return std.path.join(resources, "fonts") }
@@ -88,11 +88,11 @@ priv fn config_folder() -> str needs { std.sys.Env } {
     std.path.join(base, "nako-desktop-blood")
 }
 
-priv fn write_private(folder: str, name: str, body: str) -> bool needs { std.sys.Fs, nako_windows.C } {
+priv fn write_private(folder: str, name: str, body: str) -> bool needs { std.sys.Fs, nako.platform.Win } {
     if std.os.target() is .Windows {
         // Windows has no file modes, so access lists do this. Each is read back, and nothing is saved where others could read it.
         let _ = try std.sys.Fs.make_dir_all(std.path.parent(folder) ?? ".")
-        if !nako_windows.private_folder(folder) { return false }
+        if !nako.platform.private_folder(folder) { return false }
     } else if !((try std.sys.Fs.exists(folder)).ok() ?? false) {
         let parent = std.path.parent(folder) ?? "."
         let _ = try std.sys.Fs.make_dir_all(parent)
@@ -106,11 +106,11 @@ priv fn write_private(folder: str, name: str, body: str) -> bool needs { std.sys
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
         defer std.sys.Fs.close_quiet(move fd)
         // Checked while it is still empty.
-        if std.os.target() is .Windows && !nako_windows.private_file(part) { return false }
+        if std.os.target() is .Windows && !nako.platform.private_file(part) { return false }
         std.sys.Fs.write_all(fd, std.bytes.of_str(body))?
         std.sys.Fs.sync(fd, .Stable)?
         std.sys.Fs.rename(part, to)?
-        if std.os.target() is .Windows && !nako_windows.is_private(to) { let _ = try std.sys.Fs.remove(to); return false }
+        if std.os.target() is .Windows && !nako.platform.is_private(to) { let _ = try std.sys.Fs.remove(to); return false }
         true
     } catch { std.sys.IoError { .. } => false }
 }
@@ -141,9 +141,9 @@ priv fn clipboard(move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fail
 }
 
 /// The files on the clipboard. A copied picture is saved to a private folder first.
-priv fn clipboard_files(folder: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, nako_windows.C } fails { std.sys.IoError } {
+priv fn clipboard_files(folder: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, nako.platform.Win, nako.desktop.Dialogs } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
-        let copied = nako_windows.copied()
+        let copied = nako.desktop.copied()
         let .Some(what) = copied else { return [] }
         return match what {
             .Files(paths) => [p.replace("\\", "/") for p in paths],

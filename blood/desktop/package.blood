@@ -17,6 +17,8 @@ Package {
         Dep { name: "nako_tray", allow_ffi: true }
         Dep { name: "nako_phone", allow_ffi: true }
         Dep { name: "nako_macos", allow_ffi: true }
+        Dep { name: "nako.platform", allow_ffi: true }
+        Dep { name: "nako.desktop", allow_ffi: true }
         Dep { name: "nako_windows", allow_ffi: true }
         Dep { name: "md", source: .Blood }
         Dep { name: "syntax", source: .Blood }
@@ -25,6 +27,6 @@ Package {
         Dep { name: "xml", source: .Blood }
         Dep { name: "zip", source: .Blood }
     ]
-    // Only to provide nako_tls, nako_media, nako_tray, nako_phone, nako_macos and nako_windows. No C symbols of its own.
+    // Only to provide the native services. No C symbols of its own.
     ffi: Ffi {}
 }

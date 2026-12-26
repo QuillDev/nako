@@ -37,7 +37,7 @@ priv fn open_load(server: Server, move ask: http.ClientRequest) -> http.HttpStre
 
 priv fn length_of(stream: http.HttpStream) -> Option<u64> { if stream.header("Content-Length") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None } }
 
-pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako_phone.C, nako_windows.C } {
+pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako_phone.C, nako.platform.Win } {
     fn size(server: Server, path: str) -> Option<u64> fails { Refused } {
         let stream = open_load(server, http.ClientRequest.head("${server.url}$path"))?
         defer http.HttpStream.close(move stream)
@@ -66,7 +66,7 @@ pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Pro
         to
     }
     fn show(path: str) -> bool {
-        if std.os.target() is .Windows { return nako_windows.show_file(path.replace("/", "\\")) }
+        if std.os.target() is .Windows { return nako.platform.show_file(path.replace("/", "\\")) }
         let ran = (try std.sys.run_bytes(std.sys.Command { program: if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, args: [std.path.parent(path) ?? "."], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
         ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
     }

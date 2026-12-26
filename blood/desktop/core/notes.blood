@@ -59,22 +59,23 @@ pub const TAIL_Y: f32 = 30.0
 priv const OVER_HEAD: f32 = 58.0
 priv const BESIDE_HEAD: f32 = 72.0
 
-/// Whether her feet are on the screen `(x, y, w, h)`.
-priv fn stands_on(at: Corner, screen: (f32, f32, f32, f32)) -> bool {
+/// Whether the middle of her picture is on the screen `(x, y, w, h)`. That leaves out the taskbar, which her feet may cover.
+priv fn is_on(at: Corner, screen: (f32, f32, f32, f32)) -> bool {
     let (sx, sy, sw, sh) = screen
     let middle = at.x.to_f32() + PICTURE / 2.0
-    let feet = at.y.to_f32() + PICTURE - 1.0
-    middle >= sx && middle < sx + sw && feet >= sy && feet < sy + sh
+    let waist = at.y.to_f32() + PICTURE / 2.0
+    middle >= sx && middle < sx + sw && waist >= sy && waist < sy + sh
 }
+
+/// Over her, for a window that is still on another screen. From there it finds its place on hers. Beside her could be off every
+/// screen, where Windows doesn't put it.
+priv fn over_her(at: Corner, w: f32, h: f32) -> Corner { Corner { x: (at.x.to_f32() + (PICTURE - w) / 2.0).to_i64(), y: (at.y.to_f32() + (PICTURE - h) / 2.0).to_i64() } }
 
 /// Puts the counts, `w` by `h`, above the figure's head.
 pub fn place_tally(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) -> Corner {
-    let px = at.x.to_f32() + (PICTURE - w) / 2.0
-    let py = at.y.to_f32() + OVER_HEAD - h
-    if stands_on(at, screen) {
-        px = std.num.max(std.num.min(px, screen.0 + screen.2 - w), screen.0)
-        py = std.num.max(py, screen.1)
-    }
+    if !is_on(at, screen) { return over_her(at, w, h) }
+    let px = std.num.max(std.num.min(at.x.to_f32() + (PICTURE - w) / 2.0, screen.0 + screen.2 - w), screen.0)
+    let py = std.num.max(at.y.to_f32() + OVER_HEAD - h, screen.1)
     Corner { x: px.to_i64(), y: py.to_i64() }
 }
 
@@ -84,7 +85,7 @@ pub fn place_bubble(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) ->
     let left = middle - REACH + TAIL - w
     let right = middle + REACH - TAIL
     let py = at.y.to_f32() + BESIDE_HEAD
-    if !stands_on(at, screen) { return (Corner { x: left.to_i64(), y: py.to_i64() }, true) }
+    if !is_on(at, screen) { return (over_her(at, w, h), true) }
     let (sx, sy, sw, sh) = screen
     let on_left = left >= sx || right + w > sx + sw
     let px = std.num.max(std.num.min(if on_left { left } else { right }, sx + sw - w), sx)
@@ -118,4 +119,10 @@ test "the counts are over her head and a bubble is beside it, both on her screen
     assert right && beside.x + 288 < 1640 - 90 && beside.y == 552
     let (flipped, on_right) = place_bubble(Corner { x: -100, y: 480 }, screen, 288.0, 90.0)
     assert !on_right && flipped.x > 180 + 90
+    // At the left edge with her feet over the taskbar.
+    let (edge, edge_right) = place_bubble(Corner { x: -190, y: 530 }, screen, 288.0, 138.0)
+    assert !edge_right && edge.x > 90 + 90 && edge.y == 602
+    // On a screen to the left, seen from this one.
+    let (away, _) = place_bubble(Corner { x: -1900, y: 480 }, screen, 288.0, 90.0)
+    assert away.x == -1764 && away.y == 715
 }

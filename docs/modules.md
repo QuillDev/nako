@@ -66,7 +66,7 @@ A module can carry a program for your computers. Turning the module on lets your
 - A module with only a client part leaves out `run`, and then has no tools, timers, `can` or `service`.
 - The program runs as you on that computer, so the same trust applies. It gets no login. Files are only downloaded over https, or from this machine.
 - The app starts it in its folder with the argument `nako`, then the X and Y it was last at, if any. It must close when its input does.
-- It writes lines: `at X Y` when its 560-point square picture was put somewhere, `click` when clicked, and `bye` before it closes.
+- It writes lines: `at X Y` whenever its 560-point square picture moves, also while it is dragged, `click` when clicked, and `bye` before it closes.
 - With `chat`, a click opens a panel beside it with a chat of its own.
 - With `chats`, it reads a line `chat {"id", "title", "status", "own"}` for each chat when it starts, and again when one changes. `status` is `working`, `needs you`, `done`, `failed` or null. `own` marks the chat in its panel.
 - Ignore lines you don't know, so newer apps can say more.

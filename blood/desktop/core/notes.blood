@@ -8,15 +8,32 @@ pub struct ChatNews { pub session: str, pub title: str, pub body: str, pub asks:
 @derive(Copy, std.Eq)
 pub struct Tally { pub needs: u64 = 0, pub look: u64 = 0, pub working: u64 = 0 }
 
-/// Counts each chat once. `own` is the one in the figure's panel, and `seen` the one being looked at.
+/// What a chat's light says.
+@derive(Copy, std.Eq)
+pub enum Light { Needs, Look, Working }
+
+/// A chat's light, if it has one. `seen` is the chat being looked at.
+priv fn light_on(c: Chat, seen: str) -> Option<Light> {
+    let status = c.status ?? ""
+    let group = c.group_status ?? ""
+    if status == "needs you" || status == "failed" || group == "needs_you" { return .Some(.Needs) }
+    if status == "working" || group == "working" { return .Some(.Working) }
+    if (c.finished || (c.notifications && c.unread)) && c.id != seen { return .Some(.Look) }
+    .None
+}
+
+/// The chats with a light, as places in `chats`: what waits for the owner first, then what finished, then what runs. `own` is the figure's own chat.
+pub fn lit_chats(chats: Vec<Chat>, own: str, seen: str) -> Vec<(u64, Light)> {
+    let out: Vec<(u64, Light)> = []
+    for want in [Light.Needs, Light.Look, Light.Working] {
+        for i in 0..chats.len() { if chats[i].id != own && light_on(chats[i], seen) == .Some(want) { out.push((i, want)) } }
+    }
+    out
+}
+
 pub fn tally_of(chats: Vec<Chat>, own: str, seen: str) -> Tally {
     let t = Tally {}
-    for c in chats {
-        if c.id == own { continue }
-        let status = c.status ?? ""
-        let group = c.group_status ?? ""
-        if status == "needs you" || status == "failed" || group == "needs_you" { t.needs += 1 } else if status == "working" || group == "working" { t.working += 1 } else if (c.finished || (c.notifications && c.unread)) && c.id != seen { t.look += 1 }
-    }
+    for (_, light) in lit_chats(chats, own, seen) { match light { .Needs => t.needs += 1, .Look => t.look += 1, .Working => t.working += 1 } }
     t
 }
 
@@ -82,6 +99,7 @@ test "chats are counted as running, to look at or waiting, without her own and t
     let chats: Vec<Chat> = [chat_with("a", "working", false), chat_with("b", "working", false), chat_with("c", "done", true), chat_with("d", "done", false), chat_with("e", "needs you", false), chat_with("f", "failed", true), chat_with("g", "", false, "working"), chat_with("own", "working", false), chat_with("open", "done", true)]
     assert tally_of(chats, "own", "open") == Tally { needs: 2, look: 1, working: 3 }
     assert tally_of(chats, "own", "").look == 2
+    assert std.text.join([chats[i].id.clone() for (i, _) in lit_chats(chats, "own", "open")], "") == "efcabg"
 }
 
 test "what waits for the owner goes next, and a chat's newer news replaces its older" {

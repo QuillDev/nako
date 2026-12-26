@@ -1063,6 +1063,14 @@ priv fn on_event(mut s: State, session: str, kind: str, move p: Payload) -> Vec<
         if live_event(mut now.page, kind, p) { s.minis.insert(session.clone(), move now); s.stale = true }
     }
     let more: Vec<Ask> = if beside && (kind == "message.complete" || kind == "message.steered") { refresh_dive(s) } else { [] }
+    if session.len() > 0 && session == panel_session(s) {
+        if !beside && s.minis.lookup(session) is .Some(m) {
+            let now = m.clone()
+            if live_event(mut now.page, kind, p) { s.minis.insert(session.clone(), move now) }
+        }
+        s.panel.stale = true
+        if kind == "message.complete" || kind == "message.steered" { more.append_move(read_panel(s)) }
+    }
     if s.page.session != session { return more }
     s.stale = true
     if !live_event(mut s.page, kind, p) {
@@ -1211,10 +1219,12 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             prune_outbox(mut s)
             s.stale = true
             if mini { return [read_mini(s), Ask.Overview { group: s.dock.group.clone() }] }
+            if session == panel_session(s) { s.panel.stale = true; return read_panel(s) }
         },
         .NotSent { session: asked, id, text, files, error } => {
             let session = sent_to(s, id, asked)
             s.outbox.retain { o => o.id != id }
+            if s.panel.of.len() > 0 && session == panel_session(s) { return_to_panel(mut s, text, error); return [] }
             if session == answering(s) { put_back(mut s, move text, move files) }
             s.error = move error
             s.stale = true

@@ -20,20 +20,26 @@ rm -rf dist/obj
 mkdir -p dist/{obj,lib,apk/lib/arm64-v8a,dex}
 kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/kit/ui -I../nako-blood-ui/kit/ui/linux -I../nako-blood-ui/kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
 "${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/text_linux.c -o dist/obj/text.o
-"${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/android/shell_android.c -o dist/obj/shell.o
-"${cc[@]}" -std=gnu23 -c host/bridge.c -o dist/obj/bridge.o
+# Build the shared font cache on its own, keeping its two file-local hooks for Blood.
+"${cc[@]}" "${kit[@]}" -x c -Wno-pragma-once-outside-header \
+  '-Dui_measure_note_face=__attribute__((used)) ui_measure_note_face' \
+  '-Dui_measure_forget_text=__attribute__((used)) ui_measure_forget_text' \
+  -c ../nako-blood-ui/kit/ui/linux/measure_linux.h -o dist/obj/measure.o
+"$bin/llvm-objcopy" --globalize-symbol ui_measure_note_face --globalize-symbol ui_measure_forget_text dist/obj/measure.o
+# Zero-initialized storage for the activity and the window, shared by all native threads.
+printf '.comm nako_android_phone,128,8\n.comm ui_android_state,256,8\n' | "$bin/clang" "--target=aarch64-linux-android$api" -x assembler -c - -o dist/obj/state.o
 "${cc[@]}" -std=gnu11 -I"$deps/include" -c ../tls/shim.c -o dist/obj/tls.o
 # The library shows only what the app calls. It leaves out the desktop libraries the text code asks Linux for.
-printf '{ global: blood_ui_*; nako_*; JNI_OnLoad; uname; getaddrinfo; freeaddrinfo; posix_spawn_file_actions_addchdir_np; local: *; };\n' > dist/obj/names
-"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/shell.o
+printf '{ global: ui_text_*; ui_measure_*; ui_android_state; nako_*; local: *; };\n' > dist/obj/names
+"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/measure.o
 "$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/text.o
-for f in dist/obj/*.o; do "$bin/llvm-objcopy" --wildcard --set-symbol-visibility 'blood_ui_*=default' --set-symbol-visibility 'nako_*=default' "$f"; done
-"$bin/clang++" "--target=aarch64-linux-android$api" -shared -static-libstdc++ -Wl,-soname,libnako_host.so -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -Wl,-s \
-  -Wl,--version-script=dist/obj/names dist/obj/*.o "$deps"/lib/lib{harfbuzz,freetype,ssl,crypto}.a -landroid -llog -ldl -lm -lz -o dist/lib/libnako_host.so
-(cd .. && "$BLOOD" build nako_android --target aarch64-linux-android --emit cdylib -o android/dist/lib/libnako_app.so)
+for f in dist/obj/*.o; do "$bin/llvm-objcopy" --wildcard --set-symbol-visibility 'ui_*=default' --set-symbol-visibility 'nako_*=default' "$f"; done
+"$bin/clang++" "--target=aarch64-linux-android$api" -shared -static-libstdc++ -Wl,-soname,libnako_native.so -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -Wl,-s \
+  -Wl,--version-script=dist/obj/names dist/obj/*.o "$deps"/lib/lib{harfbuzz,freetype,ssl,crypto}.a -landroid -llog -ldl -lm -lz -o dist/lib/libnako_native.so
+(cd .. && "$BLOOD" build nako_android --target aarch64-linux-android --emit cdylib -o android/dist/lib/libnako_host.so)
 
 rm -rf dist/apk dist/dex && mkdir -p dist/apk/{lib/arm64-v8a,assets/things/fonts} dist/dex
-cp dist/lib/*.so dist/apk/lib/arm64-v8a/
+cp dist/lib/libnako_{native,host}.so dist/apk/lib/arm64-v8a/
 cp ../desktop/fonts/*.ttf ../desktop/fonts/Inter-LICENSE.txt dist/apk/assets/things/fonts/
 cp ../desktop/{nako,antigravity}.png dist/apk/assets/things/
 kotlinc -cp "$jar" -jvm-target 11 -d dist/classes.jar src/bot/nako/blood/*.kt

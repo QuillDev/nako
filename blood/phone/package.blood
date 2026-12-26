@@ -1,7 +1,8 @@
-/// What only a phone has: its browser, file picker, downloads and keyboard. On a computer every call says there is no phone.
+/// Mobile bridge for this activity.
 Package {
     name: "nako_phone"
     version: "0.1.0"
+    deps: [Dep { name: "nako.native", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["nako_phone_*"]
     }

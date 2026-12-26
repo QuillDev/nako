@@ -7,8 +7,7 @@ Package {
         Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "nako_phone", allow_ffi: true }
         Dep { name: "nako_macos", allow_ffi: true }
-        Dep { name: "nako.platform", allow_ffi: true }
-        Dep { name: "nako.desktop", allow_ffi: true }
+        Dep { name: "nako.native", allow_ffi: true }
         Dep { name: "nako_windows", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "android_host", allow_ffi: true }

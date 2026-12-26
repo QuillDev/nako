@@ -576,7 +576,7 @@ priv fn draw_pane(s: State, mut v: ui.View<Msg>) needs { Theme } {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let card = if s.beside { v.style(ui.Style { radius: if std.os.target() is .Windows { 20.0 } else { 0.0 }, border_w: 1.0, border: edge_on(BG, 0.14), clip_children: true }) } else { ui.StyleId.none() }
+    let card = if s.beside { v.style(ui.Style { radius: panel_margin(), border_w: 1.0, border: edge_on(BG, 0.14), clip_children: true }) } else { ui.StyleId.none() }
     v.stack("all", ui.Box { h: .Fill, style: card }) { mut v =>
         if s.screen != .Main { draw_auth(s, mut v); draw_titlebar(s, mut v); draw_edges(s, mut v); return }
         v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: ink(BG) }) }) { mut v =>

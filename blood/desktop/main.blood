@@ -290,14 +290,6 @@ priv fn load_icon(mut s: State, mut sh: ui.Window, name: str, body: str) needs {
     s.icons.insert(name.clone(), id)
 }
 
-priv fn open_link(url: str) -> bool needs { std.sys.Process, nako.platform.Win } {
-    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
-    if std.os.target() is .Windows { return nako.platform.open_link(url) }
-    let ran = (try std.sys.run_bytes(std.sys.Command { program: if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, args: [url.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
-    // A browser started by this call may still be running when the time is up.
-    ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
-}
-
 priv fn empty_out<T: std.Portable>(ch: std.sync.Channel<T>) { while ch.try_recv() is .Ok(_) {} }
 
 /// The lines to the workers, and the server they share.
@@ -368,15 +360,6 @@ pub fn open_window(updates_on: bool) -> (ui.app.Runner<Win, Msg>, State, Kept) n
 }
 
 priv const NO_WINDOW: u8 = 2
-
-/// Windows shows nothing when a program without a console ends, so this says why.
-priv fn say_no_window(log: str) needs { std.sys.Fs, nako.desktop.Dialogs } {
-    if !(std.os.target() is .Windows) { return }
-    let said = (try std.sys.Fs.read_text(log)).ok() ?? ""
-    let lines: Vec<str> = []
-    for line in said.split("\n") { let l = line.trim(); if l.len() > 0 && !lines.contains(l) && lines.len() < 8 { lines.push(l.clone()) } }
-    nako.desktop.alert("Nako", "Nako couldn’t open its window.\n\n${if lines.len() > 0 { std.text.join(lines, "\n") } else { "Windows gave no reason." }}\n\nThis is also in $log")
-}
 
 /// Opens, places and closes the panel beside a module's program, and keeps its app in step with the main one. Returns whether anything changed.
 priv fn turn_panel(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps) -> bool needs { ui.WindowHost, std.sys.Clock } {
@@ -612,21 +595,21 @@ priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: Stat
 priv struct PhoneKeys { typing: bool = false, backs: i32 = 0 }
 
 /// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
-priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako_phone.C } {
+priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako.native.Mobile } {
     let typing = a.main.edit.focused || a.main.set.preset.note.edit.focused || a.main.set.module.boxes.values_view().any({ b => b.edit.focused })
-    if typing != k.typing { k.typing = typing; let _ = nako_phone.C.typing(if typing { 1 } else { 0 }) }
-    let backs = nako_phone.C.backs()
+    if typing != k.typing { k.typing = typing; let _ = nako.native.Mobile.typing(if typing { 1 } else { 0 }) }
+    let backs = nako.native.Mobile.backs()
     while k.backs < backs {
         k.backs += 1
         let _ = r.send(mut a, Win.Main, .Back) { mut a, move msg, mut cmds => update(l.asks, l.pages, mut a.main, move msg, mut cmds) }
     }
     let said: [i32; 4] = [0, 0, 0, 0]
-    nako_phone.C.swipe(mut said)
+    nako.native.Mobile.swipe(mut said)
     if take_swipe(mut a.main, PhoneSwipe { serial: said[0], phase: said[1], dx: said[2].to_f32() / 16.0, at: said[3] }) {
         let _ = r.send(mut a, Win.Main, .ToggleSide) { mut a, move msg, mut cmds => update(l.asks, l.pages, mut a.main, move msg, mut cmds) }
     }
     if poll_drawer(mut a.main) { r.invalidate_all(); r.wake_now() }
-    if a.main.leaving { a.main.leaving = false; let _ = nako_phone.C.leave() }
+    if a.main.leaving { a.main.leaving = false; let _ = nako.native.Mobile.leave() }
 }
 
 /// How often to look whether the window can be seen while it shows a desktop.
@@ -635,7 +618,7 @@ priv const LOOK_NS: u64 = 500_000_000
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), nako.platform.MediaApi, nako.platform.Media.Live, nako.platform.Bus, nako_phone.C.Desktop, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound.Live, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } } }
+pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, nako.native.Host, nako.native.Devices, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), nako.native.Mobile.Absent, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } } }
 
 /// The panel's lines to workers of its own, so it follows its own chat. The rest it shares with the main window.
 priv linear struct PanelLines {
@@ -680,7 +663,7 @@ priv fn PanelLines.release(move p: PanelLines) {
 
 /// Answers the panel until its lines close and `stop`. They wait while there is no panel.
 priv fn serve_panel(here: Folders, p: Lines, mic: std.sync.Mutex<bool>, stop: std.tasks.CancelToken)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, nako_tls.C, nako_phone.C, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound, nako_windows.C }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, nako_tls.C, nako.native.Mobile, nako.native.Dialogs, nako.native.Files, nako.native.Audio, nako_windows.C }
 {
     scope {
         let caller = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_asks(p.line, p.asks, p.news) } }
@@ -705,7 +688,7 @@ priv fn serve_panel(here: Folders, p: Lines, mic: std.sync.Mutex<bool>, stop: st
 }
 
 /// Runs the app until its window closes.
-pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako.platform.Media, nako.platform.Bus, std.Unsafe, nako_phone.C, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
+pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.C, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
     let test_ca = std.sys.Env.var(TEST_CA) ?? ""
     if std.os.target() is .Windows {
         if test_ca.len() > 0 {
@@ -718,7 +701,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     }
 }
 
-priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako.platform.Media, nako.platform.Bus, std.Unsafe, nako_phone.C, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
+priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.C, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
     let line = std.sync.Shared.new_mutex(Server {})
     defer std.sync.Shared.release_mutex(move line)
     let signs: std.sync.Channel<SignAsk> = std.sync.Channel.new(0)
@@ -770,15 +753,12 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
     let mic = std.sync.Mutex.new(false)
     defer { let _ = std.sync.Mutex.into_inner(move mic) }
     let own = this_install(test_ca.len() > 0)
-    let desktop = this_desktop()
+    let desktop = nako.native.this_desktop()
     let here = this_machine()
-    let phone = nako_phone.C.here() == 1
+    let phone = nako.native.mobile()
     let log = std.path.join(here.config, "log.txt")
-    if std.os.target() is .Windows {
-        let _ = nako.platform.private_folder(here.config)
-        let _ = nako.platform.start_log(log)
-        unpack(here)
-    }
+    nako.native.start_log(here.config, log)
+    unpack(here)
     let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, saves, tabs, desks, views, voice, looks, media, updates, programs }
     let beside_lines = panel.lines(l)
     let code = scope {
@@ -789,7 +769,7 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
         let loader_c = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
         let loader_d = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
         let follower = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { follow_events(line, news, watch, stop) } }
-        let opener = fork { while (try links.recv()).ok() is .Some(url) { if !(if phone { nako_phone.C.open(std.bytes.of_str(url)) == 1 } else { open_link(url) }) { let _ = news.send(News.NotOpened { url: url.clone() }) } } }
+        let opener = fork { while (try links.recv()).ok() is .Some(url) { if !nako.native.open_link(url) { let _ = news.send(News.NotOpened { url: url.clone() }) } } }
         let filer = fork { provide { Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(line, files, news) } }
         // Downloads can take long, so nothing else waits behind them.
         let saver_a = fork { provide { Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(line, saves, news) } }
@@ -808,7 +788,7 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
         let programmer = fork { answer_programs(line, here.config, programs, news) }
         let assets = std.path.parent(here.fonts) ?? "."
         let tray = fork { if !phone { answer_tray(assets, news, stop) } }
-        let watcher = fork { if phone { follow_phone(looks, stop) } else { follow_system(desktop, looks, stop) } }
+        let watcher = fork { nako.native.follow_system(desktop, looks, stop) }
         let alerter = fork { answer_alerts(alerts, news) }
         let code = provide { Place.Machine(here.clone()) } {
             let (r, s, k) = open_window(own.list.len() > 0)
@@ -820,7 +800,7 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
             let done: Option<u8> = .None
             let keys = PhoneKeys {}
             while done is .None { done = turn_window(l, beside_lines, mut r, mut a, mut k); turn_aloud(mut a.main, says); if phone { turn_phone(l, mut r, mut a, mut keys) } }
-            if done == .Some(NO_WINDOW) { say_no_window(log) }
+            if done == .Some(NO_WINDOW) { nako.native.window_error("Nako", "Nako couldn’t open its window.", log) }
             write_saved(mut a.main, mut k.written)
             done ?? 0
         }
@@ -836,7 +816,7 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
         views.close()
         voice.close()
         says.close()
-        nako.platform.stop_before(1u64 << 62)
+        nako.native.stop_before(1u64 << 62)
         media.close()
         updates.close()
         programs.close()
@@ -872,11 +852,7 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
         code
     }
     if code == RELAUNCH {
-        // The window is closed and what it kept is saved, so the new build takes this one's place.
-        if std.os.target() is .Windows { return if nako.platform.restart() { 0 } else { 1 } }
-        if std.os.target() is .MacOs { return if nako_macos.restart() { 0 } else { 1 } }
-        let _ = try std.sys.exec_replace(own.program, [own.program.clone()], std.sys.Env.snapshot())
-        return 1
+        return relaunch(own)
     }
     code
 }

@@ -28,12 +28,12 @@ priv fn show_frame(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server
 
 /// Plays until the stream ends or the task is cancelled. Every frame is decoded, but only the newest of those that came together is shown.
 priv fn play_screen(line: std.sync.Shared<std.sync.Mutex<Server>>, ask: VideoAsk, news: std.sync.Channel<News>, said: std.sync.Channel<VideoSaid>) -> VideoState
-    needs { nako.platform.Media, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    needs { nako.native.Playback, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
 {
     let .Show { server, name, path, ticket, own } = ask else { return .Lost }
     if !may_dial(server.url, server.test_tls) { return .Lost }
-    if !own && !nako.platform.Media.video_open() { return .Broken }
-    defer { if !own { nako.platform.Media.video_close() } }
+    if !own && !nako.native.video_open() { return .Broken }
+    defer { if !own { nako.native.video_close() } }
     let how = try {
         // The viewer owns this request until it closes, and a desktop where nothing moves sends little.
         let request = http.ClientRequest.post("${server.url}$path").with_json(TicketBody { ticket: ticket.clone() })
@@ -55,7 +55,7 @@ priv fn play_screen(line: std.sync.Shared<std.sync.Mutex<Server>>, ask: VideoAsk
                 if held.len() - at < n + 4 { break }
                 last = (at + 4, at + 4 + n)
                 if !own {
-                    let got = nako.platform.Media.video_take(held[last.0..last.1])
+                    let got = nako.native.video_take(held[last.0..last.1])
                     if got < 0 { return .Broken }
                     if got == 1 { found = true }
                 }
@@ -67,7 +67,7 @@ priv fn play_screen(line: std.sync.Shared<std.sync.Mutex<Server>>, ask: VideoAsk
                 let .Some(art) = (try image.decode(held[last.0..last.1], image.Caps {})).ok() else { return .Broken }
                 show_frame(line, server, name, news, art.w, art.h, art.pixels.clone())
             } else if found {
-                let .Some(pic) = nako.platform.Media.video_picture() else { return .Broken }
+                let .Some(pic) = nako.native.video_picture() else { return .Broken }
                 show_frame(line, server, name, news, pic.w, pic.h, pic.rgba)
             }
             if !playing && (own || found) { playing = true; let _ = said.send(VideoSaid { ticket: ticket.clone(), now: .Playing }) }
@@ -80,7 +80,7 @@ priv fn play_screen(line: std.sync.Shared<std.sync.Mutex<Server>>, ask: VideoAsk
 
 /// Plays one desktop's video at a time, until the next ask.
 pub fn answer_video(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VideoAsk>, news: std.sync.Channel<News>, said: std.sync.Channel<VideoSaid>)
-    needs { http.Tls, nako.platform.Media, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, nako.native.Playback, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     let next = (try asks.recv()).ok()
     while next is .Some(ask) {

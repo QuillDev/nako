@@ -37,7 +37,7 @@ priv fn open_load(server: Server, move ask: http.ClientRequest) -> http.HttpStre
 
 priv fn length_of(stream: http.HttpStream) -> Option<u64> { if stream.header("Content-Length") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None } }
 
-pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako_phone.C, nako.platform.Win } {
+pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako.native.Mobile, nako.native.Files } {
     fn size(server: Server, path: str) -> Option<u64> fails { Refused } {
         let stream = open_load(server, http.ClientRequest.head("${server.url}$path"))?
         defer http.HttpStream.close(move stream)
@@ -51,8 +51,8 @@ pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Pro
         if !stream.is_ok() { fail not_given(stream.status().to_u32()) }
         let size = length_of(stream)
         let name = file_name(file.path)
-        if nako_phone.C.here() == 1 { return save_on_phone(line, server, news, file, mut stream, size, name)? }
-        let to = free_name(folder, if std.os.target() is .Windows { windows_name(name) } else { name }) ?? fail Refused { message: "Could not save to $folder" }
+        if nako.native.mobile() { return save_on_phone(line, server, news, file, mut stream, size, name)? }
+        let to = free_name(folder, nako.native.download_name(name)) ?? fail Refused { message: "Could not save to $folder" }
         let part = "$to.part"
         let saved = try {
             write_load(line, server, news, file, mut stream, size, part)?
@@ -66,15 +66,13 @@ pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Pro
         to
     }
     fn show(path: str) -> bool {
-        if std.os.target() is .Windows { return nako.platform.show_file(path.replace("/", "\\")) }
-        let ran = (try std.sys.run_bytes(std.sys.Command { program: if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, args: [std.path.parent(path) ?? "."], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
-        ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
+        nako.native.show_file(path)
     }
 }
 
 /// Android keeps the downloads folder to itself, so it is handed the whole file.
 priv fn save_on_phone(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, file: FileRef, mut stream: http.HttpStream, size: Option<u64>, name: str) -> str
-    needs { nako_phone.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls } fails { Refused }
+    needs { nako.native.Mobile, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls } fails { Refused }
 {
     let all = std.bytes.Bytes.new()
     let told: u64 = 0
@@ -86,7 +84,7 @@ priv fn save_on_phone(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Ser
             if now - told > TOLD_EVERY_NS { told = now; tell(line, server, news, News.Loading { path: file.path.clone(), got: all.len(), size }) }
         }
     } catch { Refused { message, status } => fail Refused { message, status }, _ => fail Refused { message: NOT_LOADED } }
-    if nako_phone.C.save(std.bytes.of_str(name), all.view_of()) != 1 { fail Refused { message: "Could not save to Downloads" } }
+    if nako.native.Mobile.save(std.bytes.of_str(name), all.view_of()) != 1 { fail Refused { message: "Could not save to Downloads" } }
     "Downloads/$name"
 }
 

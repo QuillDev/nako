@@ -134,7 +134,7 @@ pub fn write_saved(mut s: State, mut last: Written) needs { Place } {
     keep_draft(mut s)
     let prefs = std.json.encode(s.prefs)
     if prefs != last.prefs {
-        if Place.keep("config.json", prefs) { last.prefs = prefs } else if std.os.target() is .Windows && !last.told && s.prefs.cookie.len() > 0 {
+        if Place.keep("config.json", prefs) { last.prefs = prefs } else if nako.native.uses_acl() && !last.told && s.prefs.cookie.len() > 0 {
             last.told = true
             s.error = "Your sign-in and settings aren’t saved, because this app couldn’t keep other people on this computer from reading them."
         }

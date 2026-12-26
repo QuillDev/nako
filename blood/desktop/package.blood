@@ -5,18 +5,13 @@ Package {
     deps: [
         Dep { name: "nako_desktop.core" }
         Dep { name: "nako.ui", allow_ffi: true }
-        Dep { name: "host", allow_ffi: true }
-        Dep { name: "linux_host", allow_ffi: true }
-        Dep { name: "mac_host", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "nako_phone", allow_ffi: true }
         Dep { name: "nako_macos", allow_ffi: true }
-        Dep { name: "nako.platform", allow_ffi: true }
-        Dep { name: "nako.desktop", allow_ffi: true }
+        Dep { name: "nako.native", allow_ffi: true }
         Dep { name: "nako_windows", allow_ffi: true }
         Dep { name: "md", source: .Blood }
         Dep { name: "syntax", source: .Blood }

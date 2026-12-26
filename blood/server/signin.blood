@@ -327,7 +327,7 @@ priv fn finish_registration(req: http.Request, realm: std.sync.Shared<std.sync.M
     }
     // The passkey is saved by now. A contact someone else linked meanwhile stays theirs, and must not stop the sign-in.
     if invited is .Some(who) {
-        let linked = try { nako_gateway.change_links(.Assign { account: registration.account.clone(), who })?.is_some() } catch { _ => false }
+        let linked = try { if who.platform == "drive" { nako_gateway.link_drive(registration.account, who.user_id)? } else { nako_gateway.change_links(.Assign { account: registration.account.clone(), who })?.is_some() } } catch { _ => false }
         if !linked { std.sys.Stdio.eprintln("portal: an invited account's chat contact couldn't be linked") }
     }
     signed_in(ok_reply(), token, req, realm, site)?

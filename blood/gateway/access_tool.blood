@@ -261,11 +261,12 @@ priv fn list_team(c: Config, r: Roster, team: str) -> std.json.Value needs { sql
         let asked = parse_json(row.value)?
         if json_text(asked, "status") == Option<str>.Some("pending") { pending.push(json_object(["platform", "user", "name"], [json_get(asked, "platform"), json_get(asked, "user"), json_get(asked, "name")])) }
     }
-    let links = [json_object(["account_id", "platform", "user_id"], [json_str(l.account_id), json_str(l.platform), json_str(l.user_id)]) for l in connections(.None)?]
+    let linked = connections(.None)?
+    let links = [json_object(["account_id", "platform", "user_id"], [json_str(l.account_id), json_str(l.platform), json_str(l.user_id)]) for l in linked]
     let known = unlinked_contacts()?
     known.sort_by { x, y => match std.text.cmp(std.text.lower(x.name), std.text.lower(y.name)) { .Equal => std.text.cmp(x.user_id, y.user_id), order => order } }
     let contacts = [json_object(["platform", "user_id", "name"], [json_str(k.platform), json_str(k.user_id), json_str(k.name)]) for k in known]
-    json_object(["members", "pending", "connections", "contacts", "drive_users"], [json_list(out), json_list(pending), json_list(links), json_list(contacts), json_list([shown_drive_user(c, u) for u in r.drive])])
+    json_object(["members", "pending", "connections", "contacts", "drive_users"], [json_list(out), json_list(pending), json_list(links), json_list(contacts), json_list([shown_drive_user(c, linked, u) for u in r.drive])])
 }
 
 priv fn same_person(a: std.json.Value, b: std.json.Value) -> bool { ids_of(b).any({ k => json_text(a, k) == json_text(b, k) }) }
@@ -366,6 +367,7 @@ priv fn edit_team(c: Config, a: TeamAsk, r: Roster, defaults: Profile, said: str
         let (slack, saved) = with_person(c.slack(), person)
         save_slack(c, slack)?
         person = saved
+        if json_text(a.given, "google_id") is .Some(id) && admit { forget_drive_choice("", id)? }
         // Only the IDs in this message are let in. Editing a linked person never restores one that was removed.
         if admit { for p in ["slack", "discord"] { if json_text(a.given, "${p}_id") is .Some(id) { let _ = grant_access(c, p, [id.clone()])? } } }
     }

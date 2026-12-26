@@ -24,7 +24,7 @@ pub fn take_swipe(mut s: State, now: PhoneSwipe) -> bool {
     if now.serial == s.drawer.swipe && s.drawer.over { return false }
     let open = side_shown(s, s.window_w)
     if now.serial != s.drawer.swipe {
-        let free = in_drawer(s, s.window_w) && s.screen == .Main && s.modal is .None && s.viewer is .None
+        let free = s.screen == .Main && s.modal is .None && s.viewer is .None
         s.drawer.drag = if free { .Some(DrawerDrag.start(open, drawer_width(s.window_w), now.at)) } else { .None }
         s.drawer.swipe = now.serial
     }

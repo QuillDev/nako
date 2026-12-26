@@ -1,29 +1,74 @@
 /// The phone this runs on. `blood/android` answers these.
 namespace nako_phone
 
-pub shareable extern service C {
+pub shareable service C {
     /// 1 on a phone.
-    pub fn here() -> i32 = "nako_phone_here";
+    fn here() -> i32;
     /// Opens a page in the browser. 1 when it did.
-    pub fn open(url: [u8]) -> i32 = "nako_phone_open";
+    fn open(url: [u8]) -> i32;
     /// Asks for files and waits. Fills in their paths, a line each, and returns the size.
-    pub fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_phone_pick";
+    fn pick(picture: i32, mut out: [u8]) -> i32;
     /// Saves to the phone's downloads. 1 when it did.
-    pub fn save(name: [u8], bytes: [u8]) -> i32 = "nako_phone_save";
+    fn save(name: [u8], bytes: [u8]) -> i32;
     /// Turns the microphone on or off. It asks for permission and waits. 1 when it did, -1 when the owner said no.
-    pub fn microphone(on: i32) -> i32 = "nako_phone_microphone";
+    fn microphone(on: i32) -> i32;
     /// Waits for the next sound from the microphone, as 16 kHz mono s16, and returns its size. 0 once it stopped.
-    pub fn hear(mut out: [u8]) -> i32 = "nako_phone_hear";
+    fn hear(mut out: [u8]) -> i32;
     /// Opens Android's installer on a downloaded build of this app. 1 when it did.
-    pub fn install(path: [u8]) -> i32 = "nako_phone_install";
+    fn install(path: [u8]) -> i32;
     /// Whether a box with more than one line has the keyboard.
-    pub fn typing(on: i32) -> i32 = "nako_phone_typing";
+    fn typing(on: i32) -> i32;
     /// 1 when the phone is in its light theme.
-    pub fn light() -> i32 = "nako_phone_light";
+    fn light() -> i32;
     /// Goes to the home screen, and leaves the app running.
-    pub fn leave() -> i32 = "nako_phone_leave";
+    fn leave() -> i32;
     /// 1 while the app is on the screen. Android gives it no network behind another app.
-    pub fn front() -> i32 = "nako_phone_front";
+    fn front() -> i32;
     /// How many times Back was pressed.
+    fn backs() -> i32;
+}
+
+pub layer C.Desktop: C {
+    fn here() -> i32 { 0 }
+    fn open(_url: [u8]) -> i32 { 0 }
+    fn pick(_picture: i32, mut _out: [u8]) -> i32 { 0 }
+    fn save(_name: [u8], _bytes: [u8]) -> i32 { 0 }
+    fn microphone(_on: i32) -> i32 { 0 }
+    fn hear(mut _out: [u8]) -> i32 { 0 }
+    fn install(_path: [u8]) -> i32 { 0 }
+    fn typing(_on: i32) -> i32 { 0 }
+    fn light() -> i32 { 0 }
+    fn leave() -> i32 { 0 }
+    fn front() -> i32 { 1 }
+    fn backs() -> i32 { 0 }
+}
+
+pub shareable extern service Native {
+    pub fn here() -> i32 = "nako_phone_here";
+    pub fn open(url: [u8]) -> i32 = "nako_phone_open";
+    pub fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_phone_pick";
+    pub fn save(name: [u8], bytes: [u8]) -> i32 = "nako_phone_save";
+    pub fn microphone(on: i32) -> i32 = "nako_phone_microphone";
+    pub fn hear(mut out: [u8]) -> i32 = "nako_phone_hear";
+    pub fn install(path: [u8]) -> i32 = "nako_phone_install";
+    pub fn typing(on: i32) -> i32 = "nako_phone_typing";
+    pub fn light() -> i32 = "nako_phone_light";
+    pub fn leave() -> i32 = "nako_phone_leave";
+    pub fn front() -> i32 = "nako_phone_front";
     pub fn backs() -> i32 = "nako_phone_backs";
+}
+
+pub layer C.Android: C needs { Native } {
+    fn here() -> i32 { Native.here() }
+    fn open(url: [u8]) -> i32 { Native.open(url) }
+    fn pick(picture: i32, mut out: [u8]) -> i32 { Native.pick(picture, mut out) }
+    fn save(name: [u8], bytes: [u8]) -> i32 { Native.save(name, bytes) }
+    fn microphone(on: i32) -> i32 { Native.microphone(on) }
+    fn hear(mut out: [u8]) -> i32 { Native.hear(mut out) }
+    fn install(path: [u8]) -> i32 { Native.install(path) }
+    fn typing(on: i32) -> i32 { Native.typing(on) }
+    fn light() -> i32 { Native.light() }
+    fn leave() -> i32 { Native.leave() }
+    fn front() -> i32 { Native.front() }
+    fn backs() -> i32 { Native.backs() }
 }

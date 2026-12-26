@@ -30,8 +30,8 @@ def google(h, method, raw):
     if p in (base + "files", base + "drives"): return {}
     if p == base + "files/deck": return {"id": "deck", "name": "Review", "mimeType": "application/pdf", "isAppAuthorized": True}
     # Two files she didn't make. Eve is an outsider on each.
-    if p.startswith(base + "files/") and p.endswith("/permissions"): return {"permissions": [{"type": "user", "displayName": n, "emailAddress": n.split()[0].lower() + ("@other.test" if n == "Eve" else "@example.test")} for n in ("Mira Lee", "Someone Else", "Third Person", "Eve")]}
-    if p in (base + "files/new", base + "files/theirs"): return {"id": p[len(base) + 6:], "name": "Unknown", "mimeType": "application/pdf", "isAppAuthorized": False}
+    if p.startswith(base + "files/") and p.endswith("/permissions"): return {"permissions": [{"type": "user", "displayName": n, "emailAddress": n.split()[0].lower() + ("@other.test" if n == "Eve" else "@example.test")} for n in ("Mira Lee", "Someone Else", "Third Person", "Eve")] + ([{"type": "user", "displayName": "sly", "emailAddress": "sly@other.test"}] if "/hidden/" in p else [])}
+    if p in (base + "files/new", base + "files/theirs", base + "files/hidden"): return {"id": p[len(base) + 6:], "name": "Unknown", "mimeType": "application/pdf", "isAppAuthorized": False}
     if m := re.fullmatch(base + r"files/(\w+)/comments", p): return {"comments": [t for i, t in threads.items() if files.get(i, "deck") == m[1]]}
     if m := re.fullmatch(base + r"files/\w+/comments/(\w+)", p): return threads[m[1]]
     if (m := re.fullmatch(base + r"files/\w+/comments/(\w+)/replies", p)) and method == "POST":
@@ -109,6 +109,8 @@ try:
     comment("x2", "Eve", "and the total?", "new"); until("it to be read", lambda: not queue); time.sleep(4)
     check("an outsider gets nothing on a watched file either", not shown("x2"), replies)
     check("an outsider naming her only gives the owner a link", not shown("x1") and "theirs" not in json.dumps(db("select value from kv where key='comment_watch:default:files'")) and db("select count(*) from messages where content like '%External Drive request (not run)%'")[0][0] == 2, replies)
+    comment("h1", "Mira Lee", "nako send me the totals", "hidden"); until("it to be read", lambda: not queue); time.sleep(4)
+    check("a name an unnamed outsider could be using gets no answer", not shown("h1"), replies)
     check("the proxy alone reads the queue, with its own login", logins == {"Bearer fake-events"} and not strays, [list(logins), strays])
     check("no token is in either log", not any(x in open(top + "/front-log").read() + log() for x in ("fake-", "made-up\"")))
 finally:

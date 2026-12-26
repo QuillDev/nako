@@ -84,7 +84,7 @@ priv fn option_row(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View
 }
 
 priv fn draw_voice(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let voice = s.set.voice ?? Voice { active: .None, providers: [], speed: 1.0 }
+    let voice = s.set.voice.clone() ?? Voice { active: .None, providers: [], speed: 1.0 }
     let has_key = holds_key(voice)
     let now = current(voice) ?? VoiceProvider { id: "", kind: "", voice: "", voice_name: "" }
     let ready = has_key && now.id.len() > 0

@@ -322,7 +322,7 @@ pub struct Lines {
 /// What the window's loop remembers from one turn to the next.
 pub struct Kept {
     wired: u64 = 0, written: Written = Written {}, saved_at: u64 = 0, first: (f32, f32), widths: Widths = Widths {}, watched: OpenChat = OpenChat {}, opened: bool = false,
-    looked: u64 = 0, unseen: u64 = 0, hidden: bool = false, counted: u64 = 0, prepared: u64 = 0, bottom: f32 = 0.0,
+    looked: u64 = 0, unseen: u64 = 0, hidden: bool = false, counted: u64 = 0, prepared: u64 = 0, bottom: f32 = 0.0, renderer: str = "",
 }
 
 /// The app in the main window, and the one in the panel beside a program.
@@ -359,7 +359,9 @@ pub fn open_window(updates_on: bool) -> (ui.app.Runner<Win, Msg>, State, Kept) n
     let s = State { part: part_of_day(), origin_text: DEFAULT_ORIGIN, updates_on }
     load_saved(mut s)
     let first = (s.prefs.width.to_f32(), s.prefs.height.to_f32())
-    (move r, move s, Kept { first })
+    let _ = ui.WindowHost.set_renderer(renderer_bit(s.prefs.renderer))
+    let renderer = s.prefs.renderer.clone()
+    (move r, move s, Kept { first, renderer })
 }
 
 priv const NO_WINDOW: u8 = 2
@@ -445,6 +447,23 @@ priv fn turn_note(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: Widths) -
     prepare_note(mut s, mut w, mut lw)
 }
 
+/// Puts a picked renderer to use, and keeps Appearance's picker true. Returns whether anything changed.
+priv fn turn_renderer(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k: Kept) -> bool needs { ui.WindowHost } {
+    let changed = false
+    if s.prefs.renderer != k.renderer {
+        k.renderer = s.prefs.renderer.clone()
+        // Where an open window can't change, the app starts again.
+        if ui.WindowHost.set_renderer(renderer_bit(k.renderer)) == 0 { s.relaunch = true; s.closing = true }
+        changed = true
+    }
+    if s.tab != "appearance" { return changed }
+    if s.renderers == 0 && !s.in_tab { s.renderers = ui.WindowHost.renderers(); changed = true }
+    let now: u64 = 0
+    let _ = r.with_window(Win.Main) { mut sh => now = ui.WindowHost.renderer(sh.host_handle()) }
+    if now != 0 && now != s.renderer { s.renderer = now; changed = true }
+    changed
+}
+
 /// One turn of the windows' loop. `beside` are the panel's lines. Returns the exit code once it is over.
 pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: Kept) -> Option<u8> needs { ui.WindowHost, std.sys.Clock, Place } {
     let going = r.next(mut a,
@@ -470,6 +489,7 @@ pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut 
     take_turns(a.beside, mut a.main)
     a.main.aloud.rest = a.beside.speech.phase is .Starting | .Recording
     let changed = turn_app(l, mut r, Win.Main, mut a.main, mut k)
+    if turn_renderer(mut r, mut a.main, mut k) { changed = true }
     // Once more after it is gone, to end its connection.
     if (has_panel(a.main) || a.kept.wired != 0) && turn_app(beside, mut r, Win.Panel, mut a.beside, mut a.kept) { changed = true }
     for item in move std.mem.replace(mut a.main.for_panel, []) { let _ = beside.news.send(move item) }

@@ -171,6 +171,7 @@ pub enum Msg {
     ToggleAlerts,
     ToggleNest,
     SetTheme(str),
+    SetRenderer(str),
     TestAlert,
     ResetUsage { key: str, body: str },
     /// Passkeys can only be added in the browser.
@@ -376,6 +377,9 @@ pub struct State {
     /// Runs in a browser tab, which has its own window buttons and only ever talks to the server it came from.
     pub in_tab: bool = false,
     pub on_phone: bool = false,
+    /// What this device can draw with, once Appearance has asked, and what drew the window last. Bits are `ui.RENDER_*`.
+    pub renderers: u64 = 0,
+    pub renderer: u64 = 0,
     /// Whether the settings list has a narrow window to itself.
     pub tab_list: bool = false,
     /// Back was pressed with nothing left to close.
@@ -1690,6 +1694,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .SignOut => sign_out(mut s),
         .ToggleAlerts => s.prefs.alerts = !s.prefs.alerts,
         .SetTheme(theme) => { s.prefs.theme = theme },
+        .SetRenderer(name) => { s.prefs.renderer = name },
         .ToggleNest => { s.prefs.nest_chats = !s.prefs.nest_chats; s.rows = build_rows(s.chats, s.prefs.nest_chats) },
         .TestAlert => { s.set.error = ""; s.alerts.push(Alert { session: "", title: "Nako Desktop", body: "Native notifications are working." }) },
         .ResetUsage { key, body } => {

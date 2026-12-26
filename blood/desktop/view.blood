@@ -312,7 +312,7 @@ pub fn draw_rows(s: State, mut v: ui.View<Msg>) needs { Theme } {
         if depth_at(s.rows, i) == 0 || depth_at(s.rows, i + 1) == 0 { row_gap(mut v, "$i") }
     }
     if !placed { draw_places(s, mut v) }
-    if !s.started { draw_rows_waiting(mut v, (if narrow(v.width()) { v.width() } else { side_width(s, v.width()) }) - 15.0) } else if s.chats.len() == 0 {
+    if !s.started { draw_rows_waiting(mut v, side_room(s, v.width()) - 15.0) } else if s.chats.len() == 0 {
         v.col("none", ui.Box { pad: ui.Insets.xy(8.0, 10.0) }) { mut v => words_in(mut v, "text", "no chats yet", 11.0, SANS, MUTED) }
     }
     if s.snoozed.len() == 0 { return }
@@ -331,8 +331,8 @@ pub fn draw_rows(s: State, mut v: ui.View<Msg>) needs { Theme } {
 
 priv fn in_settings(s: State) -> bool { s.tab.len() > 0 && s.tab != "requests" && s.tab != "desktops" }
 
-priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    v.col("side", ui.Box { w: if narrow(v.width()) { .Fill } else { .Fixed(side_width(s, v.width())) }, h: .Fill, gap: 4.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 7.0, bottom: 8.0 } }) { mut v =>
+pub fn draw_side(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("side", ui.Box { w: .Fixed(side_room(s, v.width())), h: .Fill, gap: 4.0, style: v.style(ui.Style { bg: ink(BG) }), pad: ui.Insets { left: 8.0, top: 0.0, right: 7.0, bottom: 8.0 } }) { mut v =>
         v.row("top", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => icon_button(s, mut v, "hide", "panel_left", "Hide chats", .ToggleSide, 1.0, false, .Last) }
         drags_window(s, mut v)
         if s.beside { draw_nav(s, mut v, "own", "message_square", "Chat with Nako", "", is_own(s), .Panel(.Own)) }
@@ -536,7 +536,7 @@ priv fn draw_pane(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let edge = v.style(ui.Style { bg: ink(BG) })
     v.col("pane", ui.Box { h: .Fill, style: edge }) { mut v =>
         v.row("head", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, top: 1.0, right: 10.0, bottom: 0.0 } }) { mut v =>
-            if !side_shown(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
+            if !side_docked(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
             line_in(mut v, "title", if is_own(s) { "Chat with Nako" } else if s.open.len() == 0 { "New chat" } else { title_of(s, s.open).replace("\n", " ") }, 14.0, SANS_MEDIUM, TEXT)
             draw_head_buttons(s, mut v)
             if !files_shown(s) { draw_captions(s, mut v, 1.0) }
@@ -582,7 +582,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
         v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: ink(BG) }) }) { mut v =>
             // A click on nothing closes the Context page's tag menu. Adding this only while the menu is open would take the keyboard from the box.
             if s.tab == "context" { v.on_click(.Context(.Cancel)); v.decorative() }
-            if side_shown(s, v.width()) {
+            if side_docked(s, v.width()) {
                 draw_side(s, mut v)
                 if narrow(v.width()) { return }
                 v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
@@ -600,6 +600,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
         draw_bars(s, mut v, false)
         draw_dividers(s, mut v)
         draw_live(s, mut v)
+        draw_drawer(s, mut v)
         draw_hints(s, mut v)
         draw_picker(s, mut v)
         draw_model_menu(s, mut v)

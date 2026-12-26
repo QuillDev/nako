@@ -195,7 +195,7 @@ pub fn step_list(s: State, step: ListStep) -> Option<Msg> {
 }
 
 pub fn open_row_id(s: State) -> ui.Id {
-    let list = ui.Id.root().child("all").child("root").child("side").child("list").child("chats")
+    let list = side_id(s).child("list").child("chats")
     let row = open_row(s) ?? ""
     if row.starts_with("tab:") { return list.child(s.tab) }
     if row.starts_with("group:") { return list.child("group-${cut(row, 6, row.len())}").child("open") }
@@ -205,7 +205,7 @@ pub fn open_row_id(s: State) -> ui.Id {
 
 /// Notes how far each end of the chat list is faded, in fifteenths. An end is fully faded with 15 points hidden past it.
 pub fn fade_rows(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    let id = ui.Id.root().child("all").child("root").child("side").child("list").child("chats")
+    let id = side_id(s).child("list").child("chats")
     let most = if scene.scroll_range_for(id.bits) is .Some(range) { range.most } else { 0.0 }
     let at = scene.scroll_of(id)
     let above = std.num.clamp(at, 0.0, 15.0).round()
@@ -220,7 +220,7 @@ pub fn fade_rows(mut s: State, scene: ui.Scene<Msg>) -> bool {
 pub fn reveal_row(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     if !s.row_moved { return false }
     s.row_moved = false
-    let id = ui.Id.root().child("all").child("root").child("side").child("list").child("chats")
+    let id = side_id(s).child("list").child("chats")
     let .Some(pane) = scene.rect_of(id) else { return false }
     let .Some(r) = scene.rect_of(open_row_id(s)) else { return false }
     let .Some(range) = scene.scroll_range_for(id.bits) else { return false }

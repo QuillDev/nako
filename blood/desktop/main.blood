@@ -74,7 +74,10 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let new_secret = msg is .Module(.NewSecret(_)) || msg is .Keep(.New)
     // Opening something takes a narrow window from the chat list.
     let opens = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Tab(_) || msg is .TabList || msg is .Panel(.Own)
+    let slides = msg is .ToggleSide || msg is .Back
     ask_all(asks, pages, act(mut s, move msg))
+    // The page stays under a phone's chat list, so its box has to let go of the keyboard.
+    if slides && in_drawer(s, s.window_w) && side_shown(s, s.window_w) { cmds.focus(ui.Id.none()) }
     if opens && narrow(s.window_w) { s.prefs.side_open = false; s.files_docked = false }
     // A dialog opened from the loop isn't declared until the next draw, so focus it after that.
     if code { cmds.after(std.time.millis(20), .Provider(.FocusCode)) }
@@ -608,7 +611,7 @@ priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: Stat
 /// What the phone was last told about the keyboard, and how many times Back was pressed.
 priv struct PhoneKeys { typing: bool = false, backs: i32 = 0 }
 
-/// Passes on Back, and tells the phone when a box wants its keyboard.
+/// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
 priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako_phone.C } {
     let typing = a.main.edit.focused || a.main.set.preset.note.edit.focused || a.main.set.module.boxes.values_view().any({ b => b.edit.focused })
     if typing != k.typing { k.typing = typing; let _ = nako_phone.C.typing(if typing { 1 } else { 0 }) }
@@ -617,6 +620,12 @@ priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k:
         k.backs += 1
         let _ = r.send(mut a, Win.Main, .Back) { mut a, move msg, mut cmds => update(l.asks, l.pages, mut a.main, move msg, mut cmds) }
     }
+    let said: [i32; 4] = [0, 0, 0, 0]
+    nako_phone.C.swipe(mut said)
+    if take_swipe(mut a.main, PhoneSwipe { serial: said[0], phase: said[1], dx: said[2].to_f32() / 16.0, at: said[3] }) {
+        let _ = r.send(mut a, Win.Main, .ToggleSide) { mut a, move msg, mut cmds => update(l.asks, l.pages, mut a.main, move msg, mut cmds) }
+    }
+    if poll_drawer(mut a.main) { r.invalidate_all(); r.wake_now() }
     if a.main.leaving { a.main.leaving = false; let _ = nako_phone.C.leave() }
 }
 

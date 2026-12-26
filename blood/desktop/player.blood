@@ -113,7 +113,7 @@ priv struct Held { id: u64 = 0, last: Heading = Heading {} }
 
 /// Fetches one file at a time and plays it. The player is given the bytes and never an address, a path or the login.
 pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<MediaAsk>, news: std.sync.Channel<News>)
-    needs { nako_media.C, Wire, std.sys.Clock }
+    needs { nako.platform.Media, Wire, std.sys.Clock }
 {
     let held = Held {}
     let server = server_on(line)
@@ -124,42 +124,40 @@ pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
         } else {
             match asks.recv_timeout(12_000_000) {
                 .Ok(next) => .Some(next.clone()),
-                .Err(why) => if why is .Closed { let _ = nako_media.C.close(held.id); return } else { .None },
+                .Err(why) => if why is .Closed { nako.platform.Media.close(held.id); return } else { .None },
             }
         }
         if ask is .Some(what) {
             match what {
                 .Open { id, file } => {
-                    if held.id > 0 { let _ = nako_media.C.close(held.id) }
+                    if held.id > 0 { nako.platform.Media.close(held.id) }
                     held = Held {}
                     server = server_on(line)
                     let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
-                    let opened = got is .Some(bytes) && nako_media.C.open(id, bytes.view_of(), if is_video(file.path) { 1 } else { 0 }) == 0
-                    if opened { held.id = id; let _ = nako_media.C.play(id, 1) } else { tell(line, server, news, News.Playing { id, now: Heading { state: BROKEN } }) }
+                    let opened = got is .Some(bytes) && nako.platform.Media.open(id, bytes.view_of(), is_video(file.path))
+                    if opened { held.id = id; nako.platform.Media.play(id, true) } else { tell(line, server, news, News.Playing { id, now: Heading { state: BROKEN } }) }
                 },
-                .Close => { if held.id > 0 { let _ = nako_media.C.close(held.id) }; held = Held {} },
-                .Play(on) => { let _ = nako_media.C.play(held.id, if on { 1 } else { 0 }) },
-                .Seek { at, exact } => { let _ = nako_media.C.seek(held.id, at, if exact { 1 } else { 0 }) },
-                .Rate(rate) => { let _ = nako_media.C.rate(held.id, rate.to_i32()) },
-                .Loud { at, muted } => { let _ = nako_media.C.volume(held.id, at.to_i32(), if muted { 1 } else { 0 }) },
+                .Close => { if held.id > 0 { nako.platform.Media.close(held.id) }; held = Held {} },
+                .Play(on) => { nako.platform.Media.play(held.id, on) },
+                .Seek { at, exact } => { nako.platform.Media.seek(held.id, at, exact) },
+                .Rate(rate) => { nako.platform.Media.rate(held.id, rate.to_i32()) },
+                .Loud { at, muted } => { nako.platform.Media.volume(held.id, at.to_i32(), muted) },
             }
         }
         if held.id == 0 { continue }
         // Signing out or changing server stops what the last login was playing.
-        if server_on(line).turn != server.turn { let _ = nako_media.C.close(held.id); held = Held {}; continue }
-        let seen: [i64; 5] = [0; 5]
-        let _ = nako_media.C.look(held.id, mut seen)
-        if seen[3] > 0 && seen[4] > 0 {
-            let rgba: Vec<u8> = Vec.filled((seen[3] * seen[4] * 4).to_u64(), 0u8)
-            if nako_media.C.frame(held.id, mut rgba) == 0 { tell(line, server, news, News.Film { id: held.id, art: Pixels { path: "", w: seen[3].to_u32(), h: seen[4].to_u32(), rgba } }) }
+        if server_on(line).turn != server.turn { nako.platform.Media.close(held.id); held = Held {}; continue }
+        let seen = nako.platform.Media.look(held.id)
+        if seen.frame is .Some(frame) {
+            tell(line, server, news, News.Film { id: held.id, art: Pixels { path: "", w: frame.w, h: frame.h, rgba: frame.rgba } })
         }
-        let now = Heading { state: seen[0], pos: seen[1], len: seen[2] }
+        let now = Heading { state: seen.state, pos: seen.pos, len: seen.len }
         // The time on show changes ten times a second at most.
         if now.state != held.last.state || now.len != held.last.len || now.pos / 100_000_000 != held.last.pos / 100_000_000 {
             held.last = now
             tell(line, server, news, News.Playing { id: held.id, now })
         }
-        if now.state == BROKEN { let _ = nako_media.C.close(held.id); held = Held {} }
+        if now.state == BROKEN { nako.platform.Media.close(held.id); held = Held {} }
     }
 }
 

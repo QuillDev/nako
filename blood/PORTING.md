@@ -17,9 +17,10 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 - On Linux the system tray lives in `nako-blood-ui/platform/`. The desktop supplies the icon, labels and actions. Without a session bus it runs without a tray icon.
 - `macos/` reads the installed bundle and replaces it on Update. `macos/build.sh` cross compiles an unsigned `Nako.app` on Linux. Apple silicon needs a signature before it runs, so use `codesign --force --sign -` on a local build. `release/macos.sh` signs it and publishes it to `blood-macos-nightly`, where the app finds its updates. Raw binaries have no update feed.
 - On Windows, `nako-blood-ui/renderer/host/` owns the window, Vulkan renderer and CPU fallback. `nako-blood-ui/desktop/` supplies dialogs, clipboard and theme. `nako-blood-ui/platform/` supplies audio, files, links and process operations. `desktop/` decides when to update and listen for the wake word. `windows/` binds the optional `wake.dll` and links the app resources. All Win32 calls are in Blood. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
+- On Linux, `nako-blood-ui/platform/` plays in-memory media with the system GStreamer and decodes H.264 packets with libavcodec. Both are optional and loaded only on demand.
 - Pin Blood 0.0.23.
 - Run `bash scripts/setup.sh` from the repo root in each checkout and when the UI pins change. It checks out both submodules, fetches Blood packages and builds the verified SQLite source.
-- Outside the pinned UI packages, only `sqlite/`, `tls/`, `media/`, `macos/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
+- Outside the pinned UI packages, only `sqlite/`, `tls/`, `macos/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
 
 ## TLS
 

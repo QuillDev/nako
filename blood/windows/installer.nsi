@@ -7,7 +7,7 @@ Name "Nako"
 OutFile "${OUT}"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\Nako"
-SetCompressor /SOLID lzma
+SetCompressor /SOLID zlib
 AutoCloseWindow true
 ShowInstDetails nevershow
 ShowUninstDetails nevershow

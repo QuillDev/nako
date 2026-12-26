@@ -24,6 +24,8 @@ priv struct GoogleFault { status: i64 = 0, why: str, body: str = "" }
 /// One signed request. Tests answer it themselves.
 pub shareable service GoogleWeb {
     fn is_signed_in() -> bool fails { Refused };
+    /// Whether this other login is saved.
+    fn has_login(login: str) -> bool fails { Refused };
     fn call(login: str, method: http.Method, url: str, body: str, ms: u64) -> GoogleSaid fails { Refused };
     /// A file's bytes.
     fn fetch(login: str, url: str) -> GoogleFile fails { Refused };
@@ -33,6 +35,7 @@ pub layer GoogleWeb.Https(site: Site): GoogleWeb
     needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     fn is_signed_in() -> bool fails { Refused } { is_there(drive_login(site)?.0) }
+    fn has_login(login: str) -> bool fails { Refused } { is_there(login_files(site, login)?.0) }
     fn call(login: str, method: http.Method, url: str, body: str, ms: u64) -> GoogleSaid fails { Refused } {
         let got = ask_google(site, login, method, url, body, ms, GOOGLE_BYTES)?
         GoogleSaid { status: got.status, text: std.text.from_utf8_lossy(got.body), why: got.why.clone(), retry_after: got.retry_after.clone() }

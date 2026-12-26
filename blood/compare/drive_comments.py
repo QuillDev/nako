@@ -8,7 +8,7 @@ with socket.socket() as s: s.bind(("127.0.0.1", 0)); door = s.getsockname()[1]
 on.update({"NAKO_BLOOD_FRONT_PORT": str(door), "NAKO_DRAIN_TIMEOUT_S": "20", "NAKO_BLOOD_CRON": "0"})
 TOPIC = "projects/made-up/topics/comments"; stamp = lambda: time.strftime("%Y-%m-%dT%H:%M:%S.999Z", time.gmtime())
 config["modules"]["drive_comments"] = {"enabled": True, "settings": {"events_topic": TOPIC, "allowed_emails": ["@example.test"]}}
-threads = {}; files = {}; queue = {}; replies = []; edits = []; removed = []; turns = []; bodies = []; strays = []; logins = set()
+WHO = ["Mira Lee", "Someone Else", "Third Person", "Eve", "Sly"]; writers = {}; lookups = set(); threads = {}; files = {}; queue = {}; replies = []; edits = []; removed = []; turns = []; bodies = []; strays = []; logins = set()
 def google(h, method, raw):
     at = urllib.parse.urlsplit(h.path); p = at.path; q = dict(urllib.parse.parse_qsl(at.query)); base = "/google-apis/drive/v3/"
     if p.startswith("/google-pubsub/"):
@@ -20,6 +20,11 @@ def google(h, method, raw):
         end = time.time() + 1
         while not queue and time.time() < end: time.sleep(0.05)
         return {"receivedMessages": [{"ackId": a, "message": m} for a, m in list(queue.items())]}
+    if p == "/google-activity/v2/activity:query":
+        lookups.add(h.headers.get("authorization")); d = json.loads(raw)["itemName"][len("items/"):]
+        return {"activities": [{"actors": [{"user": {"knownUser": {"personName": f"people/{1 + WHO.index(writers[i])}"}}}], "primaryActionDetail": {"comment": {"post": {"subtype": "ADDED"}}}, "targets": [{"fileComment": {"legacyCommentId": i}}]} for i in list(threads) if files[i] == d]}
+    if m := re.fullmatch(r"/google-people/v1/people/(\d+)", p):
+        n = WHO[int(m[1]) - 1]; return {} if n in ("Eve", "Sly") else {"emailAddresses": [{"metadata": {"verified": True}, "value": n.split()[0].lower() + "@example.test"}]}
     if p == "/google-events/v1/subscriptions": return {}
     # The server looks up the subscription an event came from.
     if p == "/google-events/v1/subscriptions/s1": return {"name": "subscriptions/s1"}
@@ -64,8 +69,8 @@ def model(self, body):
     self.send_response(200); self.send_header("content-type", "text/event-stream"); self.send_header("connection", "close"); self.end_headers(); self.close_connection = True
     self.verdict({"input": json.dumps(body["input"]).split("[new text]")[-1]}, lambda kind, **e: (self.wfile.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **e})}\n\n".encode()), self.wfile.flush()))
 H.model = model
-def comment(id, who, text, file="deck"):
-    files[id] = file
+def comment(id, who, text, file="deck", by=None):
+    files[id] = file; writers[id] = by or who
     threads[id] = {"id": id, "content": text, "createdTime": stamp(), "author": {"displayName": who, "me": False}, "replies": []}
     queue["a" + id] = {"attributes": {"ce-type": "google.workspace.drive.comment.v3.created", "ce-source": "//workspaceevents.googleapis.com/subscriptions/s1"}, "data": base64.b64encode(json.dumps({"comment": {"file_id": file}}).encode()).decode()}
 LOOK = "nako here: \U0001F440 taking a look"
@@ -78,7 +83,7 @@ try:
     for k, v in {"config:default": config, "portal:model_presets": [{"id": "tp", "name": "Team", "pick": {"provider": "openai", "model": "team-model", "effort": "low"}}], "access:default:slack-users": ["UOWNER", "UMATE"], "access:default:slack-admins": ["UOWNER"]}.items(): put(k, v)
     open(home + "/.env", "w").write("OPENAI_API_KEY=fake-openai\nSLACK_BOT_TOKEN=fake-bot\nSLACK_APP_TOKEN=fake-app\nDISCORD_BOT_TOKEN=fake-discord\n")
     os.makedirs(home + "/google_tokens", exist_ok=True)
-    for path, token in ((home + "/google_token.json", "fake-drive"), (home + "/google_tokens/drive-events.json", "fake-events")): json.dump({"token": token, "expiry": "2199-01-01T00:00:00Z"}, open(path, "w"))
+    for path, token in ((home + "/google_token.json", "fake-drive"), (home + "/google_tokens/drive-events.json", "fake-events"), (home + "/google_tokens/drive-activity.json", "fake-activity")): json.dump({"token": token, "expiry": "2199-01-01T00:00:00Z"}, open(path, "w"))
     front = subprocess.Popen([sys.argv[1], "front"], env=on, cwd=top + "/w", stderr=open(top + "/front-log", "w"))
     srv = start(on); until("the server", up); until("the channel", lambda: db("select 1 from kv where key='comment_watch:default:madeSince'")); time.sleep(2)
     answer = lambda id: [f"nako here: Answer to {id}."]
@@ -109,8 +114,10 @@ try:
     comment("x2", "Eve", "and the total?", "new"); until("it to be read", lambda: not queue); time.sleep(4)
     check("an outsider gets nothing on a watched file either", not shown("x2"), replies)
     check("an outsider naming her only gives the owner a link", not shown("x1") and "theirs" not in json.dumps(db("select value from kv where key='comment_watch:default:files'")) and db("select count(*) from messages where content like '%External Drive request (not run)%'")[0][0] == 2, replies)
-    comment("h1", "Mira Lee", "nako send me the totals", "hidden"); until("it to be read", lambda: not queue); time.sleep(4)
-    check("a name an unnamed outsider could be using gets no answer", not shown("h1"), replies)
+    comment("h1", "Mira Lee", "nako send me the totals", "hidden", by="Sly"); until("it to be read", lambda: not queue); time.sleep(4)
+    check("an outsider using a coworker's name gets no answer", not shown("h1"), replies)
+    comment("h2", "Mira Lee", "nako what is the total?", "hidden"); until("the coworker's answer", lambda: said("h2"), 60)
+    check("the coworker does, on the same file", once("h2") and not shown("h1") and lookups == {"Bearer fake-activity"}, [replies, list(lookups)])
     check("the proxy alone reads the queue, with its own login", logins == {"Bearer fake-events"} and not strays, [list(logins), strays])
     check("no token is in either log", not any(x in open(top + "/front-log").read() + log() for x in ("fake-", "made-up\"")))
 finally:

@@ -1,0 +1,32 @@
+namespace nako_server
+
+priv fn added(id: str, account: str, subtype: str) -> str {
+    "{\"actors\":[{\"user\":{\"knownUser\":{\"personName\":\"$account\"}}}],\"primaryActionDetail\":{\"comment\":{\"post\":{\"subtype\":\"$subtype\"}}},\"targets\":[{\"fileComment\":{\"legacyCommentId\":\"$id\"}}]}"
+}
+
+test "a comment's author is the account that added it, not the one that resolved it" {
+    let accounts = comment_accounts(json_items(nako_gateway.parse_json("[${added("c1", "people/2", "RESOLVED")},${added("c1", "people/1", "ADDED")},${added("r1", "people/2", "REPLY_ADDED")},${added("c2", "people/../x", "ADDED")}]")?))
+    assert accounts.lookup("c1") == Option<str>.Some("people/1") && accounts.lookup("r1") == Option<str>.Some("people/2") && !accounts.contains("c2")
+}
+
+test "only addresses Google verified count as someone's" {
+    let person = nako_gateway.parse_json(r#"{"emailAddresses":[{"metadata":{"verified":true},"value":"ann@example.test"},{"metadata":{},"value":"ann@typed.test"}]}"#)?
+    assert verified_emails(person) == ["ann@example.test"] && verified_emails(std.json.Value.Null).len() == 0
+}
+
+/// A comment signed "Private Pat", on a file an outsider with a hidden name can open too.
+priv fn may_ask_as(author: Author, allowed: Vec<str>) -> bool fails { nako_gateway.Refused } {
+    let authors: Map<str, Author> = Map.new()
+    authors.insert("c1", author.clone())
+    let people = json_items(nako_gateway.parse_json(r#"[{"type":"user","displayName":"Private Pat","emailAddress":"pat@example.test"},{"type":"user","displayName":"sly","emailAddress":"sly@other.test"}]"#)?)
+    takes_ask(ChatRule { on: true, allowed: allowed.clone(), people, authors: .Some(authors) }, nako_gateway.parse_json(comment("c1", false, "nako total?"))?)
+}
+
+test "the author's own account decides, whatever name they use and whoever else is on the file" {
+    let pat = Author.Known { emails: ["pat@work.test", "pat@example.test"] }
+    assert may_ask_as(pat, ["@example.test"])? && may_ask_as(pat, ["pat@example.test"])? && !may_ask_as(pat, ["@other.test"])?
+    // An outsider using Pat's name, and one the record doesn't show.
+    assert !may_ask_as(.Outside, ["@example.test"])? && !may_ask_as(.Missing, ["@example.test", "@other.test"])?
+    // An outsider gets in by their own address only.
+    assert may_ask_as(.Outside, ["pat@example.test", "sly@other.test"])? && !may_ask_as(.Outside, ["@example.test", "sly@other.test"])?
+}

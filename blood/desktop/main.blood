@@ -287,9 +287,9 @@ priv fn load_icon(mut s: State, mut sh: ui.Window, name: str, body: str) needs {
     s.icons.insert(name.clone(), id)
 }
 
-priv fn open_link(url: str) -> bool needs { std.sys.Process, nako_windows.C } {
+priv fn open_link(url: str) -> bool needs { std.sys.Process, nako.platform.Win } {
     if !url.starts_with("https://") && !url.starts_with("http://") { return false }
-    if std.os.target() is .Windows { return nako_windows.open_link(url) }
+    if std.os.target() is .Windows { return nako.platform.open_link(url) }
     let ran = (try std.sys.run_bytes(std.sys.Command { program: if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }, args: [url.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
     // A browser started by this call may still be running when the time is up.
     ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
@@ -367,12 +367,12 @@ pub fn open_window(updates_on: bool) -> (ui.app.Runner<Win, Msg>, State, Kept) n
 priv const NO_WINDOW: u8 = 2
 
 /// Windows shows nothing when a program without a console ends, so this says why.
-priv fn say_no_window(log: str) needs { std.sys.Fs, nako_windows.C } {
+priv fn say_no_window(log: str) needs { std.sys.Fs, nako.desktop.Dialogs } {
     if !(std.os.target() is .Windows) { return }
     let said = (try std.sys.Fs.read_text(log)).ok() ?? ""
     let lines: Vec<str> = []
     for line in said.split("\n") { let l = line.trim(); if l.len() > 0 && !lines.contains(l) && lines.len() < 8 { lines.push(l.clone()) } }
-    nako_windows.alert("Nako couldn’t open its window.\n\n${if lines.len() > 0 { std.text.join(lines, "\n") } else { "Windows gave no reason." }}\n\nThis is also in $log")
+    nako.desktop.alert("Nako", "Nako couldn’t open its window.\n\n${if lines.len() > 0 { std.text.join(lines, "\n") } else { "Windows gave no reason." }}\n\nThis is also in $log")
 }
 
 /// Opens, places and closes the panel beside a module's program, and keeps its app in step with the main one. Returns whether anything changed.
@@ -626,7 +626,7 @@ priv const LOOK_NS: u64 = 500_000_000
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } }
+pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound.Live, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } }
 
 /// The panel's lines to workers of its own, so it follows its own chat. The rest it shares with the main window.
 priv linear struct PanelLines {
@@ -671,7 +671,7 @@ priv fn PanelLines.release(move p: PanelLines) {
 
 /// Answers the panel until its lines close and `stop`. They wait while there is no panel.
 priv fn serve_panel(here: Folders, p: Lines, mic: std.sync.Mutex<bool>, stop: std.tasks.CancelToken)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, nako_tls.C, nako_phone.C, nako_windows.C }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks, nako_tls.C, nako_phone.C, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound, nako_windows.C }
 {
     scope {
         let caller = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_asks(p.line, p.asks, p.news) } }
@@ -696,7 +696,7 @@ priv fn serve_panel(here: Folders, p: Lines, mic: std.sync.Mutex<bool>, stop: st
 }
 
 /// Runs the app until its window closes.
-pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
+pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
     let test_ca = std.sys.Env.var(TEST_CA) ?? ""
     if std.os.target() is .Windows {
         if test_ca.len() > 0 {
@@ -709,7 +709,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     }
 }
 
-priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
+priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako.desktop.Dialogs, nako.platform.Win, nako.platform.Sound, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
     let line = std.sync.Shared.new_mutex(Server {})
     defer std.sync.Shared.release_mutex(move line)
     let signs: std.sync.Channel<SignAsk> = std.sync.Channel.new(0)
@@ -766,8 +766,8 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
     let phone = nako_phone.C.here() == 1
     let log = std.path.join(here.config, "log.txt")
     if std.os.target() is .Windows {
-        let _ = nako_windows.private_folder(here.config)
-        let _ = nako_windows.start_log(log)
+        let _ = nako.platform.private_folder(here.config)
+        let _ = nako.platform.start_log(log)
         unpack(here)
     }
     let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, saves, tabs, desks, views, voice, looks, media, updates, programs }
@@ -827,7 +827,7 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
         views.close()
         voice.close()
         says.close()
-        nako_windows.hush(1u64 << 62)
+        nako.platform.stop_before(1u64 << 62)
         media.close()
         updates.close()
         programs.close()
@@ -864,7 +864,7 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
     }
     if code == RELAUNCH {
         // The window is closed and what it kept is saved, so the new build takes this one's place.
-        if std.os.target() is .Windows { return if nako_windows.start_again() { 0 } else { 1 } }
+        if std.os.target() is .Windows { return if nako.platform.restart() { 0 } else { 1 } }
         if std.os.target() is .MacOs { return if nako_macos.restart() { 0 } else { 1 } }
         let _ = try std.sys.exec_replace(own.program, [own.program.clone()], std.sys.Env.snapshot())
         return 1

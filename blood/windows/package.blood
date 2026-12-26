@@ -1,25 +1,12 @@
-/// What the desktop app asks of Windows itself. Empty on other systems. Build it with build.sh, which makes the resources.
+/// The wake module ABI and the resources built by build.sh.
 Package {
     name: "nako_windows"
     version: "0.1.0"
     ffi: Ffi {
         symbols: [
-            "calloc", "free", "memcpy", "CloseHandle", "GetLastError", "GetModuleFileNameW"
-            "FindResourceW", "SizeofResource", "LoadResource", "LockResource", "SetFileAttributesW", "MoveFileExW"
-            "CopyFileW", "DeleteFileW", "CreateProcessW", "RegGetValueW", "__acrt_iob_func", "_wfreopen"
-            "setvbuf", "_fileno", "_get_osfhandle", "SetStdHandle", "fwrite", "MessageBoxW"
-            "CoInitializeEx", "CoUninitialize", "ShellExecuteW", "ILCreateFromPathW", "ILFree", "SHOpenFolderAndSelectItems"
-            "SHGetKnownFolderPath", "CoTaskMemFree", "wcsnlen", "OpenProcessToken", "GetCurrentProcess", "GetTokenInformation"
-            "IsValidSid", "EqualSid", "IsWellKnownSid", "GetNamedSecurityInfoW", "GetAce", "LocalFree"
-            "BuildTrusteeWithSidW", "SetEntriesInAclW", "InitializeSecurityDescriptor", "SetSecurityDescriptorDacl", "SetSecurityDescriptorControl", "CreateDirectoryW"
-            "GetFileAttributesW", "SetNamedSecurityInfoW", "GetForegroundWindow", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetOpenFileNameW"
-            "CommDlgExtendedError", "OpenClipboard", "CloseClipboard", "Sleep", "RegisterClipboardFormatW", "GetClipboardData"
-            "GlobalSize", "GlobalLock", "GlobalUnlock", "DragQueryFileW", "GetObjectW", "GetDC"
-            "ReleaseDC", "GetDIBits", "CreateEventW", "WaitForSingleObject", "GetTickCount64", "waveInOpen"
-            "waveInPrepareHeader", "waveInAddBuffer", "waveInStart", "waveInReset", "waveInUnprepareHeader", "waveInClose"
-            "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutGetPosition", "waveOutReset", "waveOutUnprepareHeader"
-            "waveOutClose", "LoadLibraryExW", "FreeLibrary", "GetProcAddress", "@indirect", "nako_wake_*"
+            "LoadLibraryExW", "FreeLibrary", "GetProcAddress", "nako_wake_begin", "nako_wake_hear", "nako_wake_finish"
+            "@indirect"
         ]
-        windows: Link { libs: ["advapi32", "comdlg32", "gdi32", "ole32", "shell32", "user32", "winmm", "nako_resources"], lib_dirs: ["."] }
+        windows: Link { libs: ["nako_resources"], lib_dirs: ["."] }
     }
 }

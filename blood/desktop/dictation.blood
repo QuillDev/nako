@@ -83,12 +83,12 @@ priv fn show_sound(id: u64, mut pcm: std.bytes.Bytes, from: u64, news: std.sync.
 
 /// Records into `pcm` until told to stop.
 priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: Phrase) -> Stopped
-    needs { std.sys.Process, std.sys.Clock, nako_windows.C } fails { std.sys.IoError, Refused }
+    needs { std.sys.Process, std.sys.Clock, nako.platform.Sound } fails { std.sys.IoError, Refused }
 {
     if std.os.target() is .Windows {
-        if !nako_windows.open_mic(RATE) { fail Refused { message: "Could not open microphone" } }
-        defer nako_windows.close_mic()
-        return hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm => nako_windows.read_mic(TICK_NS / 1_000_000, mut pcm) }?
+        if !nako.platform.open_mic(RATE) { fail Refused { message: "Could not open microphone" } }
+        defer nako.platform.close_mic()
+        return hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm => nako.platform.read_mic(TICK_NS / 1_000_000, mut pcm) }?
     }
     if std.os.target() is .MacOs { fail Refused { message: "Dictation isn't available on macOS yet." } }
     let mic = std.sys.spawn_stdout_raw(microphone(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
@@ -170,7 +170,7 @@ pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
 
 /// `mic` is held while recording or listening, since two windows share the microphone. `modules` is where modules' files are kept.
 pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, modules: str, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>)
-    needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process, nako_windows.C }
+    needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process, nako.platform.Sound, nako_windows.C }
 {
     let wanted = Phrase {}
     loop {

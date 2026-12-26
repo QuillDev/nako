@@ -102,8 +102,8 @@ pub fn ask_own(mut s: State, text: str) -> Vec<Ask> needs { std.sys.Clock } {
 }
 
 /// Passes on what to say, and stops the sound when asked.
-pub fn turn_aloud(mut s: State, says: std.sync.Channel<SayAsk>) needs { nako_windows.C } {
-    if s.aloud.hush { s.aloud.hush = false; while says.try_recv() is .Ok(_) {}; nako_windows.hush(s.aloud.round) }
+pub fn turn_aloud(mut s: State, says: std.sync.Channel<SayAsk>) needs { nako.platform.Sound } {
+    if s.aloud.hush { s.aloud.hush = false; while says.try_recv() is .Ok(_) {}; nako.platform.stop_before(s.aloud.round) }
     for ask in std.mem.replace(mut s.aloud.asks, []) { let _ = says.send(ask.clone()) }
 }
 
@@ -113,7 +113,7 @@ priv const START_LOOKS: u64 = 150
 
 /// Fetches each line's sound and plays it. News that work started is dropped once something newer is to be said.
 pub fn answer_says(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<SayAsk>, news: std.sync.Channel<News>)
-    needs { Wire, std.sys.Clock, nako_windows.C }
+    needs { Wire, std.sys.Clock, nako.platform.Sound }
 {
     let looks: u64 = 0
     let next: Option<SayAsk> = (try asks.recv()).ok()
@@ -126,7 +126,7 @@ pub fn answer_says(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync
                 let moment = match ask.moment { .Start => "start", .Done => "done", .Failed => "failed", .Needs => "needs" }
                 let q = http.ClientRequest.post("${server.url}/api/modules/${segment(ask.name)}/speak?session=${segment(ask.session)}&moment=$moment")
                 let pcm = call_bytes(server, q)?
-                if pcm.len() == 0 { again = start && looks < START_LOOKS } else if !(start && asks.len() > 0) { let _ = nako_windows.say(ask.round, pcm) }
+                if pcm.len() == 0 { again = start && looks < START_LOOKS } else if !(start && asks.len() > 0) { let _ = nako.platform.play(ask.round, pcm) }
             } catch { Refused { message, .. } => tell(line, server, news, News.NotSaid { name: ask.name.clone(), error: message }) }
         }
         if again {

@@ -2,7 +2,7 @@
 
 ## Local setup
 
-Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). Setup checks out the pinned `nako-blood-ui` and `blood-ui-windows` submodules. Run it again after pulling a change to either pin. From the repository root:
+Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). Setup checks out `nako-ui` at `blood/nako-blood-ui`, including its pinned `renderer` submodule. Run it again after pulling a change to the pin. From the repository root:
 
 ```bash
 bash scripts/setup.sh
@@ -22,7 +22,7 @@ env -i HOME="$sandbox" PATH="$PATH" NAKO_BUN_HOME="$sandbox" \
   bwrap --dev-bind / / --unshare-net --die-with-parent "$sandbox/nako"
 ```
 
-Use `blood check` while working. Review `blood lint` for new findings. Run `bash scripts/check.sh` from the root once at the end. Build the affected clients too: `android/build.sh`, `windows/build.sh` or `web/build.sh` from `blood/`. Check the UI by using it. See the [workspace notes](../blood/PORTING.md) for platform requirements and offline scenarios.
+Use `blood check` while working. Review `blood lint` for new findings. Run `bash scripts/check.sh` from the root once at the end. Build the affected clients too: `blood build desktop` on Linux or macOS, `android/build.sh`, `windows/build.sh` or `web/build.sh` from `blood/`. Check the UI by using it. See the [workspace notes](../blood/PORTING.md) for platform requirements and offline scenarios.
 
 ## Where changes belong
 

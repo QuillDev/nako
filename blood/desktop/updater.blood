@@ -42,11 +42,15 @@ pub struct Install { pub list: str, pub key: str, pub program: str, pub version:
 priv fn built_version() -> Option<str> needs { nako_windows.C } { if nako_windows.built_in("VERSION") is .Some(raw) { .Some(std.text.from_utf8_lossy(raw).trim()) } else { .None } }
 
 pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, nako_windows.C, std.sys.Env, std.sys.Fs } {
+    let version = std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? built_version() ?? APP_VERSION.clone()
+    if std.os.target() is .MacOs {
+        return Install { list: "", key: "", program: "", version, phone: false, auto: false, test_tls }
+    }
     let phone = nako_phone.C.here() == 1
     let program = if phone { std.path.join(std.sys.Env.var("TMPDIR") ?? ".", "app") } else if std.os.target() is .Windows { std.path.join(std.path.join(config_folder(), "update"), "app") } else { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "" }
     Install {
         list: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else if std.os.target() is .Windows { WINDOWS_LIST.clone() } else { UPDATE_LIST.clone() }), key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
-        program, version: std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? built_version() ?? APP_VERSION.clone(), phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
+        program, version, phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
     }
 }
 

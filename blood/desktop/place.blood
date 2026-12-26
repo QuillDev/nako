@@ -42,6 +42,7 @@ pub layer Place.Machine(move at: Folders): Place needs { nako_phone.C, std.sys.F
         if nako_phone.C.here() == 1 { return .Some(pick_on_phone(what)) }
         // The rest of the app splits paths at "/", which Windows takes too.
         if std.os.target() is .Windows { return if nako_windows.pick(what is .Picture) is .Some(paths) { .Some([p.replace("\\", "/") for p in paths]) } else { .None } }
+        if std.os.target() is .MacOs { return .None }
         (try run_picker(if what is .Picture { ["--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp"] } else { ["--multiple", "--separator=\n"] })).ok()
     }
     fn paper(pdf: Vec<u8>, at: u64, side: u64) -> PaperDrawn { draw_paper(pdf, at, side) }
@@ -152,6 +153,7 @@ priv fn clipboard_files(folder: str) -> Vec<str> needs { std.sys.Process, std.sy
             },
         }
     }
+    if std.os.target() is .MacOs { return [] }
     let kinds = std.text.from_utf8_lossy(clipboard(["--list-types"])?).split("\n")
     if kinds.contains("text/uri-list") {
         return listed_files(std.text.from_utf8_lossy(clipboard(["--no-newline", "--type", "text/uri-list"])?))

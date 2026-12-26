@@ -148,6 +148,7 @@ pub fn follow_system(from: Desktop, looks: std.sync.Channel<bool>, stop: std.tas
         }
         return
     }
+    if std.os.target() is .MacOs { let _ = looks.send(false); return }
     let _ = looks.send(system_light(from))
     if !from.on_bus { return }
     let _ = try {

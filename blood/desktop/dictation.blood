@@ -90,6 +90,7 @@ priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAs
         defer nako_windows.close_mic()
         return hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm => nako_windows.read_mic(TICK_NS / 1_000_000, mut pcm) }?
     }
+    if std.os.target() is .MacOs { fail Refused { message: "Dictation isn't available on macOS yet." } }
     let mic = std.sys.spawn_stdout_raw(microphone(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
     defer std.sys.ReadPipeChild.abort(move mic)
     hear_mic(id, mut pcm, asks, news, mut wanted) { mut pcm =>

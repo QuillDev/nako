@@ -19,7 +19,6 @@ cc=("$bin/clang" "--target=aarch64-linux-android$api" -O2 -fPIC -fvisibility=hid
 rm -rf dist/obj
 mkdir -p dist/{obj,lib,apk/lib/arm64-v8a,dex}
 kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/kit/ui -I../nako-blood-ui/kit/ui/linux -I../nako-blood-ui/kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
-"${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/native_linux.c -o dist/obj/native.o
 "${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/text_linux.c -o dist/obj/text.o
 "${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/android/shell_android.c -o dist/obj/shell.o
 "${cc[@]}" -std=gnu23 -c host/bridge.c -o dist/obj/bridge.o
@@ -29,7 +28,7 @@ kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/
 "${cc[@]}" -std=gnu11 -c ../tray/shim.c -o dist/obj/tray.o
 # The library shows only what the app calls. It leaves out the desktop libraries the text code asks Linux for.
 printf '{ global: blood_ui_*; nako_*; JNI_OnLoad; uname; getaddrinfo; freeaddrinfo; posix_spawn_file_actions_addchdir_np; local: *; };\n' > dist/obj/names
-"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/native.o
+"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/shell.o
 "$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/text.o
 for f in dist/obj/*.o; do "$bin/llvm-objcopy" --wildcard --set-symbol-visibility 'blood_ui_*=default' --set-symbol-visibility 'nako_*=default' "$f"; done
 "$bin/clang++" "--target=aarch64-linux-android$api" -shared -static-libstdc++ -Wl,-soname,libnako_host.so -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -Wl,-s \

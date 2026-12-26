@@ -16,6 +16,7 @@ pub shareable extern service Js {
     fn file(path: [u8], mut out: [u8]) -> i32 = "nako_web_file";
     /// The files chosen, a path a line.
     fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_web_pick";
+    fn typing(on: i32) = "nako_web_typing";
     fn pasted(mut out: [u8]) -> i32 = "nako_web_pasted";
     fn keep(name: [u8], body: [u8]) -> i32 = "nako_web_keep";
     /// Has the browser download `url` as `name`.
@@ -146,7 +147,7 @@ priv struct View {
     asks: Vec<nako_desktop.ViewAsk> = [], sounds: Vec<nako_desktop.Heard> = [], taken: Vec<nako_desktop.ViewAsk> = [], heard: Vec<nako_desktop.Heard> = []
 }
 
-priv struct Main { r: ui.app.Runner<nako_desktop.Win, nako_desktop.Msg>, a: nako_desktop.Apps, k: nako_desktop.Kept, jobs: Vec<Job> = [], next: u32 = 1, rec: Recording = Recording {}, view: View, out: bool = false, page: str = "" }
+priv struct Main { r: ui.app.Runner<nako_desktop.Win, nako_desktop.Msg>, a: nako_desktop.Apps, k: nako_desktop.Kept, jobs: Vec<Job> = [], next: u32 = 1, rec: Recording = Recording {}, view: View, out: bool = false, typing: bool = false, page: str = "" }
 
 priv linear struct App { ch: Channels, main: Main }
 
@@ -257,6 +258,8 @@ priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs 
 priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
     let l = nako_desktop.Lines { line: ch.line, signs: ch.signs, alerts: ch.alerts, asks: ch.asks, pages: ch.pages, news: ch.news, watch: ch.watch, links: ch.links, files: ch.files, saves: ch.files, tabs: ch.tabs, desks: ch.desks, views: ch.views, voice: ch.voice, looks: ch.looks, media: ch.media, updates: ch.updates, programs: ch.programs }
     let done = nako_desktop.turn_window(l, l, mut m.r, mut m.a, mut m.k)
+    let typing = nako_desktop.editing_text(m.a.main)
+    if typing != m.typing { m.typing = typing; Js.typing(if typing { 1 } else { 0 }) }
     while ch.asks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
     while ch.pages.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
     while ch.files.try_recv() is .Ok(ask) { take_job(ch, mut m, .File(ask.clone())) }

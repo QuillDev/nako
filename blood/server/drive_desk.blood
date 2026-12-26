@@ -12,7 +12,9 @@ priv const SENT_KEPT_MS: i64 = 7_776_000_000
 /// A file to check. `home` is its chosen chat, or "" for a chat of its own.
 priv struct CommentFile { id: str, name: str, mime: str, home: str, added_at: f64,
     /// Set for a file Nako made or was asked to watch: comments since then are judged even when they don't name her.
-    all_since: Option<f64> = .None }
+    all_since: Option<f64> = .None,
+    /// The owner's email, or "" for a file in a shared drive.
+    owner: str = "" }
 
 /// A new comment as the log keeps it. `outcome` is "turn", "replied", "notify", "judge skip" or "ignored".
 priv struct KeptComment { id: str, thread: str, text: str, author: str, addressed: bool, outcome: str, reason: Option<str> }
@@ -108,6 +110,14 @@ priv fn held_replies(acks: Vec<DriveAck>) -> Vec<str> { [a.reply.clone() for a i
 /// Whether an answer or a "taking a look" reply has to go out.
 priv fn replies_due() -> bool needs { sql.Db } fails { sql.Error } {
     nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ANSWERS)?.len() > 0 || next_ack(saved_acks()?)?.is_some()
+}
+
+/// When to start watching a file whose chat takes its first request: from that comment on. None when it is covered already.
+priv fn watch_from(file: CommentFile, requests: Vec<nako_gateway.DriveRequest>) -> Option<f64> {
+    if file.all_since.is_some() || requests.len() == 0 { return .None }
+    let first = requests[0].due
+    for r in requests { first = std.num.min<i64>(first, r.due) }
+    .Some(first.to_f64() / 1000.0)
 }
 
 /// Reaches the database thread.
@@ -211,6 +221,7 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
                 nako_agent.db.set_kv("${nako_gateway.DRIVE_ASKED}${r.item}", r.json().encode())?
                 save_ack(DriveAck { item: r.item.clone(), file: r.file.clone(), comment: r.comment.clone(), reply: "" })?
             }
+            if watch_from(file, requests) is .Some(from) { let _ = save_watch(WatchedFile { id: file.id.clone(), name: file.name.clone(), mime_type: file.mime.clone(), home: "", added_at: from })? }
             return .Ids { ids: keep_comments_read(file, items, messages)? }
         }
         .Checked { files, error } => for id in files {

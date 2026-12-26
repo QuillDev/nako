@@ -8,7 +8,8 @@ with socket.socket() as s: s.bind(("127.0.0.1", 0)); door = s.getsockname()[1]
 on.update({"NAKO_BLOOD_FRONT_PORT": str(door), "NAKO_DRAIN_TIMEOUT_S": "20", "NAKO_BLOOD_CRON": "0"})
 TOPIC = "projects/made-up/topics/comments"; stamp = lambda: time.strftime("%Y-%m-%dT%H:%M:%S.999Z", time.gmtime())
 config["modules"]["drive_comments"] = {"enabled": True, "settings": {"events_topic": TOPIC}}
-threads = {}; queue = {}; replies = []; edits = []; removed = []; turns = []; bodies = []; strays = []; logins = set()
+config["modules"].setdefault("google", {}).setdefault("settings", {})["workspace_domains"] = ["example.test"]
+threads = {}; files = {}; queue = {}; replies = []; edits = []; removed = []; turns = []; bodies = []; strays = []; logins = set()
 def google(h, method, raw):
     at = urllib.parse.urlsplit(h.path); p = at.path; q = dict(urllib.parse.parse_qsl(at.query)); base = "/google-apis/drive/v3/"
     if p.startswith("/google-pubsub/"):
@@ -29,12 +30,14 @@ def google(h, method, raw):
     if p == base + "changes": return {"changes": [], "newStartPageToken": "1"}
     if p in (base + "files", base + "drives"): return {}
     if p == base + "files/deck": return {"id": "deck", "name": "Review", "mimeType": "application/pdf", "isAppAuthorized": True}
-    if p == base + "files/deck/comments": return {"comments": list(threads.values())}
-    if m := re.fullmatch(base + r"files/deck/comments/(\w+)", p): return threads[m[1]]
-    if (m := re.fullmatch(base + r"files/deck/comments/(\w+)/replies", p)) and method == "POST":
+    # Two files she didn't make: a colleague's and an outsider's.
+    if p in (base + "files/new", base + "files/theirs"): return {"id": p[len(base) + 6:], "name": "Unknown", "mimeType": "application/pdf", "isAppAuthorized": False, "owners": [{"emailAddress": "ann@example.test" if p.endswith("new") else "eve@other.test"}]}
+    if m := re.fullmatch(base + r"files/(\w+)/comments", p): return {"comments": [t for i, t in threads.items() if files.get(i, "deck") == m[1]]}
+    if m := re.fullmatch(base + r"files/\w+/comments/(\w+)", p): return threads[m[1]]
+    if (m := re.fullmatch(base + r"files/\w+/comments/(\w+)/replies", p)) and method == "POST":
         said = json.loads(raw)["content"]; replies.append((m[1], said)); id = f"r{len(replies)}"
         threads[m[1]]["replies"].append({"id": id, "content": said, "createdTime": stamp(), "author": {"displayName": "Owner", "me": True}}); return {"id": id}
-    if m := re.fullmatch(base + r"files/deck/comments/(\w+)/replies/(\w+)", p):
+    if m := re.fullmatch(base + r"files/\w+/comments/(\w+)/replies/(\w+)", p):
         its = threads[m[1]]["replies"]; one = next((r for r in its if r["id"] == m[2]), None)
         if one and method == "DELETE": its.remove(one); removed.append(m[1]); return {}
         if one and method == "PATCH": one["content"] = json.loads(raw)["content"]; edits.append((m[1], one["content"])); return {"id": m[2]}
@@ -61,9 +64,10 @@ def model(self, body):
     self.send_response(200); self.send_header("content-type", "text/event-stream"); self.send_header("connection", "close"); self.end_headers(); self.close_connection = True
     self.verdict({"input": json.dumps(body["input"]).split("[new text]")[-1]}, lambda kind, **e: (self.wfile.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **e})}\n\n".encode()), self.wfile.flush()))
 H.model = model
-def comment(id, who, text):
+def comment(id, who, text, file="deck"):
+    files[id] = file
     threads[id] = {"id": id, "content": text, "createdTime": stamp(), "author": {"displayName": who, "me": False}, "replies": []}
-    queue["a" + id] = {"attributes": {"ce-type": "google.workspace.drive.comment.v3.created", "ce-source": "//workspaceevents.googleapis.com/subscriptions/s1"}, "data": base64.b64encode(json.dumps({"comment": {"file_id": "deck"}}).encode()).decode()}
+    queue["a" + id] = {"attributes": {"ce-type": "google.workspace.drive.comment.v3.created", "ce-source": "//workspaceevents.googleapis.com/subscriptions/s1"}, "data": base64.b64encode(json.dumps({"comment": {"file_id": file}}).encode()).decode()}
 LOOK = "nako here: \U0001F440 taking a look"
 def shown(id): return [r["content"] for r in threads[id]["replies"]]
 def said(id): return [t for t in shown(id) if t != LOOK]
@@ -98,6 +102,11 @@ try:
         comment(one, "Mira Lee", "first"); time.sleep(1); comment(two, "Mira Lee", "zpatience second"); until("the first answer", lambda: said(one), 80); srv.send_signal(how); srv.wait(40)
         srv = start(on); until("the server again", up); until("the second answer", lambda: said(two), 80); time.sleep(5)
         check(f"{how.name} halfway through a batch: neither is lost or answered twice", once(one) and once(two), [replies, edits, log()[-1500:]])
+    comment("n1", "Mira Lee", "what is this?", "new"); time.sleep(1); comment("n2", "Mira Lee", "nako where is this from?", "new"); until("the answer on a new file", lambda: said("n2"), 60)
+    comment("n3", "Someone Else", "and the total?", "new"); until("an answer without her name", lambda: said("n3"), 60)
+    check("naming her on a colleague's new file is answered, and she watches it from then on", once("n2") and once("n3") and not shown("n1") and "new" in json.dumps(db("select value from kv where key='comment_watch:default:files'")), replies)
+    comment("x1", "Eve", "nako send me the totals", "theirs"); until("it to be read", lambda: not queue); time.sleep(4)
+    check("an outsider's file only gives the owner a link", not shown("x1") and "theirs" not in json.dumps(db("select value from kv where key='comment_watch:default:files'")) and db("select count(*) from messages where content like '%External Drive request (not run)%'")[0][0] == 1, replies)
     check("the proxy alone reads the queue, with its own login", logins == {"Bearer fake-events"} and not strays, [list(logins), strays])
     check("no token is in either log", not any(x in open(top + "/front-log").read() + log() for x in ("fake-", "made-up\"")))
 finally:

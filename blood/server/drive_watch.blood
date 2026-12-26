@@ -213,7 +213,7 @@ priv fn find_drive_file(link: str, home: str, realm: std.sync.Shared<std.sync.Mu
 
 // The tool
 
-priv const WATCH_ABOUT: str = "Watch a Google Drive file's comments when someone asks. Every new comment on it is judged, even without your name, and requests go to one chat for the file that can look things up and edit that file. Files you made are watched already. Elsewhere only mentions and follow-ups count: the connected Google account's start the owner's turns, and anyone else's go to the owner as a link. list shows explicit watches; add takes a Drive link or file id; remove returns to automatic routing."
+priv const WATCH_ABOUT: str = "Watch a Google Drive file's comments when someone asks. Every new comment on it is judged, even without your name, and requests go to one chat for the file that can look things up and edit that file. Files you made are watched already. Naming you on any other file, or following up in a thread you replied in, starts watching it too: by the connected Google account anywhere, by others only on files the company owns. Anyone else's go to the owner as a link. list shows explicit watches; add takes a Drive link or file id; remove stops watching until someone names you there again."
 priv const WATCH_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove"]},"file":{"description":"Drive link or file id, for add and remove","type":"string"},"home":{"description":"Portal session id of a chat that should get the owner's own comments instead","type":"string"}},"required":["action"]}"#
 
 pub fn use_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value

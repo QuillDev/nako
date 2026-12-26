@@ -1,6 +1,6 @@
 /// Reads Drive comments and sends the owner's asks to a chat. Ported from drive_comments/watch.ts and poll.ts.
-/// On a file Nako made or watches, every ask goes to the file's own chat. Elsewhere one by the connected Google account starts the owner's
-/// turn, and anyone else's becomes a link, without a word of what they wrote.
+/// On a file Nako made or watches, every ask goes to the file's own chat. Naming her on any other file starts that too, for the connected
+/// Google account anywhere and for others on the company's own files. Anyone else's becomes a link, without a word of what they wrote.
 namespace nako_server
 
 priv const SECOND: u64 = 1_000_000_000
@@ -266,8 +266,9 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     let model: Option<nako_agent.model.TurnModel> = .None
     let config = std.json.Value.Null
     if items.any({ c => c.judged }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
-    let own_chat = file.all_since.is_some() && desk_ask(.MayAsk { file: file.id.clone() })? is .Removed { yes: true }
-    let (kept, messages, requests) = comment_batch(file, name, email, config, items, own_chat, { c =>
+    let chat = ChatRule { on: desk_ask(.MayAsk { file: file.id.clone() })? is .Removed { yes: true } }
+    if file.all_since.is_none() && desk_ask(.Domains)? is .Ids { ids: domains } { chat.company = is_company(file.owner, domains) }
+    let (kept, messages, requests) = comment_batch(file, name, email, config, items, chat, { c =>
         let verdict: Option<nako_gateway.SlackVerdict> = .None
         if model is .Some(m) {
             let said = nako_gateway.judge_comment(m, file.home, judge_rules(config, file, name), nako_agent.prompts.prompt(config, "drive.judge_input", [("recent", recent_comments(comments, c.item, name)), ("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())]), HELPERS_OVER)
@@ -286,8 +287,19 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
 /// Without a verdict only an ask that names her still goes through.
 priv fn should_respond(verdict: Option<nako_gateway.SlackVerdict>, addressed: bool) -> bool { match verdict { .Some(v) => v.respond, .None => addressed } }
 
-/// `own_chat` when the file's own chat takes its asks. A chat the owner chose for the file still gets their own.
-priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json.Value, items: Vec<DriveCandidate>, own_chat: bool, judge: |DriveCandidate| -> Option<nako_gateway.SlackVerdict> fails E, account: || -> str, encode: |str| -> str) -> (Vec<KeptComment>, Vec<DriveMessage>, Vec<nako_gateway.DriveRequest>) fails E {
+/// Whether files have chats of their own, and whether this file is the company's.
+priv struct ChatRule { on: bool, company: bool = false }
+
+/// Outsiders can share a file with the owner, so naming her there isn't enough to get answers.
+priv fn takes_ask(rule: ChatRule, file: CommentFile, item: std.json.Value) -> bool { rule.on && (file.all_since.is_some() || rule.company || is_mine(item)) }
+
+priv fn is_company(owner: str, domains: Vec<str>) -> bool {
+    let at = std.text.lower(owner).split("@")
+    at.len() == 2 && domains.contains(at[1])
+}
+
+/// `chat` says when the file's own chat takes an ask. A chat the owner chose for the file still gets their own.
+priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json.Value, items: Vec<DriveCandidate>, chat: ChatRule, judge: |DriveCandidate| -> Option<nako_gateway.SlackVerdict> fails E, account: || -> str, encode: |str| -> str) -> (Vec<KeptComment>, Vec<DriveMessage>, Vec<nako_gateway.DriveRequest>) fails E {
     let asks: Vec<DriveCandidate> = []
     let notices: Vec<DriveCandidate> = []
     let requests: Vec<nako_gateway.DriveRequest> = []
@@ -299,6 +311,7 @@ priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json
             let verdict = judge(c)?
             let respond = should_respond(verdict, c.addressed)
             if verdict is .Some(v) { reason = .Some(v.reason.clone()) }
+            let own_chat = takes_ask(chat, file, c.item)
             outcome = if !respond { "judge skip" } else if own_chat || is_mine(c.item) { "turn" } else { "notify" }
             if outcome == "turn" { if own_chat && !(is_mine(c.item) && file.home != "") { requests.push(drive_request(config, file, c, encode)) } else { asks.push(c.clone()) } }
             if outcome == "notify" { notices.push(c.clone()) }
@@ -354,6 +367,11 @@ priv fn check_watched(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
     .None
 }
 
+priv fn file_owner(meta: std.json.Value) -> str {
+    let owners = json_items(nako_gateway.json_get(meta, "owners"))
+    if owners.len() == 0 { "" } else { nako_gateway.json_text(owners[0], "emailAddress") ?? "" }
+}
+
 /// Checks a file Drive reported, unless it is a folder or in the trash.
 priv fn check_reported(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, meta: std.json.Value, since: f64, name: str)
     needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
@@ -364,7 +382,7 @@ priv fn check_reported(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site
     // Google says which files this login's own app made.
     let from = if nako_gateway.json_flag(meta, "isAppAuthorized") { kept_value("madeSince")?.as_f64() } else { Option<f64>.None }
     let all_since: Option<f64> = match from { .Some(ms) => .Some(ms / 1000.0), .None => .None }
-    check_comments(realm, site, door, CommentFile { id: id.clone(), name: nako_gateway.json_text(meta, "name") ?? id, mime, home: "", added_at: since / 1000.0, all_since }, name)?
+    check_comments(realm, site, door, CommentFile { id: id.clone(), name: nako_gateway.json_text(meta, "name") ?? id, mime, home: "", added_at: since / 1000.0, all_since, owner: file_owner(meta) }, name)?
 }
 
 priv fn watched_since() -> (Vec<CommentFile>, f64) needs { DriveDesk } fails { GoogleFault } {

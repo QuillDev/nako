@@ -35,6 +35,14 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
         defaultFocusHighlightEnabled = false
     }
 
+    /** A whole number of points tall, or the renderer would stretch the picture. The frame shows in what is left. */
+    override fun onMeasure(w: Int, h: Int) {
+        super.onMeasure(w, h)
+        if (measuredWidth == 0) return
+        val point = measuredWidth / (measuredWidth / scale).roundToInt().coerceAtLeast(1).toFloat()
+        setMeasuredDimension(measuredWidth, ((measuredHeight / point).toInt() * point).roundToInt())
+    }
+
     override fun surfaceCreated(h: SurfaceHolder) {}
     override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, height: Int) = Phone.window(h.surface, w, height, scale)
     override fun surfaceDestroyed(h: SurfaceHolder) = Phone.window(null, 0, 0, 1f)

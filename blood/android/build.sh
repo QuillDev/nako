@@ -14,11 +14,12 @@ tools=$(ls -1d "$sdk"/build-tools/* | sort -V | tail -n 1)
 jar=$(ls -1d "$sdk"/platforms/android-* | sort -V | tail -n 1)/android.jar
 bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
 cc=("$bin/clang" "--target=aarch64-linux-android$api" -O2 -fPIC -fvisibility=hidden -Wall -Wextra)
-[[ -f $deps/lib/libwgpu_native.a ]] || NAKO_ANDROID_DEPS=$deps bash deps.sh
+[[ -f $deps/lib/libcrypto.a ]] || NAKO_ANDROID_DEPS=$deps bash deps.sh
 
+rm -rf dist/obj
 mkdir -p dist/{obj,lib,apk/lib/arm64-v8a,dex}
-kit=(-std=gnu23 -D_GNU_SOURCE -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/kit/ui -I../nako-blood-ui/kit/ui/linux -I../nako-blood-ui/kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
-"${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/wgpu_linux.c -o dist/obj/wgpu.o
+kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/kit/ui -I../nako-blood-ui/kit/ui/linux -I../nako-blood-ui/kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
+"${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/native_linux.c -o dist/obj/native.o
 "${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/linux/text_linux.c -o dist/obj/text.o
 "${cc[@]}" "${kit[@]}" -c ../nako-blood-ui/kit/ui/android/shell_android.c -o dist/obj/shell.o
 "${cc[@]}" -std=gnu23 -c host/bridge.c -o dist/obj/bridge.o
@@ -26,14 +27,14 @@ kit=(-std=gnu23 -D_GNU_SOURCE -Wno-sign-compare -Wno-unused-function -Iinc -I../
 "${cc[@]}" -std=gnu11 -c ../media/shim.c -o dist/obj/media.o
 "${cc[@]}" -std=gnu11 -c ../media/video.c -o dist/obj/video.o
 "${cc[@]}" -std=gnu11 -c ../tray/shim.c -o dist/obj/tray.o
-# The library shows only what the app calls. It leaves out the desktop libraries the renderer asks Linux for.
+# The library shows only what the app calls. It leaves out the desktop libraries the text code asks Linux for.
 printf '{ global: blood_ui_*; nako_*; JNI_OnLoad; uname; getaddrinfo; freeaddrinfo; posix_spawn_file_actions_addchdir_np; local: *; };\n' > dist/obj/names
-"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/wgpu.o
+"$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/native.o
 "$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/text.o
 for f in dist/obj/*.o; do "$bin/llvm-objcopy" --wildcard --set-symbol-visibility 'blood_ui_*=default' --set-symbol-visibility 'nako_*=default' "$f"; done
 "$bin/clang++" "--target=aarch64-linux-android$api" -shared -static-libstdc++ -Wl,-soname,libnako_host.so -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -Wl,-s \
-  -Wl,--version-script=dist/obj/names dist/obj/*.o "$deps"/lib/lib{wgpu_native,harfbuzz,freetype,ssl,crypto}.a -landroid -llog -lvulkan -ldl -lm -lz -o dist/lib/libnako_host.so
-(cd .. && "$BLOOD" build android --target aarch64-linux-android --emit cdylib -o android/dist/lib/libnako_app.so)
+  -Wl,--version-script=dist/obj/names dist/obj/*.o "$deps"/lib/lib{harfbuzz,freetype,ssl,crypto}.a -landroid -llog -ldl -lm -lz -o dist/lib/libnako_host.so
+(cd .. && "$BLOOD" build nako_android --target aarch64-linux-android --emit cdylib -o android/dist/lib/libnako_app.so)
 
 rm -rf dist/apk dist/dex && mkdir -p dist/apk/{lib/arm64-v8a,assets/things/fonts} dist/dex
 cp dist/lib/*.so dist/apk/lib/arm64-v8a/

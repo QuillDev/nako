@@ -1,7 +1,7 @@
 /// The server, the agent and the desktop build together. Native hosts and controls come from pinned submodules.
 Workspace {
-    members: ["agent", "android", "compare", "desktop", "desktop/core", "gateway", "nako-blood-ui/kit/*", "nako-blood-ui/ui", "nako-blood-ui/linux-host", "nako-blood-ui/mac-host",
-        "nako-blood-ui/renderer/host", "nako-blood-ui/renderer/paint", "nako-blood-ui/renderer/vulkan", "nako-blood-ui/renderer/recovery", "nako-blood-ui/renderer/presenter", "nako-blood-ui/renderer/metal", "nako-blood-ui/renderer/metal_frame",
+    members: ["agent", "android", "compare", "desktop", "desktop/core", "gateway", "nako-blood-ui/kit/*", "nako-blood-ui/ui", "nako-blood-ui/linux-host", "nako-blood-ui/android-host", "nako-blood-ui/mac-host",
+        "nako-blood-ui/renderer/host", "nako-blood-ui/renderer/android", "nako-blood-ui/renderer/android_vulkan", "nako-blood-ui/renderer/paint", "nako-blood-ui/renderer/vulkan", "nako-blood-ui/renderer/recovery", "nako-blood-ui/renderer/presenter", "nako-blood-ui/renderer/metal", "nako-blood-ui/renderer/metal_frame",
         "macos", "media", "phone", "server", "sqlite", "tls", "tls_check", "tray", "web", "windows"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

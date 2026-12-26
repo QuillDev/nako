@@ -11,8 +11,11 @@ Package {
         Dep { name: "nako_macos", allow_ffi: true }
         Dep { name: "nako_windows", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
+        Dep { name: "android_host", allow_ffi: true }
+        Dep { name: "android", allow_ffi: true }
+        Dep { name: "vulkan", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     // libnako_host.so has every C symbol the app calls.
-    ffi: Ffi { symbols: ["nako_android_*"], common: Link { libs: ["nako_host"], lib_dirs: ["dist/lib"] } }
+    ffi: Ffi { symbols: ["nako_android_*"], common: Link { libs: ["nako_host", "android"], lib_dirs: ["dist/lib"] } }
 }

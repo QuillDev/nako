@@ -4,3 +4,30 @@ namespace nako_android
 @export("nako_android_main") pub fn start() -> i32 {
     provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, nako_macos.C, std.sys.ProcSys } { nako_desktop.run_app().to_i32() }
 }
+
+// The window's renderer. The bridge finds these by name.
+
+@export("nako_android_open") pub fn open(_kind: u32, _display: u64, window: u64) -> u64 {
+    provide { std.Unsafe } { provide { vulkan.Driver } { android_host.open(window) } }
+}
+
+@export("nako_android_close") pub fn close(handle: u64) {
+    provide { std.Unsafe } { provide { vulkan.Driver } { android_host.close(handle) } }
+}
+
+@export("nako_android_window") pub fn window(handle: u64, at: u64) {
+    provide { std.Unsafe } { provide { vulkan.Driver } { android_host.window(handle, at) } }
+}
+
+@export("nako_android_image") pub fn image(handle: u64, slot: u64, pixels: [u8], w: u64, h: u64) -> u32 {
+    provide { std.Unsafe } { if android_host.image(handle, slot, pixels, w, h) { 1 } else { 0 } }
+}
+
+@export("nako_android_show")
+pub fn show(handle: u64, w: u32, h: u32, scale: f32, side: f32,
+    quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], images: [ui.engine.ImageInst], strokes: [ui.engine.StrokeInst],
+    clips: [ui.engine.ClipRect], glyphs: [vulkan.GlyphInst], keys: [u32], atlas: [u8], mut _pixels: [u32]) -> u32 {
+    provide { std.Unsafe } { provide { vulkan.Driver, android.Ndk } {
+        if android_host.show(handle, w, h, scale, side, quads, tris, images, strokes, clips, glyphs, keys, atlas) { 1 } else { 0 }
+    } }
+}

@@ -3,7 +3,23 @@ Package {
     name: "nako_windows"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["nako_windows_*"]
-        windows: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["advapi32", "comdlg32", "gdi32", "ole32", "shell32", "user32", "winmm", "nako_resources"], lib_dirs: ["."] }
+        symbols: [
+            "calloc", "free", "memcpy", "CloseHandle", "GetLastError", "GetModuleFileNameW"
+            "FindResourceW", "SizeofResource", "LoadResource", "LockResource", "SetFileAttributesW", "MoveFileExW"
+            "CopyFileW", "DeleteFileW", "CreateProcessW", "RegGetValueW", "__acrt_iob_func", "_wfreopen"
+            "setvbuf", "_fileno", "_get_osfhandle", "SetStdHandle", "fwrite", "MessageBoxW"
+            "CoInitializeEx", "CoUninitialize", "ShellExecuteW", "ILCreateFromPathW", "ILFree", "SHOpenFolderAndSelectItems"
+            "SHGetKnownFolderPath", "CoTaskMemFree", "wcsnlen", "OpenProcessToken", "GetCurrentProcess", "GetTokenInformation"
+            "IsValidSid", "EqualSid", "IsWellKnownSid", "GetNamedSecurityInfoW", "GetAce", "LocalFree"
+            "BuildTrusteeWithSidW", "SetEntriesInAclW", "InitializeSecurityDescriptor", "SetSecurityDescriptorDacl", "SetSecurityDescriptorControl", "CreateDirectoryW"
+            "GetFileAttributesW", "SetNamedSecurityInfoW", "GetForegroundWindow", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetOpenFileNameW"
+            "CommDlgExtendedError", "OpenClipboard", "CloseClipboard", "Sleep", "RegisterClipboardFormatW", "GetClipboardData"
+            "GlobalSize", "GlobalLock", "GlobalUnlock", "DragQueryFileW", "GetObjectW", "GetDC"
+            "ReleaseDC", "GetDIBits", "CreateEventW", "WaitForSingleObject", "GetTickCount64", "waveInOpen"
+            "waveInPrepareHeader", "waveInAddBuffer", "waveInStart", "waveInReset", "waveInUnprepareHeader", "waveInClose"
+            "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutGetPosition", "waveOutReset", "waveOutUnprepareHeader"
+            "waveOutClose", "LoadLibraryExW", "FreeLibrary", "GetProcAddress", "@indirect", "nako_wake_*"
+        ]
+        windows: Link { libs: ["advapi32", "comdlg32", "gdi32", "ole32", "shell32", "user32", "winmm", "nako_resources"], lib_dirs: ["."] }
     }
 }

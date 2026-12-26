@@ -1,4 +1,4 @@
-// Windows has no player yet: opening fails, and the app says the file can't be played.
+// macOS has no player yet: opening fails, and the app says the file can't be played.
 #include <stddef.h>
 #include <stdint.h>
 

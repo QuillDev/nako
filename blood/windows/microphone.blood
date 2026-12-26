@@ -1,0 +1,95 @@
+namespace nako_windows
+
+const BLOCK: u64 = 1024
+const PIECES: u64 = 64
+@derive(Copy)
+struct Microphone { device: u64 = 0, event: u64 = 0, ring: u64 = 0, prepared: u64 = 0, next: u64 = 0, last: u64 = 0 }
+fn Microphone.header(m: Microphone, i: u64) -> u64 { m.ring + (BLOCK + HEADER.to_u64()) * i }
+
+fn Microphone.close(mut m: Microphone) needs { Win } {
+    if m.device != 0 {
+        let _ = Win.reset_in(m.device)
+        while m.prepared > 0 {
+            if Win.release_in(m.device, m.header(m.prepared - 1), HEADER) != 0 { return }
+            m.prepared -= 1
+        }
+        if Win.close_in(m.device) != 0 { return }
+    }
+    if m.event != 0 { let _ = Win.close(m.event) }
+    if m.ring != 0 { Win.free(m.ring) }
+    m = Microphone {}
+}
+
+fn Microphone.open(mut m: Microphone, rate: u32) -> bool needs { Win } {
+    m.close()
+    if m.device != 0 { return false }
+    m.event = Win.event(0, 0, 0, 0)
+    if m.event == 0 { return false }
+    m.ring = Win.alloc(PIECES, HEADER.to_u64() + BLOCK)
+    let device: [u64; 1] = [0]
+    if m.ring == 0 || Win.mic(mut device, 0xffffffff, mono(rate), m.event, 0, 0x50000) != 0 { m.close(); return false }
+    m.device = device[0]
+    for i in 0..PIECES {
+        let h = m.header(i)
+        set_header(h, BLOCK)
+        if Win.prepare_in(m.device, h, HEADER) != 0 { m.close(); return false }
+        m.prepared += 1
+        if Win.record(m.device, h, HEADER) != 0 { m.close(); return false }
+    }
+    if Win.start_in(m.device) != 0 { m.close(); return false }
+    m.last = Win.ticks()
+    true
+}
+
+fn Microphone.read(mut m: Microphone, ms: u32, mut pcm: std.bytes.Bytes) -> bool needs { Win } {
+    if m.device == 0 || m.prepared != PIECES { return false }
+    if !done(m.header(m.next)) { let _ = Win.wait(m.event, ms) }
+    let bytes: [u8; 1024] = [0; 1024]
+    for _ in 0..PIECES {
+        let h = m.header(m.next)
+        if !done(h) { break }
+        // dwBytesRecorded follows dwBufferLength. Only recycle a completed block.
+        let length: [u64; 1] = [0]
+        let _ = Win.read_word(mut length, h + 12, 4)
+        let n = length[0]
+        if n > BLOCK { return false }
+        if n > 0 {
+            let _ = Win.copy_out(mut bytes, h + HEADER.to_u64(), n)
+            pcm.push_bytes(bytes[0..n])
+            m.last = Win.ticks()
+        }
+        let zero: [u64; 1] = [0]
+        let _ = Win.write_word(h + 12, zero, 4)
+        let flags: [u8; 1] = [0]
+        let _ = Win.copy_out(mut flags, h + 24, 1)
+        flags[0] = flags[0] & 0xfe
+        let _ = Win.copy_in(h + 24, flags, 1)
+        if Win.record(m.device, h, HEADER) != 0 { return false }
+        m.next = (m.next + 1) % PIECES
+    }
+    // Even a silent mic sends samples. An unplugged one stops sending them.
+    Win.ticks() - m.last <= 3000
+}
+
+@derive(Copy)
+struct Wake { library: u64 = 0, hear: u64 = 0, finish: u64 = 0 }
+fn Wake.close(mut e: Wake) needs { Win } {
+    if e.finish != 0 { Win.finish(e.finish) }
+    if e.library != 0 { let _ = Win.unload(e.library) }
+    e = Wake {}
+}
+fn Wake.open(mut e: Wake, folder: str) -> bool needs { Win } {
+    e.close()
+    if !valid(folder) { return false }
+    // LOAD_WITH_ALTERED_SEARCH_PATH finds the module's onnxruntime.dll before Windows' copy.
+    e.library = Win.library(wide("$folder\\wake.dll"), 0, 8)
+    if e.library == 0 { return false }
+    let start = Win.symbol(e.library, c"wake_open")
+    e.hear = Win.symbol(e.library, c"wake_hear")
+    e.finish = Win.symbol(e.library, c"wake_close")
+    if start == 0 || e.hear == 0 || e.finish == 0 || Win.begin(start, std.bytes.of_str("$folder\0")) != 1 {
+        e.close()
+        return false
+    }
+    true
+}

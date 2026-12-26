@@ -1,0 +1,54 @@
+/// Windows has no media player or screen decoder yet.
+namespace nako_media
+
+@target(os: "windows")
+@export("nako_media_open")
+pub fn nako_media_open(_id: u64, _data: [u8], _video: i32) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_close")
+pub fn nako_media_close(_id: u64) -> i32 { 0 }
+
+@target(os: "windows")
+@export("nako_media_play")
+pub fn nako_media_play(_id: u64, _on: i32) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_seek")
+pub fn nako_media_seek(_id: u64, _at_ns: i64, _exact: i32) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_rate")
+pub fn nako_media_rate(_id: u64, _thousandths: i32) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_volume")
+pub fn nako_media_volume(_id: u64, _thousandths: i32, _muted: i32) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_look")
+pub fn nako_media_look(_id: u64, mut _into: [i64]) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_frame")
+pub fn nako_media_frame(_id: u64, mut _into: [u8]) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_video_ready")
+pub fn nako_media_video_ready() -> i32 { 0 }
+
+@target(os: "windows")
+@export("nako_media_video_open")
+pub fn nako_media_video_open() -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_video_close")
+pub fn nako_media_video_close() -> i32 { 0 }
+
+@target(os: "windows")
+@export("nako_media_video_take")
+pub fn nako_media_video_take(_frame: [u8], mut _size: [i32]) -> i32 { -1 }
+
+@target(os: "windows")
+@export("nako_media_video_picture")
+pub fn nako_media_video_picture(mut _into: [u8]) -> i32 { -1 }

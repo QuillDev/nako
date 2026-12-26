@@ -81,8 +81,8 @@ priv fn play_screen(line: std.sync.Shared<std.sync.Mutex<Server>>, ask: VideoAsk
 }
 
 /// Plays one desktop's video at a time, until the next ask.
-pub fn answer_video(line: std.sync.Shared<std.sync.Mutex<Server>>, test_ca: str, asks: std.sync.Channel<VideoAsk>, news: std.sync.Channel<News>, said: std.sync.Channel<VideoSaid>)
-    needs { nako_tls.C, nako_media.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+pub fn answer_video(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VideoAsk>, news: std.sync.Channel<News>, said: std.sync.Channel<VideoSaid>)
+    needs { http.Tls, nako_media.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     let next = (try asks.recv()).ok()
     while next is .Some(ask) {
@@ -91,7 +91,7 @@ pub fn answer_video(line: std.sync.Shared<std.sync.Mutex<Server>>, test_ca: str,
         next = scope {
             let mine = std.tasks.scope_token()
             let player = fork {
-                let how = provide { nako_tls.OpenSsl(test_ca) } { play_screen(line, now, news, said) }
+                let how = play_screen(line, now, news, said)
                 if now is .Show { ticket, .. } { let _ = said.send(VideoSaid { ticket: ticket.clone(), now: how }) }
             }
             let after = (try asks.recv()).ok()

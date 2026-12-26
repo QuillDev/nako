@@ -6,7 +6,6 @@ version=$1 out=$(realpath -m "$2")
 cd "$(dirname "$0")"
 x=${XWIN:-$HOME/.cache/cargo-xwin/xwin}
 [[ -d $x/sdk/include && -d $x/crt/include ]] || { echo "No Windows SDK in $x. Run cargo xwin cache xwin first" >&2; exit 1; }
-bash ../tls/fetch.sh
 printf %s "$version" >VERSION
 # Named like a library, so the package can link it.
 llvm-rc /fo nako_resources.lib nako.rc

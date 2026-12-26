@@ -33,7 +33,7 @@ priv fn show_alert(alert: Alert) -> str needs { std.sys.Process } fails { std.sy
     let can = bus_call("GetCapabilities", [])?
     let body = if can.contains("'body-markup'") { alert.body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") } else { alert.body.clone() }
     let actions = if can.contains("'actions'") && alert.session.len() > 0 { "['default', '']" } else { "@as []" }
-    number_in(bus_call("Notify", [quoted("Nako Blood"), "uint32 0", quoted(""), quoted(alert.title), quoted(body), actions, "{'urgency': <byte 1>, 'sound-name': <'message-new-instant'>}", "int32 -1"])?)
+    number_in(bus_call("Notify", [quoted("Nako"), "uint32 0", quoted(""), quoted(alert.title), quoted(body), actions, "{'urgency': <byte 1>, 'sound-name': <'message-new-instant'>}", "int32 -1"])?)
 }
 
 /// Prints every signal the service sends. `setpriv` ends it with this app, even when the app is killed.

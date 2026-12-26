@@ -421,10 +421,10 @@ priv fn turn_note(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: Widths) -
 pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k: Kept) -> Option<u8> needs { ui.WindowHost, std.sys.Clock, Place } {
     let going = r.next(mut s,
         { s, mut sh =>
-            // The desktop tells apps apart by this title, and the Rust app is "Nako".
-            sh.window_with(Win.Main, "Nako Blood", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .Standard { initial_size: ui.app.Size { w: k.first.0, h: k.first.1 }, frame: false } })
+            // The installer finds a running app by this title, so no other window here has it.
+            sh.window_with(Win.Main, "Nako", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .Standard { initial_size: ui.app.Size { w: k.first.0, h: k.first.1 }, frame: false } })
             if has_panel(s) {
-                sh.window_with(Win.Panel, "Nako", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: panel_size(), origin: .Some(ui.app.Point { x: s.panel.origin.x.to_f32(), y: s.panel.origin.y.to_f32() }), focus: .Activating, visible: s.panel.of.len() > 0 } })
+                sh.window_with(Win.Panel, "Nako chat", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: panel_size(), origin: .Some(ui.app.Point { x: s.panel.origin.x.to_f32(), y: s.panel.origin.y.to_f32() }), focus: .Activating, visible: s.panel.of.len() > 0 } })
             }
             if teller(s) is .Some(_) {
                 sh.window_with(Win.Note, "Nako status", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: note_size(s), origin: .Some(ui.app.Point { x: s.notes.origin.x.to_f32(), y: s.notes.origin.y.to_f32() }), focus: .NoKey, visible: shows_note(s) } })

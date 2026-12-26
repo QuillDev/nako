@@ -26,11 +26,11 @@ Function .onInstSuccess
   ${EndIf}
 FunctionEnd
 
-; Asks a running Nako to close, wherever it was started from, and waits up to ten seconds.
-!macro CloseNako
+; Asks a window of the app to close, wherever it was started from, and waits up to ten seconds.
+!macro CloseWindow TITLE
   StrCpy $1 0
   ${Do}
-    FindWindow $0 "" "Nako Blood"
+    FindWindow $0 "BloodUiWindowClass" "${TITLE}"
     ${If} $0 = 0
       ${ExitDo}
     ${EndIf}
@@ -40,6 +40,11 @@ FunctionEnd
     Sleep 250
     IntOp $1 $1 + 1
   ${LoopUntil} $1 > 40
+!macroend
+; The app was called Nako Blood at first. That one goes first, because its chat panel was called Nako.
+!macro CloseNako
+  !insertmacro CloseWindow "Nako Blood"
+  !insertmacro CloseWindow "Nako"
   Sleep 500
 !macroend
 

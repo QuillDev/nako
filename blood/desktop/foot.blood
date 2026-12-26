@@ -309,10 +309,11 @@ pub fn draw_side_foot(s: State, mut v: ui.View<Msg>) needs { Theme } {
     icon_button(s, mut v, "load", if alert.len() > 0 { alert } else { "memory" }, alert_words(s), .Foot(.Load(!s.foot.load_open)), 1.0, s.foot.load_open)
 }
 
-/// A panel that grows up from the foot. With `close`, a press beside it closes it.
+/// A panel that grows up from the foot. With `close`, a press beside it closes it, and so does one on it unless it is `solid`.
 @inline
-priv fn pop_up(mut v: ui.View<Msg>, key: str, x: f32, bottom: f32, w: f32, pad: f32, close: Option<Msg>, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
-    v.stack(key, ui.Box { h: .Fill }) { mut v =>
+priv fn pop_up(mut v: ui.View<Msg>, key: str, x: f32, bottom: f32, w: f32, pad: f32, close: Option<Msg>, solid: bool, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    // It has to be an overlay to get presses over the phone's chat list, which is one.
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: close is .Some(_) }) }) { mut v =>
         if close is .Some(msg) {
             v.key(.Escape, ui.Mods {}, msg.clone())
             v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
@@ -321,7 +322,7 @@ priv fn pop_up(mut v: ui.View<Msg>, key: str, x: f32, bottom: f32, w: f32, pad: 
         }
         v.col("place", ui.Box { w: .Hug, h: .Fill, justify: .End, pad: ui.Insets { left: x, top: 8.0, right: 0.0, bottom: bottom - POP_GAP } }) { mut v =>
             v.col("hold", ui.Box { w: .Fixed(w), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: POP_GAP } }) { mut v =>
-                v.col("panel", ui.Box { gap: if pad > 10.0 { 12.0 } else { 0.0 }, style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 12.0, border_w: 1.0, border: veil(0.14), pad: ui.Insets.all(pad), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v => body(mut v) }
+                v.col("panel", ui.Box { gap: if pad > 10.0 { 12.0 } else { 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: solid, bg: ink(CARD), radius: 12.0, border_w: 1.0, border: veil(0.14), pad: ui.Insets.all(pad), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v => body(mut v) }
             }
         }
     }
@@ -372,15 +373,18 @@ pub fn draw_load(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let side = side_width(s, v.width())
     // It lines up with its button's right side when there is room.
     let x = if side - 41.0 - 256.0 >= 8.0 { side - 297.0 } else { side - 65.0 }
-    pop_up(mut v, "load", x, 40.0, 256.0, 14.0, .Some(.Foot(.Load(false)))) { mut v =>
+    pop_up(mut v, "load", x, 40.0, 256.0, 14.0, .Some(.Foot(.Load(false))), true) { mut v =>
         for i in 0..s.foot.cache.len() { alert_row(s, mut v, "cache-$i", "cache_amber", "Cache hit rate", "${s.foot.cache[i].provider} · past 6h", percent_label(s.foot.cache[i].rate * 100.0)) }
         if s.foot.load is .Some(l) && (alert_icon(s) != "cache_amber" || s.foot.cache.len() == 0) { draw_usage_now(s, mut v, l) }
     }
 }
 
 priv fn version_open(s: State, mut v: ui.View<Msg>) -> bool {
+    if s.foot.pinned { return true }
+    // A tap leaves the pointer where it was, so on a phone it would hold the panel open.
+    if s.on_phone { return false }
     let all = ui.Id.root().child("all")
-    s.foot.pinned || v.hover_within(side_id(s).child("foot").child("bar").child("version")) || v.hover_within(all.child("version").child("place").child("hold"))
+    v.hover_within(side_id(s).child("foot").child("bar").child("version")) || v.hover_within(all.child("version").child("place").child("hold"))
 }
 
 priv struct Note { text: str, face: u8 = SANS, rgb: u32 = MUTED, top: f32 = 2.0, ruled: bool = false, cut: bool = false }
@@ -417,7 +421,7 @@ pub fn draw_version_pop(s: State, mut v: ui.View<Msg>) needs { Theme } {
     w = std.num.min(w, 300.0)
     let room = w - 22.0
     let close: Option<Msg> = if s.foot.pinned { .Some(.Foot(.Version(false))) } else { .None }
-    pop_up(mut v, "version", 29.0, 42.0, w, 10.0, close) { mut v =>
+    pop_up(mut v, "version", 29.0, 42.0, w, 10.0, close, !s.foot.pinned) { mut v =>
         for i in 0..notes.len() {
             let n = notes[i].clone()
             if n.ruled { v.col_ix(100 + i, ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 5.0 } }) { mut v => rule(mut v, "line") } }

@@ -1575,6 +1575,7 @@ priv fn go_back(mut s: State) -> Vec<Ask> needs { std.sys.Clock } {
     if s.menu.session.len() + s.menu.snoozed.len() + s.menu.group.len() + s.menu.desk.len() > 0 { return act(mut s, .CloseMenu) }
     if s.set.unfolded.len() > 0 { return act(mut s, .Unfold("")) }
     if s.jobs_open { return act(mut s, .ShowJobs(false)) }
+    if s.foot.pinned { return act(mut s, .Foot(.Version(false))) }
     if s.find.open { return act(mut s, .ToggleFind) }
     if s.files_docked { s.files_docked = false; return [] }
     if s.tab.len() == 0 && (s.dock.open || s.dock.mini.len() > 0) { return act(mut s, .StepDock) }

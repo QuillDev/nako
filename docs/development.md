@@ -26,7 +26,7 @@ Use `blood check` while working. Review `blood lint` for new findings. Run `bash
 
 ## Where changes belong
 
-Read the [architecture](architecture.md) first. The [agent](../blood/agent/) calls models and tools, the [gateway](../blood/gateway/) connects services, and the [server](../blood/server/) hosts the Portal API. The [desktop](../blood/desktop/) UI also runs on Android and the web. Keep [server](../blood/server/contracts.blood) and [client](../blood/desktop/core/contracts.blood) JSON compatible with installed apps.
+Read the [architecture](architecture.md) first. The [agent](../blood/agent/) calls models and tools, the [gateway](../blood/gateway/) connects services, and the [server](../blood/server/) hosts the Portal API. The [desktop](../blood/desktop/) UI also runs on Android and the web. Android links the UI library’s Blood host directly. Its activity bridge supplies windows, input and font shaping, not a renderer. Keep [server](../blood/server/contracts.blood) and [client](../blood/desktop/core/contracts.blood) JSON compatible with installed apps.
 
 ### Context
 

@@ -169,7 +169,6 @@ static void *run(void *arg) {
     void *app = dlopen("libnako_app.so", RTLD_NOW);
     int (*start)(void) = app ? (int (*)(void))dlsym(app, "nako_android_main") : NULL;
     if (!start) { LOG("no app: %s", dlerror()); return NULL; }
-    if (!ui_android_renderer(app)) { LOG("no renderer"); return NULL; }
     LOG("the app ended with %d", start());
     _exit(0);
 }

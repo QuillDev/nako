@@ -1,7 +1,6 @@
 // Starts the app and carries what it asks for: requests, the live connection, files and what it keeps between visits.
 import { settle } from './auth.js'
-import { createDraw } from './draw.js'
-import { createHost } from './host.js'
+import { createWindow } from './native.js'
 import { canWatch, createScreen } from './screen.js'
 import { createSound } from './sound.js'
 
@@ -11,7 +10,7 @@ const encoder = new TextEncoder(), decoder = new TextDecoder()
 const say = text => { note.textContent = text; note.hidden = false; canvas.hidden = true }
 const load = async path => { const r = await fetch(path); if (!r.ok) throw Error(`${path}: ${r.status}`); return r }
 
-let wasm, app = 0n, over = false, timer = 0, frame = 0, socket = null, watching = '', leaving = false
+let host, wasm, app = 0n, over = false, socket = null, watching = '', leaving = false
 const assets = new Map(), files = new Map(), jobs = new Map()
 let job = null, reply = new Uint8Array(0), fileCount = 0
 
@@ -22,7 +21,7 @@ function pass(data, go) { const p = wasm.blood_alloc(data.length || 1, 16) >>> 0
 function guard(go) {
   if (over) return
   try { return go() } catch (e) {
-    over = true; console.error(e)
+    over = true; host.stop(); console.error(e)
     const at = wasm.__blood_last_trap_ptr() >>> 0, v = new DataView(wasm.memory.buffer), n = v.getUint32(at + 12, true)
     if (at && n) console.error('stopped in', words(v.getUint32(at + 8, true), n), v.getUint32(at, true), v.getUint32(at + 4, true))
     say('Nako stopped working. Reload to start again.')
@@ -149,39 +148,34 @@ function connect() {
   s.onclose = () => { if (leaving) return; guard(() => wasm.nako_web_linked(app, 0)); wake(); setTimeout(connect, was ? 1000 : 2000) }
 }
 
-/** Runs one turn, then the next at the next frame while something moves, or when the app wants to look again. */
-function turn() {
-  clearTimeout(timer); cancelAnimationFrame(frame); timer = frame = 0
-  const on = guard(() => wasm.nako_web_turn(app))
-  if (over) return
-  if (on === 0) { over = true; say('Nako is closed. Reload to open it again.'); return }
-  if ((host.busy || host.wait === 0) && !document.hidden) wake(); else timer = setTimeout(turn, Math.max(host.wait, 6))
-}
-function wake() { if (!frame && !over && app) { if (document.hidden) { timer ||= setTimeout(turn, 33) } else frame = requestAnimationFrame(turn) } }
+function wake() { host?.wake() }
 
-let host
 async function start() {
   await settle()
-  const [code, shaders] = await Promise.all([load('nako.wasm').then(r => r.arrayBuffer()), load('shaders.wgsl').then(r => r.text()),
+  const ready = Promise.all([
     ...FONTS.map(async name => document.fonts.add(await new FontFace(name, `url(fonts/${name}.ttf)`).load())),
     ...ASSETS.map(async name => assets.set(name, new Uint8Array(await (await load(name)).arrayBuffer())))])
-  const draw = await createDraw(canvas, shaders, why => { if (!over) { over = true; say(`The graphics stopped (${why.reason}). Reload to start again.`) } })
-  if (!draw) return say('This browser has no WebGPU, which Nako needs to draw. Try a current Chrome or Edge.')
-  host = createHost(canvas, typed, draw, () => wasm.memory, addFiles, wake)
-  const module = await WebAssembly.compile(code), env = {}
-  // Whatever a browser window can't do answers 0.
-  for (const { name } of WebAssembly.Module.imports(module)) env[name] = js[name] ?? host.imports[name] ?? (() => 0n)
-  wasm = (await WebAssembly.instantiate(module, { env })).exports
-  wasm.__wasm_call_ctors()
+  host = await createWindow({
+    file: 'nako.wasm', canvas, typed, imports: js, addFiles, ready,
+    onError(error) { over = true; say(error.message) },
+  })
+  wasm = host.wasm
   app = guard(() => pass(encoder.encode(location.origin), (p, n) => wasm.nako_web_open(p, n))) ?? 0n
-  if (!app) return
+  if (!app) { host.stop(); return }
   const light = matchMedia('(prefers-color-scheme: light)'), tell = () => { guard(() => wasm.nako_web_light(app, light.matches ? 1 : 0)); wake() }
   light.addEventListener('change', tell); tell()
-  addEventListener('visibilitychange', wake)
   // Someone may have signed in on the Portal's own page, in this tab or another.
   const back = async () => { if (leaving && !document.hidden && (await fetch('/api/me', { cache: 'no-store' }).then(r => r.json()).catch(() => null))?.signed_in) location.reload() }
   addEventListener('focus', back); addEventListener('visibilitychange', back)
   addEventListener('pageshow', e => { if (e.persisted) location.reload() })
-  connect(); turn()
+  connect()
+  host.run(() => {
+    const on = guard(() => wasm.nako_web_turn(app))
+    if (on === 0) { over = true; say('Nako is closed. Reload to open it again.') }
+    return on
+  })
 }
-start().catch(e => { console.error(e); say('Nako could not start. Reload to try again.') })
+start().catch(e => {
+  host?.stop(); console.error(e)
+  say(e.name === 'NotSupportedError' ? 'This browser has no WebGPU, which Nako needs to draw. Try a current Chrome or Edge.' : 'Nako could not start. Reload to try again.')
+})

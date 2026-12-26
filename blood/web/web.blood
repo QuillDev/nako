@@ -293,7 +293,7 @@ priv fn drop_app(move app: App) {
 
 @export("nako_web_open")
 pub fn open(origin: [u8]) -> u64 {
-    provide { Js, ui.WindowHost, Page, Tab } {
+    provide { Js, nako.native.Window, Page, Tab } {
         let (r, s, k) = nako_desktop.open_window(false)
         let url = std.text.from_utf8_lossy(origin)
         s.origin = url.clone()
@@ -310,7 +310,7 @@ pub fn open(origin: [u8]) -> u64 {
 /// One turn. Returns 0 once the app is over.
 @export("nako_web_turn")
 pub fn step(app: u64) -> u32 {
-    provide { Js, ui.WindowHost, Page, Fetch, Links, Tab } {
+    provide { Js, nako.native.Window, Page, Fetch, Links, Tab } {
         std.hot.with_box_mut<App, u32>(app) { mut a => turn(a.ch, mut a.main) }
     }
 }

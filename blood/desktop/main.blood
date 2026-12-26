@@ -89,7 +89,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if stepped { cmds.after(std.time.millis(40), .FocusRow) }
     if to_row { cmds.focus(open_row_id(s)) }
     if dialog {
-        let panel = ui.Id.root().child("all").child("modal").child("place").child("panel")
+        let panel = (if s.panel.menus { ui.Id.root().child("panel").child("card") } else { ui.Id.root().child("all") }).child("modal").child("place").child("panel")
         cmds.focus(if s.modal is .MoveChat { .. } { panel.child("body").child("all").child("make").child("row").child("typed") } else if s.modal is .NewDesktop { panel.child("body").child("all").child("typed") } else { panel.child(if s.modal is .Search { "bar" } else { "body" }).child("typed") })
     }
     if screen { cmds.focus(screen_id()) }

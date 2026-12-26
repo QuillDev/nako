@@ -54,9 +54,16 @@ pub fn files_width(s: State, w: f32) -> f32 {
     between(s.prefs.files_width.to_f32(), LEAST_FILES, between(w - chats - LEAST_CHAT, LEAST_FILES, MOST_PANEL))
 }
 
-/// How wide the chat list is, or zero while it takes nothing from the chat.
+/// How much room the chat list takes from the chat. While it slides on a phone this is its full width, so the text wraps once, not at every step.
 pub fn side_width(s: State, w: f32) -> f32 {
-    if !side_shown(s, w) || narrow(w) { return 0.0 }
+    if narrow(w) { 0.0 } else if (if s.on_phone { s.drawer.offset > 0.0 } else { side_shown(s, w) }) { side_rest(s, w) } else { 0.0 }
+}
+
+/// Where the chat list ends beside a chat.
+pub fn side_edge(s: State, w: f32) -> f32 { if s.on_phone { s.drawer.offset } else { side_width(s, w) } }
+
+/// How wide the chat list is beside a chat once it is open.
+pub fn side_rest(s: State, w: f32) -> f32 {
     between(s.prefs.side_width.to_f32(), LEAST_SIDE, between(w - files_width(s, w) - LEAST_CHAT, LEAST_SIDE, MOST_PANEL))
 }
 
@@ -104,7 +111,7 @@ priv fn draw_divider_at(s: State, mut v: ui.View<Msg>, key: str, which: Divider,
 pub fn draw_dividers(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let w = v.width()
     if narrow(w) { return }
-    if side_shown(s, w) { draw_divider_at(s, mut v, "side-divider", .Side, side_width(s, w) - 5.0) }
+    if side_shown(s, w) { draw_divider_at(s, mut v, "side-divider", .Side, side_edge(s, w) - 5.0) }
     if files_shown(s) { draw_divider_at(s, mut v, "files-divider", .Files, w - files_width(s, w) - 6.0) }
 }
 

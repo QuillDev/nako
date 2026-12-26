@@ -4,7 +4,5 @@ Package {
     version: "0.1.0"
     ffi: Ffi {
         symbols: ["nako_phone_*"]
-        linux: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"] }
-        macos: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"] }
     }
 }

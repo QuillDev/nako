@@ -25,7 +25,6 @@ kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-blood-ui/
 "${cc[@]}" -std=gnu11 -I"$deps/include" -c ../tls/shim.c -o dist/obj/tls.o
 "${cc[@]}" -std=gnu11 -c ../media/shim.c -o dist/obj/media.o
 "${cc[@]}" -std=gnu11 -c ../media/video.c -o dist/obj/video.o
-"${cc[@]}" -std=gnu11 -c ../tray/shim.c -o dist/obj/tray.o
 # The library shows only what the app calls. It leaves out the desktop libraries the text code asks Linux for.
 printf '{ global: blood_ui_*; nako_*; JNI_OnLoad; uname; getaddrinfo; freeaddrinfo; posix_spawn_file_actions_addchdir_np; local: *; };\n' > dist/obj/names
 "$bin/llvm-objcopy" --remove-section=.deplibs dist/obj/shell.o

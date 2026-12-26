@@ -14,11 +14,12 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 - The server's main thread owns the database. Slow work runs in other tasks and reports back through channels.
 - Only one server per home runs background work such as Slack, Discord and scheduled jobs. `NAKO_BLOOD_BACKGROUND=1` turns it on. That server holds `gateway-supervisor.lock` until it stops or hands over.
 - `android/` runs `desktop/` on a phone, as `bot.nako.blood`. `android/build.sh` makes the APK. `nako-blood-ui/android-host/` owns the Blood frame, images and native presenter. `nako-blood-ui/kit/ui/android/` passes it windows, input and shaped text. `phone/` is what the app asks of the phone. `release/android.sh` publishes it to `blood-android-nightly`, where the app finds its updates. It has dictation, but no notifications, alarms, calls or sound yet.
+- On Linux the system tray lives in `nako-blood-ui/platform/`. The desktop supplies the icon, labels and actions. Without a session bus it runs without a tray icon.
 - `macos/` reads the installed bundle and replaces it on Update. `macos/build.sh` cross compiles an unsigned `Nako.app` on Linux. Apple silicon needs a signature before it runs, so use `codesign --force --sign -` on a local build. `release/macos.sh` signs it and publishes it to `blood-macos-nightly`, where the app finds its updates. Raw binaries have no update feed.
 - On Windows, `nako-blood-ui/renderer/host/` owns the window, Vulkan renderer and CPU fallback. `nako-blood-ui/desktop/` supplies dialogs, clipboard and theme. `nako-blood-ui/platform/` supplies audio, files, links and process operations. `desktop/` decides when to update and listen for the wake word. `windows/` binds the optional `wake.dll` and links the app resources. All Win32 calls are in Blood. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
 - Pin Blood 0.0.23.
 - Run `bash scripts/setup.sh` from the repo root in each checkout and when the UI pins change. It checks out both submodules, fetches Blood packages and builds the verified SQLite source.
-- Outside the pinned UI packages, only `sqlite/`, `tls/`, `media/`, `tray/`, `macos/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
+- Outside the pinned UI packages, only `sqlite/`, `tls/`, `media/`, `macos/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
 
 ## TLS
 

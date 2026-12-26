@@ -288,7 +288,7 @@ pub fn view_round(line: std.sync.Shared<std.sync.Mutex<Server>>, mut server: Ser
 
 /// Shows one desktop at a time until it's closed.
 pub fn answer_views(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<ViewAsk>, calls: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>, video: std.sync.Channel<VideoAsk>, said: std.sync.Channel<VideoSaid>, news: std.sync.Channel<News>)
-    needs { nako_media.C, Wire, std.sys.Clock }
+    needs { nako.platform.Media, Wire, std.sys.Clock }
 {
     let w = Watching { plays_own: true }
     let server = server_on(line)
@@ -310,7 +310,7 @@ pub fn answer_views(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
             match item.now { .Playing => w.tries = 0, .Lost => w.lost = true, .Broken => { w.lost = true; broken = true } }
         }
         // Looking for the decoder loads it, so that waits for a desktop.
-        w.plays = !broken && w.name.len() > 0 && nako_media.C.video_ready() == 1
+        w.plays = !broken && w.name.len() > 0 && nako.platform.Media.video_ready()
         view_round(line, mut server, mut w, asks, calls, heard, news)
         let ticket: str = if w.video { w.ticket.clone() } else { "" }
         if ticket == shown { continue }

@@ -5,7 +5,6 @@ Package {
     deps: [
         Dep { name: "nako_desktop", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "nako_media", allow_ffi: true }
         Dep { name: "nako_phone", allow_ffi: true }
         Dep { name: "nako_macos", allow_ffi: true }
         Dep { name: "nako.platform", allow_ffi: true }

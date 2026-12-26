@@ -53,6 +53,8 @@ priv enum DriveAsk {
     Sent { id: str, why: str },
     /// The emails and domains whose comments may ask for something, from the settings.
     Allowed,
+    /// Saves the accounts that commented, and answers how the chat is told of each.
+    Met { users: Vec<nako_gateway.DriveUser> },
     Watches,
     Watch { file: WatchedFile },
     Unwatch { id: str },
@@ -235,6 +237,7 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
         .Waiting => return .Ids { ids: waiting_messages(CHANNEL)? },
         .Send { id } => return send_waiting(id, mut posted)?,
         .Sent { id, why } => if why == "" { end_message(id)? } else { give_up(id, why, mut posted)? },
+        .Met { users } => return .Rows { rows: nako_gateway.meet_drive_users(users)? },
         .Allowed => {
             let settings = nako_gateway.json_get(nako_gateway.get_config()?.module(CHANNEL), "settings")
             return .Ids { ids: nako_gateway.string_list(nako_gateway.json_get(settings, "allowed_emails")) ?? [] }

@@ -1,0 +1,32 @@
+namespace nako_gateway
+
+priv fn config_with_people(people: str) -> Config fails { Refused } { read_config(TEST_CONFIG.replace("\"slack\":{\"coworker", "\"slack\":{\"people\":$people,\"coworker"))? }
+
+test "a commenter is the person with their email, and a link to the account itself wins" {
+    let ann = DriveUser { id: "11", name: "Ann", emails: ["ann@work.test", "Ann@Example.test"] }
+    let c = config_with_people(r#"[{"slack_id":"UANN","google_email":"ann@example.test","context":"runs the close"},{"slack_id":"UBOB"}]"#)?
+    assert json_text(drive_person(c, ann) ?? .Null, "slack_id") == Option<str>.Some("UANN")
+    let told = describe_commenter(c, ann)
+    assert told.contains("UANN") && told.contains("runs the close")
+    assert drive_person(c, DriveUser { id: "12", name: "Ann", emails: [] }) is .None && describe_commenter(c, DriveUser { id: "12", name: "Ann", emails: [] }) == c.prompt("drive.stranger")
+    let linked = config_with_people(r#"[{"slack_id":"UANN","google_email":"ann@example.test"},{"slack_id":"UBOB","google_id":"11"}]"#)?
+    assert json_text(drive_person(linked, ann) ?? .Null, "slack_id") == Option<str>.Some("UBOB")
+    // Linked to one account, she is no longer matched by email to another.
+    let other = config_with_people(r#"[{"slack_id":"UANN","google_email":"ann@example.test","google_id":"99"}]"#)?
+    assert drive_person(other, ann) is .None
+}
+
+test "a Drive commenter can be linked to someone's Slack profile, and never revokes or connects anything" {
+    let c = config_with_people(r#"[{"slack_id":"UANN","extras":"run payroll reports"}]"#)?
+    let a = read_team_ask(parse_json(r#"{"action":"link","slack_id":"UANN","google_id":"11"}"#)?)?
+    let (slack, person) = with_person(c.slack(), changed_person(merged_person(c, a, "")?, a))
+    assert json_text(person, "google_id") == Option<str>.Some("11") && json_text(person, "extras") == Option<str>.Some("run payroll reports")
+    let now = read_config(json_with(c.root, "slack", slack).encode())?
+    assert json_text(drive_person(now, DriveUser { id: "11", name: "", emails: [] }) ?? .Null, "slack_id") == Option<str>.Some("UANN")
+    let twice = read_team_ask(parse_json(r#"{"action":"link","slack_id":"UANN","google_id":"12"}"#)?)?
+    assert (try merged_person(now, twice, "")) is .Err(_)
+    for wrong in [r#"{"action":"revoke","google_id":"11"}"#, r#"{"action":"connect","portal_account":"ann","google_id":"11"}"#, r#"{"action":"link","slack_id":"UANN","google_id":"x1"}"#] {
+        let args = parse_json(wrong)?
+        assert (try read_team_ask(args)) is .Err(_)
+    }
+}

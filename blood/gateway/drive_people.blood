@@ -1,0 +1,60 @@
+/// The Google accounts that comment on Drive files. Each is saved when it first comes up, and belongs to the person the owner linked it to,
+/// or else to the one whose saved Google email it has.
+namespace nako_gateway
+
+pub const DRIVE_USERS: str = "drive:user:"
+
+/// `id` is Google's own number for the account. `emails` are the ones Google verified, and none for someone outside the company.
+pub struct DriveUser { pub id: str, pub name: str, pub emails: Vec<str> }
+
+pub fn is_google_id(s: str) -> bool { is_digits(s, 1, 30) }
+
+priv fn read_drive_user(id: str, raw: str) -> DriveUser {
+    let v = parse_json(raw) ?? std.json.Value.Null
+    DriveUser { id: id.clone(), name: json_text(v, "name") ?? "", emails: string_list(json_get(v, "emails")) ?? [] }
+}
+
+priv fn drive_users() -> Vec<DriveUser> needs { sql.Db } fails { sql.Error } {
+    [read_drive_user(r.key[DRIVE_USERS.len()..].clone(), r.value) for r in nako_agent.db.kv_with_prefix(DRIVE_USERS)?]
+}
+
+/// A link names the account itself, so it wins over an email.
+pub fn drive_person(c: Config, u: DriveUser) -> Option<std.json.Value> {
+    if person_for(c, "drive", u.id) is .Some(linked) { return .Some(linked) }
+    let people = json_get(c.slack(), "people")
+    for i in 0..people.len() {
+        let .Some(p) = people.at_view(i) else { continue }
+        // Someone linked to another Google account isn't this one.
+        if json_has(p, "google_id") { continue }
+        let mail = std.text.lower(json_text(p, "google_email") ?? "")
+        if mail != "" && u.emails.any({ e => std.text.lower(e) == mail }) { return .Some(p.to_owned()) }
+    }
+    .None
+}
+
+/// How a commenter is named to the file's chat. It says who they are and grants nothing.
+priv fn describe_commenter(c: Config, u: DriveUser) -> str {
+    let p = drive_person(c, u) ?? return c.prompt("drive.stranger")
+    let ids = ["$k ${json_text(p, k) ?? ""}" for k in ["slack_id", "discord_id", "portal_account"] if json_text(p, k) is .Some(_)]
+    c.prompt("drive.commenter", [("ids", std.text.join(ids, ", ")), ("context", json_str(json_text(p, "context") ?? "").encode())])
+}
+
+/// Saves these accounts, and answers how each is named, by its id.
+pub fn meet_drive_users(users: Vec<DriveUser>) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error, Refused } {
+    let c = get_config()?
+    let out: Vec<(str, str)> = []
+    for u in users {
+        if !is_google_id(u.id) { continue }
+        nako_agent.db.set_kv("$DRIVE_USERS${u.id}", json_object(["name", "emails"], [json_str(u.name), json_strings(u.emails)]).encode())?
+        out.push((u.id.clone(), describe_commenter(c, u)))
+    }
+    out
+}
+
+/// How the owner's tool lists them. A name is only what they call themselves.
+priv fn shown_drive_user(c: Config, u: DriveUser) -> std.json.Value {
+    let out = json_object(["google_id", "untrusted_name", "emails"], [json_str(u.id), json_str(u.name), json_strings(u.emails)])
+    let p = drive_person(c, u) ?? return out
+    for k in IDENTITIES.split(" ") { if k != "google_id" && json_text(p, k) is .Some(id) { out = json_with(out, k, json_str(id)) } }
+    json_with(out, "matched_by", json_str(if json_has(p, "google_id") { "link" } else { "google_email" }))
+}

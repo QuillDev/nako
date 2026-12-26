@@ -167,10 +167,10 @@ priv fn recent_comments(comments: Vec<std.json.Value>, item: std.json.Value, nam
 }
 
 /// How the file's chat is asked.
-priv fn drive_request(config: std.json.Value, file: CommentFile, c: DriveCandidate, encode: |str| -> str) -> nako_gateway.DriveRequest {
+priv fn drive_request(config: std.json.Value, file: CommentFile, c: DriveCandidate, who: str, encode: |str| -> str) -> nako_gateway.DriveRequest {
     let name = nako_gateway.json_text(nako_gateway.json_get(c.item, "author"), "displayName") ?? "Someone"
     let comment = item_id(c.comment)
-    let text = nako_agent.prompts.prompt(config, "drive.request", [("id", item_id(c.item)), ("name", name.clone()), ("file", file.name.clone()), ("link", comment_link(file, encode(comment))), ("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())])
+    let text = nako_agent.prompts.prompt(config, "drive.request", [("id", item_id(c.item)), ("name", name.clone()), ("who", who.clone()), ("file", file.name.clone()), ("link", comment_link(file, encode(comment))), ("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())])
     nako_gateway.DriveRequest { file: file.id.clone(), comment, item: item_id(c.item), name, text, due: made_ms(c.item) ?? 0 }
 }
 
@@ -270,7 +270,12 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     let others = [c.item.clone() for c in items if c.judged && !is_mine(c.item)]
     if chat.on && others.len() > 0 && desk_ask(.Allowed)? is .Ids { ids: allowed } && allowed.len() > 0 {
         chat.allowed = allowed.clone()
-        chat.authors = comment_authors(file, others)?
+        if comment_authors(file, others)? is .Some(found) {
+            chat.authors = .Some(found.by.clone())
+            if desk_ask(.Met { users: found.users.clone() })? is .Rows { rows } {
+                for i in others { if found.accounts.lookup(item_id(i)) is .Some(id) && rows.find({ r => r.0 == id }) is .Some(told) { chat.who.insert(item_id(i), told.1.clone()) } }
+            }
+        }
         let unnamed = match chat.authors { .Some(all) => others.any({ i => all.lookup(item_id(i)) == .Some(Author.Outside) }), .None => true }
         if unnamed { chat.people = others_on(file_people(file)?, account_email()?) }
     }
@@ -295,7 +300,9 @@ priv fn should_respond(verdict: Option<nako_gateway.SlackVerdict>, addressed: bo
 
 /// Whether files have chats of their own, which emails may ask there, and who the file is shared with. `authors` says who wrote each
 /// comment, when Google tells.
-priv struct ChatRule { on: bool, allowed: Vec<str> = [], people: Vec<std.json.Value> = [], authors: Option<Map<str, Author>> = .None }
+priv struct ChatRule { on: bool, allowed: Vec<str> = [], people: Vec<std.json.Value> = [], authors: Option<Map<str, Author>> = .None,
+    /// How the chat is told of each comment's author.
+    who: Map<str, str> = Map.new() }
 
 priv fn takes_ask(rule: ChatRule, item: std.json.Value) -> bool {
     if !rule.on || is_mine(item) { return rule.on }
@@ -366,7 +373,7 @@ priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json
             if verdict is .Some(v) { reason = .Some(v.reason.clone()) }
             let own_chat = takes_ask(chat, c.item)
             outcome = if !respond { "judge skip" } else if own_chat || is_mine(c.item) { "turn" } else { "notify" }
-            if outcome == "turn" { if own_chat && !(is_mine(c.item) && file.home != "") { requests.push(drive_request(config, file, c, encode)) } else { asks.push(c.clone()) } }
+            if outcome == "turn" { if own_chat && !(is_mine(c.item) && file.home != "") { requests.push(drive_request(config, file, c, chat.who.lookup(item_id(c.item)) ?? (if is_mine(c.item) { "[Commenter: the connected Google account]" } else { nako_agent.prompts.prompt(config, "drive.stranger") }), encode)) } else { asks.push(c.clone()) } }
             if outcome == "notify" { notices.push(c.clone()) }
         }
         let author = nako_gateway.json_text(nako_gateway.json_get(c.item, "author"), "displayName") ?? (if is_mine(c.item) { "You" } else { "Someone" })

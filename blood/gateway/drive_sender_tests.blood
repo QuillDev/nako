@@ -34,3 +34,15 @@ test "a file's turn can look things up and answer comments, but has no tool that
         assert mixed is .None
     }
 }
+
+test "the owner's extra rules reach a file's turn, and without any it gets only the shipped ones" {
+    provide { AccessRows.Memory } {
+        let plain = drive_config()?
+        let ruled = read_config(TEST_CONFIG.replace("\"modules\":{", "\"modules\":{\"drive_comments\":{\"enabled\":true,\"settings\":{\"extra_rules\":\" Never quote prices. \"}},"))?
+        let ask = drive_turn_ask(drive_chat(ruled, "deck") ?? "", "deck")
+        let .Team { who } = platform_audience(test_access(), ruled, ask)? else { fail bad_origin() }
+        let told = team_plan_from(test_access(), ruled, ask, who, false, "", .None, [])?.layers[0].text.clone()
+        let shipped = team_plan_from(test_access(), plain, ask, who, false, "", .None, [])?.layers[0].text.clone()
+        assert shipped == plain.prompt("drive.place") && told == "$shipped\n\nNever quote prices."
+    }
+}

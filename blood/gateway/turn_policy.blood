@@ -309,7 +309,7 @@ priv fn team_plan_from(data: AccessData, c: Config, ask: TurnAsk, who: Teammate,
     TurnPlan {
         owner: false, drafts, links, note: if drafts { answered_note(c, ask) } else { "" }, adds, disabled, replaced: replaced_sources(c, a), accounts: a.clone(), account_id: who.account_id.clone(), actor,
         preset: team_preset(c, source), instructions: nako_agent.vault.redact(workspace_rules(c, voice), secrets), layers: [
-            nako_agent.turn.ContextLayer { key: "place", text: if source == "slack" { nako_agent.vault.redact(slack_rules(c, [shared_notes(platform_notes(c, "slack")), before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()]), secrets) } else if source == "drive" { c.prompt("drive.place") } else { "" } },
+            nako_agent.turn.ContextLayer { key: "place", text: if source == "slack" { nako_agent.vault.redact(slack_rules(c, [shared_notes(platform_notes(c, "slack")), before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()]), secrets) } else if source == "drive" { nako_agent.vault.redact(drive_rules(c), secrets) } else { "" } },
             nako_agent.turn.ContextLayer { key: "person:$user", text: nako_agent.vault.redact(join_filled([sender_context(c, p, a, google, user, channel, source, if source == "slack" { channel.starts_with("D") } else { who.scope == "dm" }, is_shared_key(source, chat)), if drafts { c.prompt("draft.guidance") } else { "" }], "\n\n"), secrets) },
         ],
         ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),

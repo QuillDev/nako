@@ -278,7 +278,7 @@ A Claude subscription runs the `claude` command on PATH with the home's own logi
 
 `compare/server.py` drives a built server with a scripted model and made-up data. Run it after changing turns, tools or `local_agent.blood`.
 
-`desktop/` uses `nako-blood-ui/ui` for reusable controls and `nako-blood-ui/kit` for layout and drawing. Screens, themes and messages stay in `desktop/`. All three desktop targets use the same `nako-ui` checkout and its nested `nako-renderer` pin. Initialize both with `bash scripts/setup.sh` at the repository root. The platform hosts are workspace members so they can call the native APIs. Web and Android keep their own hosts.
+`desktop/` uses `nako-blood-ui/ui` for reusable controls and `nako-blood-ui/kit` for layout and drawing. Screens, themes and messages stay in `desktop/`. All three desktop targets use the same `nako-ui` checkout and its nested `nako-renderer` pin. Initialize both with `bash scripts/setup.sh` at the repository root. The platform hosts are workspace members so they can call the native APIs. Android draws through the same renderer. Web keeps its own host.
 
 Build from `blood/` with `blood build desktop -o "$sandbox/Nako"` and run with `NAKO_BLOOD_FONTS="$PWD/desktop/fonts"` in the isolated environment described in [development](../docs/development.md). On Linux install the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig, and a Vulkan driver. No desktop wgpu library is required. The Linux host can copy CPU frames to X11 or Wayland if Vulkan is unavailable. Windows uses the Win32 host and Vulkan.
 

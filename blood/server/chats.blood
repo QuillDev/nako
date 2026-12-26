@@ -278,7 +278,7 @@ pub fn open_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, before:
             session: live.id.clone(), source: page.source.clone(), title: page.title.clone(), messages: messages.clone(),
             running: r.hub.running.contains(live.id), status: r.hub.status.lookup(live.id), start: 0, cursor: page.cursor, next: page.next,
             refresh_from: page.refresh_from, moved_to: if live.id != id { .Some(live.id.clone()) } else { .None },
-            requests: r.hub.requests_for(live.id), live: r.hub.live_turn(live.id), queued: r.hub.queued.lookup(live.id) ?? [], gateway: online,
+            requests: r.hub.requests_for(live.id), live: r.hub.live_turn(live.id), queued: r.hub.queued.lookup(live.id) ?? [], spoken: r.hub.spoken_in(live.id), gateway: online,
             last_active: page.last_active, prs: if links.len() > 0 { .Some(links.clone()) } else { .None },
             chat_titles: if tagged { .Some(titles.clone()) } else { .None },
         }
@@ -444,8 +444,9 @@ pub fn voice_chat_key(chat: str) -> str { "voice-chat:$chat" }
 
 pub struct NewChat { pub title: Option<str> = .None, pub temporary: bool = false, pub from: Option<str> = .None, pub cwd: Option<str> = .None, pub archived: bool = false, pub yolo: bool = false, pub voice: bool = false, pub model: Option<nako_agent.model.ModelChange> = .None }
 
-pub fn create_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, text: str, move files: Vec<Upload>, new: NewChat, site: Site) -> (str, Delivery)
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+/// Makes a chat nobody has written in yet.
+pub fn start_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, new: NewChat, site: Site) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let chat = std.text.to_hex(std.sys.Random.bytes(8)?)
     let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), title: new.title.clone(), cwd: new.cwd.clone(), temporary: new.temporary })?
@@ -461,9 +462,16 @@ pub fn create_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, text: str, mov
     if new.archived { nako_agent.db.set_archived(row.id, true)? }
     if new.voice { nako_agent.db.set_kv(voice_chat_key(chat), "1")? }
     if new.yolo { nako_agent.db.set_kv("yolo:portal:default:$chat", "1")? }
-    let sent = send_to_chat(realm, row.id, text, move files, .None, new.from)?
+    row.id.clone()
+}
+
+pub fn create_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, text: str, move files: Vec<Upload>, new: NewChat, site: Site) -> (str, Delivery)
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let session = start_chat(realm, new, site)?
+    let sent = send_to_chat(realm, session, text, move files, .None, new.from)?
     changed(realm)
-    (row.id.clone(), sent)
+    (session, sent)
 }
 
 /// Checks an answer against what was asked, then passes it on.

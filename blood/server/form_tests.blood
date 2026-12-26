@@ -21,3 +21,8 @@ test "chat tags and pull request links are found in message text" {
     let links = pull_links("https://github.com/o/r.x/pull/12/files, https://github.com/o/r/issues/3")
     assert links.len() == 1 && links[0].key == "o/r.x#12" && links[0].url == "https://github.com/o/r.x/pull/12"
 }
+
+test "a recording in a message is kept apart from its files" {
+    let form = read_multipart(std.bytes.of_str("--b\r\nContent-Disposition: form-data; name=\"speech\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--b--\r\n"), "b")?
+    assert form.files.len() == 0 && form.speech.len() == 4
+}

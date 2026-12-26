@@ -4,7 +4,7 @@ namespace nako_server
 pub const MAX_BODY: u64 = 62_914_560
 priv const MAX_FILE: u64 = 26_214_400
 
-pub struct MessageForm { pub text: str = "", pub id: Option<str> = .None, pub model: Option<str> = .None, pub temporary: bool = false, pub voice: bool = false, pub files: Vec<Upload> = [] }
+pub struct MessageForm { pub text: str = "", pub id: Option<str> = .None, pub model: Option<str> = .None, pub temporary: bool = false, pub voice: bool = false, pub files: Vec<Upload> = [], pub speech: Vec<u8> = [] }
 
 /// `key="value"` in a header line.
 priv fn quoted(line: str, key: str) -> Option<str> {
@@ -63,8 +63,9 @@ pub fn read_multipart(body: [u8], boundary: str) -> MessageForm fails { Refused 
             if lower.starts_with("content-type:") { kind = nako_agent.text.trim(line[13..]) }
         }
         if file is .Some(given) {
-            if name != "file" || given == "" { continue }
+            if (name != "file" && name != "speech") || given == "" { continue }
             if end - from > MAX_FILE { fail refuse("Files must be under 25 MiB") }
+            if name == "speech" { form.speech = body[from..end].to_vec(); continue }
             form.files.push(Upload { filename: base_name(given), content_type: kind, data: body[from..end].to_vec() })
         } else {
             add_field(mut form, name, std.text.from_utf8_lossy(body[from..end]))

@@ -157,13 +157,15 @@ pub enum PeerAsk {
     Broadcast { group: str, body: Vec<u8> },
     /// A teammate's new chat, whose pictures were made on a worker.
     Open { form: MessageForm },
+    /// The owner's new chat, whose first message is still being transcribed.
+    Start { form: MessageForm },
 }
 
 /// `Call` names the servers to ask. `Wait` means the chat is held but nobody can take the message yet.
 pub enum PeerStep { Sent { how: Delivery }, Opened { session: str, how: Delivery }, Planned { plan: BroadcastPlan }, Done, Failed { status: u16, message: str }, Call { peers: Vec<Peer>, method: str, args: Vec<std.json.Value> }, Wait }
 
 /// The request behind an ask. The database thread checks who sent it again at every step.
-pub struct PeerFrom { route: Route, proof: Proof }
+pub struct PeerFrom { route: Route, proof: Proof, voice: bool = false }
 
 pub linear struct PeerWork { from: PeerFrom, ask: PeerAsk, back: std.sync.Sink<PeerStep> }
 
@@ -214,7 +216,13 @@ pub fn held_by(session: str, site: Site) -> Option<str> needs { sql.Db, Gateway,
 priv fn step_for(from: PeerFrom, ask: PeerAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> PeerStep needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
     let by = caller_by(from.proof, token)? ?? fail Refused { status: 401, message: "sign in" }
     check_member(from.route, by)?
-    if by.account.role == "owner" { peer_step(ask, by.login != "" && from.route is .Send | .Stop, realm, site)? } else { member_step(from.route, ask, by.account.account_id, realm, site)? }
+    if by.account.role == "owner" && ask is .Start { form } {
+        let session = start_chat(realm, NewChat { temporary: form.temporary, voice: form.voice, model: initial_model(form.model)? }, site)?
+        changed(realm)
+        return .Opened { session, how: .Sent }
+    }
+    if from.voice && ask is .Say { session, .. } && chat_of(session)? is .Some(chat) { nako_agent.db.set_kv(voice_chat_key(chat), "1")? }
+    if by.account.role == "owner" { peer_step(ask, by.login != "" && from.route is .Send | .SendSpoken | .Stop, realm, site)? } else { member_step(from.route, ask, by.account.account_id, realm, site)? }
 }
 
 /// A member's ask, only ever about a chat of their own.
@@ -289,7 +297,7 @@ priv fn peer_step(ask: PeerAsk, direct: bool, realm: std.sync.Shared<std.sync.Mu
             editable(session, "The Notifications chat can't be deleted")?
             delete_step(nako_agent.db.get_session(live_owner(session)?)? ?? fail refuse("No chat with that id"), realm, site)?
         }
-        .Open { .. } => fail Refused { status: 403, message: "Not a member" },
+        .Open { .. } | .Start { .. } => fail Refused { status: 403, message: "Not a member" },
         .Broadcast { group, body } => .Planned { plan: plan_broadcast(group, body, realm, site)? },
         .Say { session: asked, text, files, id, from } => {
             let session = match chat_of(asked)? { .Some(chat) => session_of(chat)? ?? asked.clone(), .None => asked.clone() }

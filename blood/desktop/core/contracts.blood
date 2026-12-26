@@ -96,6 +96,8 @@ pub struct Page {
     pub requests: Vec<Request>,
     pub live: Option<Live>,
     pub queued: Vec<Queued> = [],
+    /// Recordings the server is transcribing.
+    pub spoken: Vec<Queued> = [],
 }
 
 @derive(std.Json)

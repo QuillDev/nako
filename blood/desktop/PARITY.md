@@ -128,7 +128,7 @@ What the Rust desktop app at `d75c799d:clients/` does, and where the Blood app s
 | Drafts kept per chat and after a restart | Real server | Desktop app on both servers. One chat. Attached files are not kept |
 | Read-only note for Slack, Discord and scheduled chats | Real server | Desktop app on both servers. Slack only. Private Google chats were only tried on the fake |
 | Slack chats: who said it, earlier messages, labelled links | Real server | Browser app on the TypeScript server, desktop app on both servers, with a made-up chat. Earlier messages were unfolded on desktop only. Selecting text in them was not tried |
-| Dictation: record, cancel, to draft, and send | Real server | Desktop app on both servers, with a made-up microphone playing a tone and a made-up speech program. Quill also used it on real Windows (build 4adfc13a), with a real microphone and real transcription |
+| Dictation: record, cancel, to draft, and send | Real server | Desktop app on both servers, with a made-up microphone playing a tone and a made-up speech program. Quill also used it on real Windows (build 4adfc13a), with a real microphone and real transcription. In owner chats Send frees the box immediately. The Blood server transcribes and sends after upload. Checked switching away, coming back, and typing during transcription with a stand-in microphone and speech program |
 
 ## Chat files
 

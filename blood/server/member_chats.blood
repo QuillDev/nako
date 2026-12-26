@@ -66,7 +66,7 @@ priv fn open_member_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nak
             session: live.id.clone(), source: source.clone(), title: page.title.clone(), messages: messages.clone(),
             running: r.hub.running.contains(live.id), status: r.hub.status.lookup(live.id), start: 0, cursor: page.cursor, next: page.next,
             refresh_from: page.refresh_from, moved_to: if live.id != row.id { .Some(live.id.clone()) } else { .None },
-            requests: [], live: r.hub.live_turn(live.id), queued: r.hub.queued.lookup(live.id) ?? [], gateway: online,
+            requests: [], live: r.hub.live_turn(live.id), queued: r.hub.queued.lookup(live.id) ?? [], spoken: [], gateway: online,
             last_active: page.last_active, prs: .None, chat_titles: .None,
         }
     }

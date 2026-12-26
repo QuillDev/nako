@@ -107,9 +107,9 @@ priv fn read_setup() -> Setup needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     }
 }
 
-/// Threads for this one, the seven tasks `serve` keeps, those that connect MCP servers, answer Antigravity and look at Claude logins, the one that
+/// Threads for this one, the eight tasks `serve` keeps, those that connect MCP servers, answer Antigravity and look at Claude logins, the one that
 /// ends late calls, the one speech setup starts, and the one that asks other servers for approvals and starts provider sign-ins and Dive calls. Past the machine's limit a task would wait forever for a thread, without an error.
-priv const OTHER_THREADS: u64 = 11 + nako_agent.mcp.CONNECTORS + nako_agent.model.AGY_CALLS + nako_agent.model.LOOKERS
+priv const OTHER_THREADS: u64 = 12 + nako_agent.mcp.CONNECTORS + nako_agent.model.AGY_CALLS + nako_agent.model.LOOKERS
 /// The fewest threads left for work that starts on demand: MCP servers added later, and more connectors, Antigravity tool calls and Claude lookups at once.
 priv const SPARE_THREADS: u64 = 2
 /// How many a higher limit adds to those, one for every eight threads past the least.
@@ -350,13 +350,14 @@ priv fn help_models(agy_calls: std.os.Fd)
     }
 }
 
-/// Both speech tasks, and the one that loads Nakopass into desktops, and the one that starts provider sign-ins, Dive calls and passes over idle desktops and on a shared home asks other servers for approvals, and the private API if it has a port. All end once the realm is closing.
+/// The three speech tasks, and the one that loads Nakopass into desktops, and the one that starts provider sign-ins, Dive calls and passes over idle desktops and on a shared home asks other servers for approvals, and the private API if it has a port. All end once the realm is closing.
 /// In their own function for the same reason as `serve_all`.
-priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, calls: std.sync.Channel<nako_gateway.HostCall>)
+priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
     needs { std.os.Libc, nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     scope {
         let hearing = fork { keep_hex(realm, setup.site.hex) }
+        let sending = fork { keep_spoken(realm, line, setup.site) }
         let asking = fork { keep_asks(realm, setup.site.server != "" && !setup.site.read_only, setup.site, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }, calls, hub) }
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
@@ -364,18 +365,19 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
         if loads_nakopass(setup.site) { crew.push_linear(fork { keep_desktops(realm, setup.site) }) }
         prepare_speech(realm)
         hearing.join_ok()
+        sending.join_ok()
         asking.join_ok()
     }
 }
 
 /// The turns' workers, the model helpers, the speech tasks and the one that writes answers to help requests. In their own function for the same reason as `serve_all`.
-priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, workers: u64, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, calls: std.sync.Channel<nako_gateway.HostCall>)
+priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, workers: u64, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
     needs { nako_sqlite.C, std.os.Libc, nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
-        crew.push_linear(fork { keep_voice(realm, hub, setup, calls) })
+        crew.push_linear(fork { keep_voice(realm, hub, setup, calls, line) })
         for _ in 0..workers { crew.push_linear(fork { nako_agent.turn.work(jobs, news) }) }
         provide { nako_gateway.ReplyModel.Live } { crew.push_linear(fork { nako_gateway.work_replies(replies, checks, written) }) }
         help_models(agy_calls)
@@ -399,7 +401,7 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
         defer { hub.with_mutex { mut h => h.close() }; nako_agent.tools.ToolState.stop(nako_agent.mcp.CLOSING) }
         follow_servers(setup.site)?
         let workers = if setup.site.read_only { 0 } else { crews.workers }
-        crew.push_linear(fork { help_beside(agy_calls, realm, hub, setup, workers, jobs, news, replies, checks, written, host_calls) })
+        crew.push_linear(fork { help_beside(agy_calls, realm, hub, setup, workers, jobs, news, replies, checks, written, host_calls, line) })
         defer nako_agent.tools.ToolState.stop(HELPERS_OVER)
         defer jobs.close()
         defer replies.close()
@@ -427,7 +429,7 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
                 provide { nako_gateway.ConnectorTick(slack.news, slack.calls, slack.work, slack.jobs, slack.turn_news, slack.turns, slack.state, slack.looked, slack.stop, slack.seat, discord.news, discord.calls, discord.work, discord.jobs, discord.turn_news, discord.turns, discord.state, discord.looked, discord.stop, discord.seat, drive.jobs, drive.turn_news, drive.turns, drive.state, crews.chat, chat_setup, host.news) } {
                     provide { nako_gateway.HostTick(host.calls, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, drive.turns, setup.site.reach, setup.background) } {
                         provide { nako_gateway.CronTick(cron.calls, cron.jobs, cron.turn_news, cron.turns, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, chat_setup) } {
-                            provide { Handover(realm, setup.site, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 }, hub, host.news, slack.turns, slack.state, slack.seat, discord.turns, discord.state, discord.seat, drive.turns) } { provide { Drainer(signals, desk, host.news, slack.turns, slack.state, discord.turns, discord.state, discord.seat, drive.turns, setup.background && !setup.site.read_only, setup.drain_ms) } { http.BoundServer.run(move server)? } }
+                            provide { Handover(realm, setup.site, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 }, hub, host.news, slack.turns, slack.state, slack.seat, discord.turns, discord.state, discord.seat, drive.turns) } { provide { Drainer(signals, realm, desk, host.news, slack.turns, slack.state, discord.turns, discord.state, discord.seat, drive.turns, setup.background && !setup.site.read_only, setup.drain_ms) } { http.BoundServer.run(move server)? } }
                         }
                     }
                 }

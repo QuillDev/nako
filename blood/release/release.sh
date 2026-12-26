@@ -22,7 +22,7 @@ git checkout -q --detach --force "$head"
 version=0.4.0-nightly.$(date -u +%Y%m%d%H%M%S).${head:0:7}
 echo "building $version"
 cd blood
-git submodule update --init --checkout -- nako-blood-ui blood-ui-windows
+git submodule update --init --checkout --recursive -- nako-blood-ui
 bash sqlite/fetch.sh
 blood pkg fetch
 blood test
@@ -30,7 +30,7 @@ blood test
 # Only queue apps whose inputs have changed since their last successful upload.
 apps=()
 if [[ ${1:-} != --dry-run ]]; then
-  shared=(blood/{desktop,nako-blood-ui,blood-ui-windows,media,phone,tls,tray,package.lock,release/publish-app.sh})
+  shared=(blood/{desktop,nako-blood-ui,media,phone,tls,tray,package.lock,release/publish-app.sh})
   if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app")" "$head" -- "${shared[@]}" blood/{android,release/android.sh}; then
     apps+=(android)
   fi

@@ -14,10 +14,10 @@ Nako's server, agent and desktop app in Blood. `blood/release/release.sh` builds
 - The server's main thread owns the database. Slow work runs in other tasks and reports back through channels.
 - Only one server per home runs background work such as Slack, Discord and scheduled jobs. `NAKO_BLOOD_BACKGROUND=1` turns it on. That server holds `gateway-supervisor.lock` until it stops or hands over.
 - `android/` runs `desktop/` on a phone, as `bot.nako.blood`. `android/build.sh` makes the APK. `nako-blood-ui/kit/ui/android/` is its window, `phone/` is what the app asks of the phone. `release/android.sh` publishes it to `blood-android-nightly`, where the app finds its updates. It has dictation, but no notifications, alarms, calls or sound yet.
-- `windows/` is what `desktop/` asks of Windows, and `blood-ui-windows/host/` is its window. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
+- `windows/` is what `desktop/` asks of Windows, and `nako-blood-ui/renderer/host/` is its window. `windows/build.sh` builds it as one `Nako.exe` with its icon, fonts and pictures inside. `release/windows.sh` publishes it to `blood-windows-nightly`, where the app finds its updates.
 - Pin Blood 0.0.23.
 - Run `bash scripts/setup.sh` from the repo root in each checkout and when the UI pins change. It checks out both submodules, fetches Blood packages and builds the verified SQLite source.
-- Only `sqlite/`, `tls/`, `media/`, `tray/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
+- Outside the pinned UI packages, only `sqlite/`, `tls/`, `media/`, `tray/`, `windows/` and `phone/` may call C. `agent/`, `gateway/`, `server/` and `compare/` also carry the FFI permission, because they or their tests open databases with it, but declare no symbols of their own.
 
 ## TLS
 
@@ -277,4 +277,8 @@ A Claude subscription runs the `claude` command on PATH with the home's own logi
 
 `compare/server.py` drives a built server with a scripted model and made-up data. Run it after changing turns, tools or `local_agent.blood`.
 
-`desktop/` uses `nako-blood-ui/ui` for reusable controls and `nako-blood-ui/kit` for layout and drawing. Screens, themes and messages stay in `desktop/`. The Windows host is `blood-ui-windows/host`, not its example kit. Both submodules are pinned workspace members so native host calls are allowed. Build it with `blood build nako_desktop.main`.
+`desktop/` uses `nako-blood-ui/ui` for reusable controls and `nako-blood-ui/kit` for layout and drawing. Screens, themes and messages stay in `desktop/`. All three desktop targets use the same `nako-ui` checkout and its nested `nako-renderer` pin. Initialize both with `bash scripts/setup.sh` at the repository root. The platform hosts are workspace members so they can call the native APIs. Web and Android keep their own hosts.
+
+Build from `blood/` with `blood build desktop -o "$sandbox/Nako"` and run with `NAKO_BLOOD_FONTS="$PWD/desktop/fonts"` in the isolated environment described in [development](../docs/development.md). On Linux install the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig, and a Vulkan driver. No desktop wgpu library is required. The Linux host can copy CPU frames to X11 or Wayland if Vulkan is unavailable. Windows uses the Win32 host and Vulkan.
+
+On Apple silicon the app uses AppKit, CoreText and Metal. It needs Xcode command line tools and the Homebrew OpenSSL libraries above. This is a local build, not a signed Mac release. Use drag and drop for attachments. The file picker, clipboard images, audio, calls, dictation, tray, system alerts, system theme tracking and desktop updates aren't available there yet.

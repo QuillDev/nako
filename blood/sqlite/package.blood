@@ -7,7 +7,7 @@ Package {
         symbols: ["sqlite3_*", "nako_sqlite_guard", "nako_sqlite_past", "chmod", "clock_gettime", "memcpy", "strlen", "strcmp"]
         linux: Link {
             lib_dirs: ["."]
-            libs: ["nako_sqlite3", "m"]
+            libs: ["nako_sqlite3"]
         }
     }
 }

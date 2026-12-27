@@ -38,3 +38,11 @@ test "linking an app to a login leaves its websites alone" {
     assert with_app_link(linked, "com.acme.app", true)? == web
     for bad in ["https://evil.test", "evil.test/login", "evil", "com..app", "com.acme.app?x", ""] { assert (try with_app_link(web, bad, false)).is_err() }
 }
+
+test "a kept unlock ends with the master password it was made with, and only works for its own app" {
+    let mark = master_mark("old-hash")
+    assert still_opens("android", mark, "android", "old-hash")
+    assert !still_opens("android", mark, "android", "new-hash")
+    assert !still_opens("android", mark, "chrome", "old-hash")
+    assert !still_opens("android", master_mark(""), "android", "")
+}

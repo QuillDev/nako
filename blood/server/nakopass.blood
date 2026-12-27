@@ -16,7 +16,7 @@ priv struct VaultProof { expires: f64, challenge: Vec<u8>, binding: str }
 /// A new master password on its way to the database, which only the main thread uses.
 priv struct MasterSave { id: u64, login: str, previous: str, hash: str }
 
-/// Held in memory. A restart locks the vault.
+/// Held in memory, so a restart locks the vault, except for the unlocks in kept_unlocks.blood.
 pub struct Nakopass {
     priv sessions: Map<str, VaultSession>, priv proofs: Map<str, VaultProof>,
     /// The saved hash as last read, and the password checks running against it.
@@ -44,7 +44,7 @@ priv struct MasterWrite { current: Option<str>, password: str }
 priv struct UnlockScope { action: str, origin: str, rp_id: str, challenge: str }
 
 @derive(std.Json)
-priv struct UnlockWrite { password: str, scope: Option<UnlockScope> }
+priv struct UnlockWrite { password: str, scope: Option<UnlockScope>, keep: Option<bool> }
 
 @derive(std.Json)
 priv struct UnlockReply { token: str }
@@ -123,16 +123,23 @@ priv fn vault_client(req: http.Request, site: Site) -> str fails { Refused } {
 }
 
 /// Which client holds the session. A hosted desktop's token never gets here, see desktop_tokens.blood.
-pub fn vault_session(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { std.sys.Clock } fails { Refused } {
+pub fn vault_session(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error } {
     let token = req.header("X-Nako-Vault") ?? ""
     let found: Option<VaultSession> = realm.with_mutex { mut r => r.nakopass.sessions.lookup(token) }
+    if found.is_none() {
+        let client = vault_client(req, site)?
+        let master = std.json.decode<str>(PortalStore.meta(MASTER_KEY)? ?? "\"\"") ?? ""
+        let kept = client == "android" && (try { is_kept(site.home, token, client, master)? } catch { _ => fail vault_busy() })
+        if !kept { fail locked() }
+        return client
+    }
     let session = found ?? fail locked()
     if session.expires <= nako_agent.db.now() || session.client != vault_client(req, site)? { fail locked() }
     session.client.clone()
 }
 
 /// Only an unlocked extension may vouch that the owner is there.
-priv fn need_extension(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { std.sys.Clock } fails { Refused } {
+priv fn need_extension(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error } {
     if vault_session(req, realm, site)? != "chrome" { fail bare(403) }
 }
 
@@ -241,14 +248,20 @@ priv fn set_master(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Real
     fail Refused { status: 500, message: "The password couldn't be saved" }
 }
 
-priv fn unlock_vault(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+priv fn unlock_vault(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
     let client = vault_client(req, site)?
-    let password = read_vault_body<UnlockWrite>(req, ["scope"])?.password
+    let body = read_vault_body<UnlockWrite>(req, ["scope", "keep"])?
+    let password = body.password
     if password == "" { fail refuse(BAD_BODY) }
     let expected = realm.with_mutex { mut r => r.nakopass.hash.clone() }
     if expected == "" { fail Refused { status: 409, message: "Set your master password in Portal → Settings → Account first." } }
     check_password(password, expected, realm)?
     let token = random_token(32)?
+    // Only the app asks for this, once it can hold the token behind a fingerprint.
+    if client == "android" && body.keep == .Some(true) {
+        try { keep_unlock(site.home, token, client, expected)? } catch { _ => fail vault_busy() }
+        return json_reply(UnlockReply { token })
+    }
     let now = nako_agent.db.now()
     let session = VaultSession { client: client.clone(), expires: now + (if client == "chrome" { 86_400.0 } else { 900.0 }) }
     let opened = realm.with_mutex { mut r =>
@@ -462,7 +475,7 @@ priv fn sign_alone(home: str, ask: PasskeyAsk, verified: bool, realm: std.sync.S
 
 /// Settles what has to be checked once, before the vault is used.
 priv fn check_vault_request(route: Route, req: http.Request, by: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { PortalStore, std.sys.Clock } fails { Refused, sql.Error }
+    needs { PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error }
 {
     if route is .VaultSave {
         need_extension(req, realm, site)?
@@ -499,7 +512,8 @@ pub fn answer_vault(route: Route, req: http.Request, by: Option<Caller>, realm: 
     if route is .VaultLock {
         let _ = vault_session(req, realm, site)?
         let token = req.header("X-Nako-Vault") ?? ""
-        let _ = realm.with_mutex { mut r => r.nakopass.sessions.shift_remove(token).is_some() }
+        let held = realm.with_mutex { mut r => r.nakopass.sessions.shift_remove(token).is_some() }
+        if !held { try { drop_unlock(site.home, token)? } catch { _ => fail vault_busy() } }
         return ok_reply()
     }
     if route is .MasterStatus {

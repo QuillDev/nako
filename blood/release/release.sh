@@ -8,6 +8,8 @@ branch=${NAKO_BLOOD_BRANCH:-develop}
 state=${NAKO_BLOOD_RELEASE_DIR:-$HOME/.local/share/nako-blood-release}
 gh_repo=QuillDev/nako tag=blood-nightly
 export PATH=$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH
+# Kept apart from the shared cache, where other checkouts' builds can push this one's out.
+export BLOOD_CACHE_DIR=$state/blood-cache
 mkdir -p "$state"
 exec 9>"$state/release.lock"; flock -n 9 || exit 0
 head=$(git ls-remote --exit-code "$source" "refs/heads/$branch" | cut -f1)

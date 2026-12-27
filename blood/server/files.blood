@@ -245,7 +245,7 @@ priv fn no_file() -> Refused { Refused { status: 404, message: "" } }
 priv fn headers_for(name: str, kind: str, download: bool, thumbnail: bool) -> Vec<(str, str)> {
     let html = kind == "text/html"
     let inline = kind.starts_with("image/") || kind.starts_with("audio/") || kind.starts_with("video/") || kind == "application/pdf" || html
-    let film = kind == "video/mp4" || kind == "video/quicktime"
+    let film = is_film(kind)
     [
         ("Content-Disposition", disposition(name, inline && !download)),
         ("Cache-Control", if film { "private, no-store" } else { "private, max-age=86400" }),
@@ -261,7 +261,7 @@ priv fn send_file(req: http.Request, request_id: u64, path: str, name: str, down
     // The other previews went to a worker.
     if thumbnail && kind != "text/html" { fail no_file() }
     let shown = if kind == "text/html" { "text/html; charset=utf-8" } else { kind.clone() }
-    let most: Option<u64> = if thumbnail { .Some(8_388_608) } else if download { .None } else { .Some(MAX_PREVIEW) }
+    let most: Option<u64> = if thumbnail { .Some(8_388_608) } else if download || is_film(kind) { .None } else { .Some(MAX_PREVIEW) }
     send_path(req, request_id, path, shown, headers_for(name, kind, download, thumbnail), most, realm)?
 }
 
@@ -288,12 +288,13 @@ pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, give
     if plan.status == 200 || plan.status == 206 { headers.push(("Accept-Ranges", "bytes")) }
     if plan.status == 206 { headers.push(("Content-Range", "bytes ${plan.from}-${plan.to - 1}/${st.len}")) }
     if plan.status == 416 { headers.push(("Content-Range", "bytes */${st.len}")) }
-    if plan.to - plan.from > MAX_PREVIEW && !(req.method() is .Head) {
+    if plan.to - plan.from > MAX_PREVIEW {
         let head = http.ResponseHead.new(plan.status)
         try {
             head.headers.set("Content-Type", shown)?
             for h in headers { head.headers.set(h.0, h.1)? }
         } catch { _ => fail no_file() }
+        if req.method() is .Head { return .Pull { head } }
         keep = true
         realm.with_mutex { mut r => r.sending.insert(request_id, Sending { raw, at: plan.from, end: plan.to }) }
         return .Pull { head }

@@ -111,13 +111,13 @@ priv fn wave_bars(sound: Vec<u8>) -> Vec<u8> {
 pub fn answer_thumb(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused } {
     let path = realm.with_mutex({ mut r => r.thumbs.remove(request) }) ?? fail no_file()
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail no_file()
-    if !(st.kind is .File) || st.len > MAX_PREVIEW { fail no_file() }
     let kind = guess_type(path) ?? ""
+    let film = is_film(kind)
+    if !(st.kind is .File) || (!film && st.len > MAX_PREVIEW) { fail no_file() }
     if is_picture(kind) {
         return http.Response.bytes(200, picture_preview(path, st, home, realm) ?? fail no_file()).with_content_type("image/webp")
             .with_header("Cache-Control", "private, no-store").with_header("X-Content-Type-Options", "nosniff")
     }
-    let film = is_film(kind)
     let before: Vec<str> = ["-nostdin", "-protocol_whitelist", "fd"]
     let more: Vec<str> = if film {
         ["-f", "mov", "-threads", "1", "-max_pixels", "33554432", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=440:300:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "mjpeg", "pipe:1"]

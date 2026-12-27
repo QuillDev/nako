@@ -19,12 +19,12 @@ pub fn side_id(s: State) -> ui.Id {
     (if in_drawer(s, s.window_w) { all.child("drawer") } else { all.child("root") }).child("slide").child("side")
 }
 
-/// Follows a swipe. Returns whether it opened or shut the list.
-pub fn take_swipe(mut s: State, now: PhoneSwipe) -> bool {
+/// Follows a swipe. One that starts `on_strip`, a line of tiles, slides that instead of pulling the list out. Returns whether it opened or shut the list.
+pub fn take_swipe(mut s: State, now: PhoneSwipe, on_strip: bool) -> bool {
     if now.serial == s.drawer.swipe && s.drawer.over { return false }
     let open = side_shown(s, s.window_w)
     if now.serial != s.drawer.swipe {
-        let free = s.screen == .Main && s.modal is .None && s.viewer is .None
+        let free = s.screen == .Main && s.modal is .None && s.viewer is .None && (open || !on_strip)
         s.drawer.drag = if free { .Some(DrawerDrag.start(open, side_room(s, s.window_w), now.at)) } else { .None }
         s.drawer.swipe = now.serial
     }

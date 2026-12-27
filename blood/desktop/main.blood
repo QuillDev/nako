@@ -601,6 +601,18 @@ pub fn editing_text(s: State) -> bool {
 /// What the phone was last told about the keyboard, and how many times Back was pressed.
 priv struct PhoneKeys { direct: bool = false, typing: bool = false, backs: i32 = 0 }
 
+/// Whether the finger is on something that slides sideways.
+priv fn over_strip(mut r: ui.app.Runner<Win, Msg>) -> bool {
+    let .Some(slot) = r.find_slot(Win.Main) else { return false }
+    let leased = r.take_slot(slot)
+    let over = false
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        if lw.session.scene.scroll_range(lw.session.scene.eph.pointer_x, lw.session.scene.eph.pointer_y) is .Some(range) { over = range.across && range.most > 0.0 }
+    }
+    over
+}
+
 /// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
 priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako.native.Mobile } {
     let direct = a.main.modal is .Picture { .. }
@@ -614,7 +626,7 @@ priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k:
     }
     let said: [i32; 4] = [0, 0, 0, 0]
     nako.native.Mobile.swipe(mut said)
-    if take_swipe(mut a.main, PhoneSwipe { serial: said[0], phase: said[1], dx: said[2].to_f32() / 16.0, at: said[3] }) {
+    if take_swipe(mut a.main, PhoneSwipe { serial: said[0], phase: said[1], dx: said[2].to_f32() / 16.0, at: said[3] }, over_strip(mut r)) {
         let _ = r.send(mut a, Win.Main, .ToggleSide) { mut a, move msg, mut cmds => update(l.asks, l.pages, mut a.main, move msg, mut cmds) }
     }
     if poll_drawer(mut a.main) { r.invalidate_all(); r.wake_now() }

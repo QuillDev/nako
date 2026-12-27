@@ -284,6 +284,15 @@ priv fn files_key(b: Block) -> str { "files ${b.of} ${b.key}" }
 /// The size of one file of several, or of a lone one that isn't a picture.
 priv fn tile_size(b: Block) -> ui.Size { if b.body is .User { .. } { ui.Size { w: 117.0, h: 78.0 } } else { ui.Size { w: 156.0, h: 104.0 } } }
 
+/// Tiles in one line, cut off where the room ends. On a phone a finger slides it.
+pub fn draw_strip(s: State, mut v: ui.View<Msg>, key: str, line: ui.Box, tiles: |mut ui.View<Msg>| -> ()) {
+    if s.on_phone {
+        v.scroll(key, ui.Box { h: line.h, style: v.style(ui.Style { scroll_x: true }) }) { mut v => v.row("line", ui.Box { w: .Hug, ..line }) { mut v => tiles(mut v) } }
+    } else {
+        v.row(key, ui.Box { style: v.style(ui.Style { clip_children: true }), ..line }) { mut v => tiles(mut v) }
+    }
+}
+
 /// The files of a message: one picture by itself, or a row of tiles that folds away. The wheel moves along the row.
 priv fn draw_files(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
     let n = b.files.len()
@@ -312,17 +321,17 @@ priv fn draw_files(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
         let wide = std.num.min(all, room)
         let tall = size.h + if named { NAME_H + 4.0 } else { 0.0 }
         v.stack("reel", ui.Box { w: .Fixed(wide), h: .Fixed(tall) }) { mut v =>
-            v.row("tiles", ui.Box { h: .Fill, gap: 7.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            draw_strip(s, mut v, "tiles", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
                 for i in from..n { draw_sent_tile(s, mut v, b, i, size, true) }
             }
-            if from + fit < n {
+            if from + fit < n && !s.on_phone {
                 let edge = shade(if b.body is .User { .. } { BUBBLE } else { BG })
                 v.row("fade", ui.Box { h: .Fill, justify: .End }) { mut v =>
                     v.rect("shade", ui.Box { w: .Fixed(20.0), h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: edge.with_alpha(0.0), to: edge }) }) })
                 }
             }
         }
-        if n > fit {
+        if n > fit && !s.on_phone {
             let more = from + fit < n
             v.on_input { move e => if e.kind is .Wheel { dy, .. } { if (dy > 0.0 && !more) || (dy < 0.0 && from == 0) { .Pass } else { .Send(Msg.MoveFiles { key: key.clone(), on: dy > 0.0 }) } } else { .Pass } }
         }

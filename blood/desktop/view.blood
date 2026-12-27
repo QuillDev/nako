@@ -372,9 +372,10 @@ pub fn attached_height(s: State) -> f32 { if s.attached.len() == 0 { 0.0 } else 
 priv fn draw_attached(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if s.attached.len() == 0 { return }
     let from = std.num.min(s.attached_from, s.attached.len() - 1)
-    v.row("files", ui.Box { h: .Fixed(TILE + 8.0), gap: 6.0, pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+    draw_strip(s, mut v, "files", ui.Box { h: .Fixed(TILE + 8.0), gap: 6.0, pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 0.0 } }) { mut v =>
         for i in from..s.attached.len() { draw_attachment(s, mut v, i, s.attached[i]) }
     }
+    if s.on_phone { return }
     let more = (s.attached.len() - from).to_f32() * (TILE + 6.0) - 6.0 > edit_room(s, v.width()) + 2.0 * EDIT_PAD - 10.0
     v.on_input { move e => if e.kind is .Wheel { dy, .. } { if dy > 0.0 && !more { .Pass } else { .Send(Msg.MoveAttached(dy > 0.0)) } } else { .Pass } }
 }

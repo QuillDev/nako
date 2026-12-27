@@ -100,12 +100,9 @@ priv fn setting_row(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.Vie
 
 pub fn switch_in(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg, enabled: bool = true) needs { Theme } {
     let (top, bottom): (u32, u32) = if on { (0xdb2878, 0xdf3c84) } else if Theme.light() { (0xdadade, 0xe1e1e4) } else { (0x29292c, 0x515153) }
-    let track = v.style(ui.Style { focus_look: .Button, gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(top, 1.0), to: ui.Color.from_rgb(bottom, 1.0), vertical: true }), radius: 8.0, pad: ui.Insets.all(1.0), opacity: if enabled { 1.0 } else { dim(0.5) } })
-    v.row(key, ui.Box { w: .Fixed(36.0), h: .Fixed(16.0), align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
-        if enabled { v.on_click(move msg) }
-        v.describe(if on { ui.CHECKED } else { 0 }, label)
-        v.rect("knob", ui.Box { w: .Fixed(21.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: ink(0xffffff), radius: 7.0 }) })
-    }
+    let look = ui.Style { focus_look: .Button, gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(top, 1.0), to: ui.Color.from_rgb(bottom, 1.0), vertical: true }), radius: 8.0, pad: ui.Insets.all(1.0), opacity: if enabled { 1.0 } else { dim(0.5) } }
+    let own = nako.ui.SwitchLook { size: ui.Size { w: 36.0, h: 16.0 }, knob: ui.Size { w: 21.0, h: 14.0 }, ink: ink(0xffffff), look }
+    nako.ui.switch(mut v, key, label, on, own, if enabled { Option<Msg>.Some(move msg) } else { Option<Msg>.None })
 }
 
 priv fn typed_field(s: State, mut v: ui.View<Msg>, key: str, label: str) needs { Theme } {
@@ -414,9 +411,7 @@ priv fn duration(ms: f64) -> str {
 priv fn bar(mut v: ui.View<Msg>, key: str, w: f32, part: f64, rgb: u32, pace: f64) needs { Theme } {
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(14.0) }) { mut v =>
         v.col("track", ui.Box { h: .Fill, justify: .Center }) { mut v =>
-            v.row("back", ui.Box { h: .Fixed(5.0), style: v.style(ui.Style { bg: ink(RAISED), radius: 2.5 }) }) { mut v =>
-                v.rect("fill", ui.Box { w: .Fixed(w * std.num.clamp(part, 0.0, 1.0).to_f32()), h: .Fixed(5.0), style: v.style(ui.Style { bg: ink(rgb), radius: 2.5 }) })
-            }
+            nako.ui.meter(mut v, "back", ui.Size { w, h: 5.0 }, part.to_f32(), ink(RAISED), ink(rgb))
         }
         if pace >= 0.0 {
             v.row("pace", ui.Box { h: .Fill }) { mut v =>

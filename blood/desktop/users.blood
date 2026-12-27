@@ -560,24 +560,15 @@ priv fn draw_body(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme 
 
 pub fn draw_access(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme } {
     let back = d is .Prompt { .. }
-    v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5) }) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .CloseModal)
-        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
-        v.on_click(.CloseModal)
-        v.decorative()
-        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(DIALOG_W), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
-                v.key(.Escape, ui.Mods {}, .CloseModal)
-                v.row("head", ui.Box { gap: if back { 8.0 } else { 12.0 }, align: .Center, pad: ui.Insets { left: if back { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 15.0 } }) { mut v =>
-                    if back { icon_button(s, mut v, "back", "arrow_left", "Back", .CloseModal) }
-                    line_in(mut v, "title", title_for(d), 13.0, SANS_MEDIUM, TEXT)
-                    if !back { icon_button(s, mut v, "close", "close", "Close", .CloseModal, 1.0, false, .Last) }
-                }
-                let loose: f32 = if d is .Contact { .. } { 12.0 } else if back { 16.0 } else if d is .InviteLink { .. } { 0.0 } else { 12.0 }
-                v.col("body", ui.Box { gap: loose, pad: ui.Insets { left: 20.0, top: 2.0, right: 20.0, bottom: if back { 20.0 } else { 6.0 } } }) { mut v => draw_body(s, mut v, d) }
-                draw_access_foot(s, mut v, d)
-            }
+    modal_frame(mut v, DIALOG_W) { mut v =>
+        v.row("head", ui.Box { gap: if back { 8.0 } else { 12.0 }, align: .Center, pad: ui.Insets { left: if back { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 15.0 } }) { mut v =>
+            if back { icon_button(s, mut v, "back", "arrow_left", "Back", .CloseModal) }
+            line_in(mut v, "title", title_for(d), 13.0, SANS_MEDIUM, TEXT)
+            if !back { icon_button(s, mut v, "close", "close", "Close", .CloseModal, 1.0, false, .Last) }
         }
+        let loose: f32 = if d is .Contact { .. } { 12.0 } else if back { 16.0 } else if d is .InviteLink { .. } { 0.0 } else { 12.0 }
+        v.col("body", ui.Box { gap: loose, pad: ui.Insets { left: 20.0, top: 2.0, right: 20.0, bottom: if back { 20.0 } else { 6.0 } } }) { mut v => draw_body(s, mut v, d) }
+        draw_access_foot(s, mut v, d)
     }
     if s.set.unfolded == "target" && d is .Contact { contact, target, .. } { draw_choices(s, mut v, link_targets(s, contact.platform), target) }
     if s.set.unfolded == "role" {

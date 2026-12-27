@@ -28,6 +28,13 @@ pub fn overlay(mut v: ui.View<Msg>, key: str, fill: u32, dim: f32, x: f32, y: f3
     nako.ui.popup(mut v, key, x, y, w, compact, scrim(dim), look, move close) { mut v => body(mut v) }
 }
 
+/// A dialog's card in the middle of the window.
+@inline
+pub fn modal_frame(mut v: ui.View<Msg>, w: f32, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    let look = ui.Style { bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }
+    nako.ui.dialog(mut v, "modal", nako.ui.DialogFrame { w, room: ui.Insets.all(16.0), dim: scrim(0.5), look }, .CloseModal) { mut v => body(mut v) }
+}
+
 priv fn float_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
     let look = ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(FLOAT, 0.06), font: ui.Font.sized(13.0, SANS_MEDIUM), color: ink(rgb) }
     nako.ui.menu_item(mut v, key, label, button_icon(s, icon, if rgb == DANGER { 1.0 } else { 0.6 }), 28.0, look, move msg)

@@ -196,9 +196,9 @@ pub fn draw_fetch(s: State, mut v: ui.View<Msg>, file: FileRef) needs { Theme } 
             // As tall in every state, so nothing above it moves.
             v.row("foot", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center }) { mut v =>
                 match f.phase {
-                    .Loading => v.row("bar", ui.Box { w: .Fixed(220.0), h: .Fixed(4.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(ui.Color.from_rgb(0x26262c, 1.0)) }) }) { mut v =>
-                        let part: f32 = if f.size is .Some(n) && n > 0 { std.num.min((f.got.to_f64() / n.to_f64()).to_f32(), 1.0) } else { 0.0 }
-                        if part > 0.0 { v.rect("done", ui.Box { w: .Fixed(std.num.max(220.0 * part, 4.0)), h: .Fixed(4.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(ui.Color.from_rgb(0xdb2777, 1.0)) }) }) }
+                    .Loading => {
+                        let part: f32 = if f.size is .Some(n) && n > 0 { (f.got.to_f64() / n.to_f64()).to_f32() } else { 0.0 }
+                        nako.ui.meter(mut v, "bar", ui.Size { w: 220.0, h: 4.0 }, if part > 0.0 { std.num.max(part, 4.0 / 220.0) } else { 0.0 }, .Some(ui.Color.from_rgb(0x26262c, 1.0)), .Some(ui.Color.from_rgb(0xdb2777, 1.0)))
                     },
                     .Saved { to } => fetch_button(s, mut v, "show", "Show in folder", false, .ShowFolder(to.clone())),
                     .Failed { gone, .. } => if !gone { fetch_button(s, mut v, "save", "Download", true, .Save(file.clone())) },

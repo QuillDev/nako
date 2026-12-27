@@ -261,7 +261,7 @@ pub layer Wire.Direct: Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ht
         try {
             let signed = move request
             for header in login_headers(server) { signed.headers.set(header.0, header.1)? }
-            let opened = try nako_tls.open(signed, http.StreamConfig { allow_http: true, allow_private_ips: true })
+            let opened = try nako_tls.open(signed, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(signed.max_response_bytes) })
             let stream = match move opened { .Ok(stream) => stream, .Err(e) => fail Refused { message: trouble(e) } }
             defer http.HttpStream.close(move stream)
             let body = stream.read_all_bytes()?

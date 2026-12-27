@@ -541,26 +541,17 @@ pub fn module_frame(s: State, mut v: ui.View<Msg>, title: str, note: str, w: f32
     // A dialog opened from another one has both: Back to that one, and close.
     let deep = s.set.trail.len() > 0
     let steps = back || deep
-    v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5) }) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .CloseModal)
-        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
-        v.on_click(.CloseModal)
-        v.decorative()
-        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(std.num.min(w, v.width() - 32.0)), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
-                v.key(.Escape, ui.Mods {}, .CloseModal)
-                v.row("head", ui.Box { gap: if steps { 8.0 } else { 12.0 }, align: if note.len() > 0 { .Start } else { .Center }, pad: ui.Insets { left: if steps { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 13.0 } }) { mut v =>
-                    if steps { icon_button(s, mut v, "back", "arrow_left", "Back", if deep { .Models(.Back) } else { .CloseModal }) }
-                    v.col("words", ui.Box { gap: 3.5 }) { mut v =>
-                        line_in(mut v, "title", title, 13.0, SANS_MEDIUM, TEXT)
-                        if note.len() > 0 { line_in(mut v, "note", note, 13.0, SANS, MUTED) }
-                    }
-                    if !back { icon_button(s, mut v, "close", "close", "Close", .CloseModal, 1.0, false, .Last) }
-                }
-                v.scroll("body", ui.Box { h: .Hug, max_h: v.height() - around, gap: 14.0, pad: ui.Insets { left: 20.0, top: 2.0, right: 20.0, bottom: if footed { 6.0 } else { 20.0 } } }) { mut v => body(mut v) }
-                if footed { v.row("foot", ui.Box { gap: 8.0, align: .Center, justify: .End, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v => foot(mut v) } }
+    modal_frame(mut v, std.num.min(w, v.width() - 32.0)) { mut v =>
+        v.row("head", ui.Box { gap: if steps { 8.0 } else { 12.0 }, align: if note.len() > 0 { .Start } else { .Center }, pad: ui.Insets { left: if steps { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 13.0 } }) { mut v =>
+            if steps { icon_button(s, mut v, "back", "arrow_left", "Back", if deep { .Models(.Back) } else { .CloseModal }) }
+            v.col("words", ui.Box { gap: 3.5 }) { mut v =>
+                line_in(mut v, "title", title, 13.0, SANS_MEDIUM, TEXT)
+                if note.len() > 0 { line_in(mut v, "note", note, 13.0, SANS, MUTED) }
             }
+            if !back { icon_button(s, mut v, "close", "close", "Close", .CloseModal, 1.0, false, .Last) }
         }
+        v.scroll("body", ui.Box { h: .Hug, max_h: v.height() - around, gap: 14.0, pad: ui.Insets { left: 20.0, top: 2.0, right: 20.0, bottom: if footed { 6.0 } else { 20.0 } } }) { mut v => body(mut v) }
+        if footed { v.row("foot", ui.Box { gap: 8.0, align: .Center, justify: .End, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v => foot(mut v) } }
     }
 }
 

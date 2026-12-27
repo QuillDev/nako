@@ -144,7 +144,7 @@ pub fn draw_remove_machine(s: State, mut v: ui.View<Msg>, id: str) needs { Theme
 
 /// Asks before something is gone for good.
 pub fn draw_warning(s: State, mut v: ui.View<Msg>, w: f32, title: str, lines: [str], label: str, enabled: bool) needs { Theme } {
-    overlay_card(mut v, w) { mut v =>
+    modal_frame(mut v, w) { mut v =>
         v.row("head", ui.Box { gap: 12.0, pad: ui.Insets { left: 20.0, top: 20.0, right: 18.0, bottom: 16.0 } }) { mut v =>
             v.col("words", ui.Box { gap: 4.0 }) { mut v =>
                 v.text_box("title", title, .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(TEXT), font: ui.Font.sized(15.0, SANS_MEDIUM) }))
@@ -157,23 +157,6 @@ pub fn draw_warning(s: State, mut v: ui.View<Msg>, w: f32, title: str, lines: [s
         v.row("foot", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v =>
             bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
             big_button(mut v, "confirm", label, 0xdc2626, enabled, .Confirm)
-        }
-    }
-}
-
-/// A dialog card in the middle of the window.
-@inline
-priv fn overlay_card(mut v: ui.View<Msg>, w: f32, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
-    v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5) }) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .CloseModal)
-        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
-        v.on_click(.CloseModal)
-        v.decorative()
-        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(w), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
-                v.key(.Escape, ui.Mods {}, .CloseModal)
-                body(mut v)
-            }
         }
     }
 }

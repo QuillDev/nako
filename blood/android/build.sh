@@ -43,7 +43,7 @@ cp dist/lib/libnako_{native,host}.so dist/apk/lib/arm64-v8a/
 cp ../desktop/fonts/*.ttf ../desktop/fonts/Inter-LICENSE.txt dist/apk/assets/things/fonts/
 cp ../desktop/{nako,antigravity}.png dist/apk/assets/things/
 fields=../nako-native/android-view/src/moe/quill/nativeui
-javac --release 11 -cp "$jar" -d dist/java "$fields"/{Fields,FieldMenu}.java
+javac --release 11 -cp "$jar" -d dist/java "$fields"/{Fields,FieldMenu,Fingers}.java
 (cd dist/java && zip -q -r ../java.jar .)
 kotlinc -cp "$jar:dist/java.jar" -jvm-target 11 -d dist/classes.jar ../nako-native/android-host/kotlin/*.kt src/bot/nako/blood/*.kt
 stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar

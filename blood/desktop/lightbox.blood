@@ -152,7 +152,7 @@ pub fn act_look(mut s: State, move op: LookOp) needs { std.sys.Clock } {
         .Press { x, y, clicks } => {
             let at = held_in(s.look.at, fit, window)
             let on_picture = fit.w > 0.0 && (x - mid_x - at.x).abs() <= fit.w * at.scale / 2.0 && (y - mid_y - at.y).abs() <= fit.h * at.scale / 2.0
-            s.look.press = .Some(LookPress { x, y, last_x: x, last_y: y, on_picture, clicks })
+            s.look.press = .Some(LookPress { x, y, last_x: x, last_y: y, on_picture, clicks, moved: clicks == 0 })
             s.look.pull = 0.0
         },
         .Move { x, y } => {
@@ -166,6 +166,7 @@ pub fn act_look(mut s: State, move op: LookOp) needs { std.sys.Clock } {
             let wanted = if s.look.pull != 0.0 { at.x } else { at.x + dx }
             s.look.ease = .None
             s.look.at = held_in(LookAt { scale: at.scale, x: wanted, y: at.y + y - p.last_y }, fit, window)
+            if at.scale > 1.001 || p.clicks == 0 { return }
             s.look.pull += if s.look.pull != 0.0 { dx } else { wanted - s.look.at.x }
             if (s.look.pull > 0.0 && !before) || (s.look.pull < 0.0 && !after) { s.look.pull = std.num.clamp(s.look.pull, 0.0 - SWIPE / 2.0, SWIPE / 2.0) }
         },
@@ -198,7 +199,7 @@ priv fn look_key(ch: u32) -> ui.Reply<Msg> {
 
 priv fn look_input(e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
-        .Down { button, clicks } => if button is .Left { .Send(.Look(.Press { x: e.x, y: e.y, clicks })) } else { .Take },
+        .Down { button, clicks } => if button is .Left { .Send(.Look(.Press { x: e.x, y: e.y, clicks: if e.mods.cmd { 0 } else { clicks } })) } else { .Take },
         .Move => .Send(.Look(.Move { x: e.x, y: e.y })),
         .Up { .. } => .Send(.Look(.Release)),
         .Cancel => .Send(.Look(.Cancel)),

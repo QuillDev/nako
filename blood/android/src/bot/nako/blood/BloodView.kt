@@ -21,7 +21,8 @@ import kotlin.math.roundToInt
 
 /** The app's window. Turns fingers and the keyboard into the mouse, wheel and keys the app knows. */
 class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
-    /** Whether a one-line field, or a box with more lines, has the keyboard. */
+    /** The host reports password mode before field focus. The message box can take multiple lines. */
+    var secret = false
     var field = false
     var box = false
 
@@ -145,14 +146,19 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
 
     private val keyboard get() = context.getSystemService(InputMethodManager::class.java)
     private var shown = false
-    private var multi = false
+    private val inputType get() = InputType.TYPE_CLASS_TEXT or when {
+        secret -> InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        box -> InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+        else -> InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+    }
+    private var activeType = 0
 
     /** Follows what the app has focused. Moving between two fields lands here twice, so it waits a moment. */
     fun syncKeyboard() { removeCallbacks(sync); postDelayed(sync, 40) }
 
     private val sync = Runnable {
         val want = field || box
-        if (want && (!shown || multi != box)) { multi = box; keyboard.restartInput(this) }
+        if (want && (!shown || activeType != inputType)) { activeType = inputType; keyboard.restartInput(this) }
         if (want && !shown) { requestFocus(); keyboard.showSoftInput(this, 0) }
         if (!want && shown) keyboard.hideSoftInputFromWindow(windowToken, 0)
         shown = want
@@ -164,9 +170,12 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
     override fun onCheckIsTextEditor() = true
 
     override fun onCreateInputConnection(info: EditorInfo): InputConnection {
-        info.inputType = InputType.TYPE_CLASS_TEXT or
-            if (box) InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or if (box) EditorInfo.IME_ACTION_NONE else EditorInfo.IME_ACTION_DONE
+        info.inputType = inputType
+        info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or when {
+            secret -> EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_DONE
+            box -> EditorInfo.IME_ACTION_NONE
+            else -> EditorInfo.IME_ACTION_DONE
+        }
         info.initialSelStart = 0
         info.initialSelEnd = 0
         return Typed()

@@ -42,6 +42,7 @@ object Phone {
 
     private fun onScreen(what: (BloodActivity) -> Unit) { ui.post { activity?.let(what) } }
 
+    @JvmStatic fun onSecret(on: Boolean) = onScreen { it.view.secret = on }
     @JvmStatic fun onField(on: Boolean) = onScreen { it.view.field = on; it.view.syncKeyboard() }
     @JvmStatic fun onTyping(on: Boolean) = onScreen { it.view.box = on; it.view.syncKeyboard() }
     @JvmStatic fun onTheme(light: Boolean) = onScreen { it.dress(light) }

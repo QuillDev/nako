@@ -29,3 +29,12 @@ test "a login is only offered on the site it was saved for" {
     assert !login_matches(login_site("acme.test", "https", .Some(444)), login_site("acme.test"))
     assert !login_matches(login_site("one.okta.com"), login_site("two.okta.com"))
 }
+
+test "linking an app to a login leaves its websites alone" {
+    let web: Vec<str> = ["https://acme.test"]
+    let linked = with_app_link(web, "com.acme.app", false)?
+    assert linked == ["https://acme.test", "androidapp://com.acme.app"]
+    assert with_app_link(linked, "com.acme.app", false)? == linked
+    assert with_app_link(linked, "com.acme.app", true)? == web
+    for bad in ["https://evil.test", "evil.test/login", "evil", "com..app", "com.acme.app?x", ""] { assert (try with_app_link(web, bad, false)).is_err() }
+}

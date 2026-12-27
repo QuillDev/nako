@@ -1,0 +1,49 @@
+/// `nakopass_link_app`: which Android apps a saved login is offered in. It can't change the login's websites, account or secrets.
+namespace nako_server
+
+pub const LINK_APP_ABOUT: str = "Let Nakopass offer a saved login in an Android app, or stop offering it there. Changes only the login's app links, never its websites, username or password. Use the app's exact package name from a trusted source, and only when the owner asked for that app."
+pub const LINK_APP_SCHEMA: str = r#"{"type":"object","properties":{"login_id":{"description":"Login ID from browser_list_logins with provider nakopass.","type":"string","minLength":1,"maxLength":128},"package":{"description":"Exact Android package name, such as com.example.app.","type":"string","minLength":3,"maxLength":255},"remove":{"default":false,"description":"Remove the link instead of adding it.","type":"boolean"}},"required":["login_id","package"],"additionalProperties":false}"#
+
+@derive(std.Json)
+priv struct AppLinked { id: str, name: str, username: Option<str>, uris: Vec<str> }
+
+/// Two or more parts, each a letter and then letters, digits or _.
+priv fn is_app_package(name: str) -> bool {
+    if name.len() > 255 { return false }
+    let parts = [p.clone() for p in name.split(".")]
+    parts.len() >= 2 && parts.all({ p => p != "" && std.text.is_ascii_alnum(p.byte(0)) && !(p.byte(0) >= '0' && p.byte(0) <= '9') && is_app_word(p) })
+}
+
+priv fn is_app_word(part: str) -> bool {
+    for i in 0..part.len() { let b = part.byte(i); if !std.text.is_ascii_alnum(b) && b != '_' { return false } }
+    true
+}
+
+/// The same addresses with this app's link added or taken out.
+priv fn with_app_link(uris: Vec<str>, package: str, remove: bool) -> Vec<str> fails { Refused } {
+    if !is_app_package(package) { fail refuse("That isn't an Android package name") }
+    let link = "androidapp://$package"
+    let out = [u.clone() for u in uris if u != link && u != "$link/"]
+    if remove { return out }
+    if out.len() >= 64 { fail refuse("This login has too many addresses") }
+    out.push(link)
+    out
+}
+
+priv fn link_app(home: str, id: str, package: str, remove: bool) -> AppLinked
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+{
+    let entry = find_login(home, id)? ?? fail refuse("Login not found")
+    let l = entry.login.clone()
+    let uris = with_app_link(l.uris, package, remove)?
+    let (saved, _) = save_login(home, LoginDraft { id: .Some(entry.id.clone()), source_id: l.source_id, label: l.label, username: l.username, password: l.password, totp_secret: l.totp_secret, uris, folder: l.folder, notes: l.notes })?
+    AppLinked { id: saved.id, name: saved.label, username: saved.username, uris: saved.uris }
+}
+
+priv fn link_login_app(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+    if !nako_gateway.is_owner_turn(calls, ctx) { return nako_agent.tools.error(OWNER_ONLY) }
+    try { as_json(link_app(site.home, nako_agent.tools.arg_text(args, "login_id"), nako_agent.tools.arg_text(args, "package"), nako_agent.tools.arg_bool(args, "remove"))?) } catch {
+        Refused { message, .. } => nako_agent.tools.error(message),
+        _ => nako_agent.tools.error("The login couldn't be changed"),
+    }
+}

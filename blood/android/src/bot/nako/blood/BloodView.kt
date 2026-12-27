@@ -271,15 +271,31 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
         override fun finishComposingText() = super.finishComposingText().also { tell() }
         override fun setSelection(from: Int, to: Int) = edit { super.setSelection(to, to) }.also { tell() }
 
+        override fun deleteSurroundingTextInCodePoints(before: Int, after: Int): Boolean {
+            if (before < 0 || after < 0) return false
+            val left = minOf(before, was.codePointCount(0, caret))
+            val right = minOf(after, was.codePointCount(caret, was.length))
+            val start = was.offsetByCodePoints(caret, -left)
+            val end = was.offsetByCodePoints(caret, right)
+            return erase(start, end, before - left)
+        }
+
         override fun deleteSurroundingText(before: Int, after: Int): Boolean {
+            if (before < 0 || after < 0) return false
+            return erase(caret - minOf(before, caret), caret + minOf(after, was.length - caret), maxOf(0, before - caret))
+        }
+
+        private fun erase(start: Int, end: Int, earlier: Int): Boolean {
+            // Android otherwise deletes around the composing word, skipping the letters at the caret.
+            super.finishComposingText()
+            val chars = BreakIterator.getCharacterInstance().apply { setText(was) }
+            val from = if (chars.isBoundary(start)) start else chars.preceding(start)
+            val to = if (chars.isBoundary(end)) end else chars.following(end)
+            val ok = edit { super.deleteSurroundingText(caret - from, to - caret) }
             // Text from before the last tap is in the app only.
-            if (before > caret) {
-                val rest = before - caret
-                edit { super.deleteSurroundingText(caret, after) }
-                repeat(rest) { key(BACKSPACE) }
-            } else edit { super.deleteSurroundingText(before, after) }
+            repeat(earlier) { key(BACKSPACE) }
             tell()
-            return true
+            return ok
         }
 
         override fun performEditorAction(action: Int): Boolean { key(ENTER); return true }

@@ -1,0 +1,36 @@
+namespace nako_android
+
+// MediaPlayer reads through the same range worker as the other native clients.
+@export("Java_bot_nako_blood_Phone_readMovie")
+pub fn read_movie(env: u64, _class: u64, key: u64, at: u64, dst: u64, off: i32, count: i32) -> i32 {
+    provide { std.Unsafe } { provide { Jni } {
+        if off < 0 || count <= 0 || dst == 0 || Jni.length(slot(env, 171), env, dst) - off < count { return -1 }
+        let bytes = nako.native.read_at(key, at, count.to_u64())
+        if bytes.len() != count.to_u64() { return -1 }
+        Jni.put(slot(env, 208), env, dst, off, count, bytes.view_of())
+        if threw(env) { -1 } else { count }
+    } }
+}
+
+@export("nako_phone_movie") pub fn command(code: i32, a: u64, b: u64) -> bool {
+    provide { std.Unsafe } { provide { Activity, Jni } {
+        let .Some(c) = call(c"movie", c"(IJJ)V") else { return false }
+        Jni.call_void(slot(c.env, 143), c.env, c.class, c.method, [code.to_u64(), a, b])
+        !threw(c.env)
+    } }
+}
+
+@export("nako_phone_movie_status") pub fn movie_status(mut status: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { receive(c"movieStatus", false, mut status, false) } }
+}
+
+layer Movies: nako_desktop.MovieHost needs { nako_phone.Native } {
+    fn open(key: u64, size: u64) -> bool { nako_phone.Native.movie(5, key, size) }
+    fn order(code: i32, value: i64) { let _ = nako_phone.Native.movie(code, std.num.max(0, value).to_u64(), 0) }
+    fn poll() -> nako.platform.Playback {
+        let status: [u8; 12] = [0; 12]
+        let n = nako_phone.Native.movie_status(mut status)
+        if n != 12 { return nako.platform.Playback { state: 4 } }
+        nako.platform.Playback { state: std.bytes.load_u32_le(status, 0).to_i64(), pos: std.bytes.load_u32_le(status, 4).to_i64() * 1_000_000, len: std.bytes.load_u32_le(status, 8).to_i64() * 1_000_000 }
+    }
+}

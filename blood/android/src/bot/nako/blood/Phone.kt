@@ -28,6 +28,10 @@ object Phone {
     const val KEY = 7
     const val TEXT = 8
 
+    @JvmStatic external fun readMovie(key: Long, at: Long, out: ByteArray, offset: Int, count: Int): Int
+    @JvmStatic fun movie(code: Int, a: Long, b: Long) = Movie.command(code, a, b)
+    @JvmStatic fun movieStatus(@Suppress("UNUSED_PARAMETER") on: Boolean): ByteArray = Movie.status
+
     @JvmStatic external fun start(home: String, temp: String, fonts: String, version: String)
     @JvmStatic external fun window(surface: Surface?, w: Int, h: Int, scale: Float)
     @JvmStatic external fun event(kind: Int, mods: Int, a: Int, b: Int)

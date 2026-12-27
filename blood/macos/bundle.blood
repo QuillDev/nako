@@ -2,6 +2,10 @@
 namespace nako_macos
 
 pub shareable extern service C {
+    @target(os: "macos") fn movie(key: u64, size: u64) -> i32 = "nako_macos_movie";
+    @target(os: "macos") fn order(code: i32, value: i64) = "nako_macos_order";
+    @target(os: "macos") fn poll(@ptr mut info: [i64]) -> i32 = "nako_macos_poll";
+    @target(os: "macos") fn frame(mut pixels: [u8]) -> i32 = "nako_macos_frame";
     @target(os: "macos")
     priv fn info(resources: i32, mut into: [u8]) -> i64 = "nako_macos_info";
     @target(os: "macos")

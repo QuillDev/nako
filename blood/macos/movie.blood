@@ -1,0 +1,24 @@
+namespace nako_macos
+
+@target(os: "macos") @export("nako_macos_read")
+pub fn read(key: u64, at: u64, mut out: [u8]) -> i32 {
+    let bytes = nako.native.read_at(key, at, out.len())
+    if bytes.len() != out.len() { return 0 }
+    out.copy_from(bytes.view_of())
+    1
+}
+
+pub fn open_movie(key: u64, size: u64) -> bool needs { C } { std.os.target() is .MacOs && C.movie(key, size) != 0 }
+pub fn order(code: i32, value: i64) needs { C } { if std.os.target() is .MacOs { C.order(code, value) } }
+
+pub fn poll() -> nako.platform.Playback needs { C } {
+    if !(std.os.target() is .MacOs) { return nako.platform.Playback { state: 4 } }
+    let info: [i64; 4] = [0; 4]
+    let state = C.poll(mut info)
+    let frame: Option<nako.platform.Picture> = .None
+    if info[2] > 0 && info[3] > 0 && info[2] <= 4096 && info[3] <= 4096 {
+        let rgba = Vec.zeroed_u8((info[2] * info[3] * 4).to_u64())
+        if C.frame(mut rgba) != 0 { frame = .Some(nako.platform.Picture { w: info[2].to_u32(), h: info[3].to_u32(), rgba: move rgba }) }
+    }
+    nako.platform.Playback { state: state.to_i64(), pos: info[0], len: info[1], frame }
+}

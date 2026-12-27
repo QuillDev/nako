@@ -35,6 +35,7 @@ pub enum MediaAsk {
 pub enum PlayOp { Toggle, Seek { part: f32, done: bool }, Loud(f32), Mute, Menu(bool), Rate(u32), Step(bool) }
 
 priv const LOADING: i64 = 0
+priv const PAUSED: i64 = 1
 priv const PLAYING: i64 = 2
 priv const ENDED: i64 = 3
 priv const BROKEN: i64 = 4
@@ -42,6 +43,7 @@ priv const RATES: [(u32, str); 7] = [(500, "0.5×"), (750, "0.75×"), (1000, "1�
 
 pub fn open_player(mut s: State, move file: FileRef, move reel: Vec<FileRef>) needs { std.sys.Clock } {
     drop_player_picture(mut s)
+    s.film_px = .None
     s.revs += 1
     let at = reel.find_index({ f => f.path == file.path }) ?? 0
     s.modal = .Player
@@ -77,7 +79,7 @@ pub fn heard_player(mut s: State, id: u64, now: Heading) {
     p.fetching = false
     p.failed = now.state == BROKEN
     p.now = now
-    if now.state == ENDED { p.on = false }
+    if now.state == ENDED || now.state == PAUSED { p.on = false } else if now.state == PLAYING { p.on = true }
     s.player = .Some(p)
 }
 
@@ -109,11 +111,17 @@ pub fn act_player(mut s: State, op: PlayOp) needs { std.sys.Clock } {
     s.player = .Some(p)
 }
 
-priv struct Held { id: u64 = 0, last: Heading = Heading {} }
+@derive(Copy)
+priv struct Held { id: u64 = 0, pipe: u64 = 0, host: bool = false, last: Heading = Heading {} }
 
-/// Fetches one file at a time and plays it. The player is given the bytes and never an address, a path or the login.
-pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<MediaAsk>, news: std.sync.Channel<News>)
-    needs { nako.native.Playback, Wire, std.sys.Clock }
+priv fn Held.stop(mut h: Held, source: std.sync.Shared<std.sync.Mutex<Movie>>) needs { nako.native.Playback, MovieHost } {
+    if h.host { MovieHost.order(0, 0) } else if h.id != 0 { nako.native.close_media(h.id) }
+    if h.pipe != 0 { source.with_mutex { mut m => m = Movie {} }; nako.native.close_pipe(h.pipe) }
+    h = Held {}
+}
+
+priv fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<MediaAsk>, news: std.sync.Channel<News>, source: std.sync.Shared<std.sync.Mutex<Movie>>, reads: std.sync.Channel<nako.platform.MediaRead>, host: bool)
+    needs { MovieHost, nako.native.Playback, Wire, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup }
 {
     let held = Held {}
     let server = server_on(line)
@@ -124,30 +132,43 @@ pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
         } else {
             match asks.recv_timeout(12_000_000) {
                 .Ok(next) => .Some(next.clone()),
-                .Err(why) => if why is .Closed { nako.native.close_media(held.id); return } else { .None },
+                .Err(why) => if why is .Closed { held.stop(source); return } else { .None },
             }
         }
         if ask is .Some(what) {
             match what {
                 .Open { id, file } => {
-                    if held.id > 0 { nako.native.close_media(held.id) }
-                    held = Held {}
+                    held.stop(source)
                     server = server_on(line)
-                    let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
-                    let opened = got is .Some(bytes) && nako.native.open_media(id, bytes.view_of(), is_video(file.path))
-                    if opened { held.id = id; nako.native.set_playing(id, true) } else { tell(line, server, news, News.Playing { id, now: Heading { state: BROKEN } }) }
+                    let opened = false
+                    if is_video(file.path) {
+                        let movie = Movie { turn: server.turn, path: file_url(file, false) }
+                        if movie_block(server, movie, 0) is .Some((size, tag, _)) && server_on(line).turn == server.turn {
+                            held.pipe = nako.native.media_pipe(reads)
+                            if held.pipe != 0 {
+                                movie.key = held.pipe; movie.size = size; movie.tag = tag.clone()
+                                source.with_mutex { mut m => m = movie.clone() }
+                                held.host = host
+                                opened = if host { MovieHost.open(held.pipe, size) } else { nako.native.open_movie(id, held.pipe, size) }
+                            }
+                        }
+                    } else {
+                        let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
+                        opened = got is .Some(bytes) && nako.native.open_media(id, bytes.view_of(), false)
+                    }
+                    if opened { held.id = id; control_movie(held, .Play(true)) } else {
+                        held.stop(source)
+                        tell(line, server, news, News.Playing { id, now: Heading { state: BROKEN } })
+                    }
                 },
-                .Close => { if held.id > 0 { nako.native.close_media(held.id) }; held = Held {} },
-                .Play(on) => { nako.native.set_playing(held.id, on) },
-                .Seek { at, exact } => { nako.native.seek(held.id, at, exact) },
-                .Rate(rate) => { nako.native.rate(held.id, rate.to_i32()) },
-                .Loud { at, muted } => { nako.native.volume(held.id, at.to_i32(), muted) },
+                .Close => held.stop(source),
+                _ => control_movie(held, what),
             }
         }
         if held.id == 0 { continue }
         // Signing out or changing server stops what the last login was playing.
-        if server_on(line).turn != server.turn { nako.native.close_media(held.id); held = Held {}; continue }
-        let seen = nako.native.look(held.id)
+        if server_on(line).turn != server.turn { held.stop(source); continue }
+        let seen = if held.host { MovieHost.poll() } else { nako.native.look(held.id) }
         if seen.frame is .Some(frame) {
             tell(line, server, news, News.Film { id: held.id, art: Pixels { path: "", w: frame.w, h: frame.h, rgba: frame.rgba } })
         }
@@ -157,7 +178,7 @@ pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
             held.last = now
             tell(line, server, news, News.Playing { id: held.id, now })
         }
-        if now.state == BROKEN { nako.native.close_media(held.id); held = Held {} }
+        if now.state == BROKEN { held.stop(source) }
     }
 }
 
@@ -240,10 +261,21 @@ priv fn film_input(e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
+priv fn draw_buffering(mut v: ui.View<Msg>) {
+    v.row("shade", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 0.5)) }) }) { mut v =>
+        v.canvas("ring", ui.Size { w: 52.0, h: 52.0 }) { mut c, _t =>
+            let center = ui.canvas.Pt.new(26.0, 26.0)
+            c.arc(center, 20.0, 0.0, 5.0, ui.canvas.StrokeStyle { width: 4.5, ink: ui.Color.from_rgb(0, 0.25), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.28 } })
+            c.arc(center, 20.0, 0.0, 5.0, ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(0xffffff, 1.0), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.28 } })
+        }
+    }
+}
+
 priv fn draw_film(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
     let w = v.width()
     let h = v.height()
-    let ready = !p.fetching && !p.failed
+    let ready = !p.failed && (p.picture.is_some() || (!p.fetching && p.now.state != LOADING))
+    let buffering = p.fetching || p.now.state == LOADING || (p.on && p.picture is .None && !s.on_phone)
     let room = ui.Size { w, h: std.num.max(h - 40.0 - if ready { 42.0 } else { 0.0 }, 1.0) }
     v.stack("film", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: ink(BG) }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CloseModal)
@@ -255,18 +287,22 @@ priv fn draw_film(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
                 play_button(s, mut v, "close", "close", "Close video", .CloseModal)
             }
             drags_window(s, mut v)
-            if !ready {
-                v.row("status", ui.Box { justify: .Center, pad: ui.Insets.xy(12.0, 24.0) }) { mut v => words_in(mut v, "text", if p.failed { if !s.in_tab && !nako.native.supports_media(s.on_phone) { "Playing video isn’t available on this device. Try downloading it." } else { "Can’t preview this video. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
+            if p.failed {
+                v.row("status", ui.Box { justify: .Center, pad: ui.Insets.xy(12.0, 24.0) }) { mut v => words_in(mut v, "text", "Can’t preview this video. Try downloading it.", 13.0, SANS, MUTED) }
                 return
             }
-            v.row("frame", ui.Box { h: .Fixed(room.h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }) { mut v =>
-                v.on_click(.Play(.Toggle))
-                if p.picture is .Some(art) {
+            v.stack("frame", ui.Box { h: .Fixed(room.h), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }) { mut v =>
+                if ready { v.on_click(.Play(.Toggle)) }
+                let picture = if p.picture is .Some(_) { p.picture } else { s.pictures.lookup(p.file.path) }
+                if picture is .Some(art) {
                     let by = std.num.min(room.w / art.w, room.h / art.h)
-                    v.image("picture", ui.Size { w: art.w * by, h: art.h * by }, art.id)
+                    v.row("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.image("picture", ui.Size { w: art.w * by, h: art.h * by }, art.id)
+                    }
                 }
+                if buffering { draw_buffering(mut v) }
             }
-            draw_play_bar(s, mut v, p, false)
+            if ready { draw_play_bar(s, mut v, p, false) }
         }
         if p.reel.len() > 1 && s.look.sides {
             let y = std.num.max((h - 40.0) / 2.0, 56.0)

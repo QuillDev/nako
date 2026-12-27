@@ -17,7 +17,8 @@ import java.io.File
 
 class BloodActivity : Activity() {
     lateinit var view: BloodView
-    private lateinit var frame: FrameLayout
+    internal lateinit var frame: FrameLayout
+        private set
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -71,6 +72,7 @@ class BloodActivity : Activity() {
     }
 
     override fun onStop() {
+        Movie.stop(this)
         Phone.front(false)
         super.onStop()
     }

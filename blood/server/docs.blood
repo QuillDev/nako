@@ -303,7 +303,7 @@ pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, 
         try {
             if route_of(meta) is .Create || is_shared_route(route_of(meta)) { return .Reply(answer_shared(route_of(meta), req, meta.request_id, line, realm, site)?) }
             if route_of(meta) is .Search | .Errors { return .Reply(answer_long_read(route_of(meta), req, site)?) }
-            if route_of(meta) is .File { return .Reply(answer_thumb(meta.request_id, realm, site.home)?) }
+            if route_of(meta) is .File { return .Reply(answer_thumb(meta.request_id, req, realm, site.home)?) }
             if route_of(meta) is .Providers { return .Reply(providers_reply(realm, meta.request_id)?) }
             if route_of(meta) is .StartSignIn | .FinishSignIn | .StartDevice { return .Reply(answer_signin(route_of(meta), req, meta.request_id, realm)?) }
             if is_work_route(route_of(meta)) { return .Reply(answer_work(route_of(meta), req, meta.request_id, realm, site)?) }

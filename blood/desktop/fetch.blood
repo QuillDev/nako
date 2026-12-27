@@ -31,7 +31,7 @@ priv fn open_load(server: Server, move ask: http.ClientRequest) -> http.HttpStre
     if !may_dial(server.url, server.test_tls) { fail Refused { message: ONLY_HERE } }
     let signed = move ask
     try { for header in login_headers(server) { signed.headers.set(header.0, header.1)? } } catch { _ => fail Refused { message: NOT_LOADED } }
-    let opened = try nako_tls.open(signed, http.StreamConfig { allow_http: true, allow_private_ips: true })
+    let opened = try nako_tls.open(signed, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(signed.max_response_bytes) })
     match move opened { .Ok(stream) => stream, .Err(e) => fail Refused { message: trouble(e) } }
 }
 

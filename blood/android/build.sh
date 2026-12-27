@@ -38,13 +38,16 @@ for f in dist/obj/*.o; do "$bin/llvm-objcopy" --wildcard --set-symbol-visibility
 cp "$deps"/lib/lib{ssl,crypto}.a dist/lib/
 (cd .. && "$BLOOD" build nako_android --target aarch64-linux-android --emit cdylib -o android/dist/lib/libnako_host.so)
 
-rm -rf dist/apk dist/dex && mkdir -p dist/apk/{lib/arm64-v8a,assets/things/fonts} dist/dex
+rm -rf dist/apk dist/dex dist/java dist/java.jar && mkdir -p dist/apk/{lib/arm64-v8a,assets/things/fonts} dist/dex
 cp dist/lib/libnako_{native,host}.so dist/apk/lib/arm64-v8a/
 cp ../desktop/fonts/*.ttf ../desktop/fonts/Inter-LICENSE.txt dist/apk/assets/things/fonts/
 cp ../desktop/{nako,antigravity}.png dist/apk/assets/things/
-kotlinc -cp "$jar" -jvm-target 11 -d dist/classes.jar ../nako-native/android-host/kotlin/*.kt src/bot/nako/blood/*.kt
+fields=../nako-native/android-view/src/moe/quill/nativeui
+javac --release 11 -cp "$jar" -d dist/java "$fields"/{Fields,FieldMenu}.java
+(cd dist/java && zip -q -r ../java.jar .)
+kotlinc -cp "$jar:dist/java.jar" -jvm-target 11 -d dist/classes.jar ../nako-native/android-host/kotlin/*.kt src/bot/nako/blood/*.kt
 stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
-"$tools/d8" --release --lib "$jar" --min-api $api --output dist/dex dist/classes.jar "$stdlib" 2>dist/d8.log || { cat dist/d8.log; exit 1; }
+"$tools/d8" --release --lib "$jar" --min-api $api --output dist/dex dist/classes.jar dist/java.jar "$stdlib" 2>dist/d8.log || { cat dist/d8.log; exit 1; }
 "$tools/aapt2" compile --dir res -o dist/res.zip
 "$tools/aapt2" link -I "$jar" --manifest AndroidManifest.xml --version-code "$code" --version-name "$version" --auto-add-overlay -o dist/raw.apk dist/res.zip
 cp dist/dex/classes*.dex dist/apk/

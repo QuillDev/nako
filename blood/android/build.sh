@@ -42,7 +42,7 @@ rm -rf dist/apk dist/dex && mkdir -p dist/apk/{lib/arm64-v8a,assets/things/fonts
 cp dist/lib/libnako_{native,host}.so dist/apk/lib/arm64-v8a/
 cp ../desktop/fonts/*.ttf ../desktop/fonts/Inter-LICENSE.txt dist/apk/assets/things/fonts/
 cp ../desktop/{nako,antigravity}.png dist/apk/assets/things/
-kotlinc -cp "$jar" -jvm-target 11 -d dist/classes.jar src/bot/nako/blood/*.kt
+kotlinc -cp "$jar" -jvm-target 11 -d dist/classes.jar ../nako-native/android-host/kotlin/*.kt src/bot/nako/blood/*.kt
 stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
 "$tools/d8" --release --lib "$jar" --min-api $api --output dist/dex dist/classes.jar "$stdlib" 2>dist/d8.log || { cat dist/d8.log; exit 1; }
 "$tools/aapt2" compile --dir res -o dist/res.zip

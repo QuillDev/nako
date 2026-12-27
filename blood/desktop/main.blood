@@ -253,7 +253,8 @@ priv fn ask_pictures(mut s: State) {
     let shown = s.mini_blocks.clone()
     shown.append_move(s.blocks.clone())
     while (try shown.pop()).ok() is .Some(b) {
-        if b.key.starts_with("out-") { continue }
+        // The server checks attachments against saved messages. A live reply is not there yet.
+        if b.key.starts_with("out-") || is_live(b) { continue }
         for i in 0..b.files.len() {
             let path = b.files[b.files.len() - 1 - i]
             if !(is_picture(path) || (is_pdf(path) && !s.in_tab) || is_readable(path) || is_video(path) || is_audio(path)) || s.asked.contains(path) { continue }

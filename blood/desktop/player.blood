@@ -190,13 +190,7 @@ priv fn clock_of(ns: i64) -> str {
 
 priv fn part_of(p: Player) -> f32 { if p.now.len > 0 { std.num.clamp((p.now.pos.to_f64() / p.now.len.to_f64()).to_f32(), 0.0, 1.0) } else { 0.0 } }
 
-priv fn play_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
-        v.on_click(move msg)
-        v.describe(0, label)
-        icon_in(s, mut v, "icon", icon, 16.0, 1.0)
-    }
-}
+priv fn play_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } { icon_button(s, mut v, key, icon, label, move msg, 1.0, false, .Auto, true, 34.0) }
 
 priv fn draw_slider(mut v: ui.View<Msg>, key: str, w: f32, part: f32, send: |f32, bool| -> Msg) needs { Theme } {
     let look = nako.ui.Slider { track: ink(RAISED), fill: ink(PRIMARY), knob: .Some(ui.Color.from_rgb(0xffffff, 1.0)), edge: veil(0.08) }

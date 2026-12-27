@@ -384,22 +384,14 @@ priv fn draw_provider_mark(s: State, mut v: ui.View<Msg>, slug: str, size: f32) 
 pub fn connect_button(s: State, mut v: ui.View<Msg>) needs { Theme } { neutral_with_icon(s, mut v, "connect", "plug", "Connect a provider", .Models(.Start)) }
 
 priv fn neutral_with_icon(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, bg: ink(BUTTON), hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON), radius: 12.0, pad: ui.Insets.xy(11.0, 0.0) }) }) { mut v =>
-        v.on_click(move msg)
-        icon_in(s, mut v, "icon", icon, 13.0, 1.0)
-        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
-    }
+    nako.ui.action(mut v, key, label, 24.0, button_look(24.0, 11.0, 11.0, .Some(BUTTON)), true, move msg, button_icon(s, icon, 1.0, 13.0), 6.0)
 }
 
 // The dialogs
 
 /// A tall pink button with an icon.
 pub fn pink_with_icon(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(34.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, pad: ui.Insets.xy(16.0, 0.0), bg: ink(PRIMARY), hover_bg: lit_button(PRIMARY), pressed_bg: held_button(PRIMARY) }) }) { mut v =>
-        v.on_click(move msg)
-        white_icon(s, mut v, "icon", icon, 13.0)
-        words_in(mut v, "text", label, 13.0, SANS_MEDIUM, 0xffffff)
-    }
+    nako.ui.action(mut v, key, label, 34.0, button_look(34.0, 16.0, 13.0, .Some(PRIMARY)), true, move msg, button_icon(s, "white $icon", 1.0, 13.0), 6.0)
 }
 
 priv fn wrapped(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", MODELS_W - 40.0) }
@@ -494,10 +486,7 @@ priv fn draw_provider(s: State, mut v: ui.View<Msg>, slug: str, replacing: bool)
     }
 }
 
-priv fn tall_field(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| -> Msg) needs { Theme } {
-    let st = large_style(mut v, value.len() == 0)
-    v.field(key, hint, value, ui.FieldSpec { h: .Fixed(36.0), style: st }, send)
-}
+priv fn tall_field(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| -> Msg) needs { Theme } { field_in(mut v, key, hint, value, { move text => send(move text) }, 36.0) }
 
 @inline
 priv fn labelled(mut v: ui.View<Msg>, key: str, label: str, optional: bool, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
@@ -562,7 +551,7 @@ priv fn draw_custom_provider(s: State, mut v: ui.View<Msg>, slug: str) needs { T
 }
 
 /// The field a new model's name is typed into.
-pub fn last_model_id(s: State) -> ui.Id { ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("models").child("model-${std.num.max(s.set.provider.models.len(), 1) - 1}").child("typed") }
+pub fn last_model_id(s: State) -> ui.Id { ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("models").child("model-${std.num.max(s.set.provider.models.len(), 1) - 1}").child("typed").child("typed") }
 
 pub fn draw_provider_dialog(s: State, mut v: ui.View<Msg>) needs { Theme } {
     match s.modal {

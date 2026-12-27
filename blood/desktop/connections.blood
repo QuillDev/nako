@@ -253,11 +253,8 @@ priv fn service_action(s: State, mut v: ui.View<Msg>, a: WorkAccount) needs { Th
             if free { v.on_click(.Service(.Start(a.service.clone()))) }
             v.text("text", label, v.style(ui.Style { color: button_ink(TEXT, BG, free), font: ui.Font.sized(11.0, SANS_MEDIUM) }))
         }
-        v.row("more", ui.Box { w: .Fixed(32.0), h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: if free { .Stop } else { .Skip }, hover_bg: if free { lit_button(BUTTON) } else { .None }, pressed_bg: if free { held_button(BUTTON) } else { .None } }) }) { mut v =>
-            v.describe(0, "Other ERP sign-in options")
-            icon_in(s, mut v, "icon", "chevron_down", 14.0, if free { 1.0 } else { 0.5 })
-        }
-        if free { v.on_input { move e => if nako.ui.presses(e) { .Send(.Service(.Menu { x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } } }
+        let look = ui.Style { focus_look: .Button, hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON) }
+        nako.ui.press_at(mut v, "more", "Other ERP sign-in options", ui.Box { w: .Fixed(32.0), h: .Fixed(24.0), align: .Center, justify: .Center }, look, free, { r => Msg.Service(.Menu { x: r.x + r.w, y: r.y + r.h + 5.0 }) }) { mut v => icon_in(s, mut v, "icon", "chevron_down", 14.0, 1.0) }
     }
 }
 
@@ -306,24 +303,17 @@ pub fn draw_service_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
     }
 }
 
-priv fn large_style(mut v: ui.View<Msg>, empty: bool) -> ui.StyleId needs { Theme } {
-    v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), radius: 18.0, pad: ui.Insets.xy(14.0, 7.0), bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if empty { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
-}
 
 /// The box for a token, code or secret, shown as dots.
 priv fn hidden_field(s: State, mut v: ui.View<Msg>, hint: str) needs { Theme } {
-    let st = large_style(mut v, s.secret.len() == 0)
-    v.text_field("hidden", hint, s.secret_dots, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move change => Msg.Hidden(move change) }
+    draw_hidden(s, mut v, hint, 36.0)
     v.on_key(.Enter, ui.Mods {}, .Service(.Submit))
 }
 
 /// A small page link with an arrow out of its corner.
 priv fn link_button(s: State, mut v: ui.View<Msg>, key: str, label: str, outlined: bool, url: str) needs { Theme } {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, border_w: if outlined { 1.0 } else { 0.0 }, border: edge_on(CARD, 0.08), hover_bg: edge_on(CARD, 0.06), pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
-        v.on_click(.OpenLink(url.clone()))
-        words_in(mut v, "text", label, 13.0, SANS_MEDIUM, TEXT)
-        icon_in(s, mut v, "icon", "external", 14.0, 1.0)
-    }
+    let look = ui.Style { border_w: if outlined { 1.0 } else { 0.0 }, border: edge_on(CARD, 0.08), ..button_look(28.0, 14.0, 13.0, .None, CARD) }
+    nako.ui.menu_button(mut v, key, label, label, nako.ui.Icon {}, button_icon(s, "external", 1.0, 14.0), 28.0, look, true, .OpenLink(url.clone()))
 }
 
 priv fn para(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", SERVICE_W - 40.0) }
@@ -410,8 +400,7 @@ priv fn draw_service_body(s: State, mut v: ui.View<Msg>, d: ServiceDialog) needs
             let id = typed_in(s, "client-id")
             v.col("client", ui.Box { gap: 6.0 }) { mut v =>
                 words_in(mut v, "label", "Client ID", 13.0, SANS, TEXT)
-                let st = large_style(mut v, id.len() == 0)
-                v.field("id", "From the ERP", id, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move text => Msg.TypeIn { key: "client-id", text } }
+                field_in(mut v, "id", "From the ERP", id, { move text => Msg.TypeIn { key: "client-id", text } }, 36.0)
             }
             v.col("secret", ui.Box { gap: 6.0 }) { mut v =>
                 words_in(mut v, "label", "Client secret", 13.0, SANS, TEXT)

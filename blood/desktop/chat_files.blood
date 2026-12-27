@@ -102,8 +102,7 @@ pub fn draw_chat_files(s: State, mut v: ui.View<Msg>) needs { Theme } {
         }
         drags_window(s, mut v)
         v.row("find", ui.Box { h: .Fixed(32.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
-            icon_in(s, mut v, "icon", "search", 15.0, 0.6)
-            v.field("query", "Find", s.file_query, ui.FieldSpec { h: .Fixed(32.0), style: v.style(ui.Style { bg: ink(BG), color: ink(if s.file_query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.FindFile(move text) }
+            filter_in(s, mut v, "query", "Find", s.file_query, 32.0, { move text => Msg.FindFile(move text) }, 13.0, 15.0)
         }
         v.scroll("results", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
             let query = lower(s.file_query.trim())

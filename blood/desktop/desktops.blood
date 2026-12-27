@@ -185,18 +185,14 @@ priv fn draw_desktop_details(s: State, mut v: ui.View<Msg>, d: DesktopInfo, smal
                 }
             } else { pill_button(mut v, "main", does.0, false, true, does.1.clone()) }
         }
-        v.row("more", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, radius: 14.0, hover_bg: veil(0.06) }) }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
-        v.on_input { move e => if nako.ui.presses(e) { .Send(.DesktopMenu { name: d.name.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
+        let look = ui.Style { focus_look: .Button, radius: 14.0, hover_bg: veil(0.06), pressed_bg: veil(0.10) }
+        nako.ui.press_at(mut v, "more", "Actions for ${d.name}", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }, look, true, { r => Msg.DesktopMenu { name: d.name.clone(), x: r.x + r.w, y: r.y + r.h + 4.0 } }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
     }
 }
 
 priv fn draw_new(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let ready = s.linked && s.me.connected
-    v.row("new", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, border_w: 1.0, border: veil(0.08), hover_bg: if ready { veil(0.06) } else { .None }, opacity: if ready { 1.0 } else { 0.5 }, pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
-        if ready { v.on_click(.NewDesktop) }
-        icon_in(s, mut v, "icon", "plus", 14.0, 1.0)
-        words_in(mut v, "text", "New", 13.0, SANS_MEDIUM, TEXT)
-    }
+    nako.ui.action(mut v, "new", "New", 28.0, ui.Style { border_w: 1.0, border: veil(0.08), ..button_look(28.0, 14.0, 13.0, .None) }, ready, .NewDesktop, button_icon(s, "plus", 1.0, 14.0), 6.0)
 }
 
 /// Blank cards shown until the first list arrives.

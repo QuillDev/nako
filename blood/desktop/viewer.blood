@@ -505,13 +505,7 @@ pub fn viewer_layout(s: State, w: Viewer, window: ui.Size) -> ViewerLayout {
     ViewerLayout { screen, fit, shot: ui.Size { w: fit.w * zoom.scale, h: fit.h * zoom.scale }, zoom, panel: screen.w + 2.0 * inset + if beside { chat_w + 18.0 } else { 0.0 }, body: screen.h + chat_h, chat_w, chat_h, inset, beside }
 }
 
-priv fn bar_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
-        v.on_click(move msg)
-        v.describe(0, label)
-        icon_in(s, mut v, "icon", icon, 17.0, 1.0)
-    }
-}
+priv fn bar_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } { icon_button(s, mut v, key, icon, label, move msg, 1.0, false, .Auto, true, 34.0, 17.0) }
 
 /// Says a sign-in is going on, with the accounts to pick from when the site offers several.
 priv fn draw_private(mut v: ui.View<Msg>, w: Viewer, size: ui.Size) needs { Theme } {

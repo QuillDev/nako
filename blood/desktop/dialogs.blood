@@ -3,13 +3,13 @@ namespace nako_desktop
 
 pub fn menu_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
     let look = ui.Style { focus_look: .Fill, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), font: ui.Font.sized(13.0, SANS), color: ink(rgb) }
-    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, 0.6), 30.0, look, move msg)
+    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, 0.6, 14.0), 30.0, look, move msg)
 }
 
 /// One line of a menu opened from the chat list.
 pub fn context_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
     let look = ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: edge_on(CARD, 0.06), font: ui.Font.sized(13.0, SANS), color: ink(rgb) }
-    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, 1.0), 28.0, look, move msg)
+    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, 1.0, 14.0), 28.0, look, move msg)
 }
 
 /// Splits a chat list menu in two.
@@ -31,13 +31,16 @@ pub fn overlay(mut v: ui.View<Msg>, key: str, fill: u32, dim: f32, x: f32, y: f3
 /// A dialog's card in the middle of the window.
 @inline
 pub fn modal_frame(mut v: ui.View<Msg>, w: f32, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
-    let look = ui.Style { bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }
-    nako.ui.dialog(mut v, "modal", nako.ui.DialogFrame { w, room: ui.Insets.all(16.0), dim: scrim(0.5), look }, .CloseModal) { mut v => body(mut v) }
+    nako.ui.dialog(mut v, "modal", modal_look(w), .CloseModal) { mut v => body(mut v) }
+}
+
+fn modal_look(w: f32) -> nako.ui.DialogFrame needs { Theme } {
+    nako.ui.DialogFrame { w, room: ui.Insets.all(16.0), dim: scrim(0.5), look: ui.Style { bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 } }
 }
 
 priv fn float_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {
     let look = ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(FLOAT, 0.06), font: ui.Font.sized(13.0, SANS_MEDIUM), color: ink(rgb) }
-    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, if rgb == DANGER { 1.0 } else { 0.6 }), 28.0, look, move msg)
+    nako.ui.menu_item(mut v, key, label, button_icon(s, icon, if rgb == DANGER { 1.0 } else { 0.6 }, 14.0), 28.0, look, move msg)
 }
 
 /// Hangs from the button at `s.menu`, lined up with its right edge.
@@ -104,10 +107,9 @@ priv fn typed_dialog(s: State, mut v: ui.View<Msg>, title: str, w: f32, hint: st
 
 priv fn draw_new_desktop(s: State, mut v: ui.View<Msg>) needs { Theme } {
     module_frame(s, mut v, "New desktop", "", 380.0, false, true, { mut v =>
-        let edge = if s.wrong.len() > 0 { ink(DANGER) } else { field_edge() }
-        let st = v.style(ui.Style { focus_look: .Fill, pressed_border: if s.wrong.len() > 0 { ink(DANGER) } else { typing_edge() }, radius: 18.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), border_w: 1.0, border: edge, color: ink(if s.typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
+        let edge: Option<ui.Color> = if s.wrong.len() > 0 { ink(DANGER) } else { .None }
         v.col("all", ui.Box { gap: 6.0 }) { mut v =>
-            v.field("typed", "e.g. billing", s.typed, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move text => Msg.Typed(move text) }
+            field_in(mut v, "typed", "e.g. billing", s.typed, { move text => Msg.Typed(move text) }, 36.0, edge)
             v.on_key(.Enter, ui.Mods {}, .Confirm)
             if s.wrong.len() > 0 { words_in(mut v, "wrong", s.wrong, 11.0, SANS, DANGER) }
         }
@@ -180,9 +182,8 @@ priv fn draw_found(s: State, mut v: ui.View<Msg>, rows: Vec<FoundRow>) needs { T
                 words_in(mut v, "age", row.age, 11.0, SANS, FAINT)
             }
             if row.snoozed {
-                v.row("more", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, radius: 12.0, hover_bg: veil(0.06) }) }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
-                v.describe(0, "Actions for ${row.title}")
-                v.on_input { move e => if nako.ui.presses(e) { .Send(.SnoozedMenu { session: row.id.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass } }
+                let look = ui.Style { focus_look: .Button, radius: 12.0, hover_bg: veil(0.06), pressed_bg: veil(0.10) }
+                nako.ui.press_at(mut v, "more", "Actions for ${row.title}", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }, look, true, { r => Msg.SnoozedMenu { session: row.id.clone(), x: r.x + r.w, y: r.y + r.h + 4.0 } }) { mut v => icon_in(s, mut v, "icon", "more", 16.0, 1.0) }
             }
         }
     }
@@ -212,8 +213,7 @@ priv fn draw_search(s: State, mut v: ui.View<Msg>) needs { Theme } {
         v.key(.Down, ui.Mods {}, .StepFound { up: false })
         v.key(.Up, ui.Mods {}, .StepFound { up: true })
         v.row("bar", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
-            icon_in(s, mut v, "icon", "search", 15.0, 0.6)
-            v.field("typed", "Find", s.typed, ui.FieldSpec { h: .Fixed(36.0), style: v.style(ui.Style { bg: ink(CARD), color: ink(if s.typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.Typed(move text) }
+            filter_in(s, mut v, "typed", "Find", s.typed, 36.0, { move text => Msg.Typed(move text) }, 13.0, 15.0)
             v.on_key(.Enter, ui.Mods {}, .Confirm)
             v.on_key(.Down, ui.Mods {}, .StepFound { up: false })
             v.on_key(.Up, ui.Mods {}, .StepFound { up: true })

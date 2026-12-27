@@ -92,7 +92,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if to_row { cmds.focus(open_row_id(s)) }
     if dialog {
         let panel = ui.Id.root().child("all").child("modal").child("place").child("panel")
-        cmds.focus(if s.modal is .MoveChat { .. } { panel.child("body").child("all").child("make").child("row").child("typed") } else if s.modal is .NewDesktop { panel.child("body").child("all").child("typed") } else { panel.child(if s.modal is .Search { "bar" } else { "body" }).child("typed") })
+        cmds.focus(if s.modal is .MoveChat { .. } { panel.child("body").child("all").child("make").child("row").child("typed").child("typed") } else if s.modal is .NewDesktop { panel.child("body").child("all").child("typed").child("typed") } else { panel.child(if s.modal is .Search { "bar" } else { "body" }).child("typed").child("typed") })
     }
     if screen { cmds.focus(screen_id()) }
     if look { cmds.focus(look_id()) }
@@ -103,11 +103,11 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if (chat && !s.on_phone) || (reply && s.replying.len() > 0) { cmds.focus(draft_id(s)) }
     if find { cmds.focus(if s.find.open { find_id() } else { draft_id(s) }) }
     if eye { cmds.focus(secret_field_id(s)) }
-    if module_menu { cmds.focus(ui.Id.root().child("all").child("pick-menu").child("place").child("panel").child("filter-row").child("filter")) }
+    if module_menu { cmds.focus(ui.Id.root().child("all").child("pick-menu").child("place").child("panel").child("filter-row").child("filter").child("typed")) }
     if search { cmds.focus(context_field_id()) }
-    if server { cmds.focus(ui.Id.root().child("all").child("root").child("settings").child("body").child("page-general").child("content").child("server-row").child("editing").child("field").child("server")) }
-    if new_secret { cmds.focus(ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("name")) }
-    if picker { cmds.focus(ui.Id.root().child("all").child("picker").child("place").child("panel").child("filter-row").child("filter")) }
+    if server { cmds.focus(ui.Id.root().child("all").child("root").child("settings").child("body").child("page-general").child("content").child("server-row").child("editing").child("field").child("server").child("typed")) }
+    if new_secret { cmds.focus(ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("name").child("typed")) }
+    if picker { cmds.focus(ui.Id.root().child("all").child("picker").child("place").child("panel").child("filter-row").child("filter").child("typed")) }
 }
 
 /// Rebuilds changed messages and breaks them into lines at the window's current width. Returns whether anything changed.

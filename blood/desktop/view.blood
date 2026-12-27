@@ -103,31 +103,28 @@ pub fn white_icon(s: State, mut v: ui.View<Msg>, key: str, name: str, size: f32)
 /// The window blends in linear light, so a faded icon needs less opacity to look as faded as it should, and a dark one needs more.
 fn dim(opacity: f32) -> f32 needs { Theme } { if Theme.light() { 1.0 - (1.0 - opacity) * (1.0 - opacity) } else { opacity * opacity * (0.8 + 0.2 * opacity) } }
 
-pub fn icon_button(s: State, mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg, opacity: f32 = 1.0, on: bool = false, stop: ui.TabStop = .Auto) needs { Theme } {
-    let look = ui.Style { focus_look: .Button, tab_stop: stop, radius: 12.0, bg: if on { veil(0.10) } else { .None }, hover_bg: veil(0.06), pressed_bg: veil(0.10) }
-    nako.ui.icon_action(mut v, key, label, button_icon(s, name, opacity), look, move msg)
+pub fn icon_button(s: State, mut v: ui.View<Msg>, key: str, name: str, label: str, move msg: Msg, opacity: f32 = 1.0, on: bool = false, stop: ui.TabStop = .Auto, enabled: bool = true, size: f32 = 24.0, mark: f32 = 16.0) needs { Theme } {
+    let look = ui.Style { focus_look: .Button, tab_stop: stop, radius: size / 2.0, bg: if on { veil(0.10) } else { .None }, hover_bg: veil(0.06), pressed_bg: veil(0.10) }
+    nako.ui.icon_action(mut v, key, label, button_icon(s, name, opacity, mark), look, move msg, size, enabled)
 }
 
-fn button_icon(s: State, name: str, opacity: f32) -> nako.ui.Icon needs { Theme } {
-    nako.ui.Icon { image: s.icons.lookup(name) ?? ui.ImageId.none(), opacity: dim(opacity) }
+fn button_icon(s: State, name: str, opacity: f32, size: f32 = 16.0) -> nako.ui.Icon needs { Theme } {
+    nako.ui.Icon { image: s.icons.lookup(name) ?? ui.ImageId.none(), opacity: dim(opacity), size }
+}
+
+/// How a button `h` points high looks. Without a `fill` it shows only under the pointer, over the surface `on`.
+fn button_look(h: f32, pad: f32, size: f32, fill: Option<u32>, on: u32 = BG) -> ui.Style needs { Theme } {
+    let (bg, over, down) = if fill is .Some(own) { (ink(own), lit_button(own), held_button(own)) } else { (Option<ui.Color>.None, edge_on(on, 0.06), edge_on(on, 0.10)) }
+    ui.Style { focus_look: .Button, radius: h / 2.0, pad: ui.Insets.xy(pad, 0.0), font: ui.Font.sized(size, SANS_MEDIUM), color: ink(if fill is .Some(own) && own != BUTTON { 0xffffff } else { TEXT }), bg, hover_bg: over, pressed_bg: down }
 }
 
 pub fn pill_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, enabled: bool, move msg: Msg) needs { Theme } {
-    let look = ui.Style {
-        focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 5.0), font: ui.Font.aligned(13.0, SANS_MEDIUM, .Center)
-        color: button_ink(if primary { 0xffffff } else { TEXT }, BG, enabled), bg: button_ink(if primary { PRIMARY } else { BUTTON }, BG, enabled)
-        hover_bg: if enabled { lit_button(if primary { PRIMARY } else { BUTTON }) } else { .None }, pressed_bg: if enabled { held_button(if primary { PRIMARY } else { BUTTON }) } else { .None }
-    }
-    nako.ui.action(mut v, key, label, 28.0, look, enabled, move msg)
+    nako.ui.action(mut v, key, label, 28.0, button_look(28.0, 14.0, 13.0, .Some(if primary { PRIMARY } else { BUTTON })), enabled, move msg)
 }
 
 /// The smaller button settings rows use. `on` is the surface behind it, and `edged` gives it an outline.
 pub fn small_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg, on: u32 = BG, edged: bool = false) needs { Theme } {
-    let look = ui.Style {
-        focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: button_ink(TEXT, on, enabled)
-        border_w: if edged { 1.0 } else { 0.0 }, border: if edged { edge_on(on, if enabled { 0.04 } else { 0.02 }) } else { .None }
-        bg: button_ink(BUTTON, on, enabled), hover_bg: if enabled { lit_button(BUTTON) } else { .None }, pressed_bg: if enabled { held_button(BUTTON) } else { .None }
-    }
+    let look = ui.Style { border_w: if edged { 1.0 } else { 0.0 }, border: edge_on(on, 0.04), ..button_look(24.0, 11.0, 11.0, .Some(BUTTON)) }
     nako.ui.action(mut v, key, label, 24.0, look, enabled, move msg)
 }
 
@@ -136,21 +133,25 @@ pub fn field_edge() -> Option<ui.Color> needs { Theme } { if Theme.light() { edg
 /// The edge of a field that has the keyboard. Its style needs `focus_look: .Fill`.
 pub fn typing_edge() -> Option<ui.Color> needs { Theme } { .Some(ui.Color.from_rgb(if Theme.light() { 0xd8d8d8 } else { 0x2c2c2d }, 1.0)) }
 
-pub fn field_in(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) needs { Theme } {
-    let st = v.style(ui.Style {
-        focus_look: .Fill, pressed_border: typing_edge(), radius: 17.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), hover_bg: veil(0.06), pressed_bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if value.len() == 0 { FAINT } else { TEXT })
-        font: ui.Font.sized(13.0, SANS)
-    })
-    v.field(key, label, value, ui.FieldSpec { h: .Fixed(34.0), style: st }, send)
+/// How a box to type in looks, `h` points high.
+fn box_look(h: f32, edge: Option<ui.Color> = .None) -> nako.ui.EntryLook needs { Theme } {
+    let look = ui.Style { radius: h / 2.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), border_w: 1.0, border: if edge is .Some(_) { edge } else { field_edge() }, pressed_border: if edge is .Some(_) { edge } else { typing_edge() }, color: ink(TEXT), font: ui.Font.sized(13.0, SANS) }
+    nako.ui.EntryLook { h, look, hint: ink(FAINT) }
+}
+
+pub fn field_in(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg, h: f32 = 34.0, edge: Option<ui.Color> = .None) needs { Theme } {
+    nako.ui.text_entry(mut v, key, label, label, value, box_look(h, edge)) { move text => send(move text) }
 }
 
 /// A field with a magnifier in it.
 pub fn search_in(s: State, mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) needs { Theme } {
-    let typed = v.scope_id().child(key).child("typed")
-    v.row(key, ui.Box { h: .Fixed(34.0), gap: 0.0, align: .Center, style: v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), focus_for: typed, radius: 17.0, bg: ink(BG), border_w: 1.0, border: field_edge(), pad: ui.Insets { left: 14.0, top: 0.0, right: 4.0, bottom: 0.0 } }) }) { mut v =>
-        icon_in(s, mut v, "icon", "search", 16.0, 0.6)
-        v.field("typed", label, value, ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(BG), color: ink(if value.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }, send)
-    }
+    nako.ui.text_entry(mut v, key, label, label, value, box_look(34.0), { move text => send(move text) }, .Fill, button_icon(s, "search", 0.6))
+}
+
+/// A search box with no frame of its own, at the top of a menu or a panel.
+pub fn filter_in(s: State, mut v: ui.View<Msg>, key: str, label: str, value: str, h: f32, send: |move str| -> Msg, size: f32 = 13.0, mark: f32 = 16.0) needs { Theme } {
+    let own = nako.ui.EntryLook { h, look: ui.Style { pad: ui.Insets.all(0.0), color: ink(TEXT), font: ui.Font.sized(size, SANS) }, hint: ink(FAINT) }
+    nako.ui.text_entry(mut v, key, label, label, value, own, { move text => send(move text) }, .Fill, button_icon(s, "search", 0.6, mark))
 }
 
 pub fn dot_in(mut v: ui.View<Msg>, key: str, rgb: u32, size: f32) needs { Theme } {

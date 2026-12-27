@@ -159,10 +159,7 @@ priv fn editor_row(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View
 
 /// A pill that opens the menu `key`, `wide` points wide, under its left edge.
 pub fn menu_opener(s: State, mut v: ui.View<Msg>, key: str, label: str, text: str, wide: f32, right: bool, enabled: bool) needs { Theme } {
-    v.row("open", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: if enabled { 1.0 } else { dim(0.5) } }) }) { mut v =>
-        menu_pill(s, mut v, label, "", text)
-        if enabled { v.on_input { move e => if nako.ui.presses(e) { .Send(.Module(.Menu { key: key.clone(), x: if right { e.rect.x + e.rect.w } else { e.rect.x + wide }, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } } }
-    }
+    menu_pill(s, mut v, label, "", text, enabled) { r => Msg.Module(.Menu { key: key.clone(), x: if right { r.x + r.w } else { r.x + wide }, y: r.y + r.h + 5.0 }) }
 }
 
 pub fn draw_preset_editor(s: State, mut v: ui.View<Msg>) needs { Theme } {

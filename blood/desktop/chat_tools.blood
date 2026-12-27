@@ -115,9 +115,9 @@ pub fn show_dots(mut s: State) { s.secret_dots.set(dots(s.secret)) }
 pub fn secret_field_id(s: State) -> ui.Id {
     if s.modal is .ModuleSecret { .. } || s.modal is .Secret { .. } || s.modal is .Voice || is_provider_dialog(s.modal) {
         let body = ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all")
-        return (if s.modal is .CustomProvider(_) { body.child("key") } else { body }).child("entry").child(if s.secret_shown { "value" } else { "hidden" })
+        return (if s.modal is .CustomProvider(_) { body.child("key") } else { body }).child("entry").child(if s.secret_shown { "value" } else { "hidden" }).child("typed")
     }
-    ui.Id.root().child("all").child("root").child("pane").child("dock").child("secret").child("entry").child(if s.secret_shown { "value" } else { "hidden" })
+    ui.Id.root().child("all").child("root").child("pane").child("dock").child("secret").child("entry").child(if s.secret_shown { "value" } else { "hidden" }).child("typed")
 }
 
 /// Whether find in chat matches a block.
@@ -161,7 +161,7 @@ pub fn show_match(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     false
 }
 
-pub fn find_id() -> ui.Id { ui.Id.root().child("all").child("root").child("pane").child("find").child("entry").child("text") }
+pub fn find_id() -> ui.Id { ui.Id.root().child("all").child("root").child("pane").child("find").child("entry").child("text").child("typed") }
 
 pub fn draw_find(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if !s.find.open || s.open.len() == 0 { return }
@@ -169,8 +169,7 @@ pub fn draw_find(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let bar = v.style(ui.Style { bg: ink(CARD), pad: ui.Insets { left: 22.0, top: 1.0, right: 8.0, bottom: 0.0 } })
     v.row("find", ui.Box { h: .Fixed(31.0), gap: 4.0, align: .Center, style: bar }) { mut v =>
         v.row("entry", ui.Box { gap: 0.0, align: .Center }) { mut v =>
-            icon_in(s, mut v, "icon", "search", 14.0, 0.6)
-            v.field("text", "Find in chat...", s.find.text, ui.FieldSpec { h: .Fixed(24.0), style: v.style(ui.Style { bg: ink(CARD), color: ink(if s.find.text.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.FindText(move text) }
+            filter_in(s, mut v, "text", "Find in chat...", s.find.text, 24.0, { move text => Msg.FindText(move text) }, 13.0, 14.0)
             v.on_key(.Enter, ui.Mods {}, .FindStep(false))
             v.on_key(.Enter, ui.Mods { shift: true }, .FindStep(true))
             v.on_key(.Escape, ui.Mods {}, .ToggleFind)

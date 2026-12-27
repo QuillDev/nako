@@ -248,13 +248,14 @@ priv fn lay_blocks(mut s: State, mut w: Widths, sh: ui.Window, mut blocks: Vec<B
     changed
 }
 
-/// Asks for every picture and text file in the open chat that hasn't been asked for yet.
+/// Chats open at the bottom. Request previews from the last attachment up.
 priv fn ask_pictures(mut s: State) {
-    let shown = s.blocks.clone()
-    shown.append_move(s.mini_blocks.clone())
-    for b in shown {
+    let shown = s.mini_blocks.clone()
+    shown.append_move(s.blocks.clone())
+    while (try shown.pop()).ok() is .Some(b) {
         if b.key.starts_with("out-") { continue }
-        for path in b.files {
+        for i in 0..b.files.len() {
+            let path = b.files[b.files.len() - 1 - i]
             if !(is_picture(path) || (is_pdf(path) && !s.in_tab) || is_readable(path) || is_video(path) || is_audio(path)) || s.asked.contains(path) { continue }
             let _ = s.asked.insert(path.clone())
             s.file_asks.push(.Show { file: FileRef { session: b.of.clone(), path: path.clone(), row: b.row } })

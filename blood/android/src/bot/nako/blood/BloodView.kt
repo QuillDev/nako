@@ -59,6 +59,7 @@ class BloodView(context: Context) : KeyboardSurfaceView(context, Phone::event, s
         held = Held.Done
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         click(RIGHT)
+        tapped()
     }
 
     private fun wire(px: Float) = (px / scale * 16f).roundToInt()

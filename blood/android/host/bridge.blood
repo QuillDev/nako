@@ -164,6 +164,10 @@ pub fn event(_env: u64, _class: u64, kind: i32, mods: i32, a: i32, b: i32) {
     provide { std.Unsafe } { provide { Activity } { phone { mut p => p.swipe = [serial, phase, dx, at] } } }
 }
 
+@export("ui_android_transparent") pub fn transparent() -> bool { false }
+@export("ui_android_on_secret") pub fn secret(on: bool) {
+    provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"onSecret", on) } }
+}
 @export("ui_android_on_field") pub fn field(active: bool) {
     provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"onField", active) } }
 }

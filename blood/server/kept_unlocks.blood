@@ -1,0 +1,51 @@
+/// Unlocks a phone keeps behind its own fingerprint check. They last through restarts, until the phone locks or the master password changes.
+namespace nako_server
+
+priv const MOST_KEPT: i64 = 32
+
+/// What is saved of a token. The token itself never is.
+priv fn unlock_mark(token: str) -> str { nako_gateway.sha256_hex("nakopass-unlock:$token") }
+
+/// Names the master password an unlock was made with, so a new one ends it.
+priv fn master_mark(hash: str) -> str { nako_gateway.sha256_hex("nakopass-master:$hash") }
+
+/// Whether a saved unlock still opens the vault.
+priv fn still_opens(saved_client: str, saved_master: str, client: str, master: str) -> bool {
+    master != "" && saved_client == client && saved_master == master_mark(master)
+}
+
+priv fn open_unlocks(home: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken } {
+    let _ = vault_key(login_dir(home))?
+    let db = bsqlite.Database.open_rw("${login_dir(home)}/vault.db")?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS unlocks (token TEXT PRIMARY KEY, client TEXT NOT NULL, master TEXT NOT NULL, created_at REAL NOT NULL)")?
+    db
+}
+
+/// Saves an unlock. Those from an older master password go, and so do the oldest past the limit.
+priv fn keep_unlock(home: str, token: str, client: str, master: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken } {
+    let db = open_unlocks(home)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("DELETE FROM unlocks WHERE master <> ?", [bsqlite.OwnedVal.text(master_mark(master))])?
+    let _ = db.exec_params("INSERT INTO unlocks (token, client, master, created_at) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.text(unlock_mark(token)), bsqlite.OwnedVal.text(client), bsqlite.OwnedVal.text(master_mark(master)), bsqlite.OwnedVal.Real(nako_agent.db.now())])?
+    let _ = db.exec("DELETE FROM unlocks WHERE token NOT IN (SELECT token FROM unlocks ORDER BY created_at DESC LIMIT $MOST_KEPT)")?
+}
+
+/// Whether `client` still holds this unlock.
+priv fn is_kept(home: str, token: str, client: str, master: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken } {
+    if token == "" || !is_there("${login_dir(home)}/vault.db") { return false }
+    let db = open_unlocks(home)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT client, master FROM unlocks WHERE token = ?", [bsqlite.OwnedVal.text(unlock_mark(token))])?
+    rows.len() == 1 && still_opens(doc_text(rows, 0, 0), doc_text(rows, 0, 1), client, master)
+}
+
+priv fn drop_unlock(home: str, token: str) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken } {
+    let db = open_unlocks(home)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("DELETE FROM unlocks WHERE token = ?", [bsqlite.OwnedVal.text(unlock_mark(token))])?
+}
+
+/// Not "locked", which would make the phone forget its unlock.
+priv fn vault_busy() -> Refused { Refused { status: 503, message: "The vault is busy. Try again." } }

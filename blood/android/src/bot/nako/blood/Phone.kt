@@ -26,8 +26,6 @@ object Phone {
     const val DOWN = 4
     const val UP = 5
     const val SCROLL = 6
-    const val KEY = 7
-    const val TEXT = 8
 
     @JvmStatic external fun readMovie(key: Long, at: Long, out: ByteArray, offset: Int, count: Int): Int
     @JvmStatic fun movie(code: Int, a: Long, b: Long) = Movie.command(code, a, b)
@@ -50,8 +48,8 @@ object Phone {
     private fun onScreen(what: (BloodActivity) -> Unit) { ui.post { activity?.let(what) } }
 
     @JvmStatic fun onSecret(on: Boolean) = onScreen { it.view.secret = on }
-    @JvmStatic fun onField(on: Boolean) = onScreen { it.view.field = on; it.view.syncKeyboard() }
-    @JvmStatic fun onTyping(on: Boolean) = onScreen { it.view.box = on; it.view.syncKeyboard() }
+    @JvmStatic fun onField(on: Boolean) = onScreen { it.view.field = on }
+    @JvmStatic fun onTyping(on: Boolean) = onScreen { it.view.multiline = on }
     @JvmStatic fun onTheme(light: Boolean) = onScreen { it.dress(light) }
     @JvmStatic fun renew(@Suppress("UNUSED_PARAMETER") on: Boolean) = onScreen { it.view.renew() }
     @JvmStatic fun leave(@Suppress("UNUSED_PARAMETER") on: Boolean) = onScreen { it.moveTaskToBack(true) }

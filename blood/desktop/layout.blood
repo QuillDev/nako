@@ -23,7 +23,10 @@ pub fn run_face(run: Run, heading: bool) -> u8 {
     if run.code { ui.FACE_MONO } else if run.tag.len() > 0 { SANS_MEDIUM } else if run.bold || heading { if run.slant { SANS_BOLD_SLANT } else { SANS_BOLD } } else if run.slant { SANS_SLANT } else { SANS }
 }
 
-pub fn run_size(run: Run, size: f32) -> f32 { if run.code { size * 0.9 } else { size } }
+/// Match the renderer's sixteenth-point sizes before the host rounds to device pixels.
+pub fn run_size(run: Run, size: f32) -> f32 {
+    if run.code { std.f32.round(size * 0.9 * 16.0) / 16.0 } else { size }
+}
 
 /// The room inside each end of a chip.
 pub const CHIP_PAD: f32 = 3.5
@@ -112,35 +115,41 @@ pub fn wrap(mut w: Widths, sh: ui.Window, runs: Vec<Run>, room: f32, size: f32, 
             used += wide
             continue
         }
-        if run.chip { used += 2.0 * CHIP_PAD }
+        let pad: f32 = if run.chip { 2.0 * CHIP_PAD } else { 0.0 }
+        let available = std.num.max(room - pad, 1.0)
+        let pending = pad
         for word in words(run.text) {
             if word == "\n" {
                 lines.push(std.mem.replace(mut line, Line { runs: [] }))
                 used = 0.0
+                pending = pad
                 continue
             }
             let wide = width_of(mut w, sh, word, pt, face)
             // A trailing space may hang past the edge.
             let solid = if word.ends_with(" ") { width_of(mut w, sh, word.trim_end(), pt, face) } else { wide }
-            if used > 0.0 && used + solid > room {
+            if used > 0.0 && used + solid + pending > room {
                 trim_end(mut line)
                 lines.push(std.mem.replace(mut line, Line { runs: [] }))
                 used = 0.0
+                pending = pad
             }
-            if solid <= room {
+            used += pending
+            pending = 0.0
+            if solid <= available {
                 append(mut line, run, word)
                 used += wide
                 continue
             }
             let rest = word.clone()
-            while rest.len() > 0 && sh.measure_text(rest, pt, face, "") > room {
-                let at = fit(mut w, sh, rest, room, pt, face)
+            while rest.len() > 0 && sh.measure_text(rest, pt, face, "") > available {
+                let at = fit(mut w, sh, rest, available, pt, face)
                 append(mut line, run, cut(rest, 0, at))
                 line.tail = ""
                 lines.push(std.mem.replace(mut line, Line { runs: [] }))
                 rest = cut(rest, at, rest.len())
             }
-            used = if rest.len() > 0 { sh.measure_text(rest, pt, face, "") } else { 0.0 }
+            used = if rest.len() > 0 { pad + sh.measure_text(rest, pt, face, "") } else { 0.0 }
             append(mut line, run, rest)
         }
     }

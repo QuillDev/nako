@@ -98,10 +98,18 @@ const js = {
   nako_web_watch(p, n) { watching = words(p, n); if (socket?.readyState === 1) socket.send(watching) },
   nako_web_sign_in() { location.assign('/') },
   nako_web_page(p, n, top) {
-    document.querySelector('iframe')?.remove()
+    document.querySelector('iframe, #animation')?.remove()
     const url = words(p, n)
     if (!url.startsWith(`${location.origin}/api/file?`)) return
-    const frame = document.createElement('iframe'), pdf = /\.pdf$/i.test(new URL(url).searchParams.get('path') ?? '')
+    const path = new URL(url).searchParams.get('path') ?? ''
+    if (/\.gif$/i.test(path)) {
+      const image = new Image()
+      image.id = 'animation'; image.alt = 'GIF preview'; image.src = url
+      image.style.top = `${top}px`; image.style.height = `calc(100% - ${top}px)`
+      document.body.append(image)
+      return
+    }
+    const frame = document.createElement('iframe'), pdf = /\.pdf$/i.test(path)
     if (pdf && !navigator.pdfViewerEnabled) return
     // The file's own scripts run, but never as this site: no cookies, storage or requests with the login.
     // Chrome's PDF viewer won't start in such a frame. It runs a PDF's scripts apart from the page, with no document, cookies or requests.

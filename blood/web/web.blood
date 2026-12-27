@@ -158,7 +158,7 @@ priv fn run_job(ch: Channels, job: Job) -> bool needs { Js, nako_desktop.Wire, n
     Js.begin(job.id)
     match job.work {
         .Ask(ask) => { let one: std.sync.Channel<nako_desktop.Ask> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_asks(ch.line, one, said); std.sync.Channel.release(move one) },
-        .File(ask) => { let one: std.sync.Channel<nako_desktop.FileAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_files(ch.line, one, said); std.sync.Channel.release(move one) },
+        .File(ask) => { let one: std.sync.Channel<nako_desktop.FileAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_files(ch.line, one, said, true); std.sync.Channel.release(move one) },
         .Tab(ask) => { let one: std.sync.Channel<nako_desktop.TabAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_tabs(ch.line, one, said); std.sync.Channel.release(move one) },
         .Desk(ask) => { let one: std.sync.Channel<nako_desktop.DeskAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_desks(ch.line, one, said); std.sync.Channel.release(move one) },
         .Words { id, pcm } => {

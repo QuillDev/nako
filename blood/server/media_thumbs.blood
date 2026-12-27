@@ -13,7 +13,7 @@ priv const KEPT_PICTURES: u64 = 128
 /// A request answered on the main thread, once its body is here.
 pub struct FileWait { conn: http.ConnId, id: u64, route: Route, req: http.Request }
 
-priv fn is_film(kind: str) -> bool { kind == "video/mp4" || kind == "video/quicktime" }
+priv fn is_film(kind: str) -> bool { kind == "video/mp4" || kind == "video/quicktime" || kind == "image/gif" }
 
 priv fn is_picture(kind: str) -> bool { kind == "image/png" || kind == "image/jpeg" || kind == "image/webp" || kind == "image/bmp" }
 
@@ -120,7 +120,7 @@ pub fn answer_thumb(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>,
     }
     let before: Vec<str> = ["-nostdin", "-protocol_whitelist", "fd"]
     let more: Vec<str> = if film {
-        ["-f", "mov", "-threads", "1", "-max_pixels", "33554432", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=440:300:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "mjpeg", "pipe:1"]
+        ["-f", if kind == "image/gif" { "gif" } else { "mov" }, "-threads", "1", "-max_pixels", "33554432", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=440:300:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "mjpeg", "pipe:1"]
     } else {
         ["-format_whitelist", "mp3,wav,mov,flac,aac,ogg,aiff", "-threads", "1", "-i", "fd:", "-map", "0:a:0", "-filter_threads", "1", "-af", "aeval=abs(val(ch)):c=same,aformat=channel_layouts=mono,aresample=100", "-fs", "$MAX_SOUND", "-f", "s16le", "pipe:1"]
     }

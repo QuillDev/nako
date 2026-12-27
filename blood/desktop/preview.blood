@@ -27,11 +27,11 @@ pub struct Preview {
 
 /// What a click on a file does. `with` are the files shown beside it.
 pub fn open_file(s: State, file: FileRef, with: Vec<FileRef>) -> Msg {
-    if s.in_tab && file.session.len() > 0 && has_end(file.path, [".html", ".htm", ".pdf"]) { return .OpenPage(file.clone()) }
+    if s.in_tab && file.session.len() > 0 && has_end(file.path, [".html", ".htm", ".pdf", ".gif"]) { return .OpenPage(file.clone()) }
     if is_for_browser(file.path) && file.session.len() > 0 { return .OpenLink("${s.origin}${file_url(file, false)}") }
     if is_pdf(file.path) && !s.in_tab { return .View { files: [file.clone()], at: 0 } }
     if is_picture(file.path) && !s.broken.contains(file.path) {
-        let files = [f.clone() for f in with if is_picture(f.path) && !s.broken.contains(f.path)]
+        let files = [f.clone() for f in with if is_picture(f.path) && !(s.in_tab && f.session.len() > 0 && is_gif(f.path)) && !s.broken.contains(f.path)]
         return .View { at: files.find_index({ f => f.path == file.path }) ?? 0, files }
     }
     if (is_audio(file.path) || is_video(file.path)) && file.session.len() > 0 {

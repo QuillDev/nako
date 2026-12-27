@@ -51,12 +51,14 @@ pub fn file_name(path: str) -> str {
 }
 
 pub fn is_picture(path: str) -> bool {
-    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".PNG", ".JPG", ".JPEG"] { if path.ends_with(end) { return true } }
+    if is_gif(path) { return true }
+    for end in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".svg", ".PNG", ".JPG", ".JPEG"] { if path.ends_with(end) { return true } }
     false
 }
 
 /// Whether a name ends with one of `ends`, in any case.
 priv fn has_end(path: str, ends: Vec<str>) -> bool { let name = lower(path); ends.any({ e => name.ends_with(e) }) }
+priv fn is_gif(path: str) -> bool { has_end(path, [".gif"]) }
 pub fn is_video(path: str) -> bool { has_end(path, [".mp4", ".mov"]) }
 pub fn is_pdf(path: str) -> bool { has_end(path, [".pdf"]) }
 pub fn is_audio(path: str) -> bool { has_end(path, [".mp3", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".flac", ".aif", ".aiff"]) }
@@ -112,14 +114,14 @@ priv fn whole_file(server: Server, file: FileRef) -> Option<Vec<u8>> needs { Pla
     (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
 }
 
-pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<FileAsk>, news: std.sync.Channel<News>)
+pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<FileAsk>, news: std.sync.Channel<News>, in_tab: bool = false)
     needs { Place, Wire, Loads, std.sys.Clock }
 {
     while (try asks.recv()).ok() is .Some(ask) {
         let server = server_on(line)
         match ask {
             .Show { file } => {
-                let media = is_video(file.path) || is_audio(file.path)
+                let media = is_video(file.path) || is_audio(file.path) || (in_tab && is_gif(file.path))
                 let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}${if media { "&thumbnail=1" } else { "" }}").with_max_response_bytes(MAX_FILE))).ok()
                 if is_audio(file.path) {
                     tell(line, server, news, News.Wave { path: file.path.clone(), levels: if got is .Some(bytes) && bytes.len() == WAVE_N { bytes.clone() } else { [] } })

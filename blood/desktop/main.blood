@@ -62,7 +62,6 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let dive_out = msg is .Dive(.Leave)
     let picker = msg is .OpenPicker
     let find = msg is .ToggleFind
-    let held = s.menu.draft && (msg is .DraftMenu(_) || msg is .CloseMenu)
     let look = msg is .View { .. }
     let film = msg is .PlayFile { .. } || msg is .Play(.Step(_)) || msg is .Play(.Rate(_))
     let eye = msg is .ShowSecret || msg is .Keep(.Replace(_)) || msg is .Provider(.OpenPage)
@@ -102,8 +101,6 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if dive_out { cmds.focus(viewer_id().child("screen")) }
     // Focus would bring up a phone's keyboard before anyone asked for it.
     if (chat && !s.on_phone) || (reply && s.replying.len() > 0) { cmds.focus(draft_id(s)) }
-    // The menu took the keyboard from the box.
-    if held { cmds.focus(draft_id(s)) }
     if find { cmds.focus(if s.find.open { find_id() } else { draft_id(s) }) }
     if eye { cmds.focus(secret_field_id(s)) }
     if module_menu { cmds.focus(ui.Id.root().child("all").child("pick-menu").child("place").child("panel").child("filter-row").child("filter")) }
@@ -182,8 +179,6 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
         if follow_row(mut s, mut lw.session.scene) { changed = true }
         if place_reply(mut s, lw.session.scene) { changed = true }
         if place_menu(mut s, lw.session.scene) { changed = true }
-        // The keyboard moves the message box, and its menu goes along.
-        if s.menu.draft && lw.session.scene.rect_of(draft_id(s)) is .Some(r) && s.menu.y != r.y { s.menu.y = r.y; changed = true }
         if prepare_context(mut s, mut w, lw.sh, lw.session.scene) { changed = true }
         if prepare_preview(mut s, mut w, lw.sh, lw.session.scene.vp().w) { changed = true }
         if prepare_doc(mut s, mut w, lw.sh, lw.session.scene.vp().w) { changed = true }
@@ -600,7 +595,7 @@ priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: Stat
 
 /// The app draws its own multiline editors. The kit handles single-line fields.
 pub fn editing_text(s: State) -> bool {
-    return s.edit.focused || s.menu.draft || s.set.preset.note.edit.focused || s.set.module.boxes.values_view().any({ b => b.edit.focused })
+    return s.edit.focused || s.set.preset.note.edit.focused || s.set.module.boxes.values_view().any({ b => b.edit.focused })
 }
 
 /// What the phone was last told about the keyboard, and how many times Back was pressed.

@@ -54,30 +54,7 @@ priv fn draw_desktop_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
     }
 }
 
-/// Sits above the message box after a finger was held on it.
-priv fn draw_draft_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let chosen = s.edit.anchor != s.edit.caret
-    let rows: f32 = (if chosen { 3.0 } else { 1.0 }) + (if s.draft.len() > 0 { 1.0 } else { 0.0 })
-    let tall = rows * 40.0 + 4.0
-    overlay(mut v, "menu", CARD, 0.0, s.menu.x - 70.0, std.num.max(s.menu.y - tall - 8.0, 8.0), 140.0, .CloseMenu, 0.0) { mut v =>
-        v.col("items", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
-            if chosen {
-                draft_item(mut v, "cut", "Cut", .Cut)
-                draft_item(mut v, "copy", "Copy", .Copy)
-            }
-            draft_item(mut v, "paste", "Paste", .Paste)
-            if s.draft.len() > 0 { draft_item(mut v, "all", "Select all", .All) }
-        }
-    }
-}
-
-priv fn draft_item(mut v: ui.View<Msg>, key: str, label: str, move op: EditOp) needs { Theme } {
-    let look = ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: edge_on(CARD, 0.06), font: ui.Font.sized(13.0, SANS), color: ink(TEXT) }
-    nako.ui.menu_item(mut v, key, label, nako.ui.Icon { image: ui.ImageId.none() }, 40.0, look, .DraftMenu(op))
-}
-
 pub fn draw_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    if s.menu.draft { draw_draft_menu(s, mut v); return }
     if s.menu.desk.len() > 0 { draw_desktop_menu(s, mut v); return }
     if s.menu.group.len() > 0 { draw_group_menu(s, mut v); return }
     if s.menu.session.len() == 0 { return }

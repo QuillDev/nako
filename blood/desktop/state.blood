@@ -102,8 +102,8 @@ pub struct FoundRow { pub section: str, pub id: str, pub title: str, pub snippet
 @derive(Copy)
 pub struct Picture { pub id: ui.ImageId, pub w: f32, pub h: f32 }
 
-/// The menu for a chat, a group, the desktop `desk`, the `snoozed` chat in Find, or the message box when `draft` is set.
-pub struct Menu { pub session: str = "", pub snoozed: str = "", pub group: str = "", pub desk: str = "", pub draft: bool = false, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+/// The menu for a chat, a group, the desktop `desk`, or the `snoozed` chat in Find.
+pub struct Menu { pub session: str = "", pub snoozed: str = "", pub group: str = "", pub desk: str = "", pub x: f32 = 0.0, pub y: f32 = 0.0 }
 
 pub struct Preset { pub label: str, pub time: str, pub until: f64 }
 
@@ -116,10 +116,6 @@ pub enum Msg {
     Pick(str),
     NewChat,
     Edit(EditOp),
-    /// A finger held on the message box, at `x` and `y` in it. Its menu goes at `left`, above `top`.
-    HoldDraft { x: f32, y: f32, left: f32, top: f32 },
-    /// A choice from that menu.
-    DraftMenu(EditOp),
     Select(PickOp),
     OpenPicker,
     ClosePicker,
@@ -1657,7 +1653,7 @@ priv fn go_back(mut s: State) -> Vec<Ask> needs { std.sys.Clock } {
     if s.set.trail.len() > 0 { return act(mut s, .Models(.Back)) }
     if !(s.modal is .None) { return act(mut s, .CloseModal) }
     if s.picking { return act(mut s, .ClosePicker) }
-    if s.menu.session.len() + s.menu.snoozed.len() + s.menu.group.len() + s.menu.desk.len() > 0 || s.menu.draft { return act(mut s, .CloseMenu) }
+    if s.menu.session.len() + s.menu.snoozed.len() + s.menu.group.len() + s.menu.desk.len() > 0 { return act(mut s, .CloseMenu) }
     if s.set.unfolded.len() > 0 { return act(mut s, .Unfold("")) }
     if s.jobs_open { return act(mut s, .ShowJobs(false)) }
     if s.foot.pinned { return act(mut s, .Foot(.Version(false))) }
@@ -1685,8 +1681,6 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         },
         .NewChat => { leave_tab(mut s); s.own_new = false; return open_chat(mut s, "") },
         .Edit(op) => if !s.reply_sending || s.replying.len() == 0 || op is .Focus(_) || op is .Release { s.edit.ops.push(move op) },
-        .HoldDraft { x, y, left, top } => { s.menu = Menu { draft: true, x: left, y: top }; return act(mut s, .Edit(.Hold { x, y })) },
-        .DraftMenu(op) => { if !(op is .All) { s.menu = Menu {} }; return act(mut s, .Edit(op)) },
         .Select(op) => s.sel.ops.push(move op),
         .OpenPicker => { s.picking = true; s.preset_query = ""; s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" }) },
         .ClosePicker => s.picking = false,

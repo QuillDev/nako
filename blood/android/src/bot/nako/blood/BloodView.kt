@@ -10,6 +10,7 @@ import android.view.ViewConfiguration
 import android.widget.OverScroller
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import moe.quill.nativeui.FieldMenu
 import nako.android.KeyboardSurfaceView
 
 /** The app's window. Turns fingers and the keyboard into the mouse, wheel and keys the app knows. */
@@ -54,12 +55,13 @@ class BloodView(context: Context) : KeyboardSurfaceView(context, Phone::event, s
     private var swipes = 0
     private var flungX = 0
     private var flungY = 0
+    val menu = FieldMenu(this, Phone.fields, Phone::event) { tapped() }
     private val press = Runnable {
         if (held != Held.Down) return@Runnable
         held = Held.Done
+        if (menu.hold(fromX, fromY, scale)) return@Runnable
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         click(RIGHT)
-        tapped()
     }
 
     private fun wire(px: Float) = (px / scale * 16f).roundToInt()
@@ -111,6 +113,7 @@ class BloodView(context: Context) : KeyboardSurfaceView(context, Phone::event, s
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val moving = !scroller.isFinished
+                menu.press(e.x, e.y, scale)
                 scroller.forceFinished(true)
                 speed = VelocityTracker.obtain().apply { addMovement(e) }
                 fromX = e.x; fromY = e.y; lastX = e.x; lastY = e.y

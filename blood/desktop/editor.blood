@@ -37,8 +37,6 @@ pub enum EditOp {
     Redo,
     Press { x: f32, y: f32, clicks: u32, extend: bool },
     Drag { x: f32, y: f32 },
-    /// Selects the word under a held finger, unless it is already selected.
-    Hold { x: f32, y: f32 },
     Release,
     Wheel(f32),
     /// Puts a line first in view.
@@ -252,16 +250,6 @@ priv fn pill_word_right(text: str, pills: Vec<Pill>, from: u64) -> u64 {
     let at = word_right(text, from)
     for p in pills { if p.from == start { return p.to } else if p.from > start && p.from < at { at = p.from } }
     at
-}
-
-/// The word or pill at `at`, or just that place when there is none.
-priv fn held_word(text: str, pills: Vec<Pill>, at: u64) -> (u64, u64) {
-    for p in pills { if at >= p.from && at <= p.to { return (p.from, p.to) } }
-    let from = at
-    let to = at
-    while from > 0 && kind_at(text, from - 1) == 1 && !pills.any({ p => p.to == from }) { from -= 1 }
-    while to < text.len() && kind_at(text, to) == 1 && !pills.any({ p => p.from == to }) { to += 1 }
-    (from, to)
 }
 
 /// Shows the mentions in the draft as pills. One that was typed or pasted can be undone to its text.
@@ -505,15 +493,6 @@ pub fn run_editor(mut s: State, mut w: Widths, mut sh: ui.Window, room: f32) -> 
                 } else if !extend { s.edit.anchor = at }
             },
             .Drag { x, y } => if s.edit.pressed { s.edit.caret = hit(s, sh, x, y) },
-            .Hold { x, y } => {
-                let at = hit(s, sh, x, y)
-                if low(s.edit) == high(s.edit) || at < low(s.edit) || at > high(s.edit) {
-                    let word = held_word(s.draft, s.edit.pills, at)
-                    s.edit.anchor = word.0
-                    s.edit.caret = word.1
-                    s.edit.goal = -1.0
-                }
-            },
             .Release => s.edit.pressed = false,
             .TopLine(line) => s.edit.top = line,
             .Wheel(dy) => {
@@ -628,9 +607,9 @@ priv fn op_for(key: ui.KeyIn, m: ui.Mods) -> Option<EditOp> {
 /// Sends `op` to the message box, or to the dialog box called `of`.
 priv fn box_msg(of: str, move op: EditOp) -> Msg { if of.len() == 0 { .Edit(op) } else if of == PRESET_BOX { .Preset(.Note(op)) } else { .Module(.Edit { key: of.clone(), op }) } }
 
-priv fn edit_reply(of: str, e: ui.InputEvent, pressed: bool, hints: bool, holds: bool) -> ui.Reply<Msg> {
+priv fn edit_reply(of: str, e: ui.InputEvent, pressed: bool, hints: bool) -> ui.Reply<Msg> {
     match e.kind {
-        .Down { button, clicks } => if button is .Left { .Send(box_msg(of, .Press { x: e.x, y: e.y, clicks, extend: e.mods.shift })) } else if holds && button is .Right { .Send(.HoldDraft { x: e.x, y: e.y, left: e.rect.x + e.x, top: e.rect.y }) } else { .Pass },
+        .Down { button, clicks } => if button is .Left { .Send(box_msg(of, .Press { x: e.x, y: e.y, clicks, extend: e.mods.shift })) } else { .Pass },
         .Move => if pressed { .Send(box_msg(of, .Drag { x: e.x, y: e.y })) } else { .Pass },
         .Up { .. } | .Cancel => .Send(box_msg(of, .Release)),
         .Wheel { dy, .. } => .Send(box_msg(of, .Wheel(dy))),
@@ -670,8 +649,9 @@ pub fn draw_text_box(s: State, mut v: ui.View<Msg>, key: str, of: str, text: str
             }
         }
     }
+    // Lets the phone put its own menu on the box.
+    if s.on_phone { v.describe_field(hint, text) }
     let pressed = edit.pressed
     let to = of.clone()
-    let holds = s.on_phone && of.len() == 0
-    v.on_input { move e => edit_reply(to, e, pressed, hints, holds) }
+    v.on_input { move e => edit_reply(to, e, pressed, hints) }
 }

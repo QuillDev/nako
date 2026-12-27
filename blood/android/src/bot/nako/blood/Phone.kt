@@ -18,6 +18,7 @@ import android.view.Surface
 import java.io.File
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.TimeUnit
+import moe.quill.nativeui.Fields
 
 /** What the app asks of the phone, from its own threads, and what the phone tells the app. */
 object Phone {
@@ -50,6 +51,9 @@ object Phone {
     @JvmStatic fun onSecret(on: Boolean) = onScreen { it.view.secret = on }
     @JvmStatic fun onField(on: Boolean) = onScreen { it.view.field = on }
     @JvmStatic fun onTyping(on: Boolean) = onScreen { it.view.multiline = on }
+    /** The text fields on screen. Only for the UI thread. */
+    val fields = Fields()
+    @JvmStatic fun onTree(change: ByteArray): Boolean = ui.post { fields.apply(change); activity?.view?.menu?.moved() }
     @JvmStatic fun onTheme(light: Boolean) = onScreen { it.dress(light) }
     @JvmStatic fun renew(@Suppress("UNUSED_PARAMETER") on: Boolean) = onScreen { it.view.renew() }
     @JvmStatic fun leave(@Suppress("UNUSED_PARAMETER") on: Boolean) = onScreen { it.moveTaskToBack(true) }

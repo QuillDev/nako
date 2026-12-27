@@ -31,10 +31,28 @@ pub fn is_moving(b: Vec<u8>) -> bool {
     false
 }
 
+/// Large rasters go straight to the bounded decoder, never into a server-sized byte vector.
+priv fn scaled_picture(path: str, kind: str, large: bool) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    let format = match kind { "image/png" => "png_pipe", "image/jpeg" => "jpeg_pipe", "image/bmp" => "bmp_pipe", "image/webp" => "webp_pipe", "image/gif" => "gif", _ => return .None }
+    let side: u32 = if large { 2560 } else { 512 }
+    run_ffmpeg(path, ["-nostdin", "-protocol_whitelist", "fd", "-f", format, "-threads", "1", "-max_pixels", "67108864", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1",
+        "-vf", "scale=$side:$side:force_original_aspect_ratio=decrease", "-threads", "1", "-c:v", "libwebp", "-quality", "82", "-f", "webp", "pipe:1"], if large { MAX_FRAME } else { MAX_PREVIEW_IMAGE })
+}
+
 /// At most 512 pixels a side. The file itself never reaches ImageMagick, only the picture read from it here.
-priv fn picture_preview(path: str, st: std.sys.Stat, home: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState } {
+priv fn picture_preview(path: str, st: std.sys.Stat, home: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     let key = "${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
     if realm.with_mutex({ mut r => r.previews.find({ p => p.0 == key }) }) is .Some(hit) { return .Some(hit.1.clone()) }
+    let made = if st.len > MAX_PREVIEW { scaled_picture(path, guess_type(path) ?? "", false) } else { small_picture(path, home) } ?? return .None
+    if made.len() == 0 || made.len() > MAX_PREVIEW_IMAGE { return .None }
+    realm.with_mutex { mut r =>
+        if r.previews.len() >= KEPT_PICTURES { let _ = (try r.previews.remove(0)).ok() }
+        r.previews.push((key.clone(), made.clone()))
+    }
+    .Some(made)
+}
+
+priv fn small_picture(path: str, home: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState } {
     let raw = std.sys.Fs.read(path) ?? return .None
     if is_moving(raw) { return .None }
     let art = image.decode(raw, image.Caps { max_pixels: PREVIEW_PIXELS }) ?? return .None
@@ -42,11 +60,6 @@ priv fn picture_preview(path: str, st: std.sys.Stat, home: str, realm: std.sync.
     if w != art.w || h != art.h { art = image.resize(art, w, h) ?? return .None }
     if nako_agent.tools.sniff_image(raw) == "image/jpeg" { art = turn_photo(art, photo_turn(raw)) }
     let made = nako_agent.tools.to_webp(image.png_encode(art) ?? return .None, home) ?? return .None
-    if made.len() == 0 || made.len() > MAX_PREVIEW_IMAGE { return .None }
-    realm.with_mutex { mut r =>
-        if r.previews.len() >= KEPT_PICTURES { let _ = (try r.previews.remove(0)).ok() }
-        r.previews.push((key.clone(), made.clone()))
-    }
     .Some(made)
 }
 
@@ -108,19 +121,22 @@ priv fn wave_bars(sound: Vec<u8>) -> Vec<u8> {
 }
 
 /// Answers a preview on a worker. The main thread has checked that the chat shows this file.
-pub fn answer_thumb(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused } {
+pub fn answer_thumb(request: u64, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused } {
     let path = realm.with_mutex({ mut r => r.thumbs.remove(request) }) ?? fail no_file()
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail no_file()
     let kind = guess_type(path) ?? ""
     let film = is_film(kind)
-    if !(st.kind is .File) || (!film && st.len > MAX_PREVIEW) { fail no_file() }
-    if is_picture(kind) {
-        return http.Response.bytes(200, picture_preview(path, st, home, realm) ?? fail no_file()).with_content_type("image/webp")
+    if !(st.kind is .File) { fail no_file() }
+    let large = query_value(req, "viewer") == .Some("1")
+    if is_picture(kind) || (large && kind == "image/gif") {
+        let made = if large { scaled_picture(path, kind, true) } else { picture_preview(path, st, home, realm) }
+        return http.Response.bytes(200, made ?? fail no_file()).with_content_type("image/webp")
             .with_header("Cache-Control", "private, no-store").with_header("X-Content-Type-Options", "nosniff")
     }
+    if !film && st.len > MAX_PREVIEW { fail no_file() }
     let before: Vec<str> = ["-nostdin", "-protocol_whitelist", "fd"]
     let more: Vec<str> = if film {
-        ["-f", if kind == "image/gif" { "gif" } else { "mov" }, "-threads", "1", "-max_pixels", "33554432", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=440:300:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "mjpeg", "pipe:1"]
+        ["-f", if kind == "image/gif" { "gif" } else { "mov" }, "-threads", "1", "-max_pixels", "33554432", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=960:540:force_original_aspect_ratio=decrease", "-q:v", "4", "-threads", "1", "-f", "mjpeg", "pipe:1"]
     } else {
         ["-format_whitelist", "mp3,wav,mov,flac,aac,ogg,aiff", "-threads", "1", "-i", "fd:", "-map", "0:a:0", "-filter_threads", "1", "-af", "aeval=abs(val(ch)):c=same,aformat=channel_layouts=mono,aresample=100", "-fs", "$MAX_SOUND", "-f", "s16le", "pipe:1"]
     }

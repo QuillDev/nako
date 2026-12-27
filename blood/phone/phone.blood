@@ -2,6 +2,8 @@
 namespace nako_phone
 
 pub shareable extern service Native {
+    pub fn movie(code: i32, a: u64, b: u64) -> bool = "nako_phone_movie";
+    pub fn movie_status(mut status: [u8]) -> i32 = "nako_phone_movie_status";
     pub fn here() -> i32 = "nako_phone_here";
     pub fn open(url: [u8]) -> i32 = "nako_phone_open";
     pub fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_phone_pick";

@@ -288,7 +288,7 @@ pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, give
     if plan.status == 200 || plan.status == 206 { headers.push(("Accept-Ranges", "bytes")) }
     if plan.status == 206 { headers.push(("Content-Range", "bytes ${plan.from}-${plan.to - 1}/${st.len}")) }
     if plan.status == 416 { headers.push(("Content-Range", "bytes */${st.len}")) }
-    if plan.to - plan.from > MAX_PREVIEW {
+    if plan.to - plan.from > MAX_PREVIEW || (shown.starts_with("video/") && plan.to - plan.from > 524_288) {
         let head = http.ResponseHead.new(plan.status)
         try {
             head.headers.set("Content-Type", shown)?

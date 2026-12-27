@@ -24,7 +24,7 @@ export function createSound(tell, film, hear, heard) {
   let el = null, id = 0, timer = 0, loud = 1, muted = false, rate = 1, mic = null, call = null
   const canvas = new OffscreenCanvas(1, 1), ctx = canvas.getContext('2d', { willReadFrequently: true })
   // 0 loading, 1 paused, 2 playing, 3 ended, 4 failed.
-  const state = () => el.error ? 4 : el.ended ? 3 : el.readyState < 2 ? 0 : el.paused ? 1 : 2
+  const state = () => el.error ? 4 : el.ended ? 3 : el.seeking || el.readyState < (el.paused ? 2 : 3) ? 0 : el.paused ? 1 : 2
   const report = () => { if (el) tell(id, state(), el.currentTime, Number.isFinite(el.duration) ? el.duration : -1) }
   function draw() {
     if (!el?.videoWidth) return
@@ -47,8 +47,9 @@ export function createSound(tell, film, hear, heard) {
       close()
       el = document.createElement(video ? 'video' : 'audio'); id = as; rate = 1; loud = 1; muted = false
       el.playsInline = true; el.preload = 'auto'; el.src = url
-      for (const name of ['loadeddata', 'play', 'playing', 'pause', 'ended', 'error', 'seeked', 'durationchange']) el.addEventListener(name, report)
-      if (video) follow(el, as)
+      for (const name of ['loadeddata', 'waiting', 'seeking', 'canplay', 'play', 'playing', 'pause', 'ended', 'error', 'seeked', 'durationchange']) el.addEventListener(name, report)
+      if (video && el.requestVideoFrameCallback) follow(el, as)
+      else if (video) for (const name of ['loadeddata', 'timeupdate', 'seeked']) el.addEventListener(name, draw)
       timer = setInterval(() => { if (el && !el.paused) report() }, 100)
       start()
     },

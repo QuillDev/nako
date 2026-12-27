@@ -93,7 +93,7 @@ priv fn ask_full(mut s: State) {
     let .Some(file) = looked_file(s) else { return }
     if is_pdf(file.path) { s.look.drawing = true; s.file_asks.push(.Paper { file, at: s.look.page }); return }
     if file.session.len() == 0 { return }
-    if s.pictures.lookup(file.path) is .Some(p) && std.num.max(p.w, p.h) >= MAX_SIDE.to_f32() { s.file_asks.push(.Full { file }) }
+    if is_picture(file.path) && !file.path.ends_with(".svg") { s.file_asks.push(.Full { file }) }
 }
 
 pub fn open_pictures(mut s: State, move files: Vec<FileRef>, at: u64) needs { std.sys.Clock } {

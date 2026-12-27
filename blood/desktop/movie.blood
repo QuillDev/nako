@@ -1,0 +1,76 @@
+/// The network worker serves only the open movie, through the same signed, non-redirecting requests as downloads.
+namespace nako_desktop
+
+priv const BLOCK: u64 = 524_288
+priv struct Movie { key: u64 = 0, turn: u64 = 0, path: str = "", size: u64 = 0, tag: str = "" }
+priv struct MovieCache { blocks: Vec<BlockOfFilm> = [], next: u64 = 0 }
+priv struct BlockOfFilm { at: u64, data: Vec<u8> }
+
+/// One small range also gives the size, even for a chunked response without Content-Length.
+priv fn movie_block(server: Server, movie: Movie, at: u64) -> Option<(u64, str, Vec<u8>)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+{
+    let end = if movie.size == 0 { 1 } else { std.num.min(at + BLOCK, movie.size) }
+    let ask = http.ClientRequest.get("${server.url}${movie.path}").with_max_response_bytes(BLOCK).with_timeout(http.ClientTimeout { total_ms: 15000 })
+    let _ = ask.headers.set("Range", "bytes=$at-${end - 1}") ?? return .None
+    if movie.tag.len() > 0 { let _ = ask.headers.set("If-Match", movie.tag) ?? return .None }
+    let stream = open_load(server, move ask) ?? return .None
+    defer http.HttpStream.close(move stream)
+    if stream.status() != 206 { return .None }
+    let part = stream.header("Content-Range") ?? return .None
+    let slash = part.find("/") ?? return .None
+    let size = std.num.parse_u64(part[slash + 1..]) ?? return .None
+    if size <= at || size > std.i64.MAX.to_u64() || (movie.size > 0 && size != movie.size) { return .None }
+    let to = std.num.min(end, size)
+    if part != "bytes $at-${to - 1}/$size" { return .None }
+    let tag = stream.header("ETag") ?? ""
+    if movie.tag.len() > 0 && tag != movie.tag { return .None }
+    let data = stream.read_all_bytes() ?? return .None
+    if data.len() != to - at { return .None }
+    .Some((size, tag, data))
+}
+
+/// Keep a few blocks, so going back and forth between the index, sound and pictures costs no extra requests.
+priv fn bytes_of_movie(line: std.sync.Shared<std.sync.Mutex<Server>>, source: std.sync.Shared<std.sync.Mutex<Movie>>, mut cache: MovieCache, key: u64, at: u64, count: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+{
+    let movie = source.with_mutex({ mut m => m.clone() })
+    let server = server_on(line)
+    if movie.key != key || movie.turn != server.turn || at >= movie.size || count > movie.size - at { return [] }
+    let out = std.bytes.Bytes.new()
+    while out.len() < count {
+        let start = at + out.len()
+        let base = start - start % BLOCK
+        if !cache.blocks.any({ b => b.at == base }) {
+            let .Some((_, _, data)) = movie_block(server, movie, base) else { return [] }
+            if server_on(line).turn != movie.turn || source.with_mutex({ mut m => m.key }) != key { return [] }
+            let block = BlockOfFilm { at: base, data: move data }
+            if cache.blocks.len() < 4 { cache.blocks.push(move block) }
+            else { cache.blocks[cache.next] = move block; cache.next = (cache.next + 1) % 4 }
+        }
+        for block in cache.blocks {
+            if block.at != base { continue }
+            let offset = start - base
+            let n = std.num.min(count - out.len(), block.data.len() - offset)
+            out.push_bytes(block.data[offset..offset + n])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn answer_movies(line: std.sync.Shared<std.sync.Mutex<Server>>, source: std.sync.Shared<std.sync.Mutex<Movie>>, reads: std.sync.Channel<nako.platform.MediaRead>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+{
+    let cache = MovieCache {}
+    let last = 0u64
+    loop {
+        match move (try reads.recv()) {
+            .Ok(item) => {
+                if item.key != last { cache = MovieCache {}; last = item.key }
+                let data = bytes_of_movie(line, source, mut cache, item.key, item.at, item.count)
+                nako.platform.MediaRead.answer(move item, move data)
+            },
+            .Err(_) => return,
+        }
+    }
+}

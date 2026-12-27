@@ -114,15 +114,17 @@ priv fn whole_file(server: Server, file: FileRef) -> Option<Vec<u8>> needs { Pla
     (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
 }
 
-pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<FileAsk>, news: std.sync.Channel<News>, in_tab: bool = false)
+pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<FileAsk>, news: std.sync.Channel<News>)
     needs { Place, Wire, Loads, std.sys.Clock }
 {
     while (try asks.recv()).ok() is .Some(ask) {
         let server = server_on(line)
         match ask {
             .Show { file } => {
-                let media = is_video(file.path) || is_audio(file.path) || (in_tab && is_gif(file.path))
-                let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}${if media { "&thumbnail=1" } else { "" }}").with_max_response_bytes(MAX_FILE))).ok()
+                let media = is_video(file.path) || is_audio(file.path)
+                let raster = is_picture(file.path) && !file.path.ends_with(".svg")
+                let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}${if media || raster { "&thumbnail=1" } else { "" }}").with_max_response_bytes(MAX_FILE))).ok()
+                if raster && got is .None { got = whole_file(server, file) }
                 if is_audio(file.path) {
                     tell(line, server, news, News.Wave { path: file.path.clone(), levels: if got is .Some(bytes) && bytes.len() == WAVE_N { bytes.clone() } else { [] } })
                     continue
@@ -139,8 +141,14 @@ pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
                 let art: Option<Pixels> = if got is .Some(bytes) { decode(file.path, bytes) } else { .None }
                 tell(line, server, news, News.Picture { path: file.path.clone(), art })
             },
-            .Full { file } => if (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_FILE))).ok() is .Some(bytes) {
-                if decode(file.path, bytes, MOST_SIDE) is .Some(art) { tell(line, server, news, News.Full { path: file.path.clone(), art: art.clone() }) }
+            .Full { file } => {
+                let art: Option<Pixels> = .None
+                if whole_file(server, file) is .Some(bytes) { art = decode(file.path, bytes, MOST_SIDE) }
+                if art is .None {
+                    let ask = http.ClientRequest.get("${server.url}${file_url(file, false)}&thumbnail=1&viewer=1").with_max_response_bytes(MAX_PREVIEWED)
+                    if (try call_bytes(server, move ask)).ok() is .Some(bytes) { art = decode(file.path, bytes, MOST_SIDE) }
+                }
+                if art is .Some(full) { tell(line, server, news, News.Full { path: file.path.clone(), art: full.clone() }) }
             },
             .Paper { file, at } => { let got = whole_file(server, file); tell(line, server, news, paper_news(file.path, got, at)) },
             .Open { file, sheet } => {

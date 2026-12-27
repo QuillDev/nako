@@ -625,7 +625,7 @@ priv const LOOK_NS: u64 = 500_000_000
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, nako.native.Host, nako.native.Devices, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), nako.native.Mobile.Absent, nako_windows.C, nako_macos.C, std.sys.ProcSys } { run_app() } } }
+pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, nako.native.Host, nako.native.Devices, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), nako.native.Mobile.Absent, nako_windows.C, nako_macos.C, MovieHost.Desktop, std.sys.ProcSys } { run_app() } } }
 
 /// The panel's lines to workers of its own, so it follows its own chat. The rest it shares with the main window.
 priv linear struct PanelLines {
@@ -695,7 +695,7 @@ priv fn serve_panel(here: Folders, p: Lines, mic: std.sync.Mutex<bool>, stop: st
 }
 
 /// Runs the app until its window closes.
-pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.C, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
+pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.C, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, MovieHost, std.sys.ProcSys } {
     let test_ca = std.sys.Env.var(TEST_CA) ?? ""
     if std.os.target() is .Windows {
         if test_ca.len() > 0 {
@@ -708,7 +708,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, n
     }
 }
 
-priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.C, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
+priv fn run_client(test_ca: str) -> u8 needs { MovieHost, std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.C, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
     let line = std.sync.Shared.new_mutex(Server {})
     defer std.sync.Shared.release_mutex(move line)
     let signs: std.sync.Channel<SignAsk> = std.sync.Channel.new(0)
@@ -741,6 +741,10 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
     defer std.sync.Channel.release(move says)
     let looks: std.sync.Channel<bool> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move looks)
+    let reads: std.sync.Channel<nako.platform.MediaRead> = std.sync.Channel.new(8)
+    defer reads.close_drain({ move item => nako.platform.MediaRead.answer(move item, []) })
+    let movie = std.sync.Shared.new_mutex(Movie {})
+    defer std.sync.Shared.release_mutex(move movie)
     let media: std.sync.Channel<MediaAsk> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move media)
     let updates: std.sync.Channel<UpdateAsk> = std.sync.Channel.new(0)
@@ -785,7 +789,8 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
         let desker = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_desks(line, desks, news) } }
         let viewer = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_views(line, views, calls, heard, video, played, news) } }
         let screener = fork { answer_video(line, video, news, played) }
-        let player = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_media(line, media, news) } }
+        let movies = fork { answer_movies(line, movie, reads) }
+        let player = fork { provide { Wire.Direct } { answer_media(line, media, news, movie, reads, phone || std.os.target() is .MacOs) } }
         let caller_sound = fork { answer_calls(calls, heard) }
         let listener = fork { provide { Wire.Direct, Place.Machine(here.clone()) } { answer_voice(line, std.path.join(here.config, "modules"), voice, news, mic) } }
         let beside = fork { serve_panel(here, beside_lines, mic, stop) }
@@ -843,6 +848,8 @@ priv fn run_client(test_ca: str) -> u8 needs { std.sys.Host, http.Tls, http.Host
         desker.join_ok()
         viewer.join_ok()
         player.join_ok()
+        reads.close()
+        movies.join_ok()
         video.close()
         screener.join_ok()
         calls.close()

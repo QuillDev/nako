@@ -80,6 +80,7 @@ const js = {
     reply = got.body
     return reply.length
   },
+  nako_web_direct_touch(on) { host.held.directTouch = !!on },
   nako_web_typing(on) {
     typed.inputMode = on ? 'text' : 'none'
     if (on) typed.focus({ preventScroll: true })

@@ -83,8 +83,43 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
     /** Tells the app of a sideways swipe, which slides the chat list. 0 while it goes on, 1 once lifted, 2 when Android took it. */
     private fun swipe(phase: Int, e: MotionEvent) = Phone.swipe(swipes, phase, wire(e.x - fromX), (e.eventTime and 0x3fffffff).toInt())
 
+    private var direct = false
+    private var span = 0f
+
+    /** Follow one finger or the center of two. Changing fingers cancels the tap, not the drag. */
+    private fun manipulate(e: MotionEvent) {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                scroller.forceFinished(true)
+                point(Phone.MOVE, 0, e.x, e.y)
+                point(Phone.DOWN, LEFT, e.x, e.y)
+                return
+            }
+            MotionEvent.ACTION_CANCEL -> { Phone.event(Phone.CANCEL, 0, 0, 0); direct = false; return }
+            MotionEvent.ACTION_UP -> { point(Phone.UP, LEFT, e.x, e.y); direct = false; return }
+        }
+        val skip = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+        val count = e.pointerCount - if (skip >= 0) 1 else 0
+        if (count > 2) return
+        val a = if (skip == 0) 1 else 0
+        val b = if (count == 1) a else if (skip in 0..1) 2 else 1
+        val x = (e.getX(a) + e.getX(b)) / 2
+        val y = (e.getY(a) + e.getY(b)) / 2
+        val distance = kotlin.math.hypot(e.getX(a) - e.getX(b), e.getY(a) - e.getY(b)).coerceAtLeast(1f)
+        if (e.actionMasked == MotionEvent.ACTION_MOVE) {
+            point(Phone.MOVE, 0, x, y)
+            if (count == 2) Phone.event(Phone.SCROLL, PRECISE or CTRL, 0, (1600 * kotlin.math.ln(distance / span)).roundToInt())
+        } else {
+            Phone.event(Phone.CANCEL, 0, 0, 0)
+            point(Phone.DOWN, CTRL, x, y)
+        }
+        span = distance
+    }
+
     @Suppress("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) direct = Phone.directTouch
+        if (direct) { manipulate(e); return true }
         speed?.addMovement(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -271,6 +306,7 @@ class BloodView(context: Context) : SurfaceView(context), SurfaceHolder.Callback
         const val LEFT = 0
         const val RIGHT = 1 shl 16
         const val PRECISE = 1 shl 22
+        const val CTRL = 1
         const val SHIFT = 2
         const val ENTER = 13
         const val BACKSPACE = 127

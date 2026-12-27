@@ -209,6 +209,9 @@ pub fn event(_env: u64, _class: u64, kind: i32, mods: i32, a: i32, b: i32) {
 @export("nako_phone_install") pub fn install(path: [u8]) -> i32 {
     provide { std.Unsafe } { provide { Activity, Jni } { send(c"install", path, [], false) } }
 }
+@export("nako_phone_direct_touch") pub fn direct_touch(on: i32) {
+    provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"onDirectTouch", on != 0) } }
+}
 @export("nako_phone_typing") pub fn typing(on: i32) -> i32 {
     provide { std.Unsafe } { provide { Activity, Jni } { notify(c"onTyping", on != 0) } }
 }

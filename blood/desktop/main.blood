@@ -599,10 +599,12 @@ pub fn editing_text(s: State) -> bool {
 }
 
 /// What the phone was last told about the keyboard, and how many times Back was pressed.
-priv struct PhoneKeys { typing: bool = false, backs: i32 = 0 }
+priv struct PhoneKeys { direct: bool = false, typing: bool = false, backs: i32 = 0 }
 
 /// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
 priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako.native.Mobile } {
+    let direct = a.main.modal is .Picture { .. }
+    if direct != k.direct { k.direct = direct; nako.native.Mobile.direct_touch(if direct { 1 } else { 0 }) }
     let typing = editing_text(a.main)
     if typing != k.typing { k.typing = typing; let _ = nako.native.Mobile.typing(if typing { 1 } else { 0 }) }
     let backs = nako.native.Mobile.backs()

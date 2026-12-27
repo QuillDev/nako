@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 
 /** What the app asks of the phone, from its own threads, and what the phone tells the app. */
 object Phone {
+    const val CANCEL = 12
     const val MOVE = 3
     const val DOWN = 4
     const val UP = 5
@@ -40,6 +41,8 @@ object Phone {
     @JvmStatic external fun back()
     @JvmStatic external fun swipe(serial: Int, phase: Int, dx: Int, at: Int)
 
+    @Volatile var directTouch = false
+    @JvmStatic fun onDirectTouch(on: Boolean) { directTouch = on }
     @Volatile var activity: BloodActivity? = null
     private val ui = Handler(Looper.getMainLooper())
     private val picked = SynchronousQueue<List<Uri>>()

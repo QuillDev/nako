@@ -40,7 +40,7 @@ pub struct TurnPlan {
     shared: Option<SharedTurn> = .None,
 }
 
-priv const COWORKER_DISABLED: str = "secret_share secret_request browser_list_logins browser_sign_in browser_register_passkey"
+priv const COWORKER_DISABLED: str = "secret_share secret_request browser_list_logins nakopass_link_app browser_sign_in browser_register_passkey"
 
 priv const WORK_SLACK: str = "coworker_access profile_instructions team_invoice_submissions work_tools work_channels draft_channels thread_links team_preset chat_preset"
 

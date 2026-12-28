@@ -1,4 +1,4 @@
-/// The tools that need this server itself: the browser behind browser_exec and browser_vault, who may drive which desktop, the desktop tool, drive_comments_watch, the review tools, and image_generate.
+/// The tools that need this server itself: the browser behind browser_exec and browser_vault, who may drive which desktop, the desktop tool, drive_comments_watch, the review tools, image_generate and sound_generate.
 namespace nako_server
 
 pub fn browser_settings(config: std.json.Value, home: str, secure: nako_agent.model.Secure) -> nako_agent.tools.BrowserSettings {
@@ -22,6 +22,7 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if review_settings(site).is_some() { all.append_move(review_specs()) }
         for s in own_tool_specs(realm) { if !all.any({ t => t.name == s.name }) { all.push(s.clone()) } }
         if module_config(site, "image") is .Some(_) { all.push(nako_agent.tools.ToolSpec { name: "image_generate", description: nako_agent.model.IMAGE_ABOUT.clone(), schema: nako_agent.model.IMAGE_SCHEMA.clone(), deferred: true }) }
+        if module_config(site, "sound").is_some() { all.push(nako_agent.model.sound_tool()) }
         all
     }
     fn call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value {
@@ -36,6 +37,10 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if name == "drive_comments_watch" { return use_watch(site, args, ctx, realm) }
         if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx, realm) }
         if name == "desktop" { return use_desktop(site, args, ctx, realm) }
+        if name == "sound_generate" {
+            if module_config(site, "sound").is_none() { return nako_agent.tools.error("Sound generation is off") }
+            return nako_agent.model.sound_generate(site.reach, args, ctx)
+        }
         if name != "image_generate" {
             // Nako's own tools keep their names.
             let own = own_module_of(realm, name) != "" && !nako_agent.tools.HostTools.specs().any({ s => s.name == name })

@@ -79,7 +79,11 @@ priv fn listed_modules(home: str) -> Vec<Listed> needs { std.sys.Fs } {
     out
 }
 
-priv fn saved_module(config: std.json.Value, name: str) -> std.json.Value { nako_gateway.json_get(nako_gateway.json_get(config, "modules"), name) }
+priv fn saved_module(config: std.json.Value, name: str) -> std.json.Value {
+    let saved = nako_gateway.json_get(nako_gateway.json_get(config, "modules"), name)
+    if name == "sound" && saved.is_null() { return nako_agent.mcp.put(saved, "enabled", .Some(.Bool { value: true })) }
+    saved
+}
 
 priv fn is_vault_name(names: Vec<str>, v: std.json.Value) -> bool {
     if v.is_null() { return true }

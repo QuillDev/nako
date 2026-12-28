@@ -115,6 +115,7 @@ pub fn shipped_modules() -> Vec<ModuleSpec> {
             field("voice_delivery", "How she talks, like “deadpan, casual”", "text", .Trimmed { source: "^[^\\[\\]]*$$", most: 200 }, "\"\""),
         ] },
         ModuleSpec { name: "image", title: "Image generation", fields: [field("providers", "Use first", "list", .Providers, "[\"openai-codex\",\"antigravity\"]")] },
+        ModuleSpec { name: "sound", title: "Sound generation", fields: [] },
     ]
 }
 

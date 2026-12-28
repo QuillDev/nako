@@ -372,6 +372,7 @@ pub struct State {
     pub dropping: bool = false,
     pub window: ui.WindowState = ui.WindowState {},
     pub window_asks: Vec<ui.WindowAct> = [],
+    pub rewrap: nako.ui.Rewrap = nako.ui.Rewrap {},
     pub grabbed: Option<(f32, f32)> = .None,
     pub closing: bool = false,
     /// Runs in a browser tab, which has its own window buttons and only ever talks to the server it came from.

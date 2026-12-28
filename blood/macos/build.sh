@@ -28,7 +28,7 @@ fi
 install -m755 macos/cc.sh "$work/cc"
 contents=$work/Nako.app/Contents
 mkdir -p "$contents/MacOS" "$contents/Resources/fonts"
-SDKROOT=$MAC_SDK BLOOD_CC=$work/cc "${BLOOD:-blood}" build desktop --target macos-arm64 -o "$contents/MacOS/Nako"
+SDKROOT=$MAC_SDK BLOOD_CC=$work/cc BLOOD_RELEASE_CC=${BLOOD_RELEASE_CC:-libllvm} "${BLOOD:-blood}" build desktop --opt 1 --target macos-arm64 -o "$contents/MacOS/Nako"
 if llvm-otool -L "$contents/MacOS/Nako" | tail -n +2 | grep -vE '^\s+(/System/|/usr/lib/)'; then echo "unbundled library" >&2; exit 1; fi
 cp desktop/fonts/{*.ttf,*LICENSE.txt} "$contents/Resources/fonts/"
 cp desktop/{nako,antigravity}.png "$contents/Resources/"

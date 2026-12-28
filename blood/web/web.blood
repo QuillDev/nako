@@ -19,6 +19,8 @@ pub shareable extern service Js {
     fn direct_touch(on: i32) = "nako_web_direct_touch";
     /// Sends a finger that comes down between these heights straight to the app.
     fn grip(top: i32, bottom: i32) = "nako_web_grip";
+    fn tool_dot(index: u32, x: f32, y: f32, size: f32, color: u32) = "nako_web_tool_dot";
+    fn tool_dots_done(count: u32) = "nako_web_tool_dots_done";
     fn typing(on: i32) = "nako_web_typing";
     fn pasted(mut out: [u8]) -> i32 = "nako_web_pasted";
     fn keep(name: [u8], body: [u8]) -> i32 = "nako_web_keep";
@@ -231,6 +233,25 @@ priv fn poll_view(ch: Channels, mut m: Main) needs { Js, nako_desktop.Wire, std.
     run_view(ch, mut m)
 }
 
+/// The browser pulses just the dots. Only update their positions when the layout changes.
+priv fn place_tool_dots(mut r: ui.app.Runner<nako_desktop.Win, nako_desktop.Msg>) needs { Js } {
+    let .Some(slot) = r.find_slot(nako_desktop.Win.Main) else { return }
+    let leased = r.take_slot(slot)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        if !lw.session.scene.surfaces_changed() { return }
+        let count: u32 = 0
+        for place in lw.session.scene.surfaces() {
+            if !place.visible || place.slot_id != nako_desktop.TOOL_DOT { continue }
+            let a = place.rect
+            if ui.engine.clip_to(place.clip, a) != a { continue }
+            Js.tool_dot(count, a.x, a.y, a.w, nako_desktop.PRIMARY)
+            count += 1
+        }
+        Js.tool_dots_done(count)
+    }
+}
+
 priv fn take_media(ch: Channels, ask: nako_desktop.MediaAsk) needs { Js } {
     match ask {
         .Open { id, file } => Js.play_open(id.to_f64(), "${nako_desktop.server_on(ch.line).url}${nako_desktop.file_url(file, false)}", if nako_desktop.is_video(file.path) { 1 } else { 0 }),
@@ -264,6 +285,7 @@ priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, nako.native.Window, n
     Js.direct_touch(if m.a.main.modal is .Picture { .. } { 1 } else { 0 })
     let grip = nako_desktop.sheet_grip(m.a.main, mut m.r)
     Js.grip(grip.top, grip.bottom)
+    place_tool_dots(mut m.r)
     let typing = nako_desktop.editing_text(m.a.main)
     if typing != m.typing { m.typing = typing; Js.typing(if typing { 1 } else { 0 }) }
     while ch.asks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }

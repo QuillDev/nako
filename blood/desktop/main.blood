@@ -221,6 +221,7 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
         if reveal_row(mut s, mut lw.session.scene) { changed = true }
         if fade_rows(mut s, lw.session.scene) { changed = true }
         if run_bars(mut s, mut lw.session.scene) { changed = true }
+        pulse_visible_tools(mut s, mut lw)
         if changed { ask_pictures(mut s) }
     }
     changed
@@ -651,6 +652,7 @@ pub fn sheet_grip(s: State, mut r: ui.app.Runner<Win, Msg>) -> Grip {
 
 /// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
 priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako.native.Mobile } {
+    a.main.hidden = nako.native.Mobile.front() == 0
     let direct = a.main.modal is .Picture { .. }
     if direct != k.direct { k.direct = direct; nako.native.Mobile.direct_touch(if direct { 1 } else { 0 }) }
     let typing = editing_text(a.main)

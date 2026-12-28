@@ -698,7 +698,7 @@ pub layer SlackAgent.Local(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, j
         if !ended { std.sys.Stdio.eprintln("slack: a turn stopped because the database failed") }
     }
     fn begin_reply(id: str, event: Option<ChatEvent>) -> Option<ReplyWork> { (try start_reply(setup.reach, id, event)).ok() ?? .None }
-    fn judge_setup(chat: str, session: str, rules: str, hide: bool) -> Option<JudgeSetup> { (try judge_setup(setup.reach, chat, session, rules, hide)).ok() ?? .None }
+    fn judge_setup(source: str, chat: str, session: str, hide: bool, rules: str) -> Option<JudgeSetup> { (try judge_setup(setup.reach, source, chat, session, hide, rules)).ok() ?? .None }
     fn end_reply(d: ReplyDraft, text: Option<str>, event: Option<ChatEvent>) -> bool { finish_reply(setup.reach.home, d, text, event) ?? false }
 }
 

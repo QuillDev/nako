@@ -28,7 +28,7 @@ nako config set slack.coworker_access true --profile default
 
 Set `slack.chat_preset` to a preset ID to use a different model in Slack chats only. Portal and Discord keep `slack.team_preset`.
 
-Portal checks its own membership. Slack requires verified internal members in DMs or unshared channels and threads. Set `slack.work_channels` to restrict channels (`[]` allows DMs only). Channel checks need `channels:read` or `groups:read`. Discord supports DMs and addressed guild messages. Group DMs don't grant workspace access. [Slack drafts and thread links](slack-and-github.md) have separate rules.
+Portal checks its own membership. Slack requires verified internal members in DMs or unshared channels and threads. Set `slack.work_channels` to restrict channels (`[]` allows DMs only). Channel checks need `channels:read` or `groups:read`. Discord supports DMs and addressed guild messages. Set `platforms.discord.extra.free_response_channels` to a list of channel ID strings to let admitted people ask without tagging there. The Slack judge uses recent messages in that channel to decide whether to respond. If it cannot decide, Nako stays quiet. Explicit tags skip the judge. Group DMs don't grant workspace access. [Slack drafts and thread links](slack-and-github.md) have separate rules.
 
 Workspace requests use the owner's configured model. Review the shared voice above `<!-- owner only below -->` in `SOUL.md` and the shared parts of channel prompts. Without the marker, Nako uses its default voice and the entire channel prompt. Notes in `platform_hints.slack.append` and `platform_hints.portal.append` reach teammates only above the same marker, and stay private without it.
 

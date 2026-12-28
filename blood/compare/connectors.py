@@ -45,7 +45,7 @@ NEEDS = {"auth.test": [], "apps.connections.open": [], "users.info": ["user"], "
 uploads = []; forms = []; fetched = []; held = {}
 FORM = {"files.getUploadURLExternal", "files.info", "users.info", "conversations.info", "conversations.members", "conversations.history", "conversations.replies"}
 SHAPES = {"filename": r"[^/]+", "length": r"[1-9]\d*", "channel_id": r"[CDG][A-Z0-9]+", "file": r"F[A-Z0-9]+", "channel": r"[CDG][A-Z0-9]+", "user": r"[UW][A-Z0-9]+", "users": r"[UW][A-Z0-9]+", "limit": r"[1-9]\d{0,2}", "name": r"[a-z0-9_+-]+", **dict.fromkeys(["ts", "thread_ts", "timestamp", "latest", "oldest"], r"\d{1,12}\.\d{1,6}")}
-left = set(); rejected = []; said_there = {}; lookups = []; history = {}; judged = []; went = []; slow_posts = set()
+left = set(); rejected = []; said_there = {}; lookups = []; history = {}; judged = []; went = []; slow_posts = set(); discord_eyes = []
 def slack_fault(method, kind, raw):
     """The body Slack would read, and its error for a call it would turn down."""
     form = kind.startswith("application/x-www-form-urlencoded")
@@ -101,6 +101,12 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.answer({"id": str(9000 + n)})
         with lock: went.append((self.path, self.headers.get("authorization"), json.loads(raw).get("model")))
         self.model(json.loads(raw))
+    def eyes(self):
+        m = re.fullmatch(r"/discord/channels/(101|102|105)/messages/(\d+)/reactions/%F0%9F%91%80/@me", self.path)
+        if not m or self.headers.get("authorization") != "Bot fake-discord": rejected.append((self.command, self.path)); return self.answer({"message": "Unknown"}, 404)
+        with lock: discord_eyes.append((self.command, m[2]))
+        self.answer(None, 204)
+    do_PUT = do_DELETE = eyes
     def slack(self, method, body):
         if method == "chat.postMessage" and body.get("text") in slow_posts: time.sleep(2)
         with lock: slack.append((method, body, self.headers["authorization"])); n = len(slack)
@@ -235,6 +241,7 @@ try:
     work = [b for b in asked if any(t.get("name") == "return_result" for t in b.get("tools") or [])]; check("the work ran privately on the owner's model", {b["model"] for b in work} == {"owner-model"} and not any("Handed back" in t for _, _, t in posts()), [[b["model"] for b in asked], posts()])
 
     socks["discord"].tell({"op": 0, "s": 2, "t": "MESSAGE_CREATE", "d": {"id": "7001", "channel_id": "101", "content": "zdiscord today?", "author": {"id": "202", "username": "sky"}}}); until("the Discord answer", lambda: discord)
+    until("the eyes to clear", lambda: ("DELETE", "7001") in discord_eyes); check("a Discord message carries the eyes until it is answered", discord_eyes == [("PUT", "7001"), ("DELETE", "7001")], discord_eyes)
     check("a teammate in Discord is answered once, under their message", len(discord) == 1 and discord[0][0] == "Bot fake-discord" and discord[0][1:2] == ("101",) and discord[0][2]["content"] == "7 parcels" and discord[0][2]["message_reference"]["message_id"] == "7001", discord)
 
     def answered(platform, id, user, reply, bot): return [tuple(x) for x in db("select kind, detail, coalesce(message_id, target_id), user_id from platform_events where platform = ? and (message_id = ? or (message_id is null and target_id = ?) or message_id = ?) order by id", platform, id, id, reply)] == [("message", None, id, user), ("decision", "turn", id, user), ("sent", None, reply, bot), ("decision", "replied", reply, None)]

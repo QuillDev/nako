@@ -46,7 +46,12 @@ pub layer DiscordWeb.Http(api: str, token: str, files: str, secure: nako_agent.m
     fn send(method: str, path: str, body: str) -> DiscordReply fails { Refused } {
         if !may_carry(secure, api, DISCORD_API) { fail Refused { why: "Discord must go over https or through a proxy on this machine" } }
         try {
-            let req = if method == "GET" { http.ClientRequest.get("$api$path") } else { http.ClientRequest.post("$api$path").with_text_body(body) }
+            let req = match method {
+                "GET" => http.ClientRequest.get("$api$path"),
+                "PUT" => http.ClientRequest.put("$api$path").with_text_body(body),
+                "DELETE" => http.ClientRequest.delete("$api$path"),
+                _ => http.ClientRequest.post("$api$path").with_text_body(body),
+            }
             let ready = req.with_header("Content-Type", "application/json")?.with_header("Authorization", "Bot $token")?.with_header("User-Agent", DISCORD_AGENT)?.with_timeout(http.ClientTimeout { total_ms: 30_000 })
             let res = ChatWire.ask(ready)?
             discord_reply(res)?
@@ -58,7 +63,8 @@ pub layer DiscordWeb.Http(api: str, token: str, files: str, secure: nako_agent.m
     }
 }
 
-pub struct DiscordReplyJob { pub chat: str, pub reply_to: str, pub done: SlackDone }
+/// `seen` holds the messages whose eyes reaction comes off with this answer.
+pub struct DiscordReplyJob { pub chat: str, pub reply_to: str, pub done: SlackDone, pub seen: Vec<str> = [] }
 
 pub enum DiscordAsk {
     Begin { event: std.json.Value, edit: bool },
@@ -66,6 +72,8 @@ pub enum DiscordAsk {
     /// The plan again, now with its files.
     Take { plan: DiscordPlan },
     Current { chat: str },
+    /// Whether a message still waits for its answer.
+    Running { id: str },
     AdmissionMay { job: AdmissionJob },
     AdmissionDone { job: AdmissionJob, sent: bool },
     /// Answers with the person's access, which every later step must find unchanged.
@@ -92,13 +100,13 @@ pub enum DiscordAsk {
     FinishReply { job: ReplyJob, draft: ReplyDraft, text: Option<str> },
 }
 
-pub enum DiscordAnswer { No, Yes, AskPlace { m: DiscordMessage, token: str, team: bool }, Started { chat: str }, Fetch { plan: DiscordPlan }, Draft { work: ReplyWork }, Account { id: str }, Voter { token: str } }
+pub enum DiscordAnswer { No, Yes, AskPlace { m: DiscordMessage, token: str, team: bool }, Started { chat: str, id: str }, Fetch { plan: DiscordPlan }, Draft { work: ReplyWork }, Account { id: str }, Voter { token: str } }
 
 /// Reaches the database thread. A refusal stops the message.
 pub shareable service DiscordDesk { fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused }; }
 
 /// `joined` is set for a message that joined a running turn instead of starting one.
-priv struct DiscordRun { chat: str, reply_to: str, joined: bool = false }
+priv struct DiscordRun { chat: str, reply_to: str, joined: bool = false, seen: Vec<str> = [] }
 
 pub struct DiscordState { pub bot: str, pub my_account: str, runs: Map<str, DiscordRun> = Map.new(), count: u64 = 0,
     /// Chats where returned findings are being written up, and the messages waiting for that.
@@ -164,10 +172,10 @@ priv fn launch_discord(mut s: DiscordState, p: DiscordPlan, session: str, accept
     // Saved first, because a turn that is refused at once is already done.
     s.runs.insert(id.clone(), DiscordRun { chat: p.chat.clone(), reply_to: p.m.id.clone() })
     let took = accept(task)
-    if took is .Ok(how) && how is .Started { return .Started { chat: p.chat.clone() } }
+    if took is .Ok(how) && how is .Started { return .Started { chat: p.chat.clone(), id: p.m.id.clone() } }
     if took is .Ok(how) && how is .Queued {
         s.runs.insert(id.clone(), DiscordRun { chat: p.chat.clone(), reply_to: p.m.id.clone(), joined: true })
-        return .Yes
+        return .Started { chat: p.chat.clone(), id: p.m.id.clone() }
     }
     let _ = s.runs.remove(id)
     if took is .Err(e) { fail Refused { why: e.why.clone() } }
@@ -191,6 +199,8 @@ priv fn discord_request_current(data: AccessData, s: DiscordState, o: RequestOri
 }
 
 priv fn is_discord_busy(s: DiscordState, chat: str) -> bool { s.writing.contains(chat) || s.posting.contains(chat) || s.runs.values().any({ r => r.chat == chat }) }
+
+priv fn is_discord_running(s: DiscordState, id: str) -> bool { s.runs.values().any({ r => r.reply_to == id }) }
 
 priv enum DiscordClaim { Wait, Block, Take }
 
@@ -254,6 +264,7 @@ pub fn answer_discord_ask(mut s: DiscordState, ask: DiscordAsk) -> DiscordAnswer
         .Voted { reaction, token, text } => { save_discord_vote(s, reaction, token, text)?; .Yes }
         .Deleted { event } => { log_discord_delete(event)?; .Yes }
         .Current { chat } => if discord_chat_current(s.my_account, chat)? { .Yes } else { .No },
+        .Running { id } => if is_discord_running(s, id) { .Yes } else { .No },
         .Sent { chat, id, text } => {
             log_event(LogEvent { platform: "discord", kind: "sent", channel: chat_channel(chat).clone(), message_id: .Some(id.clone()), user_id: .Some(s.bot.clone()), text: .Some(text.clone()) })?
             .Yes
@@ -302,8 +313,12 @@ pub fn finish_discord(mut s: DiscordState, done: SlackDone) -> Option<DiscordRep
 
 priv fn end_discord_run(mut s: DiscordState, done: SlackDone) -> Option<DiscordRun> {
     let run = match done.back { .Some(b) => DiscordRun { chat: b.chat.clone(), reply_to: (b.thread ?? "").clone() }, .None => s.runs.remove(done.id) ?? return .None }
+    if done.back is .None { run.seen.push(run.reply_to.clone()) }
     // Once the turn is over, no message that joined it waits for an answer.
-    if !done.more && !s.runs.values().any({ r => r.chat == run.chat && !r.joined }) { s.runs.retain { _, r => r.chat != run.chat } }
+    if !done.more && !s.runs.values().any({ r => r.chat == run.chat && !r.joined }) {
+        for r in s.runs.values() { if r.chat == run.chat { run.seen.push(r.reply_to.clone()) } }
+        s.runs.retain { _, r => r.chat != run.chat }
+    }
     s.requests_due = true
     .Some(run)
 }
@@ -311,7 +326,7 @@ priv fn end_discord_run(mut s: DiscordState, done: SlackDone) -> Option<DiscordR
 priv fn discord_answer(run: DiscordRun, done: SlackDone, source: str, chat: Option<str>, user: Option<str>) -> Option<DiscordReplyJob> {
     let at = parse_discord_chat(run.chat) ?? return .None
     if source != "discord" || (chat ?? "") != run.chat || (user ?? "") != at.user { return .None }
-    .Some(DiscordReplyJob { chat: run.chat.clone(), reply_to: run.reply_to.clone(), done: done.clone() })
+    .Some(DiscordReplyJob { chat: run.chat.clone(), reply_to: run.reply_to.clone(), done: done.clone(), seen: run.seen.clone() })
 }
 
 priv fn send_discord_post(path: str, body: str, files: Vec<ChatFile>) -> Result<DiscordReply, Refused> needs { DiscordWeb } {
@@ -368,6 +383,23 @@ priv fn post_discord_with(chat: str, reply_to: str, text: str,
     ids
 }
 
+priv fn discord_eyes(method: str, chat: str, id: str) needs { DiscordWeb, std.sys.Clock } fails { Refused } {
+    for _ in 0..5 {
+        let r = DiscordWeb.send(method, "/channels/${chat_channel(chat)}/messages/$id/reactions/%F0%9F%91%80/@me", "")?
+        if r.status == 429 { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(r.retry_after, 60_000).to_i64())); continue }
+        if r.status < 200 || r.status >= 300 { fail Refused { why: "Discord answered HTTP ${r.status} to an eyes reaction" } }
+        return
+    }
+    fail Refused { why: "Discord stayed rate limited" }
+}
+
+/// Shows that a message is being worked on, until `reply_discord` answers it.
+priv fn mark_discord(chat: str, id: str) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    discord_eyes("PUT", chat, id)?
+    // A quick answer can come before the eyes do.
+    if !(DiscordDesk.ask(.Running { id: id.clone() })? is .Yes) { discord_eyes("DELETE", chat, id)? }
+}
+
 /// Takes one Discord message from arrival to a started turn.
 pub fn handle_discord(event: std.json.Value, edit: bool) needs { DiscordWeb, DiscordDesk, ChatImages, std.sys.Clock } fails { Refused } {
     let next = DiscordDesk.ask(.Begin { event: event.clone(), edit })?
@@ -377,13 +409,18 @@ pub fn handle_discord(event: std.json.Value, edit: bool) needs { DiscordWeb, Dis
         next = DiscordDesk.ask(.Place { m: m.clone(), token: token.clone(), team, place })?
     }
     if next is .Fetch { plan } { next = DiscordDesk.ask(.Take { plan: DiscordPlan { got: .Some(take_discord_files(plan)), ..plan.clone() } })? }
-    if next is .Started { chat } { let _ = try discord_write(chat, "/channels/${chat_channel(chat)}/typing", "", []) }
+    if next is .Started { chat, id } {
+        let _ = try discord_write(chat, "/channels/${chat_channel(chat)}/typing", "", [])
+        mark_discord(chat, id)?
+    }
 }
 
 /// Posts a finished turn's answer. Only the owner's own DM sees why a turn failed.
 pub fn reply_discord(job: DiscordReplyJob) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
-    reply_discord_with(job, { a => try DiscordDesk.ask(a) },
-        { url, payload, attachments => send_discord_post(url, payload, attachments) }, { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) })?
+    let sent = try reply_discord_with(job, { a => try DiscordDesk.ask(a) },
+        { url, payload, attachments => send_discord_post(url, payload, attachments) }, { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) })
+    for id in job.seen { let _ = try discord_eyes("DELETE", job.chat, id) }
+    sent?
 }
 
 priv fn reply_discord_with(job: DiscordReplyJob,
@@ -430,7 +467,7 @@ pub fn write_discord_reply(job: ReplyJob) needs { DiscordDesk, ReplyModel, std.s
 
 pub linear struct DiscordCall { ask: DiscordAsk, back: std.sync.Sink<Option<DiscordAnswer>> }
 
-pub enum DiscordWork { Event { event: std.json.Value, edit: bool }, Change { kind: str, event: std.json.Value }, Reply { job: DiscordReplyJob }, Request { job: RequestJob }, Admission { job: AdmissionJob }, Write { job: ReplyJob }, Send { send: HostSend },
+pub enum DiscordWork { Event { event: std.json.Value, edit: bool }, Change { kind: str, event: std.json.Value }, Reply { job: DiscordReplyJob }, Mark { chat: str, id: str }, Request { job: RequestJob }, Admission { job: AdmissionJob }, Write { job: ReplyJob }, Send { send: HostSend },
     /// One worker ends.
     Leave }
 
@@ -509,6 +546,7 @@ pub fn pump_discord(mut s: DiscordState, calls: std.sync.Channel<DiscordCall>, w
         if s.writing.contains(p.chat) { s.waiting.push(p.clone()); continue }
         let started: Option<DiscordAnswer> = try start_discord(mut s, p)
         if started is .None { std.sys.Stdio.eprintln("discord: a waiting message couldn't start") }
+        if started is .Some(how) && how is .Started { chat, id } { let _ = work.send(DiscordWork.Mark { chat: chat.clone(), id: id.clone() }) }
     }
     if (try send_discord_requests(mut s, work)) is .Err(_) { std.sys.Stdio.eprintln("discord: owner answers couldn't be read") }
 }
@@ -516,7 +554,7 @@ pub fn pump_discord(mut s: DiscordState, calls: std.sync.Channel<DiscordCall>, w
 /// Takes Discord work until the channel closes.
 pub fn work_discord(work: std.sync.Channel<DiscordWork>) needs { DiscordWeb, DiscordDesk, ChatImages, ReplyModel, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState } {
     while (try work.recv()).ok() is .Some(item) {
-        let ran = match item { .Leave => return, .Event { event, edit } => try handle_discord(event, edit), .Change { kind, event } => try handle_discord_change(kind, event), .Reply { job } => try reply_discord(job), .Request { job } => try post_discord_request(job), .Admission { job } => try send_discord_admission(job), .Write { job } => try write_discord_reply(job), .Send { send } => try send_host_discord(send) }
+        let ran = match item { .Leave => return, .Event { event, edit } => try handle_discord(event, edit), .Change { kind, event } => try handle_discord_change(kind, event), .Reply { job } => try reply_discord(job), .Mark { chat, id } => try mark_discord(chat, id), .Request { job } => try post_discord_request(job), .Admission { job } => try send_discord_admission(job), .Write { job } => try write_discord_reply(job), .Send { send } => try send_host_discord(send) }
         if ran is .Err(e) { std.sys.Stdio.eprintln("discord: ${e.why}") }
         if item is .Event { .. } | .Change { .. } { let _ = try DiscordDesk.ask(.Handled) }
         if item is .Reply { job } { let _ = try DiscordDesk.ask(.Settled { job: job.clone() }) }

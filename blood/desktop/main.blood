@@ -608,7 +608,7 @@ priv fn over_strip(mut r: ui.app.Runner<Win, Msg>) -> bool {
     let over = false
     if move leased is .Some(lw) {
         defer r.restore_slot(slot, move lw)
-        if lw.session.scene.scroll_range(lw.session.scene.eph.pointer_x, lw.session.scene.eph.pointer_y) is .Some(range) { over = range.across && range.most > 0.0 }
+        over = nako.ui.over_strip(lw.session.scene)
     }
     over
 }

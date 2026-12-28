@@ -287,7 +287,7 @@ priv fn tile_size(b: Block) -> ui.Size { if b.body is .User { .. } { ui.Size { w
 /// Tiles in one line, cut off where the room ends. On a phone a finger slides it.
 pub fn draw_strip(s: State, mut v: ui.View<Msg>, key: str, line: ui.Box, tiles: |mut ui.View<Msg>| -> ()) {
     if s.on_phone {
-        v.scroll(key, ui.Box { h: line.h, style: v.style(ui.Style { scroll_x: true }) }) { mut v => v.row("line", ui.Box { w: .Hug, ..line }) { mut v => tiles(mut v) } }
+        nako.ui.strip(mut v, key, line) { mut v => tiles(mut v) }
     } else {
         v.row(key, ui.Box { style: v.style(ui.Style { clip_children: true }), ..line }) { mut v => tiles(mut v) }
     }

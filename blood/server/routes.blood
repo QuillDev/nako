@@ -5,7 +5,7 @@ namespace nako_server
 pub enum Route {
     PeerCall, DriveChanged, DriveEvent, ReviewEvent, Health, Sessions, Open, Create, Send, SendNow, Stop, Archive, Delete, Pin, Snooze, Title, Command, Answer, Me, Search, Ws,
     Groups, NewGroup, Overview, EditGroup, RemoveGroup, Spawn, Broadcast, ArchiveIdle, SetGroup, SetMeta,
-    LoginOptions, LoginFinish, RegisterOptions, RegisterFinish, Logout, DesktopLink, DesktopSession, Passkeys, RemovePasskey, SetName,
+    LoginOptions, LoginFinish, RegisterOptions, RegisterFinish, Logout, SiteCheck, SiteLink, DesktopLink, DesktopSession, Passkeys, RemovePasskey, SetName,
     Errors, Timings, Timeline, Votes, Vote, Inbox, PushSubscribe, Picks, SavePreset, RemovePreset, ToggleFavorite,
     Location, ReportLocation, ClearLocation, Log, LogFilters, LogMessage, LogContext,
     MachineLoad, Voice, PutVoice, RemoveVoice, VoiceActive, VoiceSpeed, VoiceClip, Speak, VoiceOptions, File, Docs, DocItem, DocAsset, DocSearch, ModuleFile, ModuleSpeak,
@@ -27,7 +27,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 215] = [
+priv const ROUTES: [(http.Method, str, Route); 217] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -65,6 +65,8 @@ priv const ROUTES: [(http.Method, str, Route); 215] = [
     (.Post, "/api/register/options", .RegisterOptions),
     (.Post, "/api/register/finish", .RegisterFinish),
     (.Post, "/api/logout", .Logout),
+    (.Get, "/api/sites/check", .SiteCheck),
+    (.Get, "/api/sites/link", .SiteLink),
     (.Post, "/api/desktop/link", .DesktopLink),
     (.Get, "/api/desktop/session", .DesktopSession),
     (.Get, "/api/passkeys", .Passkeys),
@@ -467,7 +469,7 @@ pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error
     if by.account.role == "owner" { return }
     let role = nako_agent.db.get_kv("portal:role:${by.account.account_id}")? ?? ""
     if role != by.account.role { fail Refused { status: 403, message: "Account access changed" } }
-    if !(member_chats(route) || is_work_route(route) || route is .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
+    if !(member_chats(route) || is_work_route(route) || route is .SiteLink | .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
 }
 
 priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
@@ -484,6 +486,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         if !has_token(req, token) { fail Refused { status: 404, message: "" } }
         return .Reply(answer_local(route, req, realm, site)?)
     }
+    if route is .SiteCheck | .SiteLink { return .Reply(answer_site(route, req, realm, site)?) }
     let caller = caller_of(req, token, site)?
     match route {
         .Me => return .Reply(json_reply(who_is(caller, site)?)),
@@ -559,7 +562,7 @@ pub fn answer_waiting(f: FileWait, realm: std.sync.Shared<std.sync.Mutex<Realm>>
 }
 
 /// Whether a route may change something, here or in another program. These GETs do too.
-priv fn changes(at: u64) -> bool { !(ROUTES[at].0 is .Get) || ROUTES[at].2 is .DesktopSession | .McpCallback | .ErpCallback | .GoogleCallback }
+priv fn changes(at: u64) -> bool { !(ROUTES[at].0 is .Get) || ROUTES[at].2 is .SiteLink | .SiteCheck | .DesktopSession | .McpCallback | .ErpCallback | .GoogleCallback }
 
 pub fn route_of(meta: http.RequestMeta) -> Route { ROUTES[meta.route_id.to_u64()].2 }
 

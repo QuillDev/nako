@@ -23,6 +23,7 @@ pub struct SignIns {
     priv ceremonies: Map<str, Ceremony>,
     priv handoffs: Map<str, Handoff>,
     priv opening: Map<u64, SocketLogin>,
+    priv sites: SiteSessions = SiteSessions {},
     priv next_opening: u64,
 }
 

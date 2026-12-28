@@ -101,3 +101,33 @@ In the owner's **Requests** inbox, inspect the request and audience before decid
 - **Exact proposals** for merges, deployments, production changes or payments are text only and expire after 24 hours. Accepting records a decision. Verify and perform the action manually in the target service.
 
 No decision changes the requester's permissions. Check the original destination before retrying an unconfirmed delivery.
+
+## Sign in with Nako on another site
+
+Use a dedicated HTTPS host per site. Put a private `sites.json` beside the Portal database (`NAKO_BLOOD_PORTAL_DB`). List exact lowercase hostnames, without schemes or ports, and Portal account IDs from the owner’s `/api/users` response. No wildcard, owner or admin override. For example:
+
+```json
+[{"host":"preview.example.test","accounts":["default","example-member-id"]}]
+```
+
+Point `NAKO_BLOOD_ORIGIN` at the HTTPS Portal. Gate every request, including `/_nako/return/*`, before any application handler. For example, with Caddy and loopback-only listeners:
+
+```caddyfile
+preview.example.test {
+    route {
+        forward_auth 127.0.0.1:9000 {
+            uri /api/sites/check
+            header_up Host preview.example.test
+            header_up -Authorization
+        }
+        reverse_proxy 127.0.0.1:9001 {
+            header_up -Cookie
+            header_up -Authorization
+        }
+    }
+}
+```
+
+The first port serves Portal, the second serves the app. Preserve the original method and URI as Caddy’s `forward_auth` does. Keep callback URLs out of logs. This is an access check, not an identity header or CSRF protection. Keep the app’s own origin checks and disable shared caching.
+
+Portal uses its usual passkey page, then returns a single-use code bound to that browser and host for two minutes. The site gets a separate host-only cookie valid for up to eight hours or until the server restarts. Every request rechecks the Portal login, membership and file. Remove the ID or host to deny the next request. This doesn’t disconnect already open streams.

@@ -60,12 +60,17 @@ addEventListener('hashchange', () => { if (isAuth(location.hash)) location.reloa
 
 /** Settles who is signed in, and any sign-in the address asks for. The app starts once this returns. */
 export async function settle() {
-  const hash = location.hash, app = hash.startsWith('#/desktop?'), setup = hash.startsWith('#setup=') ? new URLSearchParams(hash.slice(1)).get('setup') : ''
+  const site = location.search.startsWith('?nako-site=')
+  const hash = site ? '' : location.hash, app = hash.startsWith('#/desktop?'), setup = hash.startsWith('#setup=') ? new URLSearchParams(hash.slice(1)).get('setup') : ''
   const clear = () => { if (isAuth(hash)) history.replaceState(null, '', location.pathname + location.search) }
   if (setup) await ask('Set up Nako', 'Make a passkey to sign in with on this device.', [['made', 'Create passkey', () => makePasskey(setup)]])
   let me = setup ? { signed_in: true } : await fetch('/api/me', { cache: 'no-store' }).then(r => r.json())
   for (;;) {
     if (!me.signed_in) await ask('Sign in to Nako', app ? 'Sign in here first, then approve the app.' : 'Use your passkey.', [['in', 'Sign in', signIn]], hash === '#signin=failed' ? "That sign-in didn't work. Try again." : '')
+    if (site) {
+      location.replace('/api/sites/link' + location.search)
+      await new Promise(() => {})
+    }
     if (!app) break
     const link = appLink(hash.slice('#/desktop?'.length))
     if (!link) { await ask('This sign-in link is broken', 'Start again from the app.', [['on', 'Open Nako here']]); break }

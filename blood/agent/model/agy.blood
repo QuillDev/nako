@@ -26,7 +26,6 @@ pub struct AgyLive { pub turn: str = "", pub images: Vec<AgyImage> = [], pub ste
 pub struct ToolAsk { pub id: str, pub title: str, pub command: str, pub choices: Vec<str> }
 
 priv const AGY_CLOSED: str = "Antigravity session closed without a response"
-priv const TOOL_LIMIT_NS: u64 = 1_800_000_000_000
 /// The argument that makes this program pass Nako's tools on to Antigravity.
 pub const AGY_TOOLS: str = "agy-tools"
 
@@ -318,9 +317,8 @@ priv fn hear_ask(mut s: AgySession, mut talk: AgyTalk, frame: std.json.Value, ho
     emit(.Ask { ask: ToolAsk { id: ask, title, command: args.encode(), choices } })
 }
 
-/// Passes on the owner's answers. True when there was one.
-priv fn pass_answers(mut s: AgySession, mut talk: AgyTalk, cwd: str, cancel: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.tasks.Tasks, AgyDesk } fails { ModelError } {
-    let some = false
+/// Passes on the owner's answers.
+priv fn pass_answers(mut s: AgySession, mut talk: AgyTalk, cwd: str, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.tasks.Tasks, AgyDesk } fails { ModelError } {
     let i: u64 = 0
     while i < talk.asked.len() {
         let .Some(choice) = AgyDesk.take_answer(talk.asked[i].ask) else { i += 1; continue }
@@ -329,9 +327,7 @@ priv fn pass_answers(mut s: AgySession, mut talk: AgyTalk, cwd: str, cancel: std
         let kept = choice == "thread_read" && a.key != "" && read_key(cwd, a.title, a.args) == a.key
         if kept { s.reads.push(a.key.clone()) }
         settle_ask(mut s, a.frame, a.options, kept || choice == "once", cancel)?
-        some = true
     }
-    some
 }
 
 priv fn end_prompt(talk: AgyTalk, result: std.json.Value, emit: |StreamEvent| -> ()) fails { ModelError } {
@@ -384,21 +380,17 @@ priv fn follow_prompt(mut s: AgySession, mut talk: AgyTalk, mut live: AgyLive, m
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, AgyDesk } fails { ModelError }
 {
     let cwd = match host { .Some(h) => h.context.cwd.clone(), .None => "" }
-    let heard_at = std.sys.Clock.now()
     let steerable = false
     let result: Option<std.json.Value> = .None
     while true {
         if cancel.is_cancelled() { fail stopped_error() }
-        if pass_answers(mut s, mut talk, cwd, cancel)? || talk.asked.len() > 0 || talk.running.len() == 0 { heard_at = std.sys.Clock.now() }
-        // A quiet command is left to think. Only a tool that never finishes ends the turn.
-        if std.sys.Clock.now() - heard_at > TOOL_LIMIT_NS { fail claude_error("Antigravity tool call ran longer than 30 minutes") }
+        pass_answers(mut s, mut talk, cwd, cancel)?
         if steerable && sent.is_none() {
             let busy = result.is_some() || talk.asked.len() > 0
             let refused = send_steer(mut s, live, busy, mut sent, cancel)?
             if refused != "" { emit(.SteerSent { id: refused, fate: .Refused }) }
         }
         let .Some(frame) = hear_agy(mut s, 50_000_000)? else { continue }
-        heard_at = std.sys.Clock.now()
         let method = field(frame, "method")
         if method == "session/request_permission" { hear_ask(mut s, mut talk, frame, host, cancel) { e => emit(e) }?; continue }
         if method == "session/update" {

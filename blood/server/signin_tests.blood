@@ -40,3 +40,37 @@ test "a setup link adds one passkey, and removing the passkey ends its sign-ins"
     let login = LoginRow { credential_id: new.key.id.clone(), expires_at: 90.0 }
     assert login_credential(.Some(login), 60.0) == .Some([1]) && login_credential(.None, 60.0).is_none()
 }
+
+test "site access is exact and a signed-in account loses access when delisted" {
+    let raw = """
+        [{"host":"a.example.test","accounts":["member"]},{"host":"b.example.test","accounts":["default"]}]
+        """
+    let portal = "portal.example.test"
+    let member = Caller { account: Account { account_id: "member", role: "admin", name: "Example" }, credential: [1], login: "login" }
+    let a = registered_site(raw, "a.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
+    let b = registered_site(raw, "b.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
+    assert (site_login(a, member) ?? "") == "login"
+    assert (try site_login(a, Caller { login: "", ..member.clone() })).is_err()
+    assert (try site_login(b, member)).is_err()
+    assert (try site_login(SiteAccess { host: a.host.clone(), accounts: ["other"] }, member)).is_err()
+    assert (try registered_site(raw, "a.example.test.invalid", portal)).is_err()
+    assert (try registered_site("", "a.example.test", portal)).is_err()
+    assert site_path("//other.example.test/") == "/"
+    assert site_path("/\\other.example.test/") == "/"
+    assert site_path("/folder/?a=1") == "/folder/?a=1"
+}
+
+test "only the initiating browser on the right site can exchange a code, once, for a time-limited site login" {
+    let s = SiteSessions {}
+    for key in ["wrong browser", "wrong site", "old", "valid"] { issue_site_code(mut s, key, "a.example.test", "login", "proof", 10.0) }
+    assert redeem_site_code(mut s, "wrong browser", "a.example.test", "another", 11.0).is_none()
+    assert redeem_site_code(mut s, "wrong site", "b.example.test", "proof", 11.0).is_none()
+    assert redeem_site_code(mut s, "old", "a.example.test", "proof", 400.0).is_none()
+    let login = redeem_site_code(mut s, "valid", "a.example.test", "proof", 11.0) ?? ""
+    assert login == "login"
+    assert redeem_site_code(mut s, "valid", "a.example.test", "proof", 12.0).is_none()
+    open_site_session(mut s, "key", "a.example.test", login, 11.0)
+    assert find_site_session(s, "key", "a.example.test", 12.0) == .Some("login")
+    assert find_site_session(s, "key", "b.example.test", 12.0).is_none()
+    assert find_site_session(s, "key", "a.example.test", 86411.0).is_none()
+}

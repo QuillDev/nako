@@ -1,0 +1,112 @@
+/// A reverse proxy asks Portal before serving a site. Only Portal sees the passkey login.
+namespace nako_server
+
+@derive(std.Json)
+priv struct SiteAccess { host: str, accounts: Vec<str> }
+
+priv const SITE_SECONDS: u64 = 28_800
+priv const CALLBACK: str = "/_nako/return/"
+priv const START_COOKIE: str = "__Host-nako-start"
+priv const SITE_COOKIE: str = "__Host-nako-site"
+
+priv struct SiteGrant { host: str, login: str, expires: f64, challenge: str = "" }
+priv struct SiteSessions { codes: Map<str, SiteGrant> = Map.new(), sessions: Map<str, SiteGrant> = Map.new() }
+
+priv fn registered_site(raw: str, host: str, portal: str) -> SiteAccess fails { Refused } {
+    if host == portal || host.len() > 253 || !nako_gateway.text_matches(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host) { fail forbidden() }
+    for entry in std.json.decode<Vec<SiteAccess>>(raw) ?? [] {
+        if entry.host == host && !entry.accounts.is_empty() { return entry.clone() }
+    }
+    fail forbidden()
+}
+
+priv fn site_login(access: SiteAccess, by: Caller) -> str fails { Refused } {
+    if by.login == "" || !access.accounts.contains(by.account.account_id) { fail forbidden() }
+    by.login.clone()
+}
+
+priv fn issue_site_code(mut s: SiteSessions, key: str, host: str, login: str, challenge: str, now: f64) {
+    s.codes.retain { _, grant => grant.expires > now }
+    s.codes.insert(key.clone(), SiteGrant { host: host.clone(), login: login.clone(), expires: now + HANDOFF_SECONDS, challenge: challenge.clone() })
+}
+
+priv fn redeem_site_code(mut s: SiteSessions, key: str, host: str, challenge: str, now: f64) -> Option<str> {
+    let grant = s.codes.remove(key) ?? return .None
+    if grant.host != host || grant.expires <= now || grant.challenge != challenge { return .None }
+    .Some(grant.login.clone())
+}
+
+priv fn open_site_session(mut s: SiteSessions, key: str, host: str, login: str, now: f64) {
+    s.sessions.retain { _, grant => grant.expires > now }
+    s.sessions.insert(key.clone(), SiteGrant { host: host.clone(), login: login.clone(), expires: now + SITE_SECONDS.to_f64() })
+}
+
+priv fn find_site_session(s: SiteSessions, key: str, host: str, now: f64) -> Option<str> {
+    let grant = s.sessions.lookup(key) ?? return .None
+    if grant.host != host || grant.expires <= now { return .None }
+    .Some(grant.login.clone())
+}
+
+priv fn site_redirect(place: str, name: str, value: str, seconds: u64) -> http.Response {
+    let options = http.CookieOptions { secure: true, same_site: .Lax, max_age: .Some(seconds) }
+    go_to(place).with_added_header("Set-Cookie", http.Cookie.format(name, value, options) ?? "")
+}
+
+/// Keep the original path on the requesting host, bound to the random browser proof.
+priv fn site_path(uri: str) -> str {
+    if uri.len() > 2048 || !uri.starts_with("/") || uri.starts_with("//") || uri.contains("\\") { return "/" }
+    for i in 0..uri.len() { if uri.byte(i) < 33 || uri.byte(i) > 126 { return "/" } }
+    uri.clone()
+}
+
+priv fn answer_site(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, Refused, std.os.Errno }
+{
+    let host = req.header("Host") ?? ""
+    let linking = route is .SiteLink
+    if !is_https(site) || (linking && host != site.own_host) { fail forbidden() }
+    let target = if linking { query_value(req, "nako-site") ?? "" } else { host.clone() }
+    let access = registered_site(std.sys.Fs.read_text("${site.portal_dir}/sites.json") ?? "", target, site.own_host)?
+    let now = nako_agent.db.now()
+    if linking {
+        let challenge = query_value(req, "challenge") ?? ""
+        if !is_proof(challenge) { fail forbidden() }
+        let by = caller_of(req, "", site)? ?? fail sign_in_first()
+        check_member(.SiteLink, by)?
+        let login = site_login(access, by)?
+        let code = random_token(32)?
+        realm.with_mutex { mut r => issue_site_code(mut r.signins.sites, code, target, login, challenge, now) }
+        return go_to("https://$target$CALLBACK$code")
+    }
+
+    let uri = req.header("X-Forwarded-Uri") ?? fail forbidden()
+    let cookies = req.header("Cookie") ?? ""
+    let returning = uri.starts_with(CALLBACK)
+    let start = http.Cookie.get(cookies, START_COOKIE) ?? ""
+    let saved = if returning {
+        let code = uri[CALLBACK.len()..].clone()
+        if !is_proof(code) || start == "" { fail forbidden() }
+        let challenge = b64url(std.crypto.sha256(std.bytes.of_str(start)))
+        realm.with_mutex { mut r => redeem_site_code(mut r.signins.sites, code, host, challenge, now) }
+    } else {
+        let key = nako_gateway.sha256_hex(http.Cookie.get(cookies, SITE_COOKIE) ?? "")
+        realm.with_mutex { mut r => find_site_session(r.signins.sites, key, host, now) }
+    }
+    if saved is .Some(login) {
+        let caller = caller_by(Proof { bearer: "", login: login.clone() }, "")?
+        if caller is .Some(by) {
+            check_member(.SiteLink, by)?
+            let _ = site_login(access, by)?
+            if !returning { return http.Response.empty(204) }
+            let token = random_token(32)?
+            let key = nako_gateway.sha256_hex(token)
+            realm.with_mutex { mut r => open_site_session(mut r.signins.sites, key, host, login, now) }
+            let path = std.text.from_utf8(unb64url(start.split(".").get_cloned(1) ?? "")?) ?? "/"
+            return site_redirect("https://$host${site_path(path)}", SITE_COOKIE, token, SITE_SECONDS)
+        }
+    }
+    if returning || req.header("X-Forwarded-Method") != .Some("GET") { fail sign_in_first() }
+    let proof = "${random_token(32)?}.${b64url(std.bytes.of_str(site_path(uri)))}"
+    let challenge = b64url(std.crypto.sha256(std.bytes.of_str(proof)))
+    site_redirect("${site.web_origin()}/?nako-site=$host&challenge=$challenge", START_COOKIE, proof, 300)
+}

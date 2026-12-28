@@ -20,7 +20,7 @@ pub struct Player {
     pub loud: f32 = 1.0,
     pub muted: bool = false,
     pub menu: bool = false,
-    pub picture: Option<Picture> = .None,
+    pub picture: Option<nako.ui.Image> = .None,
 }
 
 pub enum MediaAsk {

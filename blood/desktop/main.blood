@@ -110,10 +110,18 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if picker { cmds.focus(ui.Id.root().child("all").child("picker").child("place").child("panel").child("filter-row").child("filter").child("typed")) }
 }
 
+/// The viewer covers the chat. Its circular controls stay above the image.
+priv fn picture_playback(s: State) -> nako.native.ImagePlayback {
+    if s.hidden { return .Paused }
+    if s.modal is .None { return .All }
+    if s.modal is .Picture { .. } && looked(s) is .Some(p) { return .Only(p.id) }
+    .Paused
+}
+
 /// Rebuilds changed messages and breaks them into lines at the window's current width. Returns whether anything changed.
-priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: State, mut w: Widths) -> bool needs { ui.WindowHost, std.sys.Clock, Place } {
+priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: State, mut w: Widths) -> bool needs { nako.native.Window, std.sys.Clock, Place } {
     // A window's pictures go with it.
-    let .Some(slot) = r.find_slot(win) else { s.icons = Map.new(); s.dropped = []; return false }
+    let .Some(slot) = r.find_slot(win) else { s.icons = Map.new(); s.dropped = []; s.images = nako.native.Images {}; return false }
     let leased = r.take_slot(slot)
     let changed = false
     if move leased is .Some(lw) {
@@ -129,30 +137,40 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
         if s.copy is .Some(text) { let _ = lw.sh.clipboard_write(text); s.copied = text.clone(); s.copied_at = std.sys.Clock.now(); s.copy = .None; changed = true }
         // A dialog keeps its check until it closes.
         if s.copied.len() > 0 && s.modal is .None && std.sys.Clock.now() - s.copied_at > COPIED_NS { s.copied = ""; changed = true }
-        while (try s.dropped.pop()).ok() is .Some(id) { lw.sh.release_image(id) }
-        while (try s.arrived.pop()).ok() is .Some(p) {
-            if p.w > 0 && p.h > 0 { s.thumbs.insert(p.path.clone(), thumb_of(p)) }
-            let id = lw.sh.upload_image(p.rgba, p.w.to_u64(), p.h.to_u64())
-            s.pictures.insert(p.path.clone(), Picture { id, w: p.w.to_f32(), h: p.h.to_f32() })
-            redraw_file(mut s, p.path)
+        let cutouts: Vec<ui.Rect> = []
+        if s.in_tab && s.modal is .Picture { .. } {
+            for key in ["close", "save", "find", "previous", "next"] {
+                if lw.session.scene.rect_of(look_id().child(key).child("button")) is .Some(b) { cutouts.push(b) }
+            }
+        }
+        let playback = picture_playback(s)
+        s.images.step(mut lw.sh, mut lw.session.scene, playback, cutouts)
+        while (try s.dropped.pop()).ok() is .Some(id) { s.images.release(mut lw.sh, id) }
+        while (try s.arrived.pop()).ok() is .Some(item) {
+            let (path, p) = move item
+            if p.w > 0 && p.h > 0 { s.thumbs.insert(path.clone(), thumb_of(p)) }
+            let picture = s.images.upload(mut lw.sh, move p)
+            if s.pictures.lookup(path) is .Some(old) && old.animated() { s.dropped.push(old.id) }
+            s.pictures.insert(path.clone(), picture)
+            redraw_file(mut s, path)
             changed = true
         }
         if std.mem.replace(mut s.look.full_px, .None) is .Some(p) {
             if s.look.full is .Some(had) { s.dropped.push(had.id) }
-            s.look.full = .Some(Picture { id: lw.sh.upload_image(p.rgba, p.w.to_u64(), p.h.to_u64()), w: p.w.to_f32(), h: p.h.to_f32() })
+            s.look.full = .Some(s.images.upload(mut lw.sh, move p))
             changed = true
         }
         if std.mem.replace(mut s.film_px, .None) is .Some(f) && s.player is .Some(had) {
             let p = had.clone()
             let old = if p.picture is .Some(x) { x.id } else { ui.ImageId.none() }
-            p.picture = .Some(Picture { id: lw.sh.replace_image(old, f.rgba, f.w.to_u64(), f.h.to_u64()), w: f.w.to_f32(), h: f.h.to_f32() })
+            p.picture = .Some(nako.ui.Image { id: lw.sh.replace_image(old, f.rgba, f.w.to_u64(), f.h.to_u64()), w: f.w.to_f32(), h: f.h.to_f32() })
             s.player = .Some(p)
             changed = true
         }
         while (try s.new_shots.pop()).ok() is .Some(p) {
             let old = if s.shots.lookup(p.path) is .Some(had) { had.id } else { ui.ImageId.none() }
             let id = lw.sh.replace_image(old, p.rgba, p.w.to_u64(), p.h.to_u64())
-            s.shots.insert(p.path.clone(), Picture { id, w: p.w.to_f32(), h: p.h.to_f32() })
+            s.shots.insert(p.path.clone(), nako.ui.Image { id, w: p.w.to_f32(), h: p.h.to_f32() })
             changed = true
             if p.path == SCREEN && s.viewer is .Some(_) { s.dive_dirty = true; s.screen_px = .Some(move p) }
         }
@@ -453,7 +471,7 @@ priv fn turn_renderer(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k: Kept)
 }
 
 /// One turn of the windows' loop. `beside` are the panel's lines. Returns the exit code once it is over.
-pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: Kept) -> Option<u8> needs { ui.WindowHost, std.sys.Clock, Place } {
+pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: Kept) -> Option<u8> needs { nako.native.Window, std.sys.Clock, Place } {
     let going = r.next(mut a,
         { a, mut sh =>
             let s = a.main
@@ -484,7 +502,8 @@ pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut 
     if turn_panel(beside, mut r, mut a) { changed = true }
     if turn_note(mut r, mut a.main, mut k.widths) { changed = true }
     // The loop looks for frames this often, which is every one of a 60 a second video.
-    r.set_idle_wait_ms(if shows_film(a.main) || shows_film(a.beside) { 6 } else { 33 })
+    let wait: u64 = if shows_film(a.main) || shows_film(a.beside) { 6 } else { 33 }
+    r.set_idle_wait_ms(a.main.images.wait_ms(a.beside.images.wait_ms(wait)))
     if changed { r.invalidate_all() }
     k.bottom = follow_newest(mut r, Win.Main, mut a.main, k.bottom)
     a.kept.bottom = follow_newest(mut r, Win.Panel, mut a.beside, a.kept.bottom)
@@ -494,7 +513,7 @@ pub fn turn_window(l: Lines, beside: Lines, mut r: ui.app.Runner<Win, Msg>, mut 
 priv fn shows_film(s: State) -> bool { s.player is .Some(p) && p.on && is_video(p.file.path) || s.viewer is .Some(_) }
 
 /// One turn of the app in `win`. Returns whether anything changed.
-priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: State, mut k: Kept) -> bool needs { ui.WindowHost, std.sys.Clock, Place } {
+priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: State, mut k: Kept) -> bool needs { nako.native.Window, std.sys.Clock, Place } {
     s.focused = r.focused(win) && !s.hidden
     let changed = false
     let drag = ui.FileDrag { over: false, x: 0.0, y: 0.0 }

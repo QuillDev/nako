@@ -364,17 +364,23 @@ pub fn draw_file_art(s: State, mut v: ui.View<Msg>, path: str, size: ui.Size, co
     }
 }
 
+/// A browser surface sits above the canvas. Use the still while a menu or dialog is in front.
+priv fn play_inline(s: State) -> bool {
+    s.in_tab && s.modal is .None && s.viewer is .None && !s.dropping && s.drawer.offset <= 0.0
+        && !s.picking && !s.jobs_open && !s.foot.load_open && !s.foot.pinned && s.menu.session.len() == 0 && s.menu.group.len() == 0
+        && s.menu.desk.len() == 0 && hints_of(s).len() == 0 && live_desk(s) is .None
+}
+
 /// `cover` crops the picture to fill the tile.
 priv fn draw_still(s: State, mut v: ui.View<Msg>, path: str, size: ui.Size, cover: bool) needs { Theme } {
     let edge = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: veil(0.08) })
     if s.pictures.get_view(path) is .Some(p) {
         // A PDF's tile shows the top of its first page.
         let paper = is_pdf(path)
-        let scale = if paper { size.w / p.w } else if cover { std.num.max(size.w / p.w, size.h / p.h) } else { std.num.min(size.w / p.w, size.h / p.h) }
-        let art = ui.Size { w: p.w * scale, h: p.h * scale }
+        let art = p.fit(size, if paper { .Width } else if cover { .Cover } else { .Contain })
         v.stack("art", ui.Box { h: .Fixed(size.h), style: v.style(ui.Style { bg: if is_video(path) || paper { ink(CARD) } else { .None }, radius: 8.0, clip_children: true }) }) { mut v =>
             v.row("place", ui.Box { h: .Fill, align: if paper { .Start } else { .Center }, justify: .Center }) { mut v =>
-                v.stack("round", ui.Box { w: .Fixed(art.w), h: .Fixed(art.h), style: v.style(ui.Style { radius: if cover { 0.0 } else { 8.0 }, clip_children: true }) }) { mut v => v.image("picture", art, p.id) }
+                p.draw(mut v, "round", art, if cover && !(p.kind is .Surface) { 0.0 } else { 8.0 }, p.kind is .Surface && play_inline(s))
             }
             if !cover { v.rect("frame", ui.Box { h: .Fill, style: edge }) }
         }
@@ -449,6 +455,7 @@ priv fn bubble_width(b: Block) -> f32 { std.num.min(std.num.max(std.num.max(b.wi
 /// Everything a block's drawing depends on, so an unchanged one is reused.
 priv fn block_rev(s: State, b: Block) -> u64 {
     let h = b.rev * 2048
+    if s.in_tab && b.files.any({ path => s.pictures.lookup(path) is .Some(p) && p.kind is .Surface }) && play_inline(s) { h += 1 << 59 }
     if b.files.len() > 1 { h += std.num.min(s.reels.lookup(files_key(b)) ?? 0, 31) * 64; if s.expanded.contains(files_key(b)) { h += 32 } }
     if can_send_now(s, b) { h += if s.hurried.contains(b.of) { 24 } else { 8 } }
     if is_found(s, b) { h += 4 }

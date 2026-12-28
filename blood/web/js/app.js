@@ -120,7 +120,7 @@ const js = {
     frame.style.top = `${top}px`; frame.style.height = `calc(100% - ${top}px)`; frame.src = url
     document.body.append(frame)
   },
-  nako_web_signed_out() { leaving = true; socket?.close(); sound.close(); sound.record(false); sound.call(0, false); screen.open('', '', false) },
+  nako_web_signed_out() { host.clearImages(); leaving = true; socket?.close(); sound.close(); sound.record(false); sound.call(0, false); screen.open('', '', false) },
   nako_web_alert(sp, sn, tp, tn, bp, bn) {
     const session = words(sp, sn), title = words(tp, tn), body = words(bp, bn)
     // A blocked notification can fail immediately. Let the current app turn finish before calling back into it.

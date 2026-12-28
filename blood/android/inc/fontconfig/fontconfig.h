@@ -11,6 +11,7 @@ typedef enum { FcResultMatch, FcResultNoMatch } FcResult;
 typedef enum { FcMatchPattern } FcMatchKind;
 typedef struct { char name[128]; char file[256]; int weight; } FcPattern;
 #define FC_FAMILY "family"
+#define FC_LANG "lang"
 #define FC_POSTSCRIPT_NAME "postscriptname"
 #define FC_FILE "file"
 #define FC_INDEX "index"
@@ -31,7 +32,8 @@ static inline FcPattern *FcFontMatch(void *c, FcPattern *p, FcResult *r) {
     (void)c;
     static const char *const sans[] = { "/system/fonts/Roboto-Regular.ttf", "/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/DroidSans.ttf", NULL };
     static const char *const mono[] = { "/system/fonts/DroidSansMono.ttf", "/system/fonts/CutiveMono.ttf", NULL };
-    const char *const *list = strcasecmp(p->name, "monospace") == 0 ? mono : sans;
+    static const char *const cjk[] = { "/system/fonts/NotoSansCJK-Regular.ttc", "/system/fonts/DroidSansFallback.ttf", NULL };
+    const char *const *list = strcmp(p->name, "ja") == 0 || strcmp(p->name, "ko") == 0 ? cjk : strcasecmp(p->name, "monospace") == 0 ? mono : sans;
     for (; *list; list++) if (access(*list, R_OK) == 0) {
         FcPattern *m = calloc(1, sizeof *m);
         if (!m) break;

@@ -108,8 +108,8 @@ pub enum News {
     Revealed { name: str, value: str, copy: bool },
     NotRevealed { name: str, error: str },
     /// `art` is missing when the file couldn't be fetched or decoded.
-    Picture { path: str, art: Option<Pixels> },
-    Full { path: str, art: Pixels },
+    Picture { path: str, art: Option<nako.native.DecodedImage> },
+    Full { path: str, art: nako.native.DecodedImage },
     /// How a sound or video stands, and a frame of it.
     Playing { id: u64, now: Heading },
     Film { id: u64, art: Pixels },
@@ -120,7 +120,7 @@ pub enum News {
     NotSaved { path: str, error: str, gone: bool },
     /// `page` is missing when the file could not be read.
     /// A drawn page of a PDF. `no_tool` says this machine can't draw any.
-    Paper { path: str, at: u64, pages: u64, art: Option<Pixels>, no_tool: bool },
+    Paper { path: str, at: u64, pages: u64, art: Option<nako.native.DecodedImage>, no_tool: bool },
     Previewed { path: str, sheet: u64, page: Option<PreviewPage> },
     Picked { paths: Vec<str> },
     /// The first lines of a file about to be sent.

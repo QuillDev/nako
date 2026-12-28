@@ -221,9 +221,8 @@ priv fn hint_of(threads: Vec<GroupThread>, archived: u64) -> str {
 
 /// A small button with no fill, or a light one.
 priv fn small(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg, light: bool = false) needs { Theme } {
-    let bg: Option<ui.Color> = if light { button_ink(TEXT, CARD, enabled) } else { .Some(ui.Color.clear()) }
-    let hover: Option<ui.Color> = if !enabled { .None } else if light { laid_on(CARD, shade(TEXT), 0.88) } else { edge_on(CARD, 0.06) }
-    let look = ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: if light { ink(BG) } else { button_ink(TEXT, CARD, enabled) }, bg, hover_bg: hover }
+    let plain = button_look(24.0, 11.0, 11.0, .None, CARD)
+    let look = if light { ui.Style { bg: ink(TEXT), color: ink(BG), hover_bg: laid_on(CARD, shade(TEXT), 0.88), pressed_bg: laid_on(CARD, shade(TEXT), 0.76), ..plain } } else { plain }
     nako.ui.action(mut v, key, label, 24.0, look, enabled, move msg)
 }
 
@@ -358,13 +357,7 @@ priv fn draw_idle(s: State, mut v: ui.View<Msg>, idle: IdleResult) needs { Theme
     }
 }
 
-priv fn mini_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
-        v.on_click(move msg)
-        v.describe(0, label)
-        icon_in(s, mut v, "icon", icon, 14.0, 0.6)
-    }
-}
+priv fn mini_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } { icon_button(s, mut v, key, icon, label, move msg, 0.6, false, .Auto, true, 24.0, 14.0) }
 
 /// Stands in for `count` turns still loading, in a line `room` points wide.
 pub fn draw_bones(mut v: ui.View<Msg>, count: u64, room: f32) needs { Theme } {

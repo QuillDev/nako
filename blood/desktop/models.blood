@@ -277,9 +277,9 @@ pub fn follow_row(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
 
 /// Where typing goes in the open dialog.
 pub fn dialog_field(s: State) -> ui.Id {
-    if find_key(s.modal).len() > 0 { return dialog_body().child("find").child("typed") }
-    if s.modal is .EditPreset { return dialog_body().child("name").child("typed") }
-    if s.modal is .CustomProvider(_) { return dialog_body().child("name").child("line").child("typed") }
+    if find_key(s.modal).len() > 0 { return dialog_body().child("find").child("typed").child("typed") }
+    if s.modal is .EditPreset { return dialog_body().child("name").child("typed").child("typed") }
+    if s.modal is .CustomProvider(_) { return dialog_body().child("name").child("line").child("typed").child("typed") }
     secret_field_id(s)
 }
 
@@ -297,10 +297,7 @@ pub fn draw_mark(s: State, mut v: ui.View<Msg>, slug: str, size: f32) needs { Th
 
 /// A small amber button that says what is wrong and fixes it.
 pub fn amber_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
-        v.on_click(move msg)
-        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, WARNING)
-    }
+    nako.ui.action(mut v, key, label, 24.0, ui.Style { color: ink(WARNING), ..button_look(24.0, 8.0, 11.0, .None) }, true, move msg)
 }
 
 /// The words at the right end of a row. A long one gives way to the name.

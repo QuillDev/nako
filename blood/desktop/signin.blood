@@ -309,7 +309,7 @@ pub fn take_login(mut s: State, move origin: str, move cookie: str) {
     s.screen = .Main
 }
 
-pub fn origin_id() -> ui.Id { ui.Id.root().child("all").child("auth").child("form").child("server").child("origin") }
+pub fn origin_id() -> ui.Id { ui.Id.root().child("all").child("auth").child("form").child("server").child("origin").child("typed") }
 
 /// What the server address starts as.
 pub const DEFAULT_ORIGIN: str = "https://portal.nako.bot"
@@ -342,8 +342,7 @@ priv fn draw_connect(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
     draw_auth_head(s, mut v, "Nako Portal", "Connect to your portal server")
     v.col("server", ui.Box { gap: 5.0 }) { mut v =>
         flat(mut v, "label", "Server URL", 11.0, SANS_MEDIUM, MUTED, 12.0)
-        let st = v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), radius: 18.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if s.origin_text.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
-        v.field("origin", DEFAULT_ORIGIN, s.origin_text, ui.FieldSpec { h: .Fixed(35.0), style: st }) { move text => Msg.TypeOrigin(move text) }
+        field_in(mut v, "origin", DEFAULT_ORIGIN, s.origin_text, { move text => Msg.TypeOrigin(move text) }, 35.0)
         v.on_key(.Enter, ui.Mods {}, .SubmitOrigin)
     }
     draw_auth_error(s, mut v, room)
@@ -351,12 +350,7 @@ priv fn draw_connect(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
 }
 
 /// A button without a fill until the pointer is on it.
-priv fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
-        v.on_click(move msg)
-        words_in(mut v, "text", label, 13.0, SANS_MEDIUM, TEXT)
-    }
-}
+priv fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) needs { Theme } { nako.ui.action(mut v, key, label, 28.0, button_look(28.0, 14.0, 13.0, .None), true, move msg) }
 
 priv fn draw_sign_in(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
     draw_auth_head(s, mut v, "Sign in to Nako", s.origin)

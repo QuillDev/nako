@@ -41,10 +41,8 @@ priv fn heading(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } {
 
 /// The dark pill that opens a list of choices.
 priv fn draw_pill(s: State, mut v: ui.View<Msg>, key: str, icon: str, text: str, label: str, move msg: Msg) needs { Theme } {
-    let st = v.style(ui.Style { bg: ink(CARD), hover_bg: edge_on(CARD, 0.06), radius: 15.0, border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 0.0) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: st }) { mut v =>
-        v.on_click(move msg)
-        v.describe(0, label)
+    let look = ui.Style { focus_look: .Button, bg: ink(CARD), hover_bg: edge_on(CARD, 0.06), radius: 15.0, border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 0.0) }
+    nako.ui.press(mut v, key, label, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center }, look, true, move msg) { mut v =>
         preset_icon(s, mut v, icon)
         words_in(mut v, "text", text, 13.0, SANS, TEXT)
         icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.6)
@@ -68,17 +66,12 @@ priv fn badge(mut v: ui.View<Msg>, key: str, text: str, rgb: u32) needs { Theme 
 
 /// A small pink button.
 priv fn submit_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg) needs { Theme } {
-    let look = ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: button_ink(0xffffff, BG, enabled), bg: button_ink(PRIMARY, BG, enabled), hover_bg: if enabled { lit_button(PRIMARY) } else { .None }, pressed_bg: if enabled { held_button(PRIMARY) } else { .None } }
-    nako.ui.action(mut v, key, label, 24.0, look, enabled, move msg)
+    nako.ui.action(mut v, key, label, 24.0, button_look(24.0, 11.0, 11.0, .Some(PRIMARY)), enabled, move msg)
 }
 
 /// A small button with no fill until the pointer is on it.
 priv fn ghost_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg) needs { Theme } {
-    let st = v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), hover_bg: if enabled { veil(0.06) } else { .None }, opacity: if enabled { 1.0 } else { 0.45 } })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: st }) { mut v =>
-        if enabled { v.on_click(move msg) }
-        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
-    }
+    nako.ui.action(mut v, key, label, 24.0, button_look(24.0, 11.0, 11.0, .None), enabled, move msg)
 }
 
 priv fn rule(mut v: ui.View<Msg>, key: str) needs { Theme } { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) }) }
@@ -155,9 +148,7 @@ priv fn draw_preset_menu(s: State, mut v: ui.View<Msg>, judge: bool) needs { The
     let tall = if many == 0 { 38.0 } else { std.num.min(many.to_f32() * 36.0 - 2.0, 224.0) }
     overlay(mut v, "choices", FLOAT, 0.0, s.set.menu_x - 320.0, s.set.menu_y + 6.0, 320.0, .Unfold("")) { mut v =>
         v.row("filter-row", ui.Box { h: .Fixed(36.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
-            icon_in(s, mut v, "icon", "search", 13.0, 0.4)
-            let typed = typed_in(s, "menu-filter")
-            v.field("filter", "Search models", typed, ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.TypeIn { key: "menu-filter", text } }
+            filter_in(s, mut v, "filter", "Search models", typed_in(s, "menu-filter"), 28.0, { move text => Msg.TypeIn { key: "menu-filter", text } }, 12.0, 13.0)
             if judge && now.len() > 0 {
                 v.row("reset", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
                     v.on_click(.Post { path: path.clone(), body: std.json.encode(ModelSelection { reset: .Some(true) }) })
@@ -616,15 +607,9 @@ priv fn draw_resets(s: State, mut v: ui.View<Msg>, provider: str, r: UsageResets
 
 priv fn draw_mcp(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let picked = typed_in(s, "mcp-tab")
-    v.row("tabs", ui.Box { h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { bg: ink(CARD), radius: 14.0 }) }) { mut v =>
-        for (id, label) in [("", "Installed"), ("catalog", "Catalog"), ("custom", "Add custom")] {
-            let on = id == picked
-            v.row("tab-$label", ui.Box { w: .Fixed(99.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, bg: if on { ink(BG) } else { .None }, border_w: if on { 1.0 } else { 0.0 }, border: edge_on(BG, 0.07), hover_bg: if on { ink(BG) } else { edge_on(CARD, 0.06) } }) }) { mut v =>
-                v.on_click(.TypeIn { key: "mcp-tab", text: id.clone() })
-                words_in(mut v, "text", label, 13.0, SANS, if on { TEXT } else { MUTED })
-            }
-        }
-    }
+    let ids: [str; 3] = ["", "catalog", "custom"]
+    let at: u64 = if picked == "catalog" { 1 } else if picked == "custom" { 2 } else { 0 }
+    draw_segments(s, mut v, "tabs", 297.0, [("Installed", ""), ("Catalog", ""), ("Add custom", "")], at) { i => Msg.TypeIn { key: "mcp-tab", text: ids[i].clone() } }
     match picked { "catalog" => draw_mcp_catalog(s, mut v), "custom" => draw_mcp_custom(s, mut v), _ => draw_mcp_installed(s, mut v) }
 }
 

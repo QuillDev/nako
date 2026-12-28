@@ -109,10 +109,7 @@ priv fn draw_machine(s: State, mut v: ui.View<Msg>, m: Machine, narrow: bool) ne
 
 priv fn draw_machine_buttons(mut v: ui.View<Msg>, m: Machine, opens: bool, free: bool) needs { Theme } {
     pill_button(mut v, "open", "Open", false, opens, .Machine(.Open(m.id.clone())))
-    v.row("stop", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, border_w: 1.0, border: veil(0.08), hover_bg: if free { veil(0.06) } else { .None }, pad: ui.Insets.xy(14.0, 0.0), opacity: if free { 1.0 } else { 0.5 } }) }) { mut v =>
-        if free { v.on_click(.Machine(.Stop(m.id.clone()))) }
-        words_in(mut v, "text", "Stop sharing", 13.0, SANS_MEDIUM, TEXT)
-    }
+    nako.ui.action(mut v, "stop", "Stop sharing", 28.0, ui.Style { border_w: 1.0, border: veil(0.08), ..button_look(28.0, 14.0, 13.0, .None) }, free, .Machine(.Stop(m.id.clone())))
 }
 
 pub fn draw_machines(s: State, mut v: ui.View<Msg>, width: f32) needs { Theme } {

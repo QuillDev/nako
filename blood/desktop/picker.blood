@@ -295,8 +295,7 @@ pub fn draw_picker(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let end = if s.replying.len() > 0 { s.reply_at.y + s.reply_at.h } else { v.height() - box_rise(s, v.width(), v.height()) + box_height(s, attached_height(s)) }
     overlay(mut v, "picker", FLOAT, 0.0, left, menu_top(s, end - 42.0, end - 2.0, height, v.height()), PICKER_W, .ClosePicker) { mut v =>
         v.row("filter-row", ui.Box { h: .Fixed(35.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
-            icon_in(s, mut v, "icon", "search", 13.0, 0.4)
-            v.field("filter", "Search models", s.preset_query, ui.FieldSpec { h: .Fixed(30.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if s.preset_query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.FilterPresets(move text) }
+            filter_in(s, mut v, "filter", "Search models", s.preset_query, 30.0, { move text => Msg.FilterPresets(move text) }, 12.0, 13.0)
             if choice is .Some(c) && c.overridden {
                 v.row("reset", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
                     v.on_click(.ResetModel)

@@ -637,8 +637,7 @@ pub fn draw_secret(s: State, mut v: ui.View<Msg>, r: Request) needs { Theme } {
         }
         v.row("entry", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             if s.secret_shown { field_in(mut v, "value", "Paste the secret", s.secret) { move text => Msg.Secret(move text) } } else {
-                let st = v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), radius: 17.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if s.secret.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
-                v.text_field("hidden", "Paste the secret", s.secret_dots, ui.FieldSpec { h: .Fixed(34.0), style: st }) { move change => Msg.Hidden(move change) }
+                draw_hidden(s, mut v, "Paste the secret")
             }
             v.on_key(.Enter, ui.Mods {}, .SaveSecret { request: r.id.clone(), value: .Some(s.secret.clone()) })
             icon_button(s, mut v, "eye", if s.secret_shown { "eye_off" } else { "eye" }, if s.secret_shown { "Hide secret" } else { "Show secret" }, .ShowSecret)

@@ -87,8 +87,7 @@ pub fn draw_master(s: State, mut v: ui.View<Msg>) needs { Theme } {
             let label: str = if i == 0 { "Current master password" } else if i == 2 { "Confirm master password" } else if configured { "New master password" } else { "Master password" }
             v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
                 v.row("label-row", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => words_in(mut v, "label", label, 13.0, SANS, TEXT) }
-                let st = large_style(mut v, m.boxes[i].text.len() == 0)
-                v.text_field("typed", if i == 1 { "At least 15 characters" } else { label }, m.boxes[i].dots, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move change => Msg.Master(.Type { at: i, change }) }
+                nako.ui.entry(mut v, "typed", label, if i == 1 { "At least 15 characters" } else { label }, m.boxes[i].dots, box_look(36.0)) { move change => Msg.Master(.Type { at: i, change }) }
                 v.on_key(.Enter, ui.Mods {}, .Master(.Save))
             }
         }

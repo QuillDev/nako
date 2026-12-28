@@ -329,52 +329,29 @@ priv fn draw_directory(s: State, mut v: ui.View<Msg>) needs { Theme } {
 
 /// The pill that opens a dialog's menu, with its label on the left.
 priv fn draw_choice(s: State, mut v: ui.View<Msg>, key: str, label: str, shown: str) needs { Theme } {
-    setting_row(mut v, key, label) { mut v =>
-        let st = v.style(ui.Style { focus_look: .Button, tab_stop: .Stop, bg: ink(CARD), hover_bg: edge_on(CARD, 0.06), radius: 15.0, border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 0.0) })
-        v.row("pill", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: st }) { mut v =>
-            v.describe(0, label)
-            words_in(mut v, "text", shown, 13.0, SANS, TEXT)
-            icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.6)
-        }
-        v.on_input { move e => if nako.ui.presses(e) { .Send(.Access(.Menu { key: key.clone(), x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } }
-    }
+    setting_row(mut v, key, label) { mut v => menu_pill(s, mut v, label, "", shown, true) { r => Msg.Access(.Menu { key: key.clone(), x: r.x + r.w, y: r.y + r.h + 5.0 }) } }
 }
 
 priv fn draw_choices(s: State, mut v: ui.View<Msg>, options: Vec<(str, str)>, picked: str) needs { Theme } {
     let query = lower(typed_in(s, "menu-filter").trim())
-    overlay(mut v, "choices", FLOAT, 0.0, s.set.menu_x - MENU_W, s.set.menu_y, MENU_W, .Access(.CloseMenu)) { mut v =>
-        v.row("filter-row", ui.Box { h: .Fixed(35.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
-            icon_in(s, mut v, "icon", "search", 16.0, 0.6)
-            v.field("filter", "Search", typed_in(s, "menu-filter"), ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.TypeIn { key: "menu-filter", text } }
+    let rows = [o.clone() for o in options if has(o.1, query)]
+    let tall = 44.0 + rows.len().to_f32() * 28.0
+    overlay(mut v, "choices", FLOAT, 0.0, s.set.menu_x - MENU_W, pill_menu_top(s, tall, v.height()), MENU_W, .Access(.CloseMenu)) { mut v =>
+        v.row("filter-row", ui.Box { h: .Fixed(35.0), align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            filter_in(s, mut v, "filter", "Search", typed_in(s, "menu-filter"), 28.0) { move text => Msg.TypeIn { key: "menu-filter", text } }
         }
         v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
-        v.col("rows", ui.Box { pad: ui.Insets.all(4.0) }) { mut v =>
-            for o in options {
-                if !has(o.1, query) { continue }
-                let on = o.0 == picked
-                v.row("row-${o.0}", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 14.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { edge_on(FLOAT, 0.06) } else { .None }, hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
-                    v.on_click(.Access(.Choose(o.0.clone())))
-                    line_in(mut v, "text", o.1, 13.0, SANS, TEXT)
-                    if on { icon_in(s, mut v, "check", "check", 14.0, 1.0) }
-                }
-            }
-        }
+        v.col("rows", ui.Box { pad: ui.Insets.all(4.0) }) { mut v => for o in rows { pick_row(s, mut v, "row-${o.0}", "", o.1, o.0 == picked, .Access(.Choose(o.0.clone()))) } }
     }
 }
 
 /// Side-by-side choices, `w` points wide. Each is a label and its icon, if any.
 pub fn draw_segments(s: State, mut v: ui.View<Msg>, key: str, w: f32, labels: Vec<(str, str)>, picked: u64, send: |u64| -> Msg) needs { Theme } {
-    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0), style: v.style(ui.Style { radius: 14.0, border_w: 1.0, border: edge_on(CARD, 0.04) }) }) { mut v =>
-        for i in 0..labels.len() {
-            let on = i == picked
-            let st = v.style(ui.Style { radius: 14.0, bg: if on { ink(BG) } else { .None }, border_w: if on { 1.0 } else { 0.0 }, border: edge_on(CARD, 0.08) })
-            v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
-                v.on_click(send(i))
-                if labels[i].1.len() > 0 { icon_in(s, mut v, "mark", labels[i].1, 15.0, 1.0) }
-                words_in(mut v, "text", labels[i].0, 13.0, SANS, if on { TEXT } else { MUTED })
-            }
-        }
-    }
+    let track = ui.Style { radius: 14.0, border_w: 1.0, border: edge_on(CARD, 0.04), color: ink(MUTED) }
+    let on = ui.Style { focus_look: .Button, radius: 14.0, bg: ink(BG), border_w: 1.0, border: edge_on(CARD, 0.08), color: ink(TEXT), font: ui.Font.sized(13.0, SANS) }
+    let parts: Vec<nako.ui.Part> = []
+    for l in labels { parts.push(nako.ui.Part { label: l.0.clone(), icon: if l.1.len() > 0 { button_icon(s, l.1, 1.0, 15.0) } else { nako.ui.Icon {} } }) }
+    nako.ui.segments(mut v, key, w, parts, picked, nako.ui.SegmentsLook { track, on, hover: edge_on(CARD, 0.06), down: edge_on(CARD, 0.10) }, true) { i => send(i) }
 }
 
 priv fn draw_invite_name(s: State, mut v: ui.View<Msg>) needs { Theme } {
@@ -506,11 +483,7 @@ priv fn action_for(d: AccessDialog) -> str {
 }
 
 pub fn big_button(mut v: ui.View<Msg>, key: str, label: str, fill: u32, enabled: bool, move msg: Msg) needs { Theme } {
-    let st = v.style(ui.Style { focus_look: .Button, radius: 17.0, pad: ui.Insets.xy(16.0, 0.0), bg: button_ink(fill, CARD, enabled), hover_bg: if enabled { lit_button(fill) } else { .None }, pressed_bg: if enabled { held_button(fill) } else { .None } })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, style: st }) { mut v =>
-        if enabled { v.on_click(move msg) }
-        v.text("text", label, v.style(ui.Style { color: button_ink(if fill == BUTTON { TEXT } else { 0xffffff }, CARD, enabled), font: ui.Font.sized(13.0, SANS_MEDIUM) }))
-    }
+    nako.ui.action(mut v, key, label, 34.0, button_look(34.0, 16.0, 13.0, .Some(fill)), enabled, move msg)
 }
 
 priv fn draw_access_foot(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme } {

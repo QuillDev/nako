@@ -69,6 +69,8 @@ pub struct DiscordReplyJob { pub chat: str, pub reply_to: str, pub done: SlackDo
 pub enum DiscordAsk {
     Begin { event: std.json.Value, edit: bool },
     Place { m: DiscordMessage, token: str, team: bool, place: DiscordPlace },
+    MayJudge { chat: str },
+    Judged { plan: DiscordPlan, session: str, said: ModelSaid },
     /// The plan again, now with its files.
     Take { plan: DiscordPlan },
     Current { chat: str },
@@ -100,7 +102,7 @@ pub enum DiscordAsk {
     FinishReply { job: ReplyJob, draft: ReplyDraft, text: Option<str> },
 }
 
-pub enum DiscordAnswer { No, Yes, AskPlace { m: DiscordMessage, token: str, team: bool }, Started { chat: str, id: str }, Fetch { plan: DiscordPlan }, Draft { work: ReplyWork }, Account { id: str }, Voter { token: str } }
+pub enum DiscordAnswer { No, Yes, Judge { plan: DiscordPlan, session: str, setup: Option<JudgeSetup>, system: str, prompt: str }, AskPlace { m: DiscordMessage, token: str, team: bool }, Started { chat: str, id: str }, Fetch { plan: DiscordPlan }, Draft { work: ReplyWork }, Account { id: str }, Voter { token: str } }
 
 /// Reaches the database thread. A refusal stops the message.
 pub shareable service DiscordDesk { fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused }; }
@@ -182,11 +184,51 @@ priv fn launch_discord(mut s: DiscordState, p: DiscordPlan, session: str, accept
     .Yes
 }
 
+/// Only earlier messages in this channel go to the judge, never into a sender's turn.
+priv fn discord_recent(rows: Vec<LogRow>, m: DiscordMessage, bot: str, allowed: Vec<str>) -> str {
+    let seen: Set<str> = Set.new()
+    let lines: Vec<str> = []
+    for row in rows {
+        let id = row.message_id ?? ""
+        if row.kind == "decision" || id == "" || id == m.id || !seen.insert(id.clone()) { continue }
+        let user = row.user_id ?? ""
+        let text = row.text ?? ""
+        if row.kind == "deleted" || row.backfilled != 0 || text == "" || text.contains("MEDIA:") { continue }
+        if user != bot && user != m.user && !allowed.contains(user) { continue }
+        let name = if user == bot { "Nako" } else { "<@$user>" }
+        let reply = if m.reply_to == .Some(id.clone()) { " (replying to this)" } else { "" }
+        lines.push("$name$reply: ${nako_agent.text.head(text, 500)}")
+        if lines.len() == 12 { break }
+    }
+    lines.reverse()
+    std.text.join(lines, "\n")
+}
+
+priv fn discord_brief(s: DiscordState, p: DiscordPlan) -> DiscordAnswer needs { sql.Db, SlackAgent } fails { sql.Error, Refused } {
+    let c = get_config()?
+    let session = match nako_agent.db.find_by_chat("discord", p.chat, "default")? { .Some(row) => row.id.clone(), .None => "" }
+    let recent = discord_recent(recent_events("discord", p.m.channel, .None)?, p.m, s.bot, access_list("discord-users")?)
+    let reached = c.prompt("slack.judge_untagged", [("names", "Nako")])
+    let prompt = c.prompt("slack.judge_input", [("reached", reached), ("rules", "(none)"), ("recent", recent), ("message", "<@${p.m.user}>: ${p.said}")])
+    .Judge { plan: p.clone(), setup: SlackAgent.judge_setup("discord", p.chat, session, false, ""), session, system: c.prompt("slack.judge"), prompt }
+}
+
+priv fn may_judge_discord(s: DiscordState, chat: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    discord_watches(get_config()?, chat_channel(chat)) && discord_chat_current(s.my_account, chat)?
+}
+
+priv fn discord_verdict(mut log: DiscordLog, p: DiscordPlan, answer: Option<str>) -> DiscordNext {
+    let verdict = read_verdict(answer ?? "") ?? SlackVerdict { respond: false, reason: "no verdict" }
+    discord_decided(mut log, p.m, if verdict.respond { "judge respond" } else { "judge skip" }, verdict.reason)
+    if verdict.respond { .Turn { plan: p.clone() } } else { .Done }
+}
+
 priv fn take_next(mut s: DiscordState, next: DiscordNext) -> DiscordAnswer needs { sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused } {
     match next {
         .Done => .No,
         .Asked => { s.requests_due = true; .No }
         .AskPlace { m, token, team } => .AskPlace { m: m.clone(), token: token.clone(), team },
+        .Judge { plan } => discord_brief(s, plan)?,
         .Turn { plan } => if plan.m.files > 0 { .Fetch { plan: plan.clone() } } else { start_discord(mut s, plan)? },
     }
 }
@@ -252,6 +294,14 @@ pub fn answer_discord_ask(mut s: DiscordState, ask: DiscordAsk) -> DiscordAnswer
     match ask {
         .Begin { event, edit } => { let next = begin_discord(s.bot, s.my_account, event, edit)?; take_next(mut s, next)? }
         .Place { m, token, team, place } => { let next = place_discord(s.bot, s.my_account, m, token, team, place)?; take_next(mut s, next)? }
+        .MayJudge { chat } => if may_judge_discord(s, chat)? { .Yes } else { .No },
+        .Judged { plan, session, said } => {
+            if session != "" { record_judge_usage(session, said.used)? }
+            if !may_judge_discord(s, plan.chat)? || was_changed("discord", plan.m.channel, plan.m.id)? { return .No }
+            let log = DiscordLog {}
+            let next = discord_verdict(mut log, plan, said.text)
+            take_next(mut s, save_discord_route(log, next)?)?
+        }
         .Take { plan } => start_discord(mut s, plan)?,
         // The tick stops a platform up to a second after its settings change, so they are read again here.
         .HostMay { id } => if SlackAgent.may_send(id) && is_same_connector(get_config()?, "discord", s.my_account) { .Yes } else { .No },
@@ -401,12 +451,19 @@ priv fn mark_discord(chat: str, id: str) needs { DiscordWeb, DiscordDesk, std.sy
 }
 
 /// Takes one Discord message from arrival to a started turn.
-pub fn handle_discord(event: std.json.Value, edit: bool) needs { DiscordWeb, DiscordDesk, ChatImages, std.sys.Clock } fails { Refused } {
+pub fn handle_discord(event: std.json.Value, edit: bool) needs { DiscordWeb, DiscordDesk, ChatImages, ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused } {
     let next = DiscordDesk.ask(.Begin { event: event.clone(), edit })?
     if next is .AskPlace { m, token, team } {
         let r = DiscordWeb.send("GET", "/channels/${m.channel}", "")?
         let place: DiscordPlace = if r.status == 200 { discord_place(m, r.body) } else { .Unclear }
         next = DiscordDesk.ask(.Place { m: m.clone(), token: token.clone(), team, place })?
+    }
+    if next is .Judge { plan, session, setup, system, prompt } {
+        let said = match setup {
+            .None => ModelSaid {},
+            .Some(j) => run_judge(j.model, session, "discord", system, prompt, DISCORD_REPLIES, { => (DiscordDesk.ask(.MayJudge { chat: plan.chat.clone() }) ?? DiscordAnswer.No) is .Yes }),
+        }
+        next = DiscordDesk.ask(.Judged { plan: plan.clone(), session: session.clone(), said })?
     }
     if next is .Fetch { plan } { next = DiscordDesk.ask(.Take { plan: DiscordPlan { got: .Some(take_discord_files(plan)), ..plan.clone() } })? }
     if next is .Started { chat, id } {

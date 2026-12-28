@@ -58,7 +58,7 @@ pub service SlackAgent {
     /// Claims returned findings to write a reply from. None when there is nothing to write.
     fn begin_reply(id: str, event: Option<ChatEvent>) -> Option<ReplyWork>;
     /// Picks the judge's model. None when none may judge.
-    fn judge_setup(chat: str, session: str, rules: str, hide: bool) -> Option<JudgeSetup>;
+    fn judge_setup(source: str, chat: str, session: str, hide: bool, rules: str) -> Option<JudgeSetup>;
     /// Saves the written reply, or blocks it. `text` is None when nothing could be written.
     fn end_reply(d: ReplyDraft, text: Option<str>, event: Option<ChatEvent>) -> bool;
 }
@@ -310,7 +310,7 @@ layer SlackRecords.Live: SlackRecords needs { sql.Db, std.sys.Clock, std.sys.Ran
     fn session(_book: SlackLedger, chat: str) -> str fails { sql.Error } { session_of(chat)? }
     fn open(mut _book: SlackLedger, s: SlackState, p: SlackPlan) -> str fails { sql.Error, Refused } { open_session(s, p)? }
     fn accept(mut _book: SlackLedger, task: SlackTask) -> SlackAccepted fails { Refused } { SlackAgent.accept(task)? }
-    fn setup(chat: str, session: str, rules: str, hide: bool) -> Option<JudgeSetup> { SlackAgent.judge_setup(chat, session, rules, hide) }
+    fn setup(chat: str, session: str, rules: str, hide: bool) -> Option<JudgeSetup> { SlackAgent.judge_setup("slack", chat, session, hide, rules) }
 }
 
 priv fn take_on(mut book: SlackLedger, mut s: SlackState, plan: SlackPlan) -> SlackAnswer needs { SlackRecords } fails { sql.Error, Refused } {
@@ -819,12 +819,7 @@ priv fn desk_answer(mut book: SlackLedger, mut s: SlackState, ask: SlackAsk) -> 
         .Judge { plan, past } => .Brief { brief: judge_brief(book, s, plan, past)? },
         .MayJudge { plan } => { check_plan(book, plan)?; .Yes }
         .JudgeUsed { session, used } => {
-            for u in used {
-                nako_agent.db.record_usage(nako_agent.db.Usage {
-                    session_id: session.clone(), model: u.model.clone(), provider: u.provider.clone(), input: u.tokens.input, output: u.tokens.output,
-                    cache_read: u.tokens.cache_read, cache_write: u.tokens.cache_write ?? 0, reasoning: u.tokens.reasoning ?? 0, cacheable: false,
-                })?
-            }
+            record_judge_usage(session, used)?
             .Yes
         }
         .Judged { plan, detail, verdict } => {

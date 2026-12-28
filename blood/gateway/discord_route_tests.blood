@@ -80,7 +80,7 @@ test "Discord gives out no link codes, and a pasted code is never answered or lo
                     match begin_discord_from(data, mut log, "900", D_OWNER, v, edit)? {
                         .Done | .Asked => {}
                         .AskPlace { m, token, team } => assert turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) is .None,
-                        .Turn { .. } => fail Refused { why: "a turn started for: $text" },
+                        .Judge { .. } | .Turn { .. } => fail Refused { why: "a turn started for: $text" },
                     }
                 }
             }
@@ -95,5 +95,29 @@ test "Discord gives out no link codes, and a pasted code is never answered or lo
         let .AskPlace { m, token, team } = begin_discord_from(data, mut log, "900", D_OWNER, discord_dm("202", "SPLIT-SHIFT"), false)? else { fail Refused { why: "not checked" } }
         assert turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) is .Some(_)
         assert log.events.any({ e => e.kind == "message" && e.text == Option<str>.Some("SPLIT-SHIFT") })
+    }
+}
+
+test "only admitted people in watched Discord channels can ask without tagging, and a tag always goes through" {
+    provide { AccessRows.Memory } {
+        let data = discord_rows()
+        let log = DiscordLog {}
+        let config = data.values.get("config:default")?
+        data.values.insert("config:default", config.replace(r#""modules":"#, r#""platforms":{"discord":{"extra":{"free_response_channels":["101"]}}},"modules":"#))
+        let unknown = json_with(discord_dm("303", "private"), "guild_id", json_str("301"))
+        assert begin_discord_from(data, mut log, "900", D_OWNER, unknown, false)? is .Done
+        assert log.admission.is_none() && !log.events.any({ e => e.text.is_some() || e.raw.is_some() })
+        for user in [D_OWNER, "202"] {
+            let v = json_with(discord_dm(user, "nako, can you help?"), "guild_id", json_str("301"))
+            assert begin_discord_from(data, mut log, "900", D_OWNER, json_with(v, "channel_id", json_str("102")), false)? is .Done
+            assert begin_discord_from(data, mut log, "900", D_OWNER, v, true)? is .Done
+            let .Judge { plan } = begin_discord_from(data, mut log, "900", D_OWNER, v, false)? else { fail Refused { why: "not judged" } }
+            for skip in [Option<str>.None, .Some("SKIP\nchatter"), .Some("maybe")] { assert discord_verdict(mut log, plan, skip) is .Done }
+            let answer = turn_of(discord_verdict(mut log, plan, .Some("RESPOND\nasks for help"))) ?? fail Refused { why: "no answer" }
+            assert answer.owner == (user == D_OWNER) && answer.said == "nako, can you help?"
+            let tag = dm_with(json_with(v, "content", json_str("<@900> help")), "mentions", r#"[{"id":"900"}]"#)?
+            let direct = turn_of(begin_discord_from(data, mut log, "900", D_OWNER, tag, false)?) ?? fail Refused { why: "tag missed" }
+            assert direct.chat == answer.chat && direct.said == "help"
+        }
     }
 }

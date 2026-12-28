@@ -31,6 +31,7 @@ pub enum DiscordNext {
     Done,
     /// Ask Discord about the channel, then call `place_discord` with this token.
     AskPlace { m: DiscordMessage, token: str, team: bool },
+    Judge { plan: DiscordPlan },
     Turn { plan: DiscordPlan },
     /// Someone without access asked for it, and the request is saved.
     Asked,
@@ -151,9 +152,13 @@ priv fn discord_said(mut log: DiscordLog, m: DiscordMessage, kind: str) {
     log.events.push(LogEvent { platform: "discord", kind: kind.clone(), channel: m.channel.clone(), message_id: .Some(m.id.clone()), user_id: .Some(m.user.clone()), user_name: .Some(m.name.clone()), text: .Some(m.text.clone()), raw: .Some(m.raw.encode()) })
 }
 
-/// In a server a teammate must tag the bot in the text itself. A reply's automatic mention isn't enough.
+priv fn discord_watches(c: Config, channel: str) -> bool {
+    let extra = json_get(json_get(json_get(c.root, "platforms"), "discord"), "extra")
+    id_list(json_get(extra, "free_response_channels")).contains(channel)
+}
+
+/// A reply's automatic mention isn't an explicit tag.
 priv fn discord_addressed(bot: str, m: DiscordMessage) -> bool {
-    if m.kind is .Some(k) && k != 0.0 && k != 19.0 { return false }
     if m.guild is .None { return true }
     m.mentions.contains(bot) && (m.text.contains("<@$bot>") || m.text.contains("<@!$bot>"))
 }
@@ -169,9 +174,14 @@ priv fn begin_discord_from(data: AccessData, mut log: DiscordLog, bot: str, my_a
     let m = discord_message(v) ?? return .Done
     if m.user == bot || contains_link_code_from(data, m.raw)? || (edit && m.text.len() == 0) { return .Done }
     if !m.human { discord_decided(mut log, m, "ignored", "from a bot"); return .Done }
-    let who = discord_access_from(data, config_from(data)?, my_account, m.user)?
+    let c = config_from(data)?
+    let who = discord_access_from(data, c, my_account, m.user)?
+    let ordinary = m.kind.is_none() || m.kind == .Some(0.0) || m.kind == .Some(19.0)
+    let addressed = ordinary && discord_addressed(bot, m)
+    let judge = ordinary && !addressed && !edit && who.token.is_some() && (m.guild ?? "") != "" &&
+        discord_watches(c, m.channel) && !nako_agent.text.is_blank(m.text)
     if who.team {
-        if edit || !discord_addressed(bot, m) { discord_decided(mut log, m, "ignored", "not addressed"); return .Done }
+        if edit || (!addressed && !judge) { discord_decided(mut log, m, "ignored", "not addressed"); return .Done }
         if who.token is .None {
             if m.guild is .None { return .AskPlace { m, token: "", team: true } }
             return ask_discord_access(mut log, m, true)
@@ -182,7 +192,7 @@ priv fn begin_discord_from(data: AccessData, mut log: DiscordLog, bot: str, my_a
     let token = who.token ?? { discord_decided(mut log, m, "ignored", "no access"); return .Done }
     if edit { discord_said(mut log, m, "edited"); return .Done }
     if m.guild is .None { return .AskPlace { m, token, team: who.team } }
-    answer_discord(mut log, bot, m, token, who.team, false)
+    answer_discord(mut log, bot, m, token, who.team, false, judge)
 }
 
 /// Only a server mention or a verified direct message counts as asking.
@@ -208,19 +218,21 @@ priv fn place_discord_from(data: AccessData, mut log: DiscordLog, bot: str, my_a
     answer_discord(mut log, bot, m, token, team, place is .Private)
 }
 
-priv fn answer_discord(mut log: DiscordLog, bot: str, m: DiscordMessage, token: str, team: bool, direct: bool) -> DiscordNext {
+priv fn answer_discord(mut log: DiscordLog, bot: str, m: DiscordMessage, token: str, team: bool, direct: bool, judge: bool = false) -> DiscordNext {
     let scope = if token == "self" { if direct { "owner" } else { "owner-channel" } } else if direct { "$token:dm" } else { "$token:team" }
     discord_said(mut log, m, "message")
-    if !direct && !m.mentions.contains(bot) { discord_decided(mut log, m, "ignored", "not addressed"); return .Done }
+    if !direct && !judge && !m.mentions.contains(bot) { discord_decided(mut log, m, "ignored", "not addressed"); return .Done }
     let said = nako_agent.text.trim(m.text.replace("<@$bot>", "").replace("<@!$bot>", ""))
     // A teammate's turn needs words that Discord delivered, so their files alone don't start one.
     if said.len() == 0 && (team || m.files == 0) { discord_decided(mut log, m, "ignored", "empty"); return .Done }
-    discord_decided(mut log, m, "turn", "")
     let text = said.clone()
     if !team && !(direct && said.starts_with("/")) {
         text = "[Discord: from <@${m.user}>, the owner (${m.name}), full access; ${if direct { "DM" } else { "channel" }} ${m.channel}; you are <@$bot>]\n$said"
     }
-    .Turn { plan: DiscordPlan { chat: "${m.channel}:$scope:${m.user}", kind: if direct { "dm" } else { "channel" }, said, text, owner: !team, m: m.clone() } }
+    let plan = DiscordPlan { chat: "${m.channel}:$scope:${m.user}", kind: if direct { "dm" } else { "channel" }, said, text, owner: !team, m: m.clone() }
+    if judge { return .Judge { plan } }
+    discord_decided(mut log, m, "turn", "")
+    .Turn { plan }
 }
 
 /// What Discord says about a channel without a server. Group DMs have no server either, so only a verified one-to-one counts as private.

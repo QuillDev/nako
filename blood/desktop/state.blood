@@ -99,9 +99,6 @@ pub enum Modal {
 /// One line of the search box, under the heading `section`.
 pub struct FoundRow { pub section: str, pub id: str, pub title: str, pub snippet: str = "", pub archived: bool = false, pub icon: str = "message_square", pub age: str = "", pub snoozed: bool = false }
 
-@derive(Copy)
-pub struct Picture { pub id: ui.ImageId, pub w: f32, pub h: f32 }
-
 /// The menu for a chat, a group, the desktop `desk`, or the `snoozed` chat in Find.
 pub struct Menu { pub session: str = "", pub snoozed: str = "", pub group: str = "", pub desk: str = "", pub x: f32 = 0.0, pub y: f32 = 0.0 }
 
@@ -405,7 +402,7 @@ pub struct State {
     /// The viewer's screen as it last came, for the glass behind labels. A label can arrive long after it.
     pub screen_px: Option<Pixels> = .None,
     /// Pictures of desktops by name, and new ones to upload.
-    pub shots: Map<str, Picture> = Map.new(),
+    pub shots: Map<str, nako.ui.Image> = Map.new(),
     pub new_shots: Vec<Pixels> = [],
     pub tab_asks: Vec<TabAsk> = [],
     pub provider_asks: Vec<ProviderAsk> = [],
@@ -523,9 +520,10 @@ pub struct State {
     pub file_asks: Vec<FileAsk> = [],
     pub fetch: Fetching = Fetching {},
     /// Pictures in the open chat. `asked` also holds the ones still loading or broken.
-    pub pictures: Map<str, Picture> = Map.new(),
+    pub pictures: Map<str, nako.ui.Image> = Map.new(),
+    pub images: nako.native.Images = nako.native.Images {},
     pub asked: Set<str> = Set.new(),
-    pub arrived: Vec<Pixels> = [],
+    pub arrived: Vec<(str, nako.native.DecodedImage)> = [],
     /// Pictures that could not be read.
     pub broken: Set<str> = Set.new(),
     pub preview: Preview = Preview {},
@@ -1370,7 +1368,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Picture { path, art } => {
             // A picture for a chat that's no longer open.
             if !s.asked.contains(path) { return [] }
-            if move art is .Some(p) { s.arrived.push(move p) } else { redraw_file(mut s, path); let _ = s.broken.insert(path) }
+            if move art is .Some(p) { s.arrived.push((move path, move p)) } else { redraw_file(mut s, path); let _ = s.broken.insert(path) }
         },
         .Full { path, art } => if s.modal is .Picture { files, at } && at < files.len() && files[at].path == path { s.look.full_px = .Some(move art) },
         .Paper { path, at, pages, art, no_tool } => learn_paper(mut s, path, at, pages, move art, no_tool),

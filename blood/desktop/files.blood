@@ -51,7 +51,7 @@ pub fn file_name(path: str) -> str {
 }
 
 pub fn is_picture(path: str) -> bool {
-    if is_gif(path) { return true }
+    if has_end(path, [".gif", ".apng"]) { return true }
     for end in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".svg", ".PNG", ".JPG", ".JPEG"] { if path.ends_with(end) { return true } }
     false
 }
@@ -81,18 +81,12 @@ pub fn file_url(file: FileRef, download: bool) -> str {
     out
 }
 
-priv fn decode(path: str, bytes: Vec<u8>, side: u32 = MAX_SIDE) -> Option<Pixels> {
+priv fn decode(path: str, bytes: Vec<u8>, side: u32 = MAX_SIDE) -> Option<nako.native.DecodedImage> {
     if path.ends_with(".svg") {
         let .Some(art) = (try svg.render(bytes, 0, 0)).ok() else { return .None }
-        return .Some(Pixels { path: path.clone(), w: art.width.to_u32(), h: art.height.to_u32(), rgba: art.pixels.clone() })
+        return .Some(nako.native.DecodedImage { w: art.width.to_u32(), h: art.height.to_u32(), rgba: art.pixels.clone() })
     }
-    let .Some(full) = (try image.decode(bytes, image.Caps {})).ok() else { return .None }
-    let most = std.num.max(full.w, full.h)
-    if most <= side { return .Some(Pixels { path: path.clone(), w: full.w, h: full.h, rgba: full.pixels.clone() }) }
-    let w = std.num.max((full.w.to_u64() * side.to_u64() / most.to_u64()).to_u32(), 1)
-    let h = std.num.max((full.h.to_u64() * side.to_u64() / most.to_u64()).to_u32(), 1)
-    let .Some(small) = (try image.resize(full, w, h)).ok() else { return .None }
-    .Some(Pixels { path: path.clone(), w, h, rgba: small.pixels.clone() })
+    nako.native.decode_image(bytes, side)
 }
 
 /// The start of a text file, for its tile.
@@ -130,7 +124,7 @@ pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
                     continue
                 }
                 if is_pdf(file.path) {
-                    let art: Option<Pixels> = if got is .Some(bytes) { cover_of(file.path, bytes) } else { .None }
+                    let art: Option<nako.native.DecodedImage> = if got is .Some(bytes) { cover_of(bytes) } else { .None }
                     tell(line, server, news, News.Picture { path: file.path.clone(), art })
                     continue
                 }
@@ -138,17 +132,17 @@ pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
                     if got is .Some(bytes) { tell(line, server, news, News.Peeked { path: file.path.clone(), text: if is_text_file(file.path) { start_of(file.path, bytes.view_of()) } else { rows_of(bytes) } }) }
                     continue
                 }
-                let art: Option<Pixels> = if got is .Some(bytes) { decode(file.path, bytes) } else { .None }
+                let art: Option<nako.native.DecodedImage> = if got is .Some(bytes) { decode(file.path, bytes) } else { .None }
                 tell(line, server, news, News.Picture { path: file.path.clone(), art })
             },
             .Full { file } => {
-                let art: Option<Pixels> = .None
+                let art: Option<nako.native.DecodedImage> = .None
                 if whole_file(server, file) is .Some(bytes) { art = decode(file.path, bytes, MOST_SIDE) }
                 if art is .None {
                     let ask = http.ClientRequest.get("${server.url}${file_url(file, false)}&thumbnail=1&viewer=1").with_max_response_bytes(MAX_PREVIEWED)
                     if (try call_bytes(server, move ask)).ok() is .Some(bytes) { art = decode(file.path, bytes, MOST_SIDE) }
                 }
-                if art is .Some(full) { tell(line, server, news, News.Full { path: file.path.clone(), art: full.clone() }) }
+                if move art is .Some(full) { tell(line, server, news, News.Full { path: file.path.clone(), art: move full }) }
             },
             .Paper { file, at } => { let got = whole_file(server, file); tell(line, server, news, paper_news(file.path, got, at)) },
             .Open { file, sheet } => {
@@ -168,11 +162,11 @@ pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
             .Peek { path } => {
                 if is_picture(path) {
                     let got = Place.read(path, MAX_FILE)
-                    let art: Option<Pixels> = if got is .Some(bytes) { decode(path, bytes.view_of().to_vec()) } else { .None }
+                    let art: Option<nako.native.DecodedImage> = if got is .Some(bytes) { decode(path, bytes.view_of().to_vec()) } else { .None }
                     tell(line, server, news, News.Picture { path: path.clone(), art })
                 } else if is_pdf(path) {
                     let got = Place.read(path, MAX_PREVIEWED)
-                    if got is .Some(bytes) && cover_of(path, bytes) is .Some(art) { tell(line, server, news, News.Picture { path: path.clone(), art: .Some(art.clone()) }) }
+                    if got is .Some(bytes) && cover_of(bytes) is .Some(art) { tell(line, server, news, News.Picture { path: path.clone(), art: .Some(art.clone()) }) }
                 } else if is_text_file(path) { tell(line, server, news, News.Peeked { path: path.clone(), text: snippet_of(path) }) }
             },
             .Paste { text } => {

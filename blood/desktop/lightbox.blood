@@ -21,8 +21,8 @@ pub struct Looking {
     pub until: u64 = 0,
     pub sides: bool = false,
     /// The picture at its own size, when the one in the chat was made smaller.
-    pub full: Option<Picture> = .None,
-    pub full_px: Option<Pixels> = .None,
+    pub full: Option<nako.ui.Image> = .None,
+    pub full_px: Option<nako.native.DecodedImage> = .None,
     /// For a PDF: the page on show, how many there are, and whether one is being drawn or couldn't be.
     pub page: u64 = 0,
     pub pages: u64 = 0,
@@ -69,7 +69,7 @@ priv fn looked_file(s: State) -> Option<FileRef> {
     if at < files.len() { .Some(files[at].clone()) } else { .None }
 }
 
-priv fn looked(s: State) -> Option<Picture> {
+priv fn looked(s: State) -> Option<nako.ui.Image> {
     if s.look.full is .Some(p) { return .Some(p) }
     let .Some(file) = looked_file(s) else { return .None }
     // A PDF's tile is too small to stand in for its page.
@@ -93,6 +93,7 @@ priv fn ask_full(mut s: State) {
     let .Some(file) = looked_file(s) else { return }
     if is_pdf(file.path) { s.look.drawing = true; s.file_asks.push(.Paper { file, at: s.look.page }); return }
     if file.session.len() == 0 { return }
+    if s.pictures.lookup(file.path) is .Some(p) && p.animated() { return }
     if is_picture(file.path) && !file.path.ends_with(".svg") { s.file_asks.push(.Full { file }) }
 }
 
@@ -226,7 +227,7 @@ pub fn draw_round(s: State, mut v: ui.View<Msg>, key: str, size: f32, icon: str,
     }
 }
 
-priv fn draw_looked(s: State, mut v: ui.View<Msg>, p: Picture) {
+priv fn draw_looked(s: State, mut v: ui.View<Msg>, p: nako.ui.Image) {
     let fit = fit_of(s)
     let at = held_in(s.look.at, fit, ui.Size { w: s.window_w, h: s.window_h })
     let w = fit.w * at.scale
@@ -235,7 +236,7 @@ priv fn draw_looked(s: State, mut v: ui.View<Msg>, p: Picture) {
     // A box this much wider and taller, kept in the middle, moves a picture that is larger than the window.
     v.row("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.row("shift", ui.Box { w: .Fixed(w + 2.0 * x.abs()), h: .Fixed(h + 2.0 * at.y.abs()), pad: ui.Insets { left: std.num.max(2.0 * x, 0.0), top: std.num.max(2.0 * at.y, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.stack("round", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { radius: std.num.min(6.0 * at.scale, 18.0), clip_children: true }) }) { mut v => v.image("picture", ui.Size { w, h }, p.id) }
+            p.draw(mut v, "round", ui.Size { w, h }, std.num.min(6.0 * at.scale, 18.0))
         }
     }
 }

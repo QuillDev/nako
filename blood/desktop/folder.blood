@@ -6,7 +6,7 @@ priv const FINE: u64 = 3
 priv const THUMB: u64 = 48
 
 /// The middle of a picture, as a small square.
-pub fn thumb_of(p: Pixels) -> Vec<u8> {
+pub fn thumb_of(p: nako.native.DecodedImage) -> Vec<u8> {
     let out: Vec<u8> = []
     let side = std.num.min(p.w, p.h).to_u64()
     let left = (p.w.to_u64() - side) / 2

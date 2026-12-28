@@ -116,6 +116,22 @@ test "a message sent while an answer is being written gets its own answer, and t
     }
 }
 
+test "when a turn ends, every message it leaves unanswered stops showing as being worked on" {
+    provide { AccessRows.Memory } {
+        let data = discord_rows()
+        let s = DiscordState.new("900", D_OWNER)
+        let jobs: Vec<SlackTask> = []
+        let _ = enter_dm(data, mut s, mut jobs, "7001", "count orders")?
+        let _ = enter_dm(data, mut s, mut jobs, "7002", "and returns?")?
+        let _ = enter_dm(data, mut s, mut jobs, "7003", "and refunds?")?
+        complete_dm(mut s, mut jobs, "12 orders")?
+        assert s.unsent[0].seen == ["7001"] && !is_discord_running(s, "7001") && is_discord_running(s, "7002")
+        jobs.truncate(1)
+        complete_dm(mut s, mut jobs, "stopped")?
+        assert s.unsent[1].seen == ["7002", "7003"] && !is_discord_running(s, "7003")
+    }
+}
+
 test "someone who loses access while the model works gets no reply" {
     provide { AccessRows.Memory } {
         let data = discord_rows()

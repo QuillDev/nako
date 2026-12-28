@@ -17,7 +17,7 @@ pub layer ModuleSyntax.Live: ModuleSyntax {
 }
 
 pub enum FieldRule {
-    Text, Flag, Names, Domains, Emails, Providers, AgentName, Topic, WebUrl, Origin,
+    Text, Flag, Names, Domains, Emails, Providers(Vec<(str, str)>), AgentName, Topic, WebUrl, Origin,
     /// Text that can't be empty. `why` is also what a wrong type says.
     Pick { why: str }, Filled { why: str },
     /// The name of a vault secret, or null.
@@ -86,6 +86,11 @@ priv fn erp_fields() -> Vec<FieldSpec> {
     out
 }
 
+priv fn provider_field(options: Vec<(str, str)>) -> FieldSpec {
+    let ids: Vec<str> = [p.0.clone() for p in options]
+    field("providers", "Use first", "list", .Providers(options.clone()), std.json.encode(ids))
+}
+
 /// In the order Settings lists them.
 pub fn shipped_modules() -> Vec<ModuleSpec> {
     let account = field("my_account", "My account", "text", .Matches { source: DISCORD_ID.clone() }, "\"\"")
@@ -114,8 +119,8 @@ pub fn shipped_modules() -> Vec<ModuleSpec> {
             field("voice_id", "ElevenLabs voice ID", "text", .Trimmed { source: "^[a-zA-Z0-9]*$$", most: u64.MAX }, "\"\""),
             field("voice_delivery", "How she talks, like “deadpan, casual”", "text", .Trimmed { source: "^[^\\[\\]]*$$", most: 200 }, "\"\""),
         ] },
-        ModuleSpec { name: "image", title: "Image generation", fields: [field("providers", "Use first", "list", .Providers, "[\"openai-codex\",\"antigravity\"]")] },
-        ModuleSpec { name: "sound", title: "Sound generation", fields: [] },
+        ModuleSpec { name: "image", title: "Image generation", fields: [provider_field([("openai-codex", "ChatGPT"), ("antigravity", "Antigravity (Nano Banana)")])] },
+        ModuleSpec { name: "sound", title: "Sound generation", fields: [provider_field([(p.id.clone(), p.label.clone()) for p in nako_agent.model.sound_providers()])] },
     ]
 }
 
@@ -197,11 +202,14 @@ priv fn module_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Val
             }
             nako_gateway.json_strings(out)
         }
-        .Providers => {
+        .Providers(options) => {
             if !given.is_array() { fail wrong_type("array", v) }
             for i in 0..given.len() {
                 let one = (given.at(i) ?? std.json.Value.Null).as_str() ?? ""
-                if one != "openai-codex" && one != "antigravity" { fail BadValue { why: "Invalid option: expected one of \"openai-codex\"|\"antigravity\"" } }
+                if !options.any({ p => p.0 == one }) {
+                    let allowed = std.text.join([std.json.encode(p.0) for p in options], "|")
+                    fail BadValue { why: "Invalid option: expected one of $allowed" }
+                }
             }
             given
         }

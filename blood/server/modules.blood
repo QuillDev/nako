@@ -276,12 +276,19 @@ priv fn dm_channel(platform: str, chat: str) -> str {
     nako_gateway.chat_channel(chat)
 }
 
-priv fn image_choices(home: str, config: std.json.Value) -> Vec<PickedAccount> needs { std.sys.Fs, nako_agent.tools.ToolState } {
-    let out: Vec<PickedAccount> = []
-    for (id, label) in [("openai-codex", "ChatGPT"), ("antigravity", "Antigravity (Nano Banana)")] {
-        if nako_agent.model.login_source(home, config, id) != "" { out.push(PickedAccount { id: id.clone(), label: label.clone() }) }
+priv fn module_choices(m: ModuleSpec, f: FieldSpec, home: str, config: std.json.Value, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<Vec<PickedAccount>> needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    if f.rule is .Providers(options) {
+        let out: Vec<PickedAccount> = []
+        for (id, label) in options {
+            // Sound checks the Codex app's login at render time, not the image account pool.
+            if m.name == "image" && nako_agent.model.login_source(home, config, id) == "" { continue }
+            out.push(PickedAccount { id: id.clone(), label: label.clone() })
+        }
+        return .Some(out)
     }
-    out
+    let choices = own_limit(f, "choices")
+    if choices.as_str() == .Some("ask") { return realm.with_mutex({ mut r => r.own.choices(m.name, f.key) }) }
+    read_choices(choices)
 }
 
 priv fn module_views(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { sql.Db, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
@@ -304,7 +311,7 @@ priv fn module_views(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
                 key: f.key.clone(), label: f.label.clone(), kind: f.kind.clone(), setup_prompt: some_text(.Some(f.setup.clone())),
                 destinations: if f.destinations { .Some(places.clone()) } else { .None },
                 accounts: if f.key == "my_account" { .Some(account_choices(m, value)?) } else { .None },
-                choices: if m.name == "image" { .Some(image_choices(site.home, config)) } else if own_limit(f, "choices").as_str() == .Some("ask") { realm.with_mutex({ mut r => r.own.choices(m.name, f.key) }) } else { read_choices(own_limit(f, "choices")) },
+                choices: module_choices(m, f, site.home, config, realm),
             })
             shown.push(f.key, value)
         }

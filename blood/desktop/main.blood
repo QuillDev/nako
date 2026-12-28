@@ -203,11 +203,12 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
         let room = chat_room(s, lw.session.scene.vp().w)
         if s.log is .Some(log) && log.laid.len() == 0 { s.log = .Some(ShownLog { id: log.id.clone(), text: log.text.clone(), laid: lay_file(mut w, lw.sh, log.text, LOG_W - 60.0) }); changed = true }
         if prepare_asked(mut s, mut w, lw.sh, room) { changed = true }
+        let later = if s.rewrap.is_moving(room, std.sys.Clock.now()) { out_of_view(s, lw.session.scene) } else { Set.new() }
         let blocks = std.mem.replace(mut s.blocks, [])
-        if lay_blocks(mut s, mut w, lw.sh, mut blocks, room) { changed = true }
+        if lay_blocks(mut s, mut w, lw.sh, mut blocks, room, later) { changed = true }
         s.blocks = move blocks
         let mini = std.mem.replace(mut s.mini_blocks, [])
-        if lay_blocks(mut s, mut w, lw.sh, mut mini, mini_room(s, lw.session.scene.vp().w)) { changed = true }
+        if lay_blocks(mut s, mut w, lw.sh, mut mini, mini_room(s, lw.session.scene.vp().w), Set.new()) { changed = true }
         s.mini_blocks = move mini
         if s.tab.len() == 0 && run_selection(mut s, mut lw.session.scene, mut lw.sh, changed) { changed = true }
         if follow_mini(mut s, mut lw.session.scene) { changed = true }
@@ -229,12 +230,23 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
 
 priv fn names_a_chat(b: Block) -> bool { may_tag(b.text) || b.earlier.any({ e => may_tag(e.text) }) }
 
-/// Breaks messages into lines `room` points wide where that changed. Returns whether any did.
-priv fn lay_blocks(mut s: State, mut w: Widths, sh: ui.Window, mut blocks: Vec<Block>, room: f32) -> bool needs { ui.WindowHost } {
+/// The messages far enough from view to keep their old lines while the window is being resized.
+priv fn out_of_view(s: State, scene: ui.Scene<Msg>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let .Some(pane) = scene.rect_of(transcript_id()) else { return out }
+    for b in s.blocks {
+        if scene.rect_of(block_id(s, b)) is .Some(r) && nako.ui.is_far(r, pane) { let _ = out.insert(b.key.clone()) }
+    }
+    out
+}
+
+/// Breaks messages into lines `room` points wide where that changed, except the ones in `later` that have lines already. Returns whether any did.
+priv fn lay_blocks(mut s: State, mut w: Widths, sh: ui.Window, mut blocks: Vec<Block>, room: f32, later: Set<str>) -> bool needs { ui.WindowHost } {
     let changed = false
     let barred = [b.key.clone() for b in blocks if has_bar(s, b)]
     for b in mut blocks {
         let wide = if b.body is .User { .. } { std.num.min(room - 28.0, 552.0) } else if barred.contains(b.key) { room - BAR_W } else { room }
+        if b.room > 0.0 && later.contains(b.key) { continue }
         if b.room != wide {
             // The lines of a resized window break in other places.
             if b.room > 0.0 { s.sel.ends = .None }

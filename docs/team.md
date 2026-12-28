@@ -115,8 +115,11 @@ Point `NAKO_BLOOD_ORIGIN` at the HTTPS Portal. Gate every request, including `/_
 ```caddyfile
 preview.example.test {
     route {
+        request_header -X-Nako*
+        request_header -X_Nako*
         forward_auth 127.0.0.1:9000 {
             uri /api/sites/check
+            copy_headers X-Nako-Account-Id X-Nako-Name
             header_up Host preview.example.test
             header_up -Authorization
         }
@@ -128,6 +131,11 @@ preview.example.test {
 }
 ```
 
-The first port serves Portal, the second serves the app. Preserve the original method and URI as Caddy’s `forward_auth` does. Keep callback URLs out of logs. This is an access check, not an identity header or CSRF protection. Keep the app’s own origin checks and disable shared caching.
+The first port serves Portal, the second serves the app. Keep the `route` order. Strip client identity headers (including underscore aliases) from the original request before `forward_auth`. `header_up` alone inside `forward_auth` would only clean the subrequest. Pin its `Host` to the registered site and let Caddy overwrite `X-Forwarded-Method` and `X-Forwarded-Uri`. Only a successful check (204) supplies the two headers `copy_headers` sets on the app request. Redirects and denials go back to the browser instead.
+
+- `X-Nako-Account-Id`: stable, case-sensitive Portal account ID (`[A-Za-z0-9._-]+`). Key users by this ID within this Portal.
+- `X-Nako-Name`: current display name as unpadded base64url of UTF-8, or the ID encoded the same way if blank. Treat the decoded name as untrusted display text, never as a permission or identifier.
+
+Only trust these headers if the app is reachable exclusively through this proxy. Isolate the listener from untrusted local processes too. Reject missing, duplicate or invalid headers. Keep cookies and authorization out of the app, and keep callback URLs and identity headers out of logs. Disable shared caching and keep the app’s own origin and CSRF checks.
 
 Portal uses its usual passkey page, then returns a single-use code bound to that browser and host for two minutes. The site gets a separate host-only cookie valid for up to eight hours or until the server restarts. Every request rechecks the Portal login, membership and file. Remove the ID or host to deny the next request. This doesn’t disconnect already open streams.

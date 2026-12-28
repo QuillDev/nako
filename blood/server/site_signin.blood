@@ -22,7 +22,15 @@ priv fn registered_site(raw: str, host: str, portal: str) -> SiteAccess fails { 
 
 priv fn site_login(access: SiteAccess, by: Caller) -> str fails { Refused } {
     if by.login == "" || !access.accounts.contains(by.account.account_id) { fail forbidden() }
+    if !nako_gateway.text_matches(r"[A-Za-z0-9._-]+", by.account.account_id) { fail forbidden() }
     by.login.clone()
+}
+
+priv fn site_identity(access: SiteAccess, by: Caller) -> Vec<(str, str)> fails { Refused } {
+    let _ = site_login(access, by)?
+    let id = by.account.account_id.clone()
+    let name = if by.account.name.trim() == "" { id.clone() } else { by.account.name.clone() }
+    [("X-Nako-Account-Id", id), ("X-Nako-Name", b64url(std.bytes.of_str(name)))]
 }
 
 priv fn issue_site_code(mut s: SiteSessions, key: str, host: str, login: str, challenge: str, now: f64) {
@@ -96,8 +104,12 @@ priv fn answer_site(route: Route, req: http.Request, realm: std.sync.Shared<std.
         let caller = caller_by(Proof { bearer: "", login: login.clone() }, "")?
         if caller is .Some(by) {
             check_member(.SiteLink, by)?
+            if !returning {
+                let reply = http.Response.empty(204)
+                for (name, value) in site_identity(access, by)? { reply = reply.with_header(name, value) }
+                return reply
+            }
             let _ = site_login(access, by)?
-            if !returning { return http.Response.empty(204) }
             let token = random_token(32)?
             let key = nako_gateway.sha256_hex(token)
             realm.with_mutex { mut r => open_site_session(mut r.signins.sites, key, host, login, now) }

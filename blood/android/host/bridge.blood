@@ -20,6 +20,8 @@ extern service Activity {
     fn remember(key: i32, env: u64) -> i32 = "pthread_setspecific";
     fn surface(env: u64, obj: u64) -> u64 = "ANativeWindow_fromSurface";
     fn release(win: u64) = "ANativeWindow_release";
+    /// Emoji are drawn through the VM.
+    fn emoji(vm: u64) = "ui_text_android_vm";
 }
 fn phone<R>(f: (mut Phone) -> R) -> R needs { std.Unsafe, Activity } {
     assert std.mem.size_of<Phone>() <= 128 - 40
@@ -72,6 +74,7 @@ fn slot(owner: u64, index: u64) -> u64 needs { std.Unsafe } {
         let leaving: i32 = 0
         if class == 0 || Activity.key(mut leaving, Activity.detach().raw()) != 0 { return -1 }
         phone { mut p => p.vm = vm; p.class = class; p.leaving = leaving }
+        Activity.emoji(vm)
         JNI_VERSION
     } }
 }

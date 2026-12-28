@@ -33,11 +33,11 @@ blood test
 apps=()
 if [[ ${1:-} != --dry-run ]]; then
   shared=(blood/{desktop,nako-native,media,phone,tls,tray,package.lock,release/publish-app.sh})
-  if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app")" "$head" -- "${shared[@]}" blood/{android,release/android.sh}; then
-    apps+=(android)
-  fi
   if [[ ! -f $state/windows ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/windows")" "$head" -- "${shared[@]}" blood/{windows,release/windows.sh}; then
     apps+=(windows)
+  fi
+  if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app")" "$head" -- "${shared[@]}" blood/{android,release/android.sh}; then
+    apps+=(android)
   fi
   if [[ ! -f $state/macos ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/macos")" "$head" -- "${shared[@]}" blood/{macos,release/macos.sh}; then
     apps+=(macos)
@@ -45,34 +45,61 @@ if [[ ${1:-} != --dry-run ]]; then
 fi
 
 # Keep the release lock until every builder has stopped, including on failure.
+# Run at most two targets at once with half the slots each so Blood's clang batch
+# runner cannot grab every jobserver slot and starve later targets to one thread.
 stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
-blood build nako_server.main -o "$state/nako" &
-pids=("$!")
-bash web/build.sh &
-pids+=("$!")
+slots=$(nproc)
+per_target=$((slots > 1 ? slots / 2 : 1))
+export BLOOD_JOBSERVER_SLOTS=$slots
+failed=0 active=0
+run_build() {
+  if (( failed )); then return 0; fi
+  while (( active >= 2 )); do
+    wait -n || failed=1
+    active=$((active - 1))
+  done
+  if (( failed )); then return 0; fi
+  BLOOD_JOBS=$per_target "$@" &
+  active=$((active + 1))
+}
 for app in "${apps[@]}"; do
-  bash "release/$app.sh" "$version" --stage "$stage" &
-  pids+=("$!")
+  run_build bash "release/$app.sh" "$version" --stage "$stage"
 done
-failed=0
-for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+run_build bash web/build.sh
+run_build blood build nako_server.main --opt 1 -o "$state/nako"
+while (( active > 0 )); do
+  wait -n || failed=1
+  active=$((active - 1))
+done
+unset BLOOD_JOBSERVER_SLOTS
 if (( failed )); then echo "build failed, nothing published" >&2; exit 1; fi
 
 rm -rf "$state/out"
 bash release/package.sh "$state/nako" "$version" "$state/out"
 [[ ${1:-} == --dry-run ]] && { echo "built $state/out"; exit 0; }
 # The version file goes last, so an installer never reads one whose archive isn't there yet.
-for file in "nako-blood-$version.tar.gz" SHA256SUMS VERSION; do gh release upload "$tag" -R "$gh_repo" --clobber "$state/out/$file"; done
-gh release edit "$tag" -R "$gh_repo" --title "Nako Blood nightly $version" >/dev/null
-gh release view "$tag" -R "$gh_repo" --json assets -q '.assets[].name' | grep '^nako-blood-' | sort | head -n -3 |
-  while read -r old; do gh release delete-asset "$tag" "$old" -R "$gh_repo" --yes; done
+gh release upload "$tag" -R "$gh_repo" --clobber "$state/out/nako-blood-$version.tar.gz" "$state/out/SHA256SUMS"
+gh release upload "$tag" -R "$gh_repo" --clobber "$state/out/VERSION"
 echo "published $version"
 
-# Publish the staged apps only once their server is available.
+# Publish the staged apps in parallel once their server is available, alongside server cleanup.
+pub_pids=()
+(
+  gh release edit "$tag" -R "$gh_repo" --title "Nako Blood nightly $version" >/dev/null
+  gh release view "$tag" -R "$gh_repo" --json assets -q '.assets[].name' | grep '^nako-blood-' | sort | head -n -3 |
+    while read -r old; do gh release delete-asset "$tag" "$old" -R "$gh_repo" --yes; done
+) &
+pub_pids+=("$!")
 for app in "${apps[@]}"; do
-  bash "release/$app.sh" "$version" --publish "$stage"
-  marker=$app
-  if [[ $app == android ]]; then marker=app; fi
-  echo "$head" >"$state/$marker"
-  echo "published the ${app^} app $version"
+  (
+    bash "release/$app.sh" "$version" --publish "$stage"
+    marker=$app
+    if [[ $app == android ]]; then marker=app; fi
+    echo "$head" >"$state/$marker"
+    echo "published the ${app^} app $version"
+  ) &
+  pub_pids+=("$!")
 done
+pub_failed=0
+for pid in "${pub_pids[@]}"; do wait "$pid" || pub_failed=1; done
+if (( pub_failed )); then exit 1; fi

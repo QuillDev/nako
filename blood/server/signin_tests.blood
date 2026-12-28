@@ -41,18 +41,25 @@ test "a setup link adds one passkey, and removing the passkey ends its sign-ins"
     assert login_credential(.Some(login), 60.0) == .Some([1]) && login_credential(.None, 60.0).is_none()
 }
 
-test "site access is exact and a signed-in account loses access when delisted" {
+test "a site gets a stable ID and header-safe name only while the account is allowed" {
     let raw = """
         [{"host":"a.example.test","accounts":["member"]},{"host":"b.example.test","accounts":["default"]}]
         """
     let portal = "portal.example.test"
-    let member = Caller { account: Account { account_id: "member", role: "admin", name: "Example" }, credential: [1], login: "login" }
+    let member = Caller { account: Account { account_id: "member", role: "admin", name: "猫🦊\r\nX: !" }, credential: [1], login: "login" }
     let a = registered_site(raw, "a.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
     let b = registered_site(raw, "b.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
-    assert (site_login(a, member) ?? "") == "login"
-    assert (try site_login(a, Caller { login: "", ..member.clone() })).is_err()
-    assert (try site_login(b, member)).is_err()
-    assert (try site_login(SiteAccess { host: a.host.clone(), accounts: ["other"] }, member)).is_err()
+    let headers = site_identity(a, member) ?? []
+    assert headers.contains(("X-Nako-Account-Id", "member")) && headers.contains(("X-Nako-Name", "54yr8J-mig0KWDogIQ"))
+    let unnamed = Caller { account: Account { name: "", ..member.account.clone() }, ..member.clone() }
+    let again = site_identity(a, unnamed) ?? []
+    assert again.contains(("X-Nako-Account-Id", "member")) && again.contains(("X-Nako-Name", "bWVtYmVy"))
+    assert (try site_identity(a, Caller { login: "", ..member.clone() })).is_err()
+    assert (try site_identity(b, member)).is_err()
+    assert (try site_identity(SiteAccess { host: a.host.clone(), accounts: ["other"] }, member)).is_err()
+    let unsafe_id = "member\r\nX: !"
+    let invalid = Caller { account: Account { account_id: unsafe_id.clone(), ..member.account.clone() }, ..member.clone() }
+    assert (try site_identity(SiteAccess { host: a.host.clone(), accounts: [unsafe_id] }, invalid)).is_err()
     assert (try registered_site(raw, "a.example.test.invalid", portal)).is_err()
     assert (try registered_site("", "a.example.test", portal)).is_err()
     assert site_path("//other.example.test/") == "/"

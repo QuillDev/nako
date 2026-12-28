@@ -537,8 +537,9 @@ pub fn module_frame(s: State, mut v: ui.View<Msg>, title: str, note: str, w: f32
     let button = ui.Style { focus_look: .Button, radius: 12.0, hover_bg: edge_on(CARD, 0.06), pressed_bg: edge_on(CARD, 0.10) }
     let look = nako.ui.DialogLook { title: ui.Style { font: ui.Font.sized(13.0, SANS_MEDIUM), color: ink(TEXT) }, note: ui.Style { font: ui.Font.sized(13.0, SANS), color: ink(MUTED) }, button, close: button_icon(s, "close", 1.0), back: button_icon(s, "arrow_left", 1.0) }
     let head = nako.ui.DialogHead<Msg> { title: title.clone(), note: note.clone(), back: if deep { .Some(.Models(.Back)) } else if back { .Some(.CloseModal) } else { .None }, close: if back { .None } else { .Some(.CloseModal) } }
-    let frame = modal_look(std.num.min(w, v.width() - 32.0))
-    nako.ui.dialog(mut v, "modal", frame, Msg.CloseModal) { mut v => nako.ui.dialog_parts(mut v, frame, head, look, footed, { mut v => body(mut v) }) { mut v => foot(mut v) } }
+    let wide = std.num.min(w, v.width() - 32.0)
+    let frame = modal_look(v.width(), wide)
+    modal_frame(s, mut v, wide) { mut v => nako.ui.dialog_parts(mut v, frame, head, look, footed, { mut v => body(mut v) }) { mut v => foot(mut v) } }
 }
 
 pub fn draw_module(s: State, mut v: ui.View<Msg>) needs { Theme } {

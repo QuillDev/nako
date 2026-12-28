@@ -386,7 +386,7 @@ priv fn draw_member(s: State, mut v: ui.View<Msg>, u: PortalUser, role: str) nee
                     draw_connection(s, mut v, platform, linked, label)
                 }
             }
-        } else if s.set.error.len() == 0 { draw_waiting(mut v, 3, true, DIALOG_W - 40.0) }
+        } else if s.set.error.len() == 0 { let room = modal_width(v.width(), DIALOG_W) - 40.0; draw_waiting(mut v, 3, true, room) }
     }
     if u.status == "revoked" { quiet(mut v, "again", "Only invite the same person again. They’ll regain access to their chat history.") }
     if u.invite_connection is .Some(c) { quiet(mut v, "links-on", "Links ${platform_name(c.platform)} · ${c.user_id} on signup.") }
@@ -443,14 +443,15 @@ priv fn draw_prompt_part(s: State, mut v: ui.View<Msg>, key: str, label: str, te
 priv fn draw_prompt(s: State, mut v: ui.View<Msg>, user: PortalUser, prompt: Option<UserPrompt>, tab: u64) needs { Theme } {
     words_in(mut v, "who", user.name, 14.0, SANS_MEDIUM, TEXT)
     let .Some(p) = prompt else {
-        if s.set.error.len() > 0 { problem(s, mut v, s.set.error) } else { draw_waiting(mut v, 3, true, DIALOG_W - 40.0) }
+        if s.set.error.len() > 0 { problem(s, mut v, s.set.error) } else { let room = modal_width(v.width(), DIALOG_W) - 40.0; draw_waiting(mut v, 3, true, room) }
         return
     }
     let groups = prompt_groups(p)
     v.col("prompt", ui.Box { gap: 18.0 }) { mut v =>
         if groups.len() > 1 {
             let labels = [(std.text.join([if n == "portal" { "Portal" } else { platform_name(n) } for n in g.1], " + "), if g.1.len() == 1 && g.1[0] != "portal" { g.1[0].clone() } else { "" }) for g in groups]
-            draw_segments(s, mut v, "tabs", DIALOG_W - 40.0, labels, tab) { i => Msg.Access(.PromptTab(i)) }
+            let room = modal_width(v.width(), DIALOG_W) - 40.0
+            draw_segments(s, mut v, "tabs", room, labels, tab) { i => Msg.Access(.PromptTab(i)) }
         }
         if tab < groups.len() {
             let x = groups[tab].0.clone()
@@ -533,7 +534,7 @@ priv fn draw_body(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme 
 
 pub fn draw_access(s: State, mut v: ui.View<Msg>, d: AccessDialog) needs { Theme } {
     let back = d is .Prompt { .. }
-    modal_frame(mut v, DIALOG_W) { mut v =>
+    modal_frame(s, mut v, DIALOG_W) { mut v =>
         v.row("head", ui.Box { gap: if back { 8.0 } else { 12.0 }, align: .Center, pad: ui.Insets { left: if back { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 15.0 } }) { mut v =>
             if back { icon_button(s, mut v, "back", "arrow_left", "Back", .CloseModal) }
             line_in(mut v, "title", title_for(d), 13.0, SANS_MEDIUM, TEXT)

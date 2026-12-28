@@ -125,7 +125,7 @@ pub fn prepare_preview(mut s: State, mut w: Widths, sh: ui.Window, width: f32) -
 /// Starts a preview at its top. The dialog keeps the last one's place otherwise.
 pub fn place_preview(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     if s.preview.placed || s.preview.page is .None || !(s.modal is .Preview { .. }) { return false }
-    let id = ui.Id.root().child("all").child("modal").child("place").child("panel").child("body")
+    let id = modal_id(s).child("body")
     let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
     s.preview.placed = true
     let at = scene.scroll_of(id)

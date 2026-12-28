@@ -394,7 +394,7 @@ pub fn pink_with_icon(s: State, mut v: ui.View<Msg>, key: str, icon: str, label:
     nako.ui.action(mut v, key, label, 34.0, button_look(34.0, 16.0, 13.0, .Some(PRIMARY)), true, move msg, button_icon(s, "white $icon", 1.0, 13.0), 6.0)
 }
 
-priv fn wrapped(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", MODELS_W - 40.0) }
+priv fn wrapped(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { let room = modal_width(v.width(), MODELS_W) - 40.0; help_with(mut v, key, text, "", room) }
 
 priv fn draw_provider_sign_in(s: State, mut v: ui.View<Msg>, slug: str, step: SignInStep) needs { Theme } {
     let google = slug == "antigravity"
@@ -551,7 +551,7 @@ priv fn draw_custom_provider(s: State, mut v: ui.View<Msg>, slug: str) needs { T
 }
 
 /// The field a new model's name is typed into.
-pub fn last_model_id(s: State) -> ui.Id { ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("models").child("model-${std.num.max(s.set.provider.models.len(), 1) - 1}").child("typed").child("typed") }
+pub fn last_model_id(s: State) -> ui.Id { modal_id(s).child("body").child("all").child("models").child("model-${std.num.max(s.set.provider.models.len(), 1) - 1}").child("typed").child("typed") }
 
 pub fn draw_provider_dialog(s: State, mut v: ui.View<Msg>) needs { Theme } {
     match s.modal {

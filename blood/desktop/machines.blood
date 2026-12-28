@@ -141,7 +141,7 @@ pub fn draw_remove_machine(s: State, mut v: ui.View<Msg>, id: str) needs { Theme
 
 /// Asks before something is gone for good.
 pub fn draw_warning(s: State, mut v: ui.View<Msg>, w: f32, title: str, lines: [str], label: str, enabled: bool) needs { Theme } {
-    modal_frame(mut v, w) { mut v =>
+    modal_frame(s, mut v, w) { mut v =>
         v.row("head", ui.Box { gap: 12.0, pad: ui.Insets { left: 20.0, top: 20.0, right: 18.0, bottom: 16.0 } }) { mut v =>
             v.col("words", ui.Box { gap: 4.0 }) { mut v =>
                 v.text_box("title", title, .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(TEXT), font: ui.Font.sized(15.0, SANS_MEDIUM) }))

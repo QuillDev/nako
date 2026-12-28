@@ -42,6 +42,9 @@ object Phone {
 
     @Volatile var directTouch = false
     @JvmStatic fun onDirectTouch(on: Boolean) { directTouch = on }
+    /** The heights, in points, where a finger drags what it is on. */
+    @Volatile var grip = 0..0
+    @JvmStatic fun onGrip(top: Int, bottom: Int) { grip = top..bottom }
     @Volatile var activity: BloodActivity? = null
     private val ui = Handler(Looper.getMainLooper())
     private val picked = SynchronousQueue<List<Uri>>()

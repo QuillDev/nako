@@ -17,6 +17,8 @@ pub shareable extern service Js {
     /// The files chosen, a path a line.
     fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_web_pick";
     fn direct_touch(on: i32) = "nako_web_direct_touch";
+    /// Sends a finger that comes down between these heights straight to the app.
+    fn grip(top: i32, bottom: i32) = "nako_web_grip";
     fn typing(on: i32) = "nako_web_typing";
     fn pasted(mut out: [u8]) -> i32 = "nako_web_pasted";
     fn keep(name: [u8], body: [u8]) -> i32 = "nako_web_keep";
@@ -260,6 +262,8 @@ priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_d
     let l = nako_desktop.Lines { line: ch.line, signs: ch.signs, alerts: ch.alerts, asks: ch.asks, pages: ch.pages, news: ch.news, watch: ch.watch, links: ch.links, files: ch.files, saves: ch.files, tabs: ch.tabs, desks: ch.desks, views: ch.views, voice: ch.voice, looks: ch.looks, media: ch.media, updates: ch.updates, programs: ch.programs }
     let done = nako_desktop.turn_window(l, l, mut m.r, mut m.a, mut m.k)
     Js.direct_touch(if m.a.main.modal is .Picture { .. } { 1 } else { 0 })
+    let grip = nako_desktop.sheet_grip(m.a.main, mut m.r)
+    Js.grip(grip.top, grip.bottom)
     let typing = nako_desktop.editing_text(m.a.main)
     if typing != m.typing { m.typing = typing; Js.typing(if typing { 1 } else { 0 }) }
     while ch.asks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }

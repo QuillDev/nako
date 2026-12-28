@@ -206,6 +206,47 @@ priv fn draw_earlier(s: State, mut v: ui.View<Msg>, b: Block, open: bool) needs 
     }
 }
 
+/// Browser image surfaces use the high bit. Reserve slot zero for running dots.
+pub const TOOL_DOT: u32 = 0
+
+priv fn dot_opacity(fade: u64) -> f32 { 1.0 - 0.55 * fade.to_f32() / 9.0 }
+
+/// Reuse the encoded frame on native. Only visible dots are in it, and only their opacity changes.
+priv fn pulse_visible_tools(mut s: State, mut lw: ui.app.WindowSlot<Win, Msg>) needs { ui.WindowHost, std.sys.Clock } {
+    if s.in_tab || s.hidden || !(s.focused || s.on_phone) { return }
+    if s.expanded.len() == 0 || (s.page.live is .None && s.mini_blocks.len() == 0) { return }
+    let tick = std.sys.Clock.now() / 100_000_000 % 18
+    let fade = if tick < 9 { tick } else { 18 - tick }
+    if fade == s.tool_fade { return }
+    let .Some(dot) = s.icons.lookup("tool_dot") else { return }
+    let alpha = provide { Theme.Of(is_light(s)) } { dim(dot_opacity(fade)) }
+    let paint = false
+    for im in mut lw.sh.core.fb.images {
+        if im.image != dot.raw { continue }
+        im.tint = std.simd.f16x4.splat(alpha.to_f16())
+        paint = true
+    }
+    if paint {
+        s.tool_fade = fade
+        let active = lw.session.scene.wants_frame()
+        let _ = lw.sh.present(mut lw.session.scene, .Paint, active)
+    }
+}
+
+priv fn draw_step_state(s: State, mut v: ui.View<Msg>, state: str, pulse: bool) needs { Theme } {
+    if state != "running" {
+        icon_in(s, mut v, "state", if state == "failed" { "close_red" } else { "check" }, 13.0, if state == "done" { 0.6 } else { 1.0 })
+        return
+    }
+    v.row("state", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), align: .Center, justify: .Center }) { mut v =>
+        if !pulse { dot_in(mut v, "dot", PRIMARY, 6.0); return }
+        if s.in_tab {
+            v.surface("dot", TOOL_DOT, .Fixed(6.0), .Fixed(6.0))
+            v.decorative()
+        } else { icon_in(s, mut v, "dot", "tool_dot", 6.0, dot_opacity(s.tool_fade)) }
+    }
+}
+
 priv fn draw_block(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
     let open = s.expanded.contains(b.key)
     match b.body {
@@ -245,10 +286,11 @@ priv fn draw_block(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
         .Tools { steps } => {
             draw_toggle(s, mut v, b.key, "hammer", if steps.len() == 1 { "1 tool call" } else { "${steps.len()} tool calls" }, open)
             if !open { return }
+            let pulse = is_live(b) && play_inline(s)
             v.col("steps", ui.Box { gap: 6.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 for i in 0..steps.len() {
                     v.row_ix(i, ui.Box { h: .Fixed(13.0), gap: 8.0, align: .Center }) { mut v =>
-                        icon_in(s, mut v, "state", if steps[i].state == "failed" { "close_red" } else if steps[i].state == "running" { "loader_pink" } else { "check" }, 13.0, if steps[i].state == "done" { 0.6 } else { 1.0 })
+                        draw_step_state(s, mut v, steps[i].state, pulse)
                         words_in(mut v, "name", steps[i].name, 11.0, SANS_MEDIUM, if steps[i].state == "running" { TEXT } else { MUTED })
                         line_in(mut v, "context", steps[i].context, 11.0, SANS, FAINT)
                     }
@@ -364,9 +406,9 @@ pub fn draw_file_art(s: State, mut v: ui.View<Msg>, path: str, size: ui.Size, co
     }
 }
 
-/// A browser surface sits above the canvas. Use the still while a menu or dialog is in front.
+/// Keep dots and browser images still behind menus and dialogs.
 priv fn play_inline(s: State) -> bool {
-    s.in_tab && s.modal is .None && s.viewer is .None && !s.dropping && s.drawer.offset <= 0.0
+    s.modal is .None && s.viewer is .None && !s.dropping && !(in_drawer(s, s.window_w) && s.drawer.offset > 0.0)
         && !s.picking && !s.jobs_open && !s.foot.load_open && !s.foot.pinned && s.menu.session.len() == 0 && s.menu.group.len() == 0
         && s.menu.desk.len() == 0 && hints_of(s).len() == 0 && live_desk(s) is .None
 }
@@ -459,7 +501,10 @@ priv fn block_rev(s: State, b: Block) -> u64 {
     if b.files.len() > 1 { h += std.num.min(s.reels.lookup(files_key(b)) ?? 0, 31) * 64; if s.expanded.contains(files_key(b)) { h += 32 } }
     if can_send_now(s, b) { h += if s.hurried.contains(b.of) { 24 } else { 8 } }
     if is_found(s, b) { h += 4 }
-    if s.expanded.contains(b.key) { h += 1 }
+    if s.expanded.contains(b.key) {
+        h += 1
+        if is_live(b) && b.body is .Tools { steps } && steps.any({ step => step.state == "running" }) && play_inline(s) { h += (1 + s.tool_fade) << 54 }
+    }
     if s.copied.len() > 0 && b.text.contains(s.copied) { h += 2 }
     if is_light(s) { h + (1 << 60) } else { h }
 }

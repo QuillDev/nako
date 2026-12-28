@@ -11,6 +11,7 @@ const say = text => { note.textContent = text; note.hidden = false; canvas.hidde
 const load = async path => { const r = await fetch(path); if (!r.ok) throw Error(`${path}: ${r.status}`); return r }
 
 let host, wasm, app = 0n, over = false, socket = null, watching = '', leaving = false
+const toolDots = []
 const assets = new Map(), files = new Map(), jobs = new Map()
 let job = null, reply = new Uint8Array(0), fileCount = 0
 
@@ -82,6 +83,19 @@ const js = {
   },
   nako_web_direct_touch(on) { host.held.directTouch = !!on },
   nako_web_grip(top, bottom) { host.held.grip = [top, bottom] },
+  nako_web_tool_dot(index, x, y, size, color) {
+    let dot = toolDots[index]
+    if (!dot) {
+      dot = document.createElement('span')
+      dot.className = 'tool-dot'
+      dot.setAttribute('aria-hidden', 'true')
+      dot.style.background = `#${color.toString(16).padStart(6, '0')}`
+      document.body.append(dot)
+      toolDots.push(dot)
+    }
+    Object.assign(dot.style, { left: `${x}px`, top: `${y}px`, width: `${size}px`, height: `${size}px` })
+  },
+  nako_web_tool_dots_done(count) { while (toolDots.length > count) toolDots.pop().remove() },
   nako_web_typing(on) {
     typed.inputMode = on ? 'text' : 'none'
     if (on) typed.focus({ preventScroll: true })

@@ -132,7 +132,7 @@ Each row is rendered dark and light at 1180x780 and 1x. Rows about a window size
 | 91 | Error banner | Differs |  |
 | 92 | Continued in a fresh thread | Differs | Both apps open the new thread by themselves, so the notice in the Rust code never shows |
 | 93 | Tool calls open | Differs |  |
-| 94 | Tool call running and failed | Differs | The running mark is a ring, not Rust's grid of dots |
+| 94 | Tool call running and failed | Differs | One pulsing dot while a tool runs, instead of Rust's grid. The browser respects reduced motion. |
 | 95 | Thinking open | Differs |  |
 | 96 | Working shimmer | Differs | The words match. The moving shimmer is missing in Blood |
 | 97 | Handoff running | Differs |  |

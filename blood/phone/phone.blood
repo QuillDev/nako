@@ -12,6 +12,7 @@ pub shareable extern service Native {
     pub fn hear(mut out: [u8]) -> i32 = "nako_phone_hear";
     pub fn install(path: [u8]) -> i32 = "nako_phone_install";
     pub fn direct_touch(on: i32) = "nako_phone_direct_touch";
+    pub fn grip(top: i32, bottom: i32) = "nako_phone_grip";
     pub fn typing(on: i32) -> i32 = "nako_phone_typing";
     pub fn light() -> i32 = "nako_phone_light";
     pub fn leave() -> i32 = "nako_phone_leave";
@@ -29,6 +30,7 @@ pub layer Activity: nako.native.Mobile needs { Native } {
     fn hear(mut out: [u8]) -> i32 { Native.hear(mut out) }
     fn install(path: [u8]) -> i32 { Native.install(path) }
     fn direct_touch(on: i32) { Native.direct_touch(on) }
+    fn grip(top: i32, bottom: i32) { Native.grip(top, bottom) }
     fn typing(on: i32) -> i32 { Native.typing(on) }
     fn light() -> i32 { Native.light() }
     fn leave() -> i32 { Native.leave() }

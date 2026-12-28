@@ -91,7 +91,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if stepped { cmds.after(std.time.millis(40), .FocusRow) }
     if to_row { cmds.focus(open_row_id(s)) }
     if dialog {
-        let panel = ui.Id.root().child("all").child("modal").child("place").child("panel")
+        let panel = if s.modal is .Search { ui.Id.root().child("all").child("modal").child("place").child("panel") } else { modal_id(s) }
         cmds.focus(if s.modal is .MoveChat { .. } { panel.child("body").child("all").child("make").child("row").child("typed").child("typed") } else if s.modal is .NewDesktop { panel.child("body").child("all").child("typed").child("typed") } else { panel.child(if s.modal is .Search { "bar" } else { "body" }).child("typed").child("typed") })
     }
     if screen { cmds.focus(screen_id()) }
@@ -106,7 +106,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     if module_menu { cmds.focus(ui.Id.root().child("all").child("pick-menu").child("place").child("panel").child("filter-row").child("filter").child("typed")) }
     if search { cmds.focus(context_field_id()) }
     if server { cmds.focus(ui.Id.root().child("all").child("root").child("settings").child("body").child("page-general").child("content").child("server-row").child("editing").child("field").child("server").child("typed")) }
-    if new_secret { cmds.focus(ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("name").child("typed")) }
+    if new_secret { cmds.focus(modal_id(s).child("body").child("all").child("name").child("typed")) }
     if picker { cmds.focus(ui.Id.root().child("all").child("picker").child("place").child("panel").child("filter-row").child("filter").child("typed")) }
 }
 
@@ -598,8 +598,12 @@ pub fn editing_text(s: State) -> bool {
     return s.edit.focused || s.set.preset.note.edit.focused || s.set.module.boxes.values_view().any({ b => b.edit.focused })
 }
 
+/// The heights where a finger pulls a sheet, or both 0.
+@derive(Copy, Eq)
+pub struct Grip { pub top: i32 = 0, pub bottom: i32 = 0 }
+
 /// What the phone was last told about the keyboard, and how many times Back was pressed.
-priv struct PhoneKeys { direct: bool = false, typing: bool = false, backs: i32 = 0 }
+priv struct PhoneKeys { direct: bool = false, typing: bool = false, backs: i32 = 0, grip: Grip = Grip {} }
 
 /// Whether the finger is on something that slides sideways.
 priv fn over_strip(mut r: ui.app.Runner<Win, Msg>) -> bool {
@@ -613,12 +617,27 @@ priv fn over_strip(mut r: ui.app.Runner<Win, Msg>) -> bool {
     over
 }
 
+/// Where a finger pulls the open dialog's sheet.
+pub fn sheet_grip(s: State, mut r: ui.app.Runner<Win, Msg>) -> Grip {
+    if s.modal is .None { return Grip {} }
+    let .Some(slot) = r.find_slot(Win.Main) else { return Grip {} }
+    let leased = r.take_slot(slot)
+    let found: Option<ui.Rect> = .None
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        found = nako.ui.sheet_grip(lw.session.scene, ui.Id.root().child("all").child("modal"))
+    }
+    if found is .Some(at) { Grip { top: at.y.to_i32(), bottom: (at.y + at.h).to_i32() } } else { Grip {} }
+}
+
 /// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
 priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako.native.Mobile } {
     let direct = a.main.modal is .Picture { .. }
     if direct != k.direct { k.direct = direct; nako.native.Mobile.direct_touch(if direct { 1 } else { 0 }) }
     let typing = editing_text(a.main)
     if typing != k.typing { k.typing = typing; let _ = nako.native.Mobile.typing(if typing { 1 } else { 0 }) }
+    let grip = sheet_grip(a.main, mut r)
+    if grip != k.grip { k.grip = grip; nako.native.Mobile.grip(grip.top, grip.bottom) }
     let backs = nako.native.Mobile.backs()
     while k.backs < backs {
         k.backs += 1

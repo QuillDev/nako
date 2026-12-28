@@ -38,12 +38,16 @@ class BloodView(context: Context) : KeyboardSurfaceView(context, Phone::event, s
         override fun scale() = this@BloodView.scale
         override fun tapped() = this@BloodView.edited()
         override fun pressesOnLift() = true
-        override fun direct() = Phone.directTouch
+        override fun direct() = Phone.directTouch || onGrip
         /** Slides the chat list. */
         override fun swiped(serial: Int, phase: Int, dx: Int, at: Int) = Phone.swipe(serial, phase, dx, at)
     })
+    private var onGrip = false
     private fun edited() { tapped() }
 
     @Suppress("ClickableViewAccessibility")
-    override fun onTouchEvent(e: MotionEvent) = fingers.touch(e)
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) onGrip = Phone.grip.last > 0 && (e.y / scale).toInt() in Phone.grip
+        return fingers.touch(e)
+    }
 }

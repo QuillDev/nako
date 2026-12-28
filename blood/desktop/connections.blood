@@ -316,7 +316,7 @@ priv fn link_button(s: State, mut v: ui.View<Msg>, key: str, label: str, outline
     nako.ui.menu_button(mut v, key, label, label, nako.ui.Icon {}, button_icon(s, "external", 1.0, 14.0), 28.0, look, true, .OpenLink(url.clone()))
 }
 
-priv fn para(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", SERVICE_W - 40.0) }
+priv fn para(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { let room = modal_width(v.width(), SERVICE_W) - 40.0; help_with(mut v, key, text, "", room) }
 
 priv fn draw_google_form(s: State, mut v: ui.View<Msg>, products: Vec<str>, expanded: bool) needs { Theme } {
     let drive = products.contains("drive")
@@ -382,7 +382,8 @@ priv const TOKEN_GUIDE: str = "https://docs.github.com/en/authentication/keeping
 priv fn draw_service_body(s: State, mut v: ui.View<Msg>, d: ServiceDialog) needs { Theme } {
     match d {
         .Slack => {
-            help_with(mut v, "help", "Send !link to Nako in a Slack DM. Paste the code here within 10 minutes. Don’t share it.", "!link", SERVICE_W - 40.0)
+            let room = modal_width(v.width(), SERVICE_W) - 40.0
+            help_with(mut v, "help", "Send !link to Nako in a Slack DM. Paste the code here within 10 minutes. Don’t share it.", "!link", room)
             hidden_field(s, mut v, "One-time code")
         },
         .Github => {

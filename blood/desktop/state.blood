@@ -301,6 +301,8 @@ pub enum Msg {
     StepFound { up: bool },
     Found(u64),
     CloseModal,
+    /// How far a finger holds a phone's sheet down, or that it let go.
+    PullSheet(Option<f32>),
     Approve { request: str, choice: str },
     Reply { request: str, qid: str, text: str },
     SendAnswers(str),
@@ -491,6 +493,7 @@ pub struct State {
     pub to_end: bool = false,
     pub menu: Menu = Menu {},
     pub modal: Modal = .None,
+    pub sheet_pull: Option<f32> = .None,
     pub typed: str = "",
     /// What is wrong with the text typed into a dialog.
     pub wrong: str = "",
@@ -2099,7 +2102,11 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             asks.append_move(open_chat(mut s, hit.id.clone()))
             return asks
         },
-        .CloseModal => if s.modal is .Access(_) { close_access(mut s) } else if s.modal is .Service(_) { close_service(mut s) } else if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { close_module(mut s) } else if s.modal is .Secret { .. } { close_secret(mut s) } else if is_models_dialog(s.modal) { close_dialogs(mut s) } else if s.modal is .Voice || s.modal is .Dictation { clear_secret(mut s); s.set.unfolded = ""; s.set.error = ""; s.modal = .None } else { s.modal = .None },
+        .PullSheet(y) => s.sheet_pull = y,
+        .CloseModal => {
+            s.sheet_pull = .None
+            if s.modal is .Access(_) { close_access(mut s) } else if s.modal is .Service(_) { close_service(mut s) } else if s.modal is .Module || s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. } { close_module(mut s) } else if s.modal is .Secret { .. } { close_secret(mut s) } else if is_models_dialog(s.modal) { close_dialogs(mut s) } else if s.modal is .Voice || s.modal is .Dictation { clear_secret(mut s); s.set.unfolded = ""; s.set.error = ""; s.modal = .None } else { s.modal = .None }
+        },
         .Approve { request, choice } => {
             let result = s.pages.approve(mut s.page, request, choice)
             return [Ask.Answer { request, result }]

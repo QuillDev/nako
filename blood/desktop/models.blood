@@ -257,14 +257,14 @@ priv fn tall_of(rows: Vec<ListRow>) -> f32 {
 /// How high a list may be. The rest of the dialog, `around` points of it, stays in the window.
 priv fn list_room(rows: f32, window: f32, around: f32) -> f32 { std.num.max(std.num.min(std.num.min(rows, LIST_TALL), window - around), LIST_ROW) }
 
-pub fn dialog_body() -> ui.Id { ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all") }
+pub fn dialog_body(s: State) -> ui.Id { modal_id(s).child("body").child("all") }
 
 /// Scrolls the marked row into view after a key moved the mark. Returns whether it scrolled.
 pub fn follow_row(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     if !std.mem.replace(mut s.set.follow, false) { return false }
     let key = find_key(s.modal)
     if key.len() == 0 { return false }
-    let id = dialog_body().child(key)
+    let id = dialog_body(s).child(key)
     let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
     let at = scene.scroll_of(id)
     let rows = dialog_rows(s, typed_in(s, key))
@@ -277,9 +277,9 @@ pub fn follow_row(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
 
 /// Where typing goes in the open dialog.
 pub fn dialog_field(s: State) -> ui.Id {
-    if find_key(s.modal).len() > 0 { return dialog_body().child("find").child("typed").child("typed") }
-    if s.modal is .EditPreset { return dialog_body().child("name").child("typed").child("typed") }
-    if s.modal is .CustomProvider(_) { return dialog_body().child("name").child("line").child("typed").child("typed") }
+    if find_key(s.modal).len() > 0 { return dialog_body(s).child("find").child("typed").child("typed") }
+    if s.modal is .EditPreset { return dialog_body(s).child("name").child("typed").child("typed") }
+    if s.modal is .CustomProvider(_) { return dialog_body(s).child("name").child("line").child("typed").child("typed") }
     secret_field_id(s)
 }
 

@@ -28,14 +28,26 @@ pub fn overlay(mut v: ui.View<Msg>, key: str, fill: u32, dim: f32, x: f32, y: f3
     nako.ui.popup(mut v, key, x, y, w, compact, scrim(dim), look, move close) { mut v => body(mut v) }
 }
 
-/// A dialog's card in the middle of the window.
-@inline
-pub fn modal_frame(mut v: ui.View<Msg>, w: f32, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
-    nako.ui.dialog(mut v, "modal", modal_look(w), .CloseModal) { mut v => body(mut v) }
+/// A dialog's card in the middle of the window, or a sheet at the bottom of a phone.
+pub fn modal_frame(s: State, mut v: ui.View<Msg>, w: f32, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    let frame = modal_look(v.width(), w)
+    if !narrow(v.width()) { nako.ui.dialog(mut v, "modal", frame, .CloseModal) { mut v => body(mut v) }; return }
+    let own = nako.ui.SheetFrame { pull: s.sheet_pull, dim: scrim(0.5) ?? ui.Color.clear(), handle: edge_on(CARD, 0.2), look: frame.look }
+    nako.ui.sheet(mut v, "modal", own, Msg.CloseModal, { y => Msg.PullSheet(y) }) { mut v => body(mut v) }
 }
 
-fn modal_look(w: f32) -> nako.ui.DialogFrame needs { Theme } {
-    nako.ui.DialogFrame { w, room: ui.Insets.all(16.0), dim: scrim(0.5), look: ui.Style { bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 } }
+/// What holds a dialog's parts.
+pub fn modal_id(s: State) -> ui.Id {
+    let panel = ui.Id.root().child("all").child("modal").child("place").child("panel")
+    if narrow(s.window_w) { panel.child("inside") } else { panel }
+}
+
+/// How wide a dialog that asks for `w` is.
+pub fn modal_width(window: f32, w: f32) -> f32 { if narrow(window) { window } else { w } }
+
+fn modal_look(window: f32, w: f32) -> nako.ui.DialogFrame needs { Theme } {
+    let room = if narrow(window) { ui.Insets { left: 0.0, top: 38.0, right: 0.0, bottom: 0.0 } } else { ui.Insets.all(16.0) }
+    nako.ui.DialogFrame { w: modal_width(window, w), room, dim: scrim(0.5), look: ui.Style { bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 } }
 }
 
 priv fn float_item(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, rgb: u32, move msg: Msg) needs { Theme } {

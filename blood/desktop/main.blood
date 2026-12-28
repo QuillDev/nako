@@ -757,6 +757,9 @@ priv fn run_client(test_ca: str) -> u8 needs { MovieHost, std.sys.Host, http.Tls
     defer std.sync.Channel.release(move looks)
     let reads: std.sync.Channel<nako.platform.MediaRead> = std.sync.Channel.new(8)
     defer reads.close_drain({ move item => nako.platform.MediaRead.answer(move item, []) })
+    // Closing a video releases its sender. This one keeps the line open for the next video.
+    let reads_open = reads.sink()
+    defer std.sync.Sink.release(move reads_open)
     let movie = std.sync.Shared.new_mutex(Movie {})
     defer std.sync.Shared.release_mutex(move movie)
     let media: std.sync.Channel<MediaAsk> = std.sync.Channel.new(0)

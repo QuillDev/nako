@@ -13,3 +13,13 @@ test "a pending Sound task can be checked but a rejected one cannot be polled or
     let denied = std.json.Value.parse(r#"{"isError":true,"content":[{"type":"text","text":"moderation_blocked, private detail"}]}"#)?
     assert (try sound_receipt(denied)) is .Err(NoSound { why }) && why == "Sound blocked this clip."
 }
+
+test "sound follows the saved order, skipping missing providers and falling back to the default" {
+    let choices: Vec<SoundProvider> = [
+        SoundProvider { id: "a", label: "A", backend: .OpenAi },
+        SoundProvider { id: "b", label: "B", backend: .OpenAi },
+    ]
+    assert pick_sound_provider(["gone", "b", "a"], choices)?.id == "b"
+    assert pick_sound_provider([], choices)?.id == "a"
+    assert pick_sound_provider(["gone"], choices)?.id == "a"
+}

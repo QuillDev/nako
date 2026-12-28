@@ -38,8 +38,8 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx, realm) }
         if name == "desktop" { return use_desktop(site, args, ctx, realm) }
         if name == "sound_generate" {
-            if module_config(site, "sound").is_none() { return nako_agent.tools.error("Sound generation is off") }
-            return nako_agent.model.sound_generate(site.reach, args, ctx)
+            let config = module_config(site, "sound") ?? return nako_agent.tools.error("Sound generation is off")
+            return nako_agent.model.sound_generate(site.reach, provider_order(config, "sound"), args, ctx)
         }
         if name != "image_generate" {
             // Nako's own tools keep their names.
@@ -47,8 +47,7 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
             return if own { use_own(site, realm, name, args, ctx) } else { nako_agent.tools.HostTools.call(name, args, ctx) }
         }
         let config = module_config(site, "image") ?? return nako_agent.tools.error("Image generation is off")
-        let settings = nako_gateway.json_get(saved_module(config, "image"), "settings")
-        nako_agent.model.image_generate(site.reach, config, nako_gateway.string_list(nako_gateway.json_get(settings, "providers")) ?? [], args, ctx)
+        nako_agent.model.image_generate(site.reach, config, provider_order(config, "image"), args, ctx)
     }
     fn open(links: Vec<nako_agent.tools.LinkAsk>, turn: str) -> Vec<nako_agent.tools.LinkReply> { nako_agent.tools.HostTools.open(links, turn) }
     fn browse(ask: nako_agent.tools.BrowserAsk) -> nako_agent.tools.BrowserSaid {
@@ -67,6 +66,11 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
     fn login(service: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin> { lend_login(site, calls, service, ctx) }
     fn work_specs(ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec> { erp_specs(site, calls, realm, ctx) }
     fn may_work(ctx: nako_agent.tools.ToolContext) -> bool { nako_gateway.turn_may_work(calls, ctx) }
+}
+
+priv fn provider_order(config: std.json.Value, module: str) -> Vec<str> {
+    let settings = nako_gateway.json_get(saved_module(config, module), "settings")
+    nako_gateway.string_list(nako_gateway.json_get(settings, "providers")) ?? []
 }
 
 /// The owner's settings now, or none while a module is off.

@@ -228,7 +228,7 @@ Run `python3 compare/browser.py <server binary>` after changing it. It starts it
 
 ## Making sounds
 
-`sound_generate` (`agent/model/sound.blood`) makes effects, ambience and original instrumental music, not speech. Sound generation is on by default and can be turned off in Settings > Modules. The server needs HTTPS, `codex` on its PATH, a ChatGPT login in Codex and the Sound (`audiogen`) plugin enabled. It calls the plugin directly, without a model turn or API key. Give it a prompt and 0.1 to 180 seconds in tenths. It returns a new WAV in `sounds/` or at `output_path` and keeps continuation data private.
+`sound_generate` (`agent/model/sound.blood`) makes effects, ambience and original instrumental music, not speech. Sound generation is on by default. Settings > Modules > Sound generation has the same **Use first** order as images. The tool picks the first registered provider in that order, defaulting to OpenAI Sound (currently the only one). It never switches providers after submitting a request. The server needs HTTPS, `codex` on its PATH, a ChatGPT login in Codex and the Sound (`audiogen`) plugin enabled. It calls the plugin directly, without a model turn or API key. Give it a prompt and 0.1 to 180 seconds in tenths. It returns a new WAV in `sounds/` or at `output_path` and keeps continuation data private.
 
 ## The proxy
 

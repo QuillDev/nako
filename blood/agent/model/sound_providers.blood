@@ -1,0 +1,24 @@
+namespace nako_agent.model
+
+@derive(Copy)
+priv enum SoundBackend { OpenAi }
+pub struct SoundProvider { pub id: str, pub label: str, priv backend: SoundBackend }
+
+/// Settings and generation share this default order.
+pub fn sound_providers() -> Vec<SoundProvider> {
+    [SoundProvider { id: "openai-codex", label: "OpenAI Sound", backend: .OpenAi }]
+}
+
+/// Choose once before submitting. Never switch providers after a refusal or an uncertain result.
+priv fn pick_sound_provider(order: Vec<str>, available: Vec<SoundProvider>) -> SoundProvider fails { NoSound } {
+    for id in order { if available.find({ p => p.id == id }) is .Some(p) { return p.clone() } }
+    available.get_cloned(0) ?? fail NoSound { why: "No sound provider is set up." }
+}
+
+priv fn render_sound(p: SoundProvider, prompt: str, seconds: std.json.Value, cancel: std.tasks.CancelToken) -> Clip
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoSound, std.sys.IoError }
+{
+    match p.backend {
+        .OpenAi => openai_sound(prompt, seconds, cancel)?,
+    }
+}

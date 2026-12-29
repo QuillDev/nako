@@ -6,7 +6,7 @@ namespace nako_gateway
 pub struct PortalDoor { pub port: u16, pub token: str }
 
 /// A chat to start or write to. `target` is empty for a new one. `origin` is saved once the message is in.
-pub struct SpawnPlan { pub path: str, pub body: std.json.Value, pub target: str, pub origin: Option<TaskOrigin> }
+pub struct SpawnPlan { pub body: std.json.Value, pub target: str, pub origin: Option<TaskOrigin> }
 
 pub fn portal_specs() -> Vec<nako_agent.tools.ToolSpec> {
     [
@@ -18,7 +18,7 @@ pub fn portal_specs() -> Vec<nako_agent.tools.ToolSpec> {
         nako_agent.tools.ToolSpec { name: "group_thread_update", description: r#"Update a portal thread's explicit task_state, short summary, or attached artifact links shown in its group overview. 'working' is transient and only shows while a turn is live; use 'waiting' for background waits like CI and 'needs_you', 'done', or 'idle' for handoff states."#, schema: r#"{"type":"object","properties":{"session":{"type":"string"},"task_state":{"anyOf":[{"type":"string","enum":["working","needs_you","waiting","idle","done"]},{"type":"null"}]},"summary":{"type":["string","null"]},"links":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"url":{"type":"string"},"kind":{"type":"string","enum":["pr","preview","branch","link"]}},"required":["label","url"]}}}}"#, deferred: true },
         nako_agent.tools.ToolSpec { name: "group_delete", description: r#"Delete a chat group. Its chats stay; they just show ungrouped again."#, schema: r#"{"type":"object","properties":{"group":{"type":"string","minLength":1}},"required":["group"]}"#, deferred: true },
         nako_agent.tools.ToolSpec { name: "group_add", description: r#"Put portal chats in a group, moving each out of any group it was in."#, schema: r#"{"type":"object","properties":{"group":{"type":"string","minLength":1},"sessions":{"type":"array","items":{"type":"string"}},"create":{"type":"boolean"},"color":{"type":"string","enum":["blue","green","yellow","orange","red","teal","purple","grey"]},"lead_session":{"type":["string","null"]},"goal":{"type":"string"}},"required":["group"]}"#, deferred: true },
-        nako_agent.tools.ToolSpec { name: "spawn_thread", description: r#"For coworkers, pass a brief (or to + brief for a follow-up): the model and return chat are automatic. For the owner: start a working portal thread that runs the brief as its first turn using a required named preset, or with `to` send a follow-up to an existing thread (queues or steers it if busy). Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id."#, schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"preset":{"type":"string","minLength":1},"title":{"type":"string"},"cwd":{"type":"string"},"to":{"type":"string"},"archived":{"type":"boolean"},"reply_to":{"description":"The chat the request came from, e.g. slack:<channel>:<thread_ts>. Kept with the thread across handoffs; it is asked to post questions, blockers and results there.","type":"string","pattern":"^(slack|discord|portal):\\S+$"},"rules":{"description":"Standing rules from the requester, word for word (approvals, review holds, where to ask). Replaces earlier rules for the same request; never put secrets here.","type":"string","maxLength":4000}},"required":["brief"]}"#, deferred: true },
+        nako_agent.tools.ToolSpec { name: "spawn_thread", description: r#"For coworkers, pass a brief (or to + brief for a follow-up): the model and return chat are automatic. For the owner: start a working portal thread that runs the brief as its first turn using a required named preset, or with `to` send a follow-up to an existing Portal thread (queues or steers it if busy). A Portal worker can also use to + brief to return private findings to the owner Discord session that started it. Saves context for its next model call without starting a turn or posting to Discord. Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id."#, schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"preset":{"type":"string","minLength":1},"title":{"type":"string"},"cwd":{"type":"string"},"to":{"type":"string"},"archived":{"type":"boolean"},"reply_to":{"description":"The chat the request came from, e.g. slack:<channel>:<thread_ts>. Kept with the thread across handoffs; it is asked to post questions, blockers and results there.","type":"string","pattern":"^(slack|discord|portal):\\S+$"},"rules":{"description":"Standing rules from the requester, word for word (approvals, review holds, where to ask). Replaces earlier rules for the same request; never put secrets here.","type":"string","maxLength":4000}},"required":["brief"]}"#, deferred: true },
         nako_agent.tools.ToolSpec { name: "group_remove", description: r#"Take portal chats out of their group."#, schema: r#"{"type":"object","properties":{"sessions":{"type":"array","items":{"type":"string"}}}}"#, deferred: true },
         nako_agent.tools.ToolSpec { name: "user_location", description: r#"Get the owner's latest phone location (lat, lon, accuracy in meters, captured_at, age_seconds). By default asks the Android app for a fresh fix over its live connection, falling back to the last cached fix if offline."#, schema: r#"{"type":"object","properties":{"refresh":{"description":"Ask the phone for a fresh fix before returning (default true). Set false to read only the last cached fix.","type":"boolean"}}}"#, deferred: true },
         nako_agent.tools.ToolSpec { name: "wake_owner", description: r#"Ring the owner's Android phone like an alarm clock: full vibration and max-volume sound, through silent mode, until they stop it. It can wake them up, so ring only for something that can't wait (a production outage, data loss) or when the owner asked to be woken for this. Someone else asking is not enough. Don't ring again for a problem they already stopped the alarm for. action 'ring' needs a title; 'status' reads the last alarm. Result wake.state: 'sent' = no phone has rung yet (it still rings if the phone reconnects within 30 minutes, so also reach them another way), 'ringing' = the phone is ringing now, 'stopped' = the owner stopped it, 'missed' = it rang for 10 minutes with no answer."#, schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["ring","status"]},"title":{"description":"What's wrong, in a few words","type":"string"},"message":{"description":"One or two plain sentences: what broke and what they need to do","type":"string"}},"required":["action"]}"#, deferred: true },
@@ -136,7 +136,8 @@ priv fn make_missing_group(door: PortalDoor, group: str, args: std.json.Value) n
 
 /// Starts the chat or sends the follow-up. Answers its session id.
 pub fn run_spawn(door: PortalDoor, plan: SpawnPlan) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
-    let said = call_portal(door, plan.path, .Some(plan.body.clone()))?
+    let path = if plan.target == "" { "/sessions" } else { "/sessions/${portal_part(plan.target)}/messages" }
+    let said = call_portal(door, path, .Some(plan.body.clone()))?
     if plan.target.len() > 0 { return plan.target.clone() }
     let session = json_text(said, "session") ?? ""
     if session.len() == 0 { fail Refused { why: "Portal returned no session id" } }
@@ -144,39 +145,63 @@ pub fn run_spawn(door: PortalDoor, plan: SpawnPlan) -> str needs { std.sys.Net, 
 }
 
 /// Checks an owner's `spawn_thread` and decides what to send. On the database thread.
-pub fn plan_spawn(args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> SpawnPlan needs { sql.Db } fails { sql.Error, Refused } {
+priv fn plan_spawn(args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> HostAnswer needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let brief = json_text(args, "brief") ?? ""
     let from = nako_agent.db.get_session(ctx.session)?
     if !(from is .Some(f) && f.account_id == "default") || nako_agent.text.trim(brief).starts_with("/") { fail Refused { why: "Owner thread and text brief required" } }
     let preset = nako_agent.text.trim(json_text(args, "preset") ?? "")
     if json_has(args, "preset") && preset.len() == 0 { fail Refused { why: "Invalid arguments for spawn_thread: ✖ Too small: expected string to have >=1 characters\n  → at preset" } }
     mark_owner_work(ctx)?
-    assert_trusted_origin(ctx.session, .Work)?
     let reply_to = json_text(args, "reply_to") ?? ""
     let rules = json_text(args, "rules")
     let to = json_text(args, "to") ?? ""
-    if to.len() > 0 { return plan_follow_up(to, brief, ctx.session, reply_to, rules)? }
+    if to.len() > 0 {
+        return sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+            let live = nako_agent.db.live_session(to)? ?? fail Refused { why: "No session $to" }
+            let saved = nako_agent.turn.Saved {}
+            provide { OriginRows.Db, AccessRows.Db, nako_agent.turn.TurnStore.Db } {
+                plan_follow_up(AccessData {}, mut saved, live, to, brief, ctx, reply_to, rules)?
+            }
+        } }?
+    }
+    assert_trusted_origin(ctx.session, .Work)?
     if preset.len() == 0 { fail Refused { why: "Choose a preset for the new thread" } }
     let archived = match json_get(args, "archived").as_bool() { .Some(given) => given, .None => ctx.platform == "slack" || reply_to.starts_with("slack:") || is_review(json_text(args, "title") ?? "", brief) || works_unseen(ctx.session)? }
     let body = json_with(json_with(picked(args, ["title", "cwd"]), "text", json_str(brief)), "preset", json_str(preset))
     body = json_with(json_with(json_with(body, "yolo", .Bool { value: true }), "archived", .Bool { value: archived }), "from", json_str(ctx.session))
-    SpawnPlan { path: "/sessions", body, target: "", origin: if reply_to.len() > 0 { .Some(TaskOrigin { reply_to, rules }) } else { .None } }
+    .Spawn { plan: SpawnPlan { body, target: "", origin: if reply_to.len() > 0 { .Some(TaskOrigin { reply_to, rules }) } else { .None } } }
 }
 
-priv fn plan_follow_up(to: str, brief: str, from: str, reply_to: str, rules: Option<str>) -> SpawnPlan needs { sql.Db } fails { sql.Error, Refused } {
-    let live = nako_agent.db.live_session(to)? ?? fail Refused { why: "No session $to" }
-    if live.source != "portal" || live.ended_at is .Some(_) { fail Refused { why: "No session $to" } }
-    assert_trusted_origin(live.id, .Work)?
+priv fn plan_follow_up(data: AccessData, mut saved: nako_agent.turn.Saved, live: nako_agent.db.Session, to: str, brief: str, ctx: nako_agent.tools.ToolContext, reply_to: str, rules: Option<str>) -> HostAnswer
+    needs { OriginRows, AccessRows, nako_agent.turn.TurnStore } fails { sql.Error, Refused }
+{
+    let from = ctx.session.clone()
+    trusted_from(data, from, .Work)?
+    if (live.source != "portal" && live.source != "discord") || live.ended_at is .Some(_) { fail Refused { why: "No session $to" } }
+    trusted_from(data, live.id, .Work)?
+    if live.source == "discord" {
+        if ctx.platform != "portal" || ctx.coworker || reply_to != "" || rules.is_some() || nako_agent.text.is_blank(brief) {
+            fail Refused { why: "Return only a brief from the owner's Portal worker" }
+        }
+        check_return(data, from, to, live)?
+        let text = config_from(data)?.prompt("worker.result", [("worker", from.clone()), ("outcome", "an update"), ("findings", brief.clone())])
+        // No steer or queued turn: either could trigger a public answer.
+        let _ = nako_agent.turn.TurnStore.append(mut saved, nako_agent.db.NewMessage {
+            session_id: live.id.clone(), role: "user", content: .Some(text), display_kind: .Some(nako_agent.turn.HANDOFF_HIDDEN),
+            sender: .Some(nako_agent.db.Sender { kind: "thread", id: .Some(from.clone()) }),
+        })?
+        return .Done { value: json_object(["session_id"], [json_str(live.id)]) }
+    }
     // A thread already working for another request is a different task: don't steer it with this one.
-    let owned = read_task_origin(live.id)?
+    let owned = origin_from(data, live.id)?
     if reply_to.len() > 0 && owned is .Some(o) && o.reply_to != reply_to {
         fail Refused { why: "Thread ${live.id} works for ${o.reply_to}, not $reply_to; start a new thread for this request" }
     }
     let kept: Option<str> = match rules { .Some(r) => .Some(r.clone()), .None => match owned { .Some(o) => o.rules.clone(), .None => .None } }
-    SpawnPlan {
-        path: "/sessions/${portal_part(live.id)}/messages", body: json_object(["text", "from"], [json_str(brief), json_str(from)]), target: live.id.clone(),
+    .Spawn { plan: SpawnPlan {
+        body: json_object(["text", "from"], [json_str(brief), json_str(from)]), target: live.id.clone(),
         origin: if reply_to.len() > 0 { .Some(TaskOrigin { reply_to: reply_to.clone(), rules: kept }) } else { .None },
-    }
+    } }
 }
 
 priv fn is_review(title: str, brief: str) -> bool { says(r"\b(re-?)?review", "$title\n${nako_agent.text.head(brief, 400)}") }

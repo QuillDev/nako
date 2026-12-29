@@ -46,6 +46,8 @@ The runner answers with a `RunEnd`: the turn, its chat, an outcome of `success`,
 - When a turn stops, and what the chat hears if it fails.
 - What is saved at shutdown, so the next server can go on.
 
+An owner Portal worker can return findings privately with `spawn_thread(to=..., brief=...)` to the Discord session that started it. The runner verifies the original sender and both handoff chains, then saves hidden, untrusted context for the next model call. It doesn't start a turn or post to Discord.
+
 The proxy reads only enough of a raw message to know which chat it belongs to, then forwards it unchanged. Adapters sit behind it because they change often, and a change to the proxy interrupts the part that catches messages.
 
 ## Restarts

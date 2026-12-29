@@ -174,9 +174,19 @@ pub fn fast_voice_model(reach: nako_agent.model.Reach, config: std.json.Value, r
     nako_agent.model.TurnModel { routes: picked.routes, effort: "low" }
 }
 
-// ElevenLabs settings resolution (Portal Voice settings first, then Dive module settings)
+// ElevenLabs settings resolution (the voice picked for talking live in the Dive module first, then the one that reads replies aloud)
 
 priv fn resolve_live_tts(site: Site) -> Option<LiveSettings> needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock } {
+    if (try nako_gateway.get_config()).ok() is .Some(cfg) {
+        let set = nako_gateway.json_get(saved_module(cfg.root, "skydive"), "settings")
+        let name = nako_gateway.json_text(set, "voice_key") ?? ""
+        let voice = nako_gateway.json_text(set, "voice_id") ?? ""
+        if name != "" && voice != "" {
+            if (nako_agent.vault.read_secret(site.home, name) ?? .None) is .Some(key) {
+                if live_voice_target(site.reach, key, voice, nako_gateway.json_text(set, "voice_delivery") ?? "") is .Some(s) { return .Some(s) }
+            }
+        }
+    }
     if (try saved_voice()).ok() is .Some(v) {
         let target: Option<VoiceProvider> = .None
         if v.active is .Some(id) {
@@ -188,16 +198,6 @@ priv fn resolve_live_tts(site: Site) -> Option<LiveSettings> needs { sql.Db, Por
         if target is .Some(p) {
             if (nako_agent.vault.read_secret(site.home, p.secret) ?? .None) is .Some(key) {
                 if live_voice_target(site.reach, key, p.voice, "") is .Some(set) { return .Some(set) }
-            }
-        }
-    }
-    if (try nako_gateway.get_config()).ok() is .Some(cfg) {
-        let set = nako_gateway.json_get(saved_module(cfg.root, "skydive"), "settings")
-        let name = nako_gateway.json_text(set, "voice_key") ?? ""
-        let voice = nako_gateway.json_text(set, "voice_id") ?? ""
-        if name != "" && voice != "" {
-            if (nako_agent.vault.read_secret(site.home, name) ?? .None) is .Some(key) {
-                if live_voice_target(site.reach, key, voice, nako_gateway.json_text(set, "voice_delivery") ?? "") is .Some(s) { return .Some(s) }
             }
         }
     }

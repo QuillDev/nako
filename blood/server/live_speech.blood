@@ -1,0 +1,274 @@
+/// Dictation that is transcribed while the owner still talks. The app sends the sound as it is recorded, pauses cut it into pieces,
+/// and little is left to do when the recording ends.
+namespace nako_server
+
+/// 20 ms of 16 kHz mono sound, two bytes a sample.
+priv const LIVE_FRAME: u64 = 640
+/// In frames. A piece is at least the first long and ends in a pause of the second.
+priv const LIVE_PIECE: u64 = 200
+priv const LIVE_PAUSE: u64 = 30
+/// A piece this long ends at any breath, so little is left at the end.
+priv const LIVE_LONG: u64 = 500
+/// A shorter pause may be the end, so what was said until then is transcribed ahead.
+priv const LIVE_BREATH: u64 = 12
+/// While talking goes on, the words so far are shown this often.
+priv const LIVE_SHOW: u64 = 75
+priv const LIVE_VOICED: u64 = 5
+/// The loudest a room is taken to be at first, as a recording can begin in the middle of a word.
+priv const LIVE_ROOM: f64 = 300.0
+priv const LIVE_IDLE_NS: u64 = 120_000_000_000
+priv const LIVE_WAIT_NS: u64 = 30_000_000_000
+priv const MOST_LIVE: u64 = 8
+
+/// Where the speech in a recording can be cut. Offsets are in bytes.
+pub struct LiveCuts {
+    pub start: u64 = 0, priv at: u64 = 0, priv floor: f64 = -1.0, priv quiet: u64 = 0, priv voiced: u64 = 0,
+    /// Voiced frames since the words were last transcribed, and all frames since.
+    priv fresh: u64 = 0, priv since: u64 = 0,
+    /// Frames since then that are too soft to count as voice but louder than the room, and whether there was a transcription since the cut.
+    priv faint: u64 = 0, priv ahead: bool = false,
+}
+
+priv fn live_rms(f: [u8]) -> f64 {
+    let power = 0.0
+    let at: u64 = 0
+    while at + 2 <= f.len() { let x = std.bytes.load_i16_le(f, at).to_f64(); power += x * x; at += 2 }
+    std.f64.sqrt(power / (f.len() / 2).to_f64())
+}
+
+/// Hears what is new in `pcm` and answers where the first finished piece ends.
+pub fn LiveCuts.hear(mut c: LiveCuts, pcm: [u8]) -> Option<u64> {
+    while c.at + LIVE_FRAME <= pcm.len() {
+        let rms = live_rms(pcm[c.at..c.at + LIVE_FRAME])
+        c.at += LIVE_FRAME
+        c.since += 1
+        // The floor falls at once and rises slowly, so a voice doesn't lift it.
+        c.floor = if c.floor < 0.0 { std.num.min(rms, LIVE_ROOM) } else if rms < c.floor { rms } else { std.num.min(c.floor * 1.002 + 0.05, rms) }
+        if rms < std.num.max(250.0, c.floor * 2.0 + 100.0) { c.quiet += 1; if rms > c.floor * 1.5 + 40.0 { c.faint += 1 } } else { c.quiet = 0; c.voiced += 1; c.fresh += 1 }
+        let frames = (c.at - c.start) / LIVE_FRAME
+        if c.quiet >= (if frames >= LIVE_LONG { LIVE_BREATH } else { LIVE_PAUSE }) && c.voiced >= LIVE_VOICED && frames >= LIVE_PIECE { return .Some(c.at - c.quiet / 2 * LIVE_FRAME) }
+    }
+    .None
+}
+
+pub fn LiveCuts.cut(mut c: LiveCuts, end: u64) { c.start = end; c.voiced = 0; c.fresh = 0; c.since = 0; c.faint = 0; c.ahead = false }
+
+/// Whether the words after the last cut are worth transcribing now.
+pub fn LiveCuts.wants_draft(c: LiveCuts) -> bool { c.fresh > 0 && c.voiced >= LIVE_VOICED && (c.quiet >= LIVE_BREATH || c.since >= LIVE_SHOW) }
+
+pub fn LiveCuts.drafted(mut c: LiveCuts) { c.fresh = 0; c.since = 0; c.faint = 0; c.ahead = true }
+
+/// Whether the last draft has every word since the cut. A last word can trail off, so soft sound counts too.
+pub fn LiveCuts.is_drafted(c: LiveCuts) -> bool { c.ahead && c.fresh == 0 && c.faint < 3 }
+
+/// `account` made it, and nobody else can add to it or send it.
+pub struct LiveSpeech { id: str, account: str, pcm: Vec<u8> = [], cuts: LiveCuts = LiveCuts {}, texts: Vec<str> = [], draft: str = "", touched: u64 = 0, busy: bool = false }
+
+@derive(std.Json)
+priv struct LiveWords { transcript: str, received: u64 }
+
+/// Puts the pieces together. The model starts each with a capital, which is wrong after a pause for thought.
+pub fn join_pieces(texts: Vec<str>) -> str {
+    let out = ""
+    for t in texts {
+        let next = nako_agent.text.trim(t)
+        if next == "" { continue }
+        if out == "" { out = next; continue }
+        let b = std.bytes.of_str(next)
+        // "I" and names in capitals stay as they are.
+        if is_unfinished(out) && b.len() > 1 && b[0] >= 'A' && b[0] <= 'Z' && b[1] >= 'a' && b[1] <= 'z' {
+            let first = next[..1].clone()
+            let small = std.text.ascii_lower_str(first).clone()
+            small.push(next[1..])
+            next = small
+        }
+        out = "$out $next"
+    }
+    out
+}
+
+/// The recording, once no other request works on it.
+priv fn take_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, account: str) -> LiveSpeech needs { std.sys.Clock } fails { Refused } {
+    let until = std.sys.Clock.now() + LIVE_WAIT_NS
+    while std.sys.Clock.now() < until && !is_closing(realm) {
+        let (known, free): (bool, Option<LiveSpeech>) = realm.with_mutex { mut r =>
+            let i = r.speech.live.find_index({ l => l.id == id && l.account == account }) ?? return (false, .None)
+            if r.speech.live[i].busy { return (true, .None) }
+            r.speech.live[i].busy = true
+            (true, .Some(r.speech.live[i].clone()))
+        }
+        if free is .Some(l) { return l.clone() }
+        if !known { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail Refused { status: 409, message: "This recording isn't known here" }
+}
+
+priv fn put_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, l: LiveSpeech) {
+    realm.with_mutex { mut r => if r.speech.live.find_index({ x => x.id == l.id }) is .Some(i) { r.speech.live[i] = LiveSpeech { busy: false, ..l.clone() } } }
+}
+
+pub fn drop_live_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str) { realm.with_mutex { mut r => r.speech.live.retain { l => l.id != id } } }
+
+priv fn hear_piece(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, pcm: [u8]) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    // Under a tenth of a second there is nothing to hear.
+    if pcm.len() < 3200 { return "" }
+    transcribe_queued(realm, command, pcm_wav(pcm))?.transcript
+}
+
+/// The words of the whole recording, from what is there already where possible.
+priv fn finish_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, l: LiveSpeech) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    let texts = l.texts.clone()
+    texts.push(if l.cuts.is_drafted() { l.draft.clone() } else { hear_piece(realm, command, l.pcm.view_of()[l.cuts.start..])? })
+    clean_words(realm, command, join_pieces(texts))
+}
+
+/// Takes the next sound of a recording and answers the words so far. `at` is where it starts, so a repeated request adds nothing.
+pub fn answer_live(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> http.Response
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    let id = path_param(req)
+    if id.len() < 16 || id.len() > 64 { fail refuse("Invalid recording") }
+    let at = std.num.parse_u64(query_value(req, "at") ?? "") ?? fail refuse("Invalid recording")
+    let sound = req.body_bytes()
+    if at + sound.len() > MAX_AUDIO { fail Refused { status: 413, message: "Recording is too large" } }
+    let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+    let now = std.sys.Clock.now()
+    let room = realm.with_mutex { mut r =>
+        r.speech.live.retain { l => l.busy || now < l.touched + LIVE_IDLE_NS }
+        if at == 0 && !r.speech.live.any({ l => l.id == id }) {
+            if r.speech.live.len() >= MOST_LIVE { return false }
+            r.speech.live.push(LiveSpeech { id: id.clone(), account: account.clone(), touched: now })
+        }
+        true
+    }
+    if !room { fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." } }
+    let l = take_live(realm, id, account)?
+    let had = l.pcm.len()
+    if at > had { put_live(realm, l); fail Refused { status: 409, message: "Part of the recording is missing" } }
+    if at + sound.len() > had { l.pcm.append_move(sound[had - at..].to_vec()) }
+    l.touched = now
+    let done = query_value(req, "done") == .Some("1")
+    // It is about to be sent as a message, which transcribes the rest.
+    if query_value(req, "keep") == .Some("1") { put_live(realm, l); return json_reply(LiveWords { transcript: "", received: l.pcm.len() }) }
+    let words = try {
+        while l.cuts.hear(l.pcm.view_of()) is .Some(end) {
+            l.texts.push(hear_piece(realm, command, l.pcm.view_of()[l.cuts.start..end])?)
+            l.cuts.cut(end)
+            l.draft = ""
+        }
+        if done { finish_live(realm, command, l)? } else {
+            if l.cuts.wants_draft() {
+                l.draft = hear_piece(realm, command, l.pcm.view_of()[l.cuts.start..])?
+                l.cuts.drafted()
+            }
+            let texts = l.texts.clone()
+            texts.push(l.draft.clone())
+            join_pieces(texts)
+        }
+    } catch { Refused { status, message } => { put_live(realm, l); fail Refused { status, message } } }
+    if done { drop_live_speech(realm, id) } else { put_live(realm, l) }
+    json_reply(LiveWords { transcript: words, received: l.pcm.len() })
+}
+
+/// Takes a recording out to be sent as a message.
+pub fn claim_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, request: u64) -> LiveSpeech needs { std.sys.Clock } fails { Refused } {
+    let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+    let l = take_live(realm, id, account)?
+    drop_live_speech(realm, id)
+    l
+}
+
+/// The words of a recording that was sent while it was made.
+pub fn words_of_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, given: LiveSpeech) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+{
+    let l = given.clone()
+    while l.cuts.hear(l.pcm.view_of()) is .Some(end) {
+        l.texts.push(hear_piece(realm, command, l.pcm.view_of()[l.cuts.start..end])?)
+        l.cuts.cut(end)
+        l.draft = ""
+    }
+    finish_live(realm, command, l)?
+}
+
+// Cleanup
+
+/// Text for the cleanup program, which drops filler words and false starts, and its answer.
+priv struct Cleaning { id: u64, text: str, out: Option<str> = .None, taken: bool = false }
+
+priv const CLEANUP_NS: u64 = 1_500_000_000
+
+/// The text without filler words. It stays as it was when the program is missing, slow or fails.
+pub fn clean_words(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, text: str) -> str needs { std.sys.Clock } {
+    let set = command.clone() ?? return text.clone()
+    if text == "" || set.cleaner.len() == 0 { return text.clone() }
+    let id = realm.with_mutex { mut r =>
+        if r.speech.language() != "en" { return 0u64 }
+        r.speech.last_cleaning += 1
+        r.speech.cleaning.push(Cleaning { id: r.speech.last_cleaning, text: text.clone() })
+        r.speech.last_cleaning
+    }
+    if id == 0 { return text.clone() }
+    let until = std.sys.Clock.now() + CLEANUP_NS
+    let out: Option<str> = .None
+    while out.is_none() && std.sys.Clock.now() < until && !is_closing(realm) {
+        std.sys.Clock.sleep(std.time.millis(2))
+        out = realm.with_mutex { mut r => let i = r.speech.cleaning.find_index({ c => c.id == id }) ?? return .Some(""); r.speech.cleaning[i].out.clone() }
+    }
+    realm.with_mutex { mut r => r.speech.cleaning.retain { c => c.id != id } }
+    let cleaned = nako_agent.text.trim(out ?? "")
+    if cleaned == "" { text.clone() } else { cleaned }
+}
+
+/// The cleaned text in the program's answer. It returns the text as it was, with a trace, when it couldn't clean it.
+pub fn cleaned_line(line: str) -> Option<str> {
+    let v = std.json.decode<std.json.Value>(line) ?? return .None
+    if json_at(v, "rendered").as_str() is .Some(text) { .Some(text.clone()) } else { .None }
+}
+
+/// Keeps the cleanup program loaded while dictation is on, until the server stops.
+pub fn keep_cleaner(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let set = command.clone() ?? return
+    if set.cleaner.len() == 0 { return }
+    while !is_closing(realm) {
+        if !realm.with_mutex({ mut r => r.speech.cleaning.len() > 0 || r.speech.live.len() > 0 }) { std.sys.Clock.sleep(std.time.millis(25)); continue }
+        try { run_cleaner(realm, set)? } catch { _ => () }
+        // Whoever waits keeps the text as it was.
+        realm.with_mutex { mut r => r.speech.cleaning = [] }
+        if !is_closing(realm) { std.sys.Clock.sleep(std.time.millis(1000)) }
+    }
+}
+
+priv fn run_cleaner(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCommand) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand, std.sys.IoError } {
+    let cmd = std.sys.command(program_path(set.cleaner[0], set.env)?)
+    for i in 1..set.cleaner.len() { std.sys.arg(mut cmd, set.cleaner[i]) }
+    cmd.env = .Some([v.clone() for v in set.env if !v.starts_with("DISPLAY=") && !v.starts_with("WAYLAND_DISPLAY=")])
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    while !is_closing(realm) {
+        let job: Option<Cleaning> = realm.with_mutex { mut r =>
+            let i = r.speech.cleaning.find_index({ c => !c.taken }) ?? return .None
+            r.speech.cleaning[i].taken = true
+            .Some(r.speech.cleaning[i].clone())
+        }
+        let one = job ?? { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        child.write_all(std.bytes.of_str("{\"id\":0,\"text\":${std.json.encode<str>(one.text)}}\n"))?
+        let printed = std.bytes.Bytes.new()
+        let until = std.sys.Clock.now() + 4 * CLEANUP_NS
+        while !std.text.from_utf8_lossy(printed.view_of()).contains("\n") {
+            let got = try { child.read_stdout_within(mut printed, 100_000_000)? } catch {
+                std.sys.IoError { kind, path } => { if !(kind is .TimedOut) || is_closing(realm) || std.sys.Clock.now() > until { fail std.sys.IoError { kind, path } }; 1 }
+            }
+            if got == 0 { return }
+        }
+        let text = cleaned_line(nako_agent.text.trim(std.text.from_utf8_lossy(printed.view_of()))) ?? one.text.clone()
+        realm.with_mutex { mut r => if r.speech.cleaning.find_index({ c => c.id == one.id }) is .Some(i) { r.speech.cleaning[i].out = .Some(text.clone()) } }
+    }
+}

@@ -123,6 +123,13 @@ priv fn carry_move(mut saved: nako_agent.turn.Saved, session: str, m: SlackMove,
     if opening is .Some(note) {
         carry(mut saved, session, note, .None, nako_agent.db.Sender { kind: "agent", id: .Some(l.session.clone()) }, .Some(if l.with.plan.owner { nako_agent.turn.HANDOFF_KIND } else { nako_agent.turn.HANDOFF_HIDDEN }))?
         for p in m.handoff.pending { carry(mut saved, session, p.text, p.images, p.sender, .Some(nako_agent.turn.HANDOFF_HIDDEN))? }
+        // Private results go straight to history, not the turn's queue. The old session is now closed to further returns.
+        if l.with.plan.owner && l.with.plan.ask.session.source == "discord" {
+            for row in nako_agent.turn.TurnStore.rows(saved, l.session, true)? {
+                if row.id <= m.handoff.through || (row.sender_type ?? "") != "thread" || (row.display_kind ?? "") != nako_agent.turn.HANDOFF_HIDDEN { continue }
+                carry(mut saved, session, row.content ?? "", .None, nako_agent.db.Sender { kind: "thread", id: row.sender_id.clone() }, row.display_kind)?
+            }
+        }
     }
     let sender = nako_agent.db.Sender { kind: "user", id: .Some(l.with.plan.ask.requester.clone()) }
     for q in m.handoff.queued { carry(mut saved, session, q.text, q.images, q.sender.clone() ?? sender.clone(), .None)? }

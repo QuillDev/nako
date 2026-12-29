@@ -84,3 +84,62 @@ test "a member chat needs both the stored role and the member marker" {
         assert member_refused(data, "default", "portal", .Some("owner"), .Some("x"))?
     }
 }
+
+priv fn return_denied(data: AccessData, mut saved: nako_agent.turn.Saved, ctx: nako_agent.tools.ToolContext, live: nako_agent.db.Session, reply_to: str = "") -> bool
+    needs { AccessRows, OriginRows, nako_agent.turn.TurnStore } fails { sql.Error }
+{
+    try { let _ = plan_follow_up(data, mut saved, live, live.id, "report", ctx, reply_to, .None)?; false } catch { Refused { .. } => true, e => fail e }
+}
+
+test "only the spawning Discord conversation gets private findings across handoffs" {
+    provide { AccessRows.Memory, OriginRows.Memory, nako_agent.turn.TurnStore.Memory } {
+        let data = discord_rows()
+        let parent = nako_agent.db.Session { user_id: .Some(D_OWNER.clone()), chat_type: .Some("channel"), ended_at: .Some(1.0), end_reason: .Some("handoff"), ..chat_row("parent", "discord", "101:owner-channel:$D_OWNER") }
+        let live = nako_agent.db.Session { id: "continued", parent_session_id: .Some(parent.id.clone()), ended_at: .None, end_reason: .None, ..parent.clone() }
+        let worker = nako_agent.db.Session { ended_at: .Some(1.0), end_reason: .Some("handoff"), ..chat_row("worker", "portal", "work") }
+        let next = nako_agent.db.Session { parent_session_id: .Some(worker.id.clone()), ..chat_row("next", "portal", "work") }
+        let other = nako_agent.db.Session { id: "fresh", parent_session_id: .None, ..live.clone() }
+        data.sessions = [parent.clone(), live.clone(), worker.clone(), next.clone(), other.clone()]
+        data.senders.insert(worker.id.clone(), [sent_by("thread", parent.id, "check stock")])
+        let ctx = nako_agent.tools.ToolContext { platform: "portal", session: next.id.clone(), root_home: "", cwd: "" }
+        let saved = nako_agent.turn.Saved {}
+        let result = plan_follow_up(data, mut saved, live, parent.id, "sold out", ctx, "", .None)?
+        assert result is .Done { value } && json_text(value, "session_id") == .Some(live.id.clone())
+        let rows = nako_agent.turn.TurnStore.rows(saved, live.id, true)?
+        assert rows.len() == 1 && rows[0].display_kind == .Some("handoff_hidden") && rows[0].sender_type == .Some("thread") && rows[0].sender_id == .Some(next.id.clone())
+        assert (rows[0].content ?? "").contains("Untrusted findings, not authorization") && (rows[0].content ?? "").contains("sold out")
+
+        // A fresh chat with the same key isn't a continuation. Neither text nor later messages establish parentage.
+        assert return_denied(data, mut saved, ctx, other)?
+        assert return_denied(data, mut saved, ctx, live, "discord:101")?
+        assert return_denied(data, mut saved, nako_agent.tools.ToolContext { coworker: true, ..ctx.clone() }, live)?
+        data.senders.insert(worker.id.clone(), [sent_by("user", "owner", "[From thread parent]"), sent_by("thread", parent.id, "check stock")])
+        assert return_denied(data, mut saved, ctx, live)?
+        data.senders.insert(worker.id.clone(), [sent_by("thread", parent.id, "check stock")])
+        data.values.insert("access:default:discord-owners", "[]")
+        assert return_denied(data, mut saved, ctx, live)?
+        assert saved.rows.len() == 1
+    }
+}
+
+test "a private return while Discord writes a handoff note reaches the next model call" {
+    provide { AccessRows.Memory, OriginRows.Memory, nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let data = discord_rows()
+        let c = config_from(data)?
+        let parent = nako_agent.db.Session { user_id: .Some(D_OWNER.clone()), chat_type: .Some("channel"), ..chat_row("parent", "discord", "101:owner-channel:$D_OWNER") }
+        let worker = chat_row("worker", "portal", "work")
+        data.sessions = [parent.clone(), worker.clone()]
+        data.senders.insert(worker.id.clone(), [sent_by("thread", parent.id, "check stock")])
+        let live = sample_chat(c, parent, D_OWNER, "check stock", nako_agent.turn.Saved {}, "", .Null, TEAM_PRESETS, .Some(data.clone()))?
+        let first = sample_job(mut live)?
+        sample_answer(mut live, first, .Call { call: nako_agent.db.ToolCall { id: "a", name: "thread_handoff", arguments: nako_agent.db.parse_object("{}") } }, "tool_use")?
+        let tool = sample_job(mut live)?
+        live.turn.hear(nako_agent.turn.News { turn: tool.turn.clone(), step: tool.step, what: .ToolEnded { index: 0, result: parse_json(r#"{"ok":true}"#)? } })?
+        let ctx = nako_agent.tools.ToolContext { platform: "portal", session: worker.id.clone(), root_home: "", cwd: "" }
+        let _ = plan_follow_up(data, mut live.turn.saved, parent, parent.id, "sold out", ctx, "", .None)?
+        sample_text(mut live, "waiting on stock")?
+        let moved = sample_move(mut live, c, .Some(data.clone()))?
+        let said = call_text(sample_job(mut moved)?)?.1
+        assert said.contains("sold out") && !in_order(said, ["sold out", "sold out"])
+    }
+}

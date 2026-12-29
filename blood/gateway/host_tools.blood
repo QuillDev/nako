@@ -403,7 +403,7 @@ priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolCo
         if from_teammate(ctx, slack, discord, drive) {
             return .Done { value: if ctx.platform == "slack" { slack.with_mutex({ mut t => call_spawn(mut t, ctx.turn, args) }) } else { discord.with_mutex({ mut t => call_spawn(mut t, ctx.turn, args) }) } }
         }
-        return .Spawn { plan: plan_spawn(args, ctx)? }
+        return plan_spawn(args, ctx)?
     }
     if is_portal_tool(name) { return .Portal }
     if name == "secret_request" {

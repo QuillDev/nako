@@ -22,7 +22,10 @@ pub struct HandoffOptions {
 pub struct Pending { pub text: str, pub images: Option<str>, pub sender: nako_agent.db.Sender }
 
 /// What the next thread starts from. `queued` arrived too late for this one.
-pub struct Handoff { pub note: str, pub upgrade: bool, pub pending: Vec<Pending>, pub queued: Vec<Steer>,
+pub struct Handoff {
+    /// Last row the note could have included.
+    pub through: i64 = 0,
+    pub note: str, pub upgrade: bool, pub pending: Vec<Pending>, pub queued: Vec<Steer>,
     /// The next thread's turn goes on with these timings.
     pub trace: TurnTrace = TurnTrace {} }
 
@@ -118,6 +121,7 @@ priv fn start_note(mut t: Turn) -> bool needs { TurnStore, std.sys.Clock } fails
         if split.talk.len() < 4 || tokens <= window * t.options.compaction.threshold { return false }
         reason = nako_agent.prompts.prompt(t.options.prompts, "handoff.reason_full")
     }
+    t.sent_through = if rows.len() > 0 { rows[rows.len() - 1].id } else { 0 }
     t.note_tried = true
     t.trace.note = open_span(t.trace, "write handoff note")
     let loading = open_span(t.trace, "load history")
@@ -164,7 +168,7 @@ priv fn note_ended(mut t: Turn, request: str, pending: Vec<Pending>, upgrade: bo
         session_id: t.options.session.clone(), role: "assistant", content: .Some(note.clone()), finish_reason: .Some("handoff"), display_kind: .Some(HANDOFF_HIDDEN),
     })?
     t.last_text = note.clone()
-    t.handoff = .Some(Handoff { note, upgrade, pending: pending.clone(), queued: std.mem.take(mut t.waiting), trace: t.trace.clone() })
+    t.handoff = .Some(Handoff { through: t.sent_through, note, upgrade, pending: pending.clone(), queued: std.mem.take(mut t.waiting), trace: t.trace.clone() })
     finish(mut t, "handoff")
 }
 

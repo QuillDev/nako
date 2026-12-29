@@ -44,14 +44,14 @@ priv fn sample_continue(live: Run<SlackLive>, c: Config, presets: str = TEAM_PRE
     sample_start(c, continue_launch(live, row, plan)?, live.turn.saved, "", presets)?
 }
 
-priv fn sample_move(mut live: Run<SlackLive>, c: Config) -> Run<SlackLive> needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error } {
+priv fn sample_move(mut live: Run<SlackLive>, c: Config, access: Option<AccessData> = .None) -> Run<SlackLive> needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error } {
     let h = sample_end(mut live)?.handoff ?? fail Refused { why: "no handoff" }
     let opening = nako_agent.turn.handoff_opening(c.root, live.session, if live.with.plan.owner { live.with.plan.ask.text.clone() } else { "Slack" }, h)
     let m = SlackMove { live: live.clone(), handoff: h.clone() }
     let row = live.with.plan.ask.session.clone()
     row.id = "new-${row.id}"
     carry_move(mut live.turn.saved, row.id, m, .Some(opening))?
-    let plan = sample_plan(sample_access(c), c, continue_ask(live.with.plan, row))?
+    let plan = sample_plan(access ?? sample_access(c), c, continue_ask(live.with.plan, row))?
     sample_start(c, continue_launch(live, row, plan)?, live.turn.saved)?
 }
 

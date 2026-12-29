@@ -194,3 +194,32 @@ pub fn posted_to(name: str, args: std.json.Value, target: str) -> bool {
     }
     name == "send_message" && nako_agent.text.trim(json_text(args, "target") ?? "\u{0}") == nako_agent.text.trim(target)
 }
+
+/// A chat key can be reused after a reset. Only actual handoffs connect two sessions.
+priv fn handoff_chain(data: AccessData, live: nako_agent.db.Session) -> Vec<str> needs { OriginRows } fails { sql.Error, Refused } {
+    let denied = Refused { why: "Not the originating thread" }
+    if live.ended_at is .Some(_) || live.hidden != 0 { fail denied }
+    let ids: Vec<str> = [live.id.clone()]
+    let previous = live.parent_session_id.clone()
+    while previous is .Some(id) {
+        if ids.contains(id) { fail denied }
+        let row = OriginRows.session(data, id)? ?? fail denied
+        if row.source != live.source || row.chat_id != live.chat_id || row.user_id != live.user_id || row.account_id != live.account_id ||
+            row.hidden != 0 || row.ended_at is .None || (row.end_reason ?? "") != "handoff" { fail denied }
+        ids.push(id.clone())
+        previous = row.parent_session_id.clone()
+    }
+    ids
+}
+
+/// Both ends have passed the owner checks. Only the original brief's stored sender can tie them together.
+priv fn check_return(data: AccessData, from: str, to: str, live: nako_agent.db.Session) needs { OriginRows } fails { sql.Error, Refused } {
+    let denied = Refused { why: "Not the originating thread" }
+    let worker = OriginRows.session(data, from)? ?? fail denied
+    if worker.source != "portal" { fail denied }
+    let chain = handoff_chain(data, worker)?
+    let first = OriginRows.first(data, chain[chain.len() - 1])? ?? fail denied
+    let parent = first.sender_id ?? fail denied
+    let destination = handoff_chain(data, live)?
+    if (first.sender_type ?? "") != "thread" || !destination.contains(parent) || !destination.contains(to) { fail denied }
+}

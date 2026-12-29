@@ -247,7 +247,7 @@ priv fn start_next(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.J
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
 {
     if n.task is .Some(task) { let _ = accept_safely(mut all, jobs, setup, task); return }
-    try { if n.resumed && n.route.len() == 0 { resume_owner(mut all, jobs, setup, n)? } else { start_findings(mut all, jobs, setup, n)? } } catch {
+    try { if n.route.len() == 0 { resume_owner(mut all, jobs, setup, n)? } else { start_findings(mut all, jobs, setup, n)? } } catch {
         Refused { why } => std.sys.Stdio.eprintln("workers: work was dropped: $why")
         _ => std.sys.Stdio.eprintln("workers: the database failed")
     }

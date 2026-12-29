@@ -560,7 +560,7 @@ pub fn tick_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<Sla
     }
     let s = held ?? return
     if due { s.requests_due = true }
-    if s.accepted { try { turns.with_mutex({ mut t => resume_saved(mut t, "slack", s.me.team, s.me.bot_user, setup.server != "")? }) } catch { _ => std.sys.Stdio.eprintln("slack: turns from before the restart couldn't be read") } }
+    if s.accepted { try { turns.with_mutex({ mut t => resume_saved(mut t, "slack", s.me.team, s.me.bot_user, setup.server != "")?; take_returns(mut t)? }) } catch { _ => std.sys.Stdio.eprintln("slack: turns from before the restart couldn't be read") } }
     if nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) { s.requests_due = false; s.requests_checked = std.sys.Clock.now() }
     provide { SlackAgent.Local(turns, jobs, turn_news, setup.clone()) } { pump_slack(mut s, news, calls, work) }
     state.with_mutex { mut held => held = .Some(s.clone()) }

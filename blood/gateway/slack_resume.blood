@@ -66,7 +66,7 @@ priv fn keep_waiting(home: str, n: SlackNext) needs { sql.Db, std.sys.Fs, std.sy
     }
     if n.route.len() == 0 {
         let row = nako_agent.db.live_session(n.session)? ?? fail gone
-        return save_waiting(row, .None, n.user, n.thread, .None, "")?
+        return save_waiting(row, waiting_message(row, n), n.user, n.thread, .None, "")?
     }
     let row = work_place(n.route, if n.worker { n.session.clone() } else { "" }, n.job)?.row.clone()
     if n.resumed && live_id(n.session) != row.id { fail gone }
@@ -171,9 +171,9 @@ priv fn resume_owner(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn
     let c = get_config()?
     let plan = chat_plan(setup.reach.home, work_settings(c), TurnAsk { session: row.clone(), requester: n.user.clone(), text: "", row: 0, event: .None })?
     if !plan.owner { fail gone }
-    note_restart(row.id, false)?
+    if waiting_message(row, n) is .Some(m) { let _ = nako_agent.db.append_message(m)? } else { note_restart(row.id, false)? }
     let sent = SentMessage { id: "", workspace: .None, bot: .None, thread: n.thread.clone(), channel_type: .None, text: "" }
-    launch(mut all, jobs, setup, c, Launch { task: n.id.clone(), row, plan, sent, offer: .None, route: "", worker: false, started_by: "resume", back: .Some(SlackBack { chat: n.chat.clone(), thread: n.thread.clone() }) })?
+    launch(mut all, jobs, setup, c, Launch { task: n.id.clone(), row, plan, sent, offer: .None, route: "", worker: false, started_by: if n.resumed { "resume" } else { "process" }, back: .Some(SlackBack { chat: n.chat.clone(), thread: n.thread.clone() }) })?
 }
 
 priv fn restart_route(l: Run<SlackLive>) -> str {

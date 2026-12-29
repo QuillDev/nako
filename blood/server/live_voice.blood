@@ -147,31 +147,21 @@ pub fn parse_live_ack(args: std.json.Value) -> (Vec<u64>, str) {
     (seqs, nako_agent.text.trim(nako_gateway.json_text(args, "note") ?? ""))
 }
 
-// Fast voice model resolution
+// Voice model
 
-/// Picks the owner's fastest configured preset (speed=ultrafast/fast or name containing "fast"), else default model with low effort.
+/// Talking needs the first words fast, so this doesn't follow the presets for work. Without this provider the default model answers.
 pub fn fast_voice_model(reach: nako_agent.model.Reach, config: std.json.Value, row: nako_agent.db.Session) -> nako_agent.model.TurnModel
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_gateway.Refused }
 {
-    let presets = nako_agent.model.read_presets()?
-    let chosen: Option<nako_agent.model.Choice> = .None
-    for p in presets {
-        let name = std.text.lower(p.name)
-        let speed = std.text.lower(p.speed)
-        if speed == "ultrafast" || speed == "fast" || name.contains("fast") {
-            chosen = .Some(nako_agent.model.Choice { provider: p.provider.clone(), model: p.model.clone() })
-            break
-        }
-    }
-    if chosen is .Some(choice) {
-        let routes = try { nako_agent.model.turn_routes(reach, config, choice)? } catch { nako_agent.vault.BadToken { .. } => [] }
-        if routes.len() > 0 { return nako_agent.model.TurnModel { routes, effort: "low" } }
-    }
-    let picked = try { nako_agent.model.turn_model(reach, config, row, false)? } catch {
+    let pin = nako_agent.model.Pin { provider: "openai-codex", model: "gpt-6.2-sol", effort: "low", speed: "ultrafast" }
+    try {
+        let quick = nako_agent.model.pinned_model(reach, config, row, pin)?
+        if quick.routes.len() > 0 && quick.routes[0].problem == "" { return quick }
+        nako_agent.model.TurnModel { effort: "low", ..nako_agent.model.turn_model(reach, config, row, false)? }
+    } catch {
         nako_agent.vault.BadToken { why } => fail nako_gateway.Refused { why },
         err => fail err,
     }
-    nako_agent.model.TurnModel { routes: picked.routes, effort: "low" }
 }
 
 // ElevenLabs settings resolution (the voice picked for talking live in the Dive module first, then the one that reads replies aloud)
@@ -365,7 +355,12 @@ pub fn tick_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Ga
         ( "", cancel_s, req, r.live_voice.state.session.clone(), r.live_voice.state.chat.clone() )
     }
     if stale_session != "" && Gateway.is_running(stale_session) { Gateway.abandon(stale_session); return }
-    if cancel_session != "" && Gateway.is_running(cancel_session) { Gateway.abandon(cancel_session) }
+    if cancel_session != "" {
+        // Unlike `abandon`, a stop reports the end of the turn, and nothing the owner says is answered before that.
+        let stopped: Option<Ack> = if Gateway.is_running(cancel_session) { try Gateway.inbound(Inbound { session: cancel_session.clone(), chat: chat.clone(), text: "/stop", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("owner") } }) } else { .None }
+        if stopped.is_none() { realm.with_mutex { mut r => r.live_voice.state.on_turn_finished("cancelled", "", now_ns, now_ms) } }
+        return
+    }
     let .Some(req) = next_req else { return }
     if session == "" || chat == "" { return }
     let sender = if req.lane == .Owner { nako_agent.db.Sender { kind: "user", id: .Some("owner") } } else { nako_agent.db.Sender { kind: "agent", id: .Some("live-voice") } }

@@ -225,18 +225,6 @@ pub fn heard_live_voice(mut s: State, snap: Option<LiveSnapshot>, error: str) {
     if error.len() == 0 { s.live_voice.error = "" }
 }
 
-priv fn live_phase_label(lv: LiveVoiceState) -> str {
-    if lv.starting { return "connecting…" }
-    if !lv.active { return "off" }
-    match lv.phase {
-        "speaking" => "speaking",
-        "thinking" => "thinking…",
-        "hearing" => "hearing…",
-        "muted" => "muted",
-        _ => "listening",
-    }
-}
-
 priv fn live_phase_ink(lv: LiveVoiceState) -> u32 {
     if !lv.active { return FAINT }
     match lv.phase {
@@ -263,14 +251,13 @@ pub fn draw_live_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if !is_owner(s) || !s.linked || !s.me.connected { return }
     let on = s.tab == "live"
     let active = s.live_voice.active || s.live_voice.starting
-    let label = if active { "Live · ${live_phase_label(s.live_voice)}" } else { "Live" }
     let bg: Option<ui.Color> = if on { veil(0.10) } else if active { tint(PRIMARY, 0.14) } else { .None }
     let st = v.style(ui.Style { focus_look: .Button, radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), bg, hover_bg: veil(0.06) })
     v.row("live-voice", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, style: st }) { mut v =>
         v.on_click(.LiveVoice(.Open))
         v.describe(0, "Live voice orchestrator")
         icon_in(s, mut v, "icon", if active { "mic_green" } else { "mic" }, 15.0, if on || active { 1.0 } else { 0.6 })
-        line_in(mut v, "label", label, 13.0, if active { SANS_MEDIUM } else { SANS }, if on || active { TEXT } else { MUTED })
+        line_in(mut v, "label", "Live", 13.0, if active { SANS_MEDIUM } else { SANS }, if on || active { TEXT } else { MUTED })
         if active { dot_in(mut v, "dot", live_phase_ink(s.live_voice), 7.0) }
     }
 }
@@ -451,7 +438,7 @@ priv fn live_hint(lv: LiveVoiceState) -> str {
     if lv.starting { return "Connecting…" }
     // Without a microphone there is only typing.
     if !lv.active || (lv.error.len() > 0 && lv.phase == "listening") { return "Message" }
-    match lv.phase { "speaking" => "Speaking…", "thinking" => "Thinking…", "muted" => "Muted", _ => "Listening…" }
+    match lv.phase { "speaking" => "Speaking…", "thinking" => "Message", "muted" => "Muted", _ => "Listening…" }
 }
 
 /// The message box, which also holds the microphone and the sound of whoever talks.
@@ -488,6 +475,7 @@ priv fn draw_talk(s: State, mut v: ui.View<Msg>, beside: bool) needs { Theme } {
                 v.col("column", ui.Box { max_w: COLUMN_W, gap: 16.0 }) { mut v =>
                     for e in lv.entries { draw_live_entry(s, mut v, e) }
                     if lv.hearing_shown.len() > 0 { draw_owner_words(mut v, "hearing", lv.hearing_lines, MUTED) }
+                    if lv.phase == "thinking" && lv.reply_shown.len() == 0 { words_in(mut v, "thinking", "thinking…", BODY_PT, SANS, MUTED) }
                     if lv.reply_shown.len() > 0 { draw_nako_words(s, mut v, "reply", lv.reply_lines, if lv.reply_kind == "update" { lv.about.clone() } else { [] }) }
                 }
             }

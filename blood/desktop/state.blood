@@ -422,6 +422,8 @@ pub struct State {
     pub page: Page = empty_page(),
     pub pages: PageSync = PageSync.new(),
     pub loading_older: bool = false,
+    /// Why older messages didn't load. They aren't asked for again while `error` still shows it.
+    pub older_error: str = "",
     pub outbox: Vec<Outgoing> = [],
     /// Which recording, if any, should open its new chat once uploaded.
     pub opening_spoken: str = "",
@@ -998,6 +1000,7 @@ priv fn load_chat(mut s: State, move id: str) -> Vec<Ask> {
     s.page = empty_page()
     s.loading = s.open.len() > 0
     s.loading_older = false
+    s.older_error = ""
     s.to_end = true
     s.stale = true
     s.sel = Selection {}
@@ -1291,6 +1294,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
                 s.stale = true
             }
         },
+        .NotOlder { session, error } => if session == s.page.session { s.loading_older = false; s.older_error = error.clone(); s.error = move error },
         .Found { query, hits } => if query == s.typed.trim() { s.hits = move hits; s.searching = false; find_rows(mut s) },
         .Frame { frame } => return on_frame(mut s, move frame),
         .Linked { linked } => {
@@ -1528,7 +1532,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .AlertShown => if s.tab == "notifications" { settle(mut s, "alert", "") },
         .ResetDone { key, usage, error } => { reset_done(mut s, key, usage, error); return missing_usage(s) },
         .UsageRead { turn, provider, usage, error } => usage_read(mut s, turn, provider, usage, error),
-        .Failed { error } => { s.dock.busy = false; s.searching = false; s.error = move error; s.loading = false; s.loading_older = false },
+        .Failed { error } => { s.dock.busy = false; s.searching = false; s.error = move error; s.loading = false },
     }
     []
 }

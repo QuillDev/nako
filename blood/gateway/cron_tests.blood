@@ -178,3 +178,17 @@ test "a job gets its skills and last report, a silent run posts nothing, and a f
         assert data.sent == ["portal chat-9 first report", "slack D-ERR boom"] && data.attached.len() == 1
     }
 }
+
+test "a job that keeps its output to itself tells its origin once when it can't do its work" {
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"video","prompt":"check","deliver":"local","origin":{"platform":"discord","chat_id":"D1"},"schedule":{"kind":"interval","minutes":3}},{"id":"quiet","prompt":"check","deliver":"local","failure_deliver":"local","origin":{"platform":"discord","chat_id":"D1"},"schedule":{"kind":"interval","minutes":3}}"#)?
+        let told: Vec<str> = ["discord D1 I couldn't finish a scheduled check: higgsfield isn't available"]
+        for c in [("JOB_FAILED: higgsfield isn't available", 1u64, "error"), ("JOB_FAILED: higgsfield isn't available", 1u64, "error"), ("", 1u64, "ok"), ("still rendering", 1u64, "ok"), ("JOB_FAILED: higgsfield isn't available", 2u64, "error")] {
+            data.reply = .Some(cron_result(c.0, true))
+            assert cron_tick(mut data).len() == 2
+            assert data.sent.len() == c.1 && data.sent[data.sent.len() - 1] == told[0]
+            assert json_text(job_named(data, "video")?, "last_status") == .Some(c.2.clone())
+            data.now += 180_000
+        }
+    }
+}

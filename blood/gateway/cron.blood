@@ -485,13 +485,19 @@ priv fn check_monitor(data: CronData, job: std.json.Value) -> Option<Monitor> ne
     .Some(Monitor { skip: false, block, hash, output })
 }
 
+/// Where a failure goes when it isn't sent with the output. A job that keeps its output to itself tells its origin once, until it works again.
+priv fn failure_place(job: std.json.Value) -> str {
+    let given = field(job, "failure_deliver")
+    if given.len() == 0 && field(job, "deliver") == "local" && count_of(job, "failure_streak") == 0 { "origin" } else { given }
+}
+
 priv fn deliver_result(mut data: CronData, job: std.json.Value, now: i64, r: CronResult) -> Vec<str> needs { CronFiles, CronHost } fails { std.sys.IoError } {
     let errors: Vec<str> = []
     if nako_agent.text.is_blank(r.text) || (r.ok && is_silent_output(r.text)) { return errors }
     let at = iso_time(now)
     CronFiles.write(mut data, job_id(job), "${at.replace(":", "-")}.md", "# Cron Job: ${job_name(job)}\n\n**Job ID:** ${job_id(job)}\n**Run Time:** $at\n\n## Response\n\n${r.text}\n")?
     let platforms = CronHost.platforms()
-    for t in delivery_targets(job, platforms, if r.ok { "" } else { field(job, "failure_deliver") }) {
+    for t in delivery_targets(job, platforms, if r.ok { "" } else { failure_place(job) }) {
         if t.platform == "local" { continue }
         if !platforms.contains(t.platform) { errors.push("${t.platform}: ${t.platform} isn't connected"); continue }
         try {

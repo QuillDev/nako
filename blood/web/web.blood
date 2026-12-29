@@ -13,7 +13,9 @@ pub shareable extern service Js {
     fn reply(mut out: [u8]) -> i32 = "nako_web_reply";
     fn kept(name: [u8], mut out: [u8]) -> i32 = "nako_web_kept";
     fn asset(name: [u8], mut out: [u8]) -> i32 = "nako_web_asset";
+    fn size(path: [u8]) -> f64 = "nako_web_size";
     fn file(path: [u8], mut out: [u8]) -> i32 = "nako_web_file";
+    fn upload(path: [u8], piece: u32) -> i32 = "nako_web_upload";
     /// The files chosen, a path a line.
     fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_web_pick";
     fn direct_touch(on: i32) = "nako_web_direct_touch";
@@ -75,6 +77,11 @@ priv fn words(bytes: Option<Vec<u8>>) -> Option<str> { if bytes is .Some(b) { .S
 
 priv fn listed(bytes: Option<Vec<u8>>) -> Option<Vec<str>> { if words(bytes) is .Some(text) { .Some([line.clone() for line in text.split("\n") if line.len() > 0]) } else { .None } }
 
+priv fn reply() -> Vec<u8> needs { Js } {
+    let none: [u8; 0] = []
+    whole(Js.reply(mut none)) { mut out => Js.reply(mut out) } ?? []
+}
+
 priv layer Fetch: nako_desktop.Wire needs { Js } {
     fn send(server: nako_desktop.Server, move request: http.ClientRequest) -> nako_desktop.WireReply fails { nako_desktop.Refused } {
         let kind = request.headers.get("Content-Type") ?? ""
@@ -86,8 +93,7 @@ priv layer Fetch: nako_desktop.Wire needs { Js } {
             .Json { data } => Js.send(method, request.url, "application/json", data)
         }
         if status <= 0 { fail nako_desktop.Refused { message: nako_desktop.AWAY } }
-        let none: [u8; 0] = []
-        nako_desktop.WireReply { status: status.to_u32(), body: whole(Js.reply(mut none)) { mut out => Js.reply(mut out) } ?? [] }
+        nako_desktop.WireReply { status: status.to_u32(), body: reply() }
     }
 }
 
@@ -97,10 +103,22 @@ priv layer Tab: nako_desktop.Place needs { Js } {
     fn kept(name: str) -> Option<str> { let none: [u8; 0] = []; words(whole(Js.kept(name, mut none)) { mut out => Js.kept(name, mut out) }) }
     fn keep(name: str, body: str) -> bool { Js.keep(name, body) == 1 }
     fn read(path: str, most: u64) -> Option<Vec<u8>> {
-        let none: [u8; 0] = []
-        let size = Js.file(path, mut none)
-        if size > 0 && size.to_u64() > most { return .None }
-        whole(size) { mut out => Js.file(path, mut out) }
+        let size = Js.size(path)
+        if size < 0.0 || size.to_u64() > most { return .None }
+        let out: Vec<u8> = Vec.zeroed_u8(size.to_u64())
+        if Js.file(path, mut out) != size.to_i32() { return .None }
+        .Some(out)
+    }
+    fn size(path: str) -> Option<u64> {
+        let size = Js.size(path)
+        if size < 0.0 { .None } else { .Some(size.to_u64()) }
+    }
+    fn upload(server: nako_desktop.Server, path: str, size: u64) -> str fails { nako_desktop.Refused } {
+        let status = Js.upload(path, nako_desktop.PIECE_BYTES.to_u32())
+        if status <= 0 { fail nako_desktop.Refused { message: nako_desktop.AWAY } }
+        let body = reply()
+        if status != 200 { fail nako_desktop.Refused { message: "Upload failed (HTTP $status)", status: status.to_u32() } }
+        std.text.from_utf8_lossy(body)
     }
     fn pick(what: nako_desktop.Picking) -> Option<Vec<str>> {
         let picture: i32 = if what is .Picture { 1 } else { 0 }

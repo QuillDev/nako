@@ -12,6 +12,8 @@ pub service Place {
     fn kept(name: str) -> Option<str>;
     fn keep(name: str, body: str) -> bool;
     fn read(path: str, most: u64) -> Option<Vec<u8>>;
+    fn size(path: str) -> Option<u64>;
+    fn upload(server: Server, path: str, size: u64) -> str fails { Refused };
     /// Asks which files to use. `.None` when there is nothing to ask with.
     fn pick(what: Picking) -> Option<Vec<str>>;
     /// Draws the page at `at` of a PDF, its longer side `side` pixels.
@@ -29,12 +31,17 @@ pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako.native.Fi
     Folders { fonts: font_folder(), config, downloads: nako.native.downloads(), pasted }
 }
 
-pub layer Place.Machine(move at: Folders): Place needs { nako.native.Mobile, std.sys.Fs, std.sys.Process, std.sys.Clock, nako.native.Files, nako.native.Dialogs } {
+pub layer Place.Machine(move at: Folders): Place needs { Wire, nako.native.Mobile, std.sys.Fs, std.sys.Process, std.sys.Clock, nako.native.Files, nako.native.Dialogs } {
     fn fonts() -> str { at.fonts.clone() }
     fn asset(name: str) -> Option<Vec<u8>> { (try std.sys.Fs.read(std.path.join(std.path.parent(at.fonts) ?? ".", name))).ok() }
     fn kept(name: str) -> Option<str> { (try std.sys.Fs.read_text(std.path.join(at.config, name))).ok() }
     fn keep(name: str, body: str) -> bool { nako.native.write_private(at.config, name, body) }
     fn read(path: str, most: u64) -> Option<Vec<u8>> { if (try std.sys.Fs.read_regular_bounded(path, most)).ok() is .Some(bytes) { .Some(bytes.view_of().to_vec()) } else { .None } }
+    fn size(path: str) -> Option<u64> {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+        if st.kind == .File { .Some(st.len) } else { .None }
+    }
+    fn upload(server: Server, path: str, size: u64) -> str fails { Refused } { upload_file(server, path, size)? }
     fn pick(what: Picking) -> Option<Vec<str>> {
         nako.native.pick(what is .Picture)
     }

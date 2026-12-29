@@ -40,7 +40,7 @@ priv fn find_bytes(body: [u8], needle: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-pub fn read_multipart(body: [u8], boundary: str) -> MessageForm fails { Refused } {
+pub fn read_multipart(body: [u8], boundary: str, staged: bool = false) -> MessageForm fails { Refused } {
     let form = MessageForm {}
     let mark = std.bytes.of_str("\r\n--$boundary")
     let first = std.bytes.of_str("--$boundary")
@@ -64,6 +64,15 @@ pub fn read_multipart(body: [u8], boundary: str) -> MessageForm fails { Refused 
             if lower.starts_with("content-type:") { kind = nako_agent.text.trim(line[13..]) }
         }
         if file is .Some(given) {
+            if name == "upload" {
+                if !staged || end - from > 75 || given.len() > 1024 { fail refuse("Invalid upload") }
+                let ticket = std.text.from_utf8_lossy(body[from..end])
+                let _ = upload_size(ticket)?
+                let filename = upload_name(base_name(given))
+                if filename == "" { fail refuse("Invalid filename") }
+                form.files.push(Upload { filename, ticket, content_type: kind, data: [] })
+                continue
+            }
             if (name != "file" && name != "speech") || given == "" { continue }
             if end - from > MAX_FILE { fail refuse("Files must be under 25 MiB") }
             if name == "speech" { form.speech = body[from..end].to_vec(); continue }
@@ -78,13 +87,13 @@ pub fn read_multipart(body: [u8], boundary: str) -> MessageForm fails { Refused 
 @derive(std.Json)
 priv struct JsonMessage { text: str }
 
-pub fn read_form(content_type: str, body: [u8]) -> MessageForm fails { Refused } {
+pub fn read_form(content_type: str, body: [u8], staged: bool = false) -> MessageForm fails { Refused } {
     let kind = std.text.ascii_lower_str(nako_agent.text.trim(content_type.split(";")[0]))
     if kind == "multipart/form-data" {
         let at = content_type.find("boundary=") ?? fail refuse("Invalid form body")
         let rest = content_type[at + 9..].clone()
         let boundary = nako_agent.text.trim(rest.split(";")[0]).replace("\"", "").clone()
-        return read_multipart(body, boundary)?
+        return read_multipart(body, boundary, staged)?
     }
     let form = MessageForm {}
     if kind == "application/x-www-form-urlencoded" {

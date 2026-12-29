@@ -126,7 +126,14 @@ priv fn join_turn(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, m
     if (m.get("files") ?? std.json.Value.Null) is .List { items } {
         for i in 0..items.len() {
             let f = items.get(i).clone()
-            let data = std.enc.base64_decode_vec(nako_agent.tools.arg_text(f, "data"), .Standard) ?? fail refuse("Invalid file")
+            let raw = nako_agent.tools.arg_text(f, "data")
+            if !member && raw.starts_with("upload:") {
+                let ticket = raw[7..].clone()
+                let _ = upload_size(ticket)?
+                files.push(Upload { filename: upload_name(nako_agent.tools.arg_text(f, "filename")), content_type: "", ticket, data: [] })
+                continue
+            }
+            let data = std.enc.base64_decode_vec(raw, .Standard) ?? fail refuse("Invalid file")
             files.push(Upload { filename: nako_agent.tools.arg_text(f, "filename"), content_type: nako_agent.tools.arg_text(f, "content_type"), data })
         }
     }
@@ -346,7 +353,7 @@ priv fn wire_message(session: str, said: Said, files: Vec<Upload>, id: Option<st
         let one = std.json.object()
         one.push("filename", nako_agent.tools.text(f.filename))
         one.push("content_type", nako_agent.tools.text(f.content_type))
-        one.push("data", nako_agent.tools.text(std.enc.base64_str(f.data, .Standard)))
+        one.push("data", nako_agent.tools.text(if f.ticket != "" { "upload:${f.ticket}" } else { std.enc.base64_str(f.data, .Standard) }))
         all.push(one.finish())
     }
     o.push("files", nako_gateway.json_list(all))
@@ -426,7 +433,7 @@ pub fn answer_shared(route: Route, req: http.Request, request: u64, line: std.sy
             _ => fail offline(),
         }
     }
-    let form = if kept is .Some(mine) { MessageForm { files: prepare_uploads(mine.files)?, ..mine.clone() } } else if route is .Send { read_form(req.header("Content-Type") ?? "", req.body_bytes())? } else { MessageForm { text: if route is .Stop { "/stop" } else { read_body<SessionCommand>(req, "Write a command")?.text } } }
+    let form = if kept is .Some(mine) { MessageForm { files: prepare_uploads(mine.files)?, ..mine.clone() } } else if route is .Send { read_form(req.header("Content-Type") ?? "", req.body_bytes(), true)? } else { MessageForm { text: if route is .Stop { "/stop" } else { read_body<SessionCommand>(req, "Write a command")?.text } } }
     let text = nako_agent.text.trim(form.text)
     let .Sent { how } = settle_ask(line, from, .Say { session, text, files: form.files.clone(), id: form.id.clone(), from: .None })? else { return ok_reply() }
     match route {

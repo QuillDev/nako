@@ -6,7 +6,7 @@ BLOOD=${BLOOD:-$HOME/.blood/toolchains/v0.0.24/blood}
 rm -rf dist.next && mkdir -p dist.next/fonts
 (
   cd ..
-  "$BLOOD" build web --opt 1 --lto off --target wasm32-unknown-unknown --emit cdylib -o web/dist.next/nako.wasm
+  "$BLOOD" build web --opt 1 --target wasm32-unknown-unknown --emit cdylib -o web/dist.next/nako.wasm
   nako-native/scripts/copy-web-host.sh web/dist.next
 )
 cp js/* dist.next/

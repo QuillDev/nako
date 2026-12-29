@@ -365,6 +365,11 @@ priv fn run_own_ask(desk: std.sync.Shared<std.sync.Mutex<Desk>>, ask: nako_gatew
     }
     if nako_gateway.is_access_tool(ask.name) { return .Some(change_access(desk, live, ask.name, ask.args)) }
     if ask.name == "live_read_thread" { return .Some(run_live_read_thread(ask.args)) }
+    if ask.name == "live_show" {
+        let (result, title, files) = run_live_show(ask.args)
+        desk.with_mutex { mut d => d.news.push(AgentEvent.LiveShow { title, files }) }
+        return .Some(result)
+    }
     if ask.name == "live_ack_updates" {
         let (seqs, note) = parse_live_ack(ask.args)
         desk.with_mutex { mut d => d.news.push(AgentEvent.LiveAck { seqs, note }) }
@@ -442,6 +447,12 @@ priv fn hand_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Cha
                 }
                 if call.name == "live_read_thread" {
                     let result = run_live_read_thread(call.arguments)
+                    provide { nako_agent.turn.TurnStore.Db } { live.turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ToolEnded { index, result } })? }
+                    continue
+                }
+                if call.name == "live_show" {
+                    let (result, title, files) = run_live_show(call.arguments)
+                    desk.with_mutex { mut d => d.news.push(AgentEvent.LiveShow { title, files }) }
                     provide { nako_agent.turn.TurnStore.Db } { live.turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ToolEnded { index, result } })? }
                     continue
                 }

@@ -43,12 +43,17 @@ pub struct FleetUpdate {
     pub status: UpdateStatus = .Unread,
     pub round: u64 = 0,
     pub told_line: str = "",
+    pub files: Vec<LiveFile> = [],
 }
+
+/// A file a thread delivered, and the saved message that did.
+@derive(std.Json)
+pub struct LiveFile { pub session: str, pub path: str, pub row: i64 }
 
 @derive(std.Json)
 pub struct LiveEntry {
     pub id: u64,
-    /// "owner", "nako", "update" or "action"
+    /// "owner", "nako", "update", "action" or "show"
     pub kind: str,
     pub text: str,
     pub session: str = "",
@@ -56,6 +61,7 @@ pub struct LiveEntry {
     pub at_ms: u64 = 0,
     /// Every thread an update is about.
     pub sessions: Vec<str> = [],
+    pub files: Vec<LiveFile> = [],
 }
 
 @derive(std.Json)
@@ -192,6 +198,8 @@ pub struct FleetSignal {
     pub title: str = "",
     pub status: str,
     pub summary: str = "",
+    /// What the reply delivered.
+    pub files: Vec<LiveFile> = [],
 }
 
 priv struct EntryNote {
@@ -200,12 +208,13 @@ priv struct EntryNote {
     session: str = "",
     title: str = "",
     sessions: Vec<str> = [],
+    files: Vec<LiveFile> = [],
 }
 
 priv fn LiveOrchestrator.push_entry(mut o: LiveOrchestrator, note: EntryNote, at_ms: u64) {
     let trimmed = nako_agent.text.trim(note.text)
     if trimmed == "" { return }
-    o.entries.push(LiveEntry { id: o.next_entry, kind: note.kind.clone(), text: trimmed, session: note.session.clone(), title: note.title.clone(), at_ms, sessions: note.sessions.clone() })
+    o.entries.push(LiveEntry { id: o.next_entry, kind: note.kind.clone(), text: trimmed, session: note.session.clone(), title: note.title.clone(), at_ms, sessions: note.sessions.clone(), files: note.files.clone() })
     o.next_entry += 1
     if o.entries.len() > MAX_ENTRIES {
         let drop = o.entries.len() - MAX_ENTRIES
@@ -219,6 +228,12 @@ pub fn LiveOrchestrator.note_sent(mut o: LiveOrchestrator, session: str, started
     let name = title.clone()
     if name == "" && o.fleet.find({ f => f.session == session }) is .Some(f) { name = f.title.clone() }
     o.push_entry(EntryNote { kind: "action", text: if started { "started" } else { "told" }, session: session.clone(), title: name }, at_ms)
+}
+
+/// Shows files of a thread in the conversation.
+pub fn LiveOrchestrator.show(mut o: LiveOrchestrator, title: str, files: Vec<LiveFile>, at_ms: u64) {
+    if !o.active || files.len() == 0 { return }
+    o.push_entry(EntryNote { kind: "show", text: "from", session: files[0].session.clone(), title: title.clone(), files: files.clone() }, at_ms)
 }
 
 /// Shows what a thread on the board is doing.
@@ -268,7 +283,7 @@ pub fn LiveOrchestrator.fleet_event(mut o: LiveOrchestrator, sig: FleetSignal, n
     o.next_seq += 1
     o.updates.push(FleetUpdate {
         seq, session: sig.session.clone(), title: clean_title.clone(), kind: sig.status.clone(),
-        summary: clean_summary.clone(), at_ms: now_ms, status: .Unread,
+        summary: clean_summary.clone(), at_ms: now_ms, status: .Unread, files: sig.files.clone(),
     })
     if o.updates.len() > MAX_UPDATES {
         let drop = o.updates.len() - MAX_UPDATES
@@ -466,10 +481,16 @@ pub fn LiveOrchestrator.on_turn_finished(mut o: LiveOrchestrator, outcome: str, 
     for u in mut o.updates { if t.seqs.contains(u.seq) && u.status == .Speaking { u.round = o.voice.round } }
     let first_session = if t.seqs.len() == 1 { update_session(o.updates, t.seqs[0]) } else { "" }
     let first_title = if t.seqs.len() == 1 { update_title(o.updates, t.seqs[0]) } else { "" }
-    o.push_entry(EntryNote { kind: if t.lane == .Background { "update" } else { "nako" }, text: clean, session: first_session, title: first_title, sessions: sessions_of(o.updates, t.seqs) }, now_ms)
+    o.push_entry(EntryNote { kind: if t.lane == .Background { "update" } else { "nako" }, text: clean, session: first_session, title: first_title, sessions: sessions_of(o.updates, t.seqs), files: files_of(o.updates, t.seqs) }, now_ms)
 }
 
 priv fn sessions_of(updates: Vec<FleetUpdate>, seqs: Vec<u64>) -> Vec<str> { [u.session.clone() for u in updates if seqs.contains(u.seq)] }
+
+priv fn files_of(updates: Vec<FleetUpdate>, seqs: Vec<u64>) -> Vec<LiveFile> {
+    let out: Vec<LiveFile> = []
+    for u in updates { if seqs.contains(u.seq) { out.append_cloned(u.files) } }
+    out
+}
 
 priv fn update_session(updates: Vec<FleetUpdate>, seq: u64) -> str {
     for u in updates { if u.seq == seq { return u.session.clone() } }
@@ -585,7 +606,8 @@ priv fn build_update_prompt(o: LiveOrchestrator, seqs: Vec<u64>) -> str {
     for u in o.updates {
         if seqs.contains(u.seq) {
             let sum = if u.summary != "" { ": ${u.summary}" } else { "" }
-            fresh.push("- seq ${u.seq} | ${u.session} | ${u.title} (${u.kind})$sum")
+            let shown = if u.files.len() > 0 { " [the owner sees these as you talk: ${std.text.join([shown_name(f.path) for f in u.files], ", ")}]" } else { "" }
+            fresh.push("- seq ${u.seq} | ${u.session} | ${u.title} (${u.kind})$sum$shown")
         }
     }
     parts.push(std.text.join(fresh, "\n"))

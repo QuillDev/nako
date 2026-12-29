@@ -189,3 +189,26 @@ test "a spawn result says which thread it reached and whether it is new" {
     assert sent_thread(old, "{\"session_id\":\"s1\"}") == .Some(("s1", false, ""))
     assert sent_thread(new, "{\"error\":\"no\"}") is .None
 }
+
+test "a finished thread's files come with the update that tells about it" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    let shot = LiveFile { session: "sess-1", path: "/x/home page.png", row: 7 }
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "Home page", status: DONE, summary: "Done", files: [shot] }, 2 * SEC, 2000)
+    let .Some(req) = o.take_next_turn(3 * SEC) else { assert false; return }
+    assert req.prompt.contains("home page.png") && !req.prompt.contains("/x/")
+    o.on_turn_finished("success", "the home page is done, take a look.", 3 * SEC, 3000)
+    let entries = o.snapshot(3 * SEC, .None).entries
+    let last = entries[entries.len() - 1].clone()
+    assert last.kind == "update" && last.files.len() == 1 && last.files[0].path == "/x/home page.png" && last.files[0].row == 7
+}
+
+test "showing a thread's files takes the newest reply that has the one asked for" {
+    let rules = MediaRules.compile()?
+    let replies: Vec<(i64, str)> = [(9, "all good now"), (7, "new\nMEDIA:/x/After.png\nMEDIA:/x/After.png"), (3, "old\nMEDIA:/x/before.png\n```\nMEDIA:/x/example.png\n```")]
+    let newest = files_to_show(rules, "s1", replies, "")
+    assert newest.len() == 1 && newest[0].path == "/x/After.png" && newest[0].row == 7 && newest[0].session == "s1"
+    let named = files_to_show(rules, "s1", replies, "Before")
+    assert named.len() == 1 && named[0].path == "/x/before.png" && named[0].row == 3
+    assert files_to_show(rules, "s1", replies, "example").len() == 0
+}

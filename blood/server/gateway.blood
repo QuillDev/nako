@@ -48,6 +48,8 @@ pub enum AgentEvent {
     LiveAck { seqs: Vec<u64>, note: str },
     /// Live Voice started a thread, or passed something on to one.
     LiveSent { session: str, started: bool, title: str },
+    /// Live Voice shows files of a thread.
+    LiveShow { title: str, files: Vec<LiveFile> },
     /// The chat list changed outside a request.
     SessionsChanged,
     SecretsChanged,

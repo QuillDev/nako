@@ -14,6 +14,9 @@ pub struct LiveFleetItem {
 }
 
 @derive(std.Json)
+pub struct LiveFile { pub session: str, pub path: str, pub row: i64 }
+
+@derive(std.Json)
 pub struct LiveEntry {
     pub id: u64,
     pub kind: str,
@@ -22,6 +25,7 @@ pub struct LiveEntry {
     pub title: str = "",
     pub at_ms: u64 = 0,
     pub sessions: Vec<str> = [],
+    pub files: Vec<LiveFile> = [],
 }
 
 @derive(std.Json)
@@ -387,6 +391,29 @@ priv fn draw_nako_words(s: State, mut v: ui.View<Msg>, key: str, l: LiveLines, a
     }
 }
 
+/// The files of an entry as messages of the chats they come from, which is how files are drawn and fetched.
+pub fn live_shown(e: LiveEntry, room: f32) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for f in e.files {
+        let n = out.len()
+        if n > 0 && out[n - 1].of == f.session && out[n - 1].row == .Some(f.row) { out[n - 1].files.push(f.path.clone()); continue }
+        out.push(Block { key: "shown-${e.id}-$n", body: .Reply { thought: "" }, of: f.session.clone(), files: [f.path.clone()], row: .Some(f.row), room })
+    }
+    out
+}
+
+/// A picture or film by itself is large here, since it was asked for or is news.
+priv fn draw_live_files(s: State, mut v: ui.View<Msg>, e: LiveEntry, room: f32) needs { Theme } {
+    for b in live_shown(e, room) {
+        v.col(b.key, ui.Box { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if b.files.len() == 1 && (is_video(b.files[0]) || is_picture(b.files[0])) && !s.broken.contains(b.files[0]) {
+                let wide = std.num.min(room, 520.0)
+                draw_sent_tile(s, mut v, b, 0, ui.Size { w: wide, h: (wide * 0.625).round() }, false)
+            } else { draw_files(s, mut v, b) }
+        }
+    }
+}
+
 priv fn draw_thread_link(mut v: ui.View<Msg>, key: str, verb: str, title: str, session: str, rgb: u32) needs { Theme } {
     v.row(key, ui.Box { h: .Fixed(20.0), gap: 7.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 6.0 }) }) { mut v =>
         v.on_click(.LiveVoice(.OpenThread(session.clone())))
@@ -400,7 +427,18 @@ priv fn draw_live_entry(s: State, mut v: ui.View<Msg>, e: LiveEntry) needs { The
     let l = (s.live_voice.said.lookup(e.id) ?? LiveLines {}).clone()
     match e.kind {
         "owner" => draw_owner_words(mut v, "said-${e.id}", l, TEXT),
-        "nako" | "update" => draw_nako_words(s, mut v, "said-${e.id}", l, e.sessions),
+        "nako" | "update" => {
+            draw_nako_words(s, mut v, "said-${e.id}", l, e.sessions)
+            let room = talk_room(s, v.width())
+            draw_live_files(s, mut v, e, room)
+        },
+        "show" => {
+            let room = talk_room(s, v.width())
+            v.col("said-${e.id}", ui.Box { gap: 2.0 }) { mut v =>
+                draw_thread_link(mut v, "of", "", e.title, e.session, fleet_status_ink(if s.live_voice.fleet.find({ f => f.session == e.session }) is .Some(f) { f.status.clone() } else { "" }))
+                draw_live_files(s, mut v, e, room)
+            }
+        },
         "action" => {
             let status: str = if s.live_voice.fleet.find({ f => f.session == e.session }) is .Some(f) { f.status.clone() } else { "" }
             draw_thread_link(mut v, "said-${e.id}", e.text, if e.title.len() > 0 { e.title } else { "New chat" }, e.session, fleet_status_ink(status))

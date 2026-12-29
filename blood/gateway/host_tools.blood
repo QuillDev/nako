@@ -755,7 +755,7 @@ priv fn post_host_discord(send: HostSend) needs { DiscordWeb, DiscordDesk, std.s
         if dm.status < 200 || dm.status >= 300 || channel.len() == 0 || json_get(dm.body, "type").as_i64() != Option<i64>.Some(1) { fail Refused { why: "Discord opened no DM" } }
     }
     let with = sendable(send, DiscordWeb.attached(send.text))?
-    let parts: Vec<str> = chunk_text(with.text, DISCORD_LIMIT)
+    let parts: Vec<str> = discord_parts(with.text)
     if parts.len() == 0 { parts.push("") }
     for i in 0..parts.len() {
         let part = parts[i].clone()

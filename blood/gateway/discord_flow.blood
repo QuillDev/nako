@@ -406,6 +406,25 @@ priv fn discord_write_with(chat: str, path: str, body: str, files: Vec<ChatFile>
 
 priv const DISCORD_LIMIT: u64 = 2000
 
+/// Discord renders a bot's masked link as literal text if its label contains emoji.
+priv fn discord_parts(text: str) -> Vec<str> {
+    if !text.contains("](") { return chunk_text(text, DISCORD_LIMIT) }
+    let code_or_link = r"(`+)[\s\S]*?\1|(?<![!\\])\[([^\[\]`\r\n]+)\]\((<?https?://[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)"
+    let emoji = r"(?=\p{Emoji_Presentation}|\p{Emoji}\x{FE0F}|[0-9#*]\x{20E3})\X|<a?:\w+:\d+>"
+    let formatted = replace_matches(text, code_or_link, regex.PcreOptions {}, { link =>
+        if link[1].len() > 0 { return link[0].clone() }
+        let icons = ""
+        let label = replace_matches(link[2], emoji, regex.PcreOptions {}, { icon =>
+            icons.push(icon[0])
+            " "
+        })
+        if icons.len() == 0 { return link[0].clone() }
+        let name = nako_agent.text.squash(label)
+        if name.len() == 0 { "$icons ${link[3]}" } else { "[$name](${link[3]}) $icons" }
+    })
+    chunk_text(formatted, DISCORD_LIMIT)
+}
+
 /// Posts text without pinging anyone. Only the first part answers `reply_to`.
 priv fn post_discord_with(chat: str, reply_to: str, text: str,
     ask: DiscordAsk -> Result<DiscordAnswer, Refused> from { ask },
@@ -416,7 +435,7 @@ priv fn post_discord_with(chat: str, reply_to: str, text: str,
     let with = DiscordWeb.attached(text)
     let said = nako_agent.text.trim(without_media(with.text))
     if said.len() == 0 && with.files.len() == 0 { return ids }
-    let parts: Vec<str> = chunk_text(said, DISCORD_LIMIT)
+    let parts: Vec<str> = discord_parts(said)
     if parts.len() == 0 { parts.push("") }
     for i in 0..parts.len() {
         let part = parts[i].clone()

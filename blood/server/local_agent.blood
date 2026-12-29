@@ -55,7 +55,7 @@ priv struct OwnerCall { session: str, turn: str, step: u64, index: u64, args: st
 pub fn Desk.new() -> Desk { Desk { member_jobs: Map.new(), news: [], replies: nako_gateway.PortalReplies {} } }
 
 /// `said` is what was typed, without the lines that name files.
-priv struct Prompt { text: str, images: Option<str>, said: str = "" }
+priv struct Prompt { text: str, images: Option<str>, said: str = "", links: Vec<str> = [] }
 
 priv fn new_id() -> str needs { std.sys.Random } { std.text.to_hex(std.sys.Random.bytes(16) ?? [0]) }
 
@@ -78,14 +78,22 @@ priv fn looks_like_image(file: Upload) -> bool {
 priv const MAX_IMAGE: u64 = 3_375_000
 
 /// Saves the files and names each one in the message.
-priv fn with_files(home: str, text: str, files: Vec<Upload>) -> Prompt needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+priv fn with_files(home: str, text: str, files: Vec<Upload>) -> Prompt needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Refused } {
     let lines: Vec<str> = if text == "" { [] } else { [text.clone()] }
     let images: buf<std.json.Value> = std.buf.new()
+    let links: Vec<str> = []
+    errdefer drop_upload_links(links)
     let dir = "$home/attachments"
     if files.len() > 0 && !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
     for file in files {
         let name = if file.filename == "" || file.filename == "." || file.filename == ".." { "file" } else { file.filename.clone() }
         let path = "$dir/${new_id()[..8]}-$name"
+        if file.ticket != "" {
+            attach_upload(home, file.ticket, path)?
+            links.push(path.clone())
+            lines.push("[attached: $path]")
+            continue
+        }
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, file.data)?
@@ -102,7 +110,7 @@ priv fn with_files(home: str, text: str, files: Vec<Upload>) -> Prompt needs { s
     let body = std.text.join(lines, "\n")
     let held = std.json.Value.List { items: move images }
     // An empty list says a path in the text isn't an older message's attachment.
-    Prompt { images: if body.contains("[Image attached at:") { .Some(held.encode()) } else { .None }, text: body, said: text.clone() }
+    Prompt { images: if body.contains("[Image attached at:") { .Some(held.encode()) } else { .None }, text: body, said: text.clone(), links }
 }
 
 @derive(sql.Row)
@@ -310,7 +318,7 @@ priv fn owner_instruction(row: nako_agent.db.Session, sender: nako_agent.db.Send
 }
 
 /// Saves the message and starts its turn.
-priv fn begin(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, chat: str, prompt: Prompt, sender: nako_agent.db.Sender, claim: Option<nako_agent.db.Claim>, seat: Option<MachineSeat>, dive: Option<DiveSeat>) -> nako_agent.db.Message
+priv fn begin(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, chat: str, mut prompt: Prompt, sender: nako_agent.db.Sender, claim: Option<nako_agent.db.Claim>, seat: Option<MachineSeat>, dive: Option<DiveSeat>) -> nako_agent.db.Message
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, nako_gateway.Refused, std.sys.IoError }
 {
     let trace = nako_agent.turn.TurnTrace.new(row.id, if sender.kind == "process" { "process" } else { "message" })
@@ -321,6 +329,7 @@ priv fn begin(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channe
     let saved = nako_agent.db.append_message(nako_agent.db.NewMessage {
         session_id: row.id.clone(), role: "user", content: .Some(prompt.text.clone()), prompt_images: prompt.images.clone(), sender: .Some(sender.clone()), display_kind: if match dive { .Some(d) => d.hidden, .None => false } { .Some(nako_agent.turn.HANDOFF_HIDDEN) } else { .None },
     })?
+    prompt.links = []
     trace.step("save user message", saving)
     turn.trace = trace
     let literal = match dive { .Some(d) => d.literal, .None => false }
@@ -687,9 +696,11 @@ pub fn stop_all(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chan
 }
 
 /// Adds a message to the running turn, or starts one.
-priv fn deliver(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, chat: str, prompt: Prompt, id: str, sender: nako_agent.db.Sender, seat: Option<MachineSeat> = .None, dive: Option<DiveSeat> = .None) -> Ack
+priv fn deliver(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, chat: str, move prompt: Prompt, id: str, sender: nako_agent.db.Sender, seat: Option<MachineSeat> = .None, dive: Option<DiveSeat> = .None) -> Ack
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, nako_gateway.Refused, std.sys.IoError }
 {
+    // Roll back new hard links only until the message is queued or saved.
+    errdefer drop_upload_links(prompt.links)
     if take_turn(desk, row.id) is .Some(live) {
         // Dive's own words never join a turn that has the owner's tools, whoever started it since.
         let by_dive = match dive { .Some(d) => d.hidden && !d.owner, .None => false }
@@ -700,12 +711,13 @@ priv fn deliver(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chan
         let held = if id == "" { new_id() } else { id.clone() }
         let at = nako_agent.db.now()
         live.join(nako_agent.turn.Steer { id: held.clone(), text: prompt.text.clone(), images: prompt.images.clone(), timestamp: .Some(at), sender: .Some(sender.clone()), hidden: match dive { .Some(d) => d.hidden, .None => false } })
+        prompt.links = []
         let _ = settle(desk, jobs, row.id, move live)?
         return Ack.Queued { id: held, text: prompt.text.clone(), timestamp: at }
     }
     let claim = claim_chat(setup, row)?
     defer let_go(desk, claim)
-    let saved = begin(desk, jobs, setup, row, chat, prompt, sender, claim, seat, dive)?
+    let saved = begin(desk, jobs, setup, row, chat, mut prompt, sender, claim, seat, dive)?
     Ack.Started { id: if id == "" { "${saved.id}" } else { id.clone() }, row_id: saved.id, timestamp: saved.timestamp }
 }
 
@@ -947,7 +959,8 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
         }
         try {
             let prompt = with_files(setup.home, message.text, message.files)?
-            let ack = deliver(desk, jobs, setup, row, message.chat, prompt, message.id ?? "", message.sender, message.desktop, message.dive)?
+            let ack = deliver(desk, jobs, setup, row, message.chat, move prompt, message.id ?? "", message.sender, message.desktop, message.dive)?
+            for f in message.files { if f.ticket != "" { let _ = (try std.sys.Fs.remove("${setup.home}/attaching/${f.ticket}")).ok() } }
             if ack is .Started { .. } && wants_name(row, message.text) { start_naming(desk, jobs, setup, row, message.text) }
             ack
         } catch {
@@ -1050,7 +1063,7 @@ pub layer RequestChats.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: 
 {
     fn save_files(text: str, files: Vec<nako_gateway.AnswerFile>) -> nako_gateway.OwnerMessage fails { nako_gateway.Refused } {
         let uploads = [Upload { filename: f.filename.clone(), content_type: f.content_type.clone(), data: f.data.clone() } for f in files]
-        let said = try { with_files(setup.home, text, uploads)? } catch { std.sys.IoError { .. } => fail nako_gateway.Refused { why: "The files couldn't be saved" } }
+        let said = try { with_files(setup.home, text, uploads)? } catch { _ => fail nako_gateway.Refused { why: "The files couldn't be saved" } }
         nako_gateway.OwnerMessage { text: said.text.clone(), images: said.images.clone() }
     }
 

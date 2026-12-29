@@ -237,7 +237,10 @@ pub fn trouble(e: http.ClientError) -> str {
 }
 
 priv const BOUNDARY: str = "nako-blood-7c1f0a93d2"
-priv const MAX_UPLOAD: u64 = 134_217_728
+priv const INLINE_FILE: u64 = 26_214_400
+priv const INLINE_TOTAL: u64 = 33_554_432
+priv const MAX_UPLOAD: u64 = 5_368_709_120
+pub const PIECE_BYTES: u64 = 8_388_608
 priv const RETRY_NS: u64 = 1_000_000_000
 priv const POLL_NS: u64 = 150_000_000
 priv const PING_NS: u64 = 20_000_000_000
@@ -330,7 +333,34 @@ pub fn segment(id: str) -> str {
 
 priv const UPLOAD_MS: u64 = 120_000
 
-/// Posts a message as multipart/form-data, with each of `files` read from disk.
+priv fn upload_timeout() -> http.ClientTimeout { http.ClientTimeout { headers_ms: UPLOAD_MS, total_ms: UPLOAD_MS, idle_ms: UPLOAD_MS } }
+
+/// The native client keeps one descriptor open for the entire upload.
+priv fn upload_file(server: Server, path: str, size: u64) -> str needs { std.sys.Fs, Wire, std.sys.Clock } fails { Refused } {
+    let bad = Refused { message: "Couldn't read ${file_name(path)}" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail bad
+    if info.kind != .File || info.len != size { fail bad }
+    let id = ""
+    let at: u64 = 0
+    while at < size {
+        let n = std.num.min(PIECE_BYTES, size - at)
+        let bytes = std.bytes.Bytes.with_capacity(n)
+        if (std.sys.Fs.read_at(fd, at, n, mut bytes) ?? 0) != n { fail bad }
+        let url = "${server.url}/api/upload?size=$size&at=$at&id=${segment(id)}"
+        let ask = http.ClientRequest.post(url).with_bytes_body(std.bytes.Bytes.into_vec(move bytes)).with_timeout(upload_timeout())
+        let got = try { call(server, ask.clone())? } catch {
+            Refused { status, message } => if status == 0 || status >= 500 { call(server, move ask)? } else { fail Refused { status, message } },
+        }
+        if got.len() == 0 || (id != "" && got != id) { fail Refused { message: "Upload failed" } }
+        id = got
+        at += n
+    }
+    id
+}
+
+/// Large files travel first, leaving only their tickets in the message.
 pub fn send_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>, wav: Vec<u8> = []) -> str
     needs { Place, Wire, std.sys.Clock } fails { Refused }
 {
@@ -340,9 +370,21 @@ pub fn send_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>
         form.push_str(parts[i].1)
         form.push_str("\r\n")
     }
+    let inline: u64 = 0
     for file in files {
         let name = file_name(file).replace("\"", "'").replace("\n", " ").replace("\r", " ")
-        let bytes = Place.read(file, MAX_UPLOAD) ?? fail Refused { message: "Couldn't read $name" }
+        let bad = Refused { message: "Couldn't read $name" }
+        let size = Place.size(file) ?? fail bad
+        if size > MAX_UPLOAD { fail Refused { message: "Files must be 5 GiB or smaller" } }
+        if (size > INLINE_FILE || inline + size > INLINE_TOTAL) && !path.starts_with("/api/owner-requests/") {
+            let ticket = Place.upload(server, file, size)?
+            form.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"$name\"\r\n\r\n$ticket\r\n")
+            continue
+        }
+        if size > INLINE_FILE || inline + size > 62_914_560 { fail Refused { message: "Files too large for this request" } }
+        let bytes = Place.read(file, size) ?? fail bad
+        if bytes.len() != size { fail bad }
+        inline += size
         form.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: application/octet-stream\r\n\r\n")
         form.push_bytes(bytes)
         form.push_str("\r\n")
@@ -354,7 +396,7 @@ pub fn send_form(server: Server, path: str, parts: [(str, str)], files: Vec<str>
     }
     form.push_str("--$BOUNDARY--\r\n")
     let request = http.ClientRequest.post("${server.url}$path").with_bytes_body(std.bytes.Bytes.into_vec(move form))
-    if wav.len() > 0 { request = request.with_timeout(http.ClientTimeout { headers_ms: UPLOAD_MS, total_ms: UPLOAD_MS, idle_ms: UPLOAD_MS }) }
+    if wav.len() > 0 || inline > 0 { request = request.with_timeout(upload_timeout()) }
     let typed = try { request.with_header("Content-Type", "multipart/form-data; boundary=$BOUNDARY")? } catch {
         _ => fail Refused { message: "Can't build the request" },
     }

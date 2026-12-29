@@ -31,7 +31,7 @@ function guard(go) {
 
 /** The files a person chose, under made-up paths the app can name. */
 async function addFiles(chosen) {
-  return Promise.all(chosen.map(async f => { const path = `/chosen/${++fileCount}/${f.name.replace(/[\n\r/]/g, ' ')}`; files.set(path, new Uint8Array(await f.arrayBuffer())); return path }))
+  return chosen.map(f => { const path = `/chosen/${++fileCount}/${f.name.replace(/[\n\r/]/g, ' ')}`; files.set(path, f); return path })
 }
 
 /**
@@ -69,7 +69,34 @@ const js = {
   nako_web_kept: (p, n, out, room) => { const text = localStorage.getItem(KEEP + words(p, n)); return hand(text === null ? null : encoder.encode(text), out, room) },
   nako_web_keep: (p, n, bp, bn) => { try { localStorage.setItem(KEEP + words(p, n), words(bp, bn)); return 1 } catch { return 0 } },
   nako_web_asset: (p, n, out, room) => hand(assets.get(words(p, n)), out, room),
-  nako_web_file: (p, n, out, room) => hand(files.get(words(p, n)), out, room),
+  nako_web_size: (p, n) => files.get(words(p, n))?.size ?? -1,
+  nako_web_file(p, n, out, room) {
+    const file = files.get(words(p, n))
+    const got = step(async () => ({ body: new Uint8Array(await file.arrayBuffer()) }))
+    return hand(got?.body, out, room)
+  },
+  // One step per file, not per piece: replay keeps only the small ticket, and never copies a large file into Wasm.
+  nako_web_upload(p, n, piece) {
+    const file = files.get(words(p, n))
+    const got = step(async () => {
+      let id = '', result
+      for (let at = 0; at < file.size; at += piece) {
+        const url = '/api/upload?' + new URLSearchParams({ size: file.size, at, id })
+        const send = () => fetch(url, { method: 'POST', body: file.slice(at, at + piece), redirect: 'error', cache: 'no-store' })
+        let r = await send().catch(() => null)
+        if (!r || r.status >= 500) r = await send()
+        result = { status: r.status, body: new Uint8Array(await r.arrayBuffer()) }
+        if (!r.ok) break
+        const next = decoder.decode(result.body)
+        if (!next || (id && next !== id)) throw Error('Upload failed')
+        id = next
+      }
+      return result
+    })
+    if (!got) return 0
+    reply = got.body
+    return got.status
+  },
   nako_web_pick(picture, out, room) {
     if (room) return hand(reply, out, room)
     const got = step(() => new Promise(done => {

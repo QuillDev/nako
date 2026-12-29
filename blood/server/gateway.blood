@@ -9,7 +9,7 @@ pub fn refuse(message: str) -> Refused { Refused { status: 400, message: message
 pub fn offline() -> Refused { Refused { status: 503, message: "Nako is offline right now" } }
 
 /// `photo` is set once a teammate's file was checked: the picture the model gets, or "" for any other file. It never comes from outside.
-pub struct Upload { pub filename: str, pub content_type: str, pub data: Vec<u8>, pub photo: Option<str> = .None }
+pub struct Upload { pub filename: str, pub content_type: str, pub data: Vec<u8>, pub ticket: str = "", pub photo: Option<str> = .None }
 
 pub struct Inbound {
     pub session: str,

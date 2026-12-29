@@ -652,7 +652,7 @@ pub fn take_spoken(route: Route, req: http.Request, request: u64, line: std.sync
 {
     if site.hex.is_none() { fail refuse("Hex is not installed on this server") }
     if !realm.with_mutex({ mut r => r.speech.settings.enabled }) { fail refuse("Dictation is turned off in Settings > Modules") }
-    let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
+    let form = read_form(req.header("Content-Type") ?? "", req.body_bytes(), true)?
     if form.live == "" && !is_wav(form.speech) { fail refuse("Expected WAV audio") }
     let id = form.id.clone() ?? fail refuse("The message has no id")
     let admitted = realm.with_mutex { mut r =>

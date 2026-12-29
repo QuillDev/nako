@@ -529,7 +529,8 @@ pub fn LiveOrchestrator.read_audio(mut o: LiveOrchestrator, now_ns: u64) -> Vec<
 pub fn LiveOrchestrator.phase(o: LiveOrchestrator, now_ns: u64) -> str {
     if !o.active { return "idle" }
     if o.voice.is_speaking(now_ns) { return "speaking" }
-    if o.turn.is_some() { return "thinking" }
+    // The owner waits only for an answer, not for news they don't know about yet.
+    if (o.turn is .Some(t) && t.lane == .Owner) || o.owner_queue.len() > 0 { return "thinking" }
     if o.hearing.is_busy() { return "hearing" }
     if o.muted { return "muted" }
     "listening"

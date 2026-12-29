@@ -212,3 +212,16 @@ test "showing a thread's files takes the newest reply that has the one asked for
     assert named.len() == 1 && named[0].path == "/x/before.png" && named[0].row == 3
     assert files_to_show(rules, "s1", replies, "example").len() == 0
 }
+
+test "talking over an update that is still being written gets answered once it is stopped" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "ERP", status: DONE, summary: "All good" }, 2 * SEC, 2000)
+    let _ = o.take_next_turn(3 * SEC)
+    assert o.phase(3 * SEC) == "listening"
+    o.say_typed("what's going on?", 4 * SEC, 4000)
+    assert o.cancel_turn && o.phase(4 * SEC) == "thinking"
+    o.on_turn_finished("cancelled", "", 5 * SEC, 5000)
+    let .Some(req) = o.take_next_turn(5 * SEC) else { assert false; return }
+    assert req.lane == .Owner && req.owner_text == "what's going on?" && req.prompt.contains("ERP")
+}

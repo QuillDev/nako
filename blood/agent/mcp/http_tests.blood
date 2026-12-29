@@ -1,0 +1,19 @@
+namespace nako_agent.mcp
+
+test "a large streamed MCP catalog reaches the caller intact across chunks" {
+    let stream = Events {}
+    let heard = Heard { answer: .None, replies: [], last_id: "" }
+    let first = "id: page1\r\nevent: message\r\ndata: {\"id\":7,\"result\":{\"tools\":[{\"description\":\"${"x".repeat(1_600_000)}"
+    assert (try receive_events(mut stream, std.bytes.of_str(first), mut heard, .Some(7))) is .Ok
+    assert heard.answer.is_none()
+    assert (try receive_events(mut stream, std.bytes.of_str("\",\"name\":\"draw\"}]}}\r\n\r\n"), mut heard, .Some(7))) is .Ok
+    assert heard.last_id == "page1"
+    assert heard.answer is .Some(a) && part(a.result, "tools").len() == 1
+}
+
+test "oversized streamed MCP data is still refused" {
+    let stream = Events {}
+    let heard = Heard { answer: .None, replies: [], last_id: "" }
+    let raw = "data: ${"x".repeat(http.SSE_DATA_MAX + 1)}\n\n"
+    assert (try receive_events(mut stream, std.bytes.of_str(raw), mut heard, .Some(7))) is .Err
+}

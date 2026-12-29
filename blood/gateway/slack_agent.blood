@@ -38,7 +38,7 @@ priv struct SlackWatch { session: str, turn: str, plan: TurnPlan }
 pub struct SlackTurns { runner: Runner<SlackLive> = Runner {},
     /// The chats this server holds, by claim key, each with the session its turn runs in.
     claims: Map<str, ChatClaim> = Map.new(), renewed: u64 = 0,
-    moves: Vec<SlackMove> = [], switches: Vec<Run<SlackLive>> = [], done: Vec<SlackDone> = [], watched: Vec<SlackWatch> = [], checks: Vec<SlackCheck> = [], checked: u64 = 0, queue: Vec<SlackNext> = [], ended: Vec<nako_agent.tools.JobNotice> = [], places: Map<str, JobPlace> = Map.new(), count: u64 = 0,
+    moves: Vec<SlackMove> = [], switches: Vec<Run<SlackLive>> = [], done: Vec<SlackDone> = [], watched: Vec<SlackWatch> = [], checks: Vec<SlackCheck> = [], checked: u64 = 0, returns_checked: u64 = 0, queue: Vec<SlackNext> = [], ended: Vec<nako_agent.tools.JobNotice> = [], places: Map<str, JobPlace> = Map.new(), count: u64 = 0,
     /// Discord's connection has ended and everything it brought was handed to the workers. Slack's is in its own state.
     heard_all: bool = false,
     /// When turns the last run left were looked for.

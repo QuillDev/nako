@@ -480,6 +480,11 @@ priv fn ask_for_result(session: str, mut live: nako_gateway.Run<Live>, question:
     provide { nako_agent.turn.TurnStore.Db } { live.turn.begin()? }
 }
 
+/// Gives a worker's answer to the Slack chat that started it, if one did.
+priv fn tell_slack(session: str, outcome: str, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    try { nako_gateway.return_to_slack(session, outcome, text)? } catch { nako_gateway.Refused { .. } => {}, err => fail err }
+}
+
 /// Hands out the turn's new work, tells the Portal its news, and keeps the turn unless it is over. Answers with the
 /// note when the chat must go on in a new thread, which only a model's reply leads to.
 priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, session: str, move live: nako_gateway.Run<Live>) -> Option<nako_agent.turn.Handoff>
@@ -553,6 +558,7 @@ priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chann
                 if outcome == "success" && !live.with.asked && member.is_none() && live.turn.options.command.is_none() { question = try { nako_gateway.request_check(session)? } catch { nako_gateway.Refused { .. } => "", err => fail err } }
                 if question != "" { continue }
                 note_trace(desk, live, outcome)
+                if member.is_none() && live.with.sender.kind != "user" { tell_slack(session, outcome, text)? }
                 if member is .Some(m) && m.private && !live.with.paused { return_findings(desk, session, m.route, outcome, text) }
                 name_from_reply(desk, jobs, live.with.account, live.with.chat, if outcome == "success" { result.text.clone() } else { "" })
                 news.push(AgentEvent.TurnFinished { chat: live.with.chat.clone(), outcome })
@@ -1096,6 +1102,7 @@ priv fn start_saved(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.
     }
     let text = "The turn failed: $why"
     let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "assistant", content: .Some(text.clone()), finish_reason: .Some("failure") })?
+    if resumed { tell_slack(session, "failure", text)? }
     desk.with_mutex { mut d =>
         d.news.push(AgentEvent.Outgoing { chat: chat.clone(), id: "start-$session", text: text.clone() })
         d.news.push(AgentEvent.TurnFinished { chat: chat.clone(), outcome: "failure" })

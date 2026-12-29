@@ -1,0 +1,35 @@
+namespace nako_gateway
+
+test "a worker the owner started from Slack answers in that thread, and no other worker does" {
+    provide { AccessRows.Memory, OriginRows.Memory, nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let data = sample_access(c)
+        let parent = nako_agent.db.Session { id: "parent", ..sample_row("UOWNER", "C1:17.1:shared", "thread") }
+        let worker = nako_agent.db.Session { ended_at: .Some(1.0), end_reason: .Some("handoff"), ..chat_row("worker", "portal", "work") }
+        let next = nako_agent.db.Session { parent_session_id: .Some(worker.id.clone()), ..chat_row("next", "portal", "work") }
+        data.sessions = [parent.clone(), worker.clone(), next.clone()]
+        data.senders.insert(worker.id.clone(), [sent_by("thread", parent.id, "refresh the app")])
+        // Only the owner's own turn marks a shared thread, so a teammate's can't pass as his.
+        assert try { let _ = slack_parent(data, next.id)?; false } catch { Refused { .. } => true, e => fail e }
+        data.values.insert(owner_work_key(parent.id), "1")
+        assert slack_parent(data, next.id)? == .Some(parent.id.clone())
+
+        let work = returned_work(1, for_person(parent, "UOWNER"), next.id, "The app is ready.")
+        assert work.user == "UOWNER" && work.chat == "C1:17.1:shared" && work.thread == .Some("17.1")
+        let message = waiting_message(parent, work) ?? fail Refused { why: "nothing to tell" }
+        let live = sample_run(c, "UOWNER", "refresh the app", true)?
+        sample_text(mut live, "Working on it.")?
+        let state = live.turn.saved.clone()
+        message.session_id = live.session.clone()
+        let _ = nako_agent.turn.TurnStore.append(mut state, message)?
+        let on = sample_start(c, Launch { task: work.id.clone(), row: live.with.plan.ask.session.clone(), plan: live.with.plan.clone(), sent: live.with.sent.clone(), offer: .None, route: "", worker: false }, state)?
+        assert call_text(sample_job(mut on)?)?.1.contains("The app is ready.")
+
+        // One told to post somewhere itself would otherwise be heard twice.
+        data.values.insert("task_origin:${next.id}", r#"{"replyTo":"slack:C1:17.1","requester":"owner"}"#)
+        assert slack_parent(data, next.id)? is .None
+        data.values.remove("task_origin:${next.id}")
+        data.senders.insert(worker.id.clone(), [sent_by("user", "owner", "refresh the app")])
+        assert slack_parent(data, next.id)? is .None
+    }
+}

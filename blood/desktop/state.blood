@@ -1480,7 +1480,8 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             if level != s.speech.level { s.speech.falling = level < s.speech.level; s.speech.level = level }
         },
         .Heard { id, text } => if id == s.speech.id && s.speech.phase is .Transcribing { if take_words(mut s, text) { return act(mut s, .Submit) } },
-        .Recorded { note, wav } => return [Ask.Speak { note, wav }],
+        .Words { id, now } => if id == s.speech.id { show_words(mut s, now) },
+        .Recorded { note, wav, live } => return [Ask.Speak { note, wav, live }],
         .Spoken { note, delivery } => return take_spoken(mut s, note, delivery),
         .NotSpoken { note, error } => {
             if s.opening_spoken == note.id { s.opening_spoken = ""; s.loading = false; s.new_model = note.model.clone(); s.new_temporary = note.temporary }
@@ -1490,7 +1491,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Woken(how) => { if how is .Hearing { hush(mut s) }; s.aloud.wake = how },
         .Asked { text } => heard_question(mut s, text),
         .NotSaid { name, error } => s.programs.errors.insert(name, error),
-        .NotHeard { id, error } => if id == s.speech.id { s.speech = Dictating { id }; s.error = move error },
+        .NotHeard { id, error } => if id == s.speech.id { s.speech = Dictating { id }; s.edit.ops.push(.Mark("")); s.error = move error },
         .Instructed { inbox, error } => {
             s.reply_sending = false
             let .Some(x) = inbox else { if s.tab == "requests" { s.set.error = error }; return [] }

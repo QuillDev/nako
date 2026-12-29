@@ -42,7 +42,8 @@ pub enum Ask {
     /// `voice` marks the chat a module's figure talks in.
     Send { session: str, id: str, text: str, files: Vec<str>, voice: bool },
     /// Sends a recording, which the server turns into the message.
-    Speak { note: SpokenNote, wav: Vec<u8> },
+    /// `live` names one the server already has, and `wav` is sent when it doesn't.
+    Speak { note: SpokenNote, wav: Vec<u8>, live: str },
     /// Puts a queued message into the running turn.
     SendNow { session: str, id: str, timestamp: f64 },
     Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool, voice: bool },
@@ -175,7 +176,9 @@ pub enum News {
     Speaking { id: u64, secs: u64, level: f32 },
     Heard { id: u64, text: str },
     /// The sound of a message that was sent while recording.
-    Recorded { note: SpokenNote, wav: Vec<u8> },
+    Recorded { note: SpokenNote, wav: Vec<u8>, live: str },
+    /// The words so far of a recording, and how much of it the server has. `.None` when it can't transcribe while recording.
+    Words { id: u64, now: Option<LiveWords> },
     NotHeard { id: u64, error: str },
     /// How the listener for a module's phrase stands, and what was asked after it, empty when nothing was.
     Woken(Wake),
@@ -416,14 +419,21 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                     .Err(e) => .Some(News.NotSent { session: session.clone(), id: id.clone(), text: text.clone(), files: files.clone(), error: e.message }),
                 }
             },
-            .Speak { note, wav } => {
+            .Speak { note, wav, live } => {
                 let parts: Vec<(str, str)> = [("text", note.text.clone()), ("id", note.id.clone())]
                 if note.model is .Some(m) { parts.push(("model", std.json.encode(m))) }
                 if note.temporary { parts.push(("temporary", "true")) }
                 if note.voice { parts.push(("voice", "true")) }
                 let path = if note.session.len() == 0 { "/api/dictation/send" } else { "/api/sessions/${segment(note.session)}/spoken" }
                 try {
-                    let said = send_form(server, path, parts, note.files, wav)?
+                    let said = if live.len() == 0 { send_form(server, path, parts, note.files, wav)? } else {
+                        let named = parts.clone()
+                        named.push(("live", live.clone()))
+                        try { send_form(server, path, named, note.files)? } catch {
+                            // Another server took over since, so it gets the whole recording.
+                            Refused { message, status } => if status == 409 { send_form(server, path, parts, note.files, wav)? } else { fail Refused { message, status } },
+                        }
+                    }
                     .Some(News.Spoken { note: note.clone(), delivery: std.json.decode<Delivery>(said)? })
                 } catch {
                     Refused { message, .. } => .Some(News.NotSpoken { note: note.clone(), error: message }),

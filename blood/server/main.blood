@@ -109,7 +109,7 @@ priv fn read_setup() -> Setup needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
 
 /// Threads for this one, the eight tasks `serve` keeps, those that connect MCP servers, answer Antigravity and look at Claude logins, the one that
 /// ends late calls, the one speech setup starts, and the one that asks other servers for approvals and starts provider sign-ins and Dive calls. Past the machine's limit a task would wait forever for a thread, without an error.
-priv const OTHER_THREADS: u64 = 12 + nako_agent.mcp.CONNECTORS + nako_agent.model.AGY_CALLS + nako_agent.model.LOOKERS
+priv const OTHER_THREADS: u64 = 13 + nako_agent.mcp.CONNECTORS + nako_agent.model.AGY_CALLS + nako_agent.model.LOOKERS
 /// The fewest threads left for work that starts on demand: MCP servers added later, and more connectors, Antigravity tool calls and Claude lookups at once.
 priv const SPARE_THREADS: u64 = 2
 /// How many a higher limit adds to those, one for every eight threads past the least.
@@ -357,6 +357,7 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
 {
     scope {
         let hearing = fork { keep_hex(realm, setup.site.hex) }
+        let cleaning = fork { keep_cleaner(realm, setup.site.hex) }
         let sending = fork { keep_spoken(realm, line, setup.site) }
         let asking = fork { keep_asks(realm, setup.site.server != "" && !setup.site.read_only, setup.site, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }, calls, hub) }
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -365,6 +366,7 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
         if loads_nakopass(setup.site) { crew.push_linear(fork { keep_desktops(realm, setup.site) }) }
         prepare_speech(realm, setup.site.hex)
         hearing.join_ok()
+        cleaning.join_ok()
         sending.join_ok()
         asking.join_ok()
     }

@@ -129,7 +129,9 @@ priv layer Links: nako_desktop.Loads needs { Js, nako_desktop.Wire } {
     fn show(path: str) -> bool { false }
 }
 
-priv enum Work { Ask(nako_desktop.Ask), File(nako_desktop.FileAsk), Tab(nako_desktop.TabAsk), Desk(nako_desktop.DeskAsk), Words { id: u64, pcm: Vec<u8> }, Check, Leave { server: nako_desktop.Server } }
+priv enum Work { Ask(nako_desktop.Ask), File(nako_desktop.FileAsk), Tab(nako_desktop.TabAsk), Desk(nako_desktop.DeskAsk),
+    /// `received` is how much of the sound the server has already.
+    Words { id: u64, pcm: Vec<u8>, name: str, streams: bool, received: u64 }, Live { id: u64, name: str, at: u64, pcm: Vec<u8> }, Kept { note: nako_desktop.SpokenNote, pcm: Vec<u8>, name: str, received: u64 }, Check, Leave { server: nako_desktop.Server } }
 
 priv struct Job { id: u32, turn: u64, work: Work }
 
@@ -142,7 +144,8 @@ priv linear struct Channels {
 }
 
 /// What the microphone has heard. `id` is 0 while it's off.
-priv struct Recording { id: u64 = 0, pcm: Vec<u8> = [], told: u64 = 0, from: u64 = 0 }
+/// `asked` is how much of it was sent on.
+priv struct Recording { id: u64 = 0, pcm: Vec<u8> = [], told: u64 = 0, from: u64 = 0, name: str = "", asked: u64 = 0, received: u64 = 0, streams: bool = true }
 
 /// The desktop on show. One round runs at a time, as `job`, on the asks and sounds taken when it began.
 priv struct View {
@@ -166,10 +169,17 @@ priv fn run_job(ch: Channels, job: Job) -> bool needs { Js, nako_desktop.Wire, n
         .File(ask) => { let one: std.sync.Channel<nako_desktop.FileAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_files(ch.line, one, said); std.sync.Channel.release(move one) },
         .Tab(ask) => { let one: std.sync.Channel<nako_desktop.TabAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_tabs(ch.line, one, said); std.sync.Channel.release(move one) },
         .Desk(ask) => { let one: std.sync.Channel<nako_desktop.DeskAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_desks(ch.line, one, said); std.sync.Channel.release(move one) },
-        .Words { id, pcm } => {
+        .Live { id, name, at, pcm } => { let _ = said.send(nako_desktop.News.Words { id, now: (try nako_desktop.send_live(nako_desktop.server_on(ch.line), name, at, pcm)).ok() }) },
+        .Kept { note, pcm, name, received } => {
+            let kept = (try nako_desktop.send_live(nako_desktop.server_on(ch.line), name, received, pcm[received..].to_vec(), "keep")).is_ok()
             let sound = std.bytes.Bytes.new()
             sound.push_bytes(pcm)
-            let item = try { nako_desktop.News.Heard { id, text: nako_desktop.transcribe(nako_desktop.server_on(ch.line), sound)? } } catch { nako_desktop.Refused { message } => nako_desktop.News.NotHeard { id, error: message } }
+            let _ = said.send(nako_desktop.News.Recorded { note: note.clone(), wav: nako_desktop.wav_of(sound), live: if kept { name.clone() } else { "" } })
+        },
+        .Words { id, pcm, name, streams, received } => {
+            let sound = std.bytes.Bytes.new()
+            sound.push_bytes(pcm)
+            let item = try { nako_desktop.News.Heard { id, text: nako_desktop.last_words(nako_desktop.server_on(ch.line), name, streams, received, sound)? } } catch { nako_desktop.Refused { message } => nako_desktop.News.NotHeard { id, error: message } }
             let _ = said.send(move item)
         },
         .Check => { let me = (try nako_desktop.read<nako_desktop.Me>(nako_desktop.server_on(ch.line), "/api/me")).ok(); if me is .Some(m) && !m.signed_in { let _ = said.send(nako_desktop.News.SignedOut) } },
@@ -264,19 +274,15 @@ priv fn take_media(ch: Channels, ask: nako_desktop.MediaAsk) needs { Js } {
 }
 
 priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs { Js, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
-    if ask is .Start { id } { m.rec = Recording { id }; Js.record(1); return }
+    if ask is .Start { id } { m.rec = Recording { id, name: nako_desktop.live_name(id) }; Js.record(1); return }
     if m.rec.id == 0 {
         if ask is .Send(note) { let _ = ch.news.send(nako_desktop.News.NotSpoken { note: note.clone(), error: "The microphone stopped" }) }
         return
     }
     Js.record(0)
     let had = std.mem.replace(mut m.rec, Recording {})
-    if ask is .Send(note) {
-        let sound = std.bytes.Bytes.new()
-        sound.push_bytes(had.pcm)
-        let _ = ch.news.send(nako_desktop.News.Recorded { note: note.clone(), wav: nako_desktop.wav_of(sound) })
-    }
-    if ask is .Finish { take_job(ch, mut m, .Words { id: had.id, pcm: had.pcm.clone() }) }
+    if ask is .Send(note) { take_job(ch, mut m, .Kept { note: note.clone(), pcm: had.pcm.clone(), name: had.name.clone(), received: had.received }) }
+    if ask is .Finish { take_job(ch, mut m, .Words { id: had.id, pcm: had.pcm.clone(), name: had.name.clone(), streams: had.streams, received: had.received }) }
 }
 
 priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, nako.native.Window, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
@@ -420,7 +426,7 @@ pub fn film(app: u64, id: f64, w: u32, h: u32, rgba: [u8]) {
 /// Sound from the microphone, or nothing when it couldn't be opened.
 @export("nako_web_sound")
 pub fn sound(app: u64, pcm: [u8]) {
-    provide { Js, Page } {
+    provide { Js, Page, Fetch, Links, Tab } {
         std.hot.with_box_mut<App, ()>(app) { mut a =>
             let id = a.main.rec.id
             if id == 0 { return }
@@ -431,6 +437,15 @@ pub fn sound(app: u64, pcm: [u8]) {
             }
             // Recording past the limit keeps what came before it.
             if a.main.rec.pcm.len() + pcm.len <= nako_desktop.MOST_BYTES { a.main.rec.pcm.append_move(pcm.to_vec()) }
+            if a.main.a.main.speech.id == id { a.main.rec.received = a.main.a.main.speech.received; a.main.rec.streams = a.main.a.main.speech.streams }
+            // One piece is on its way at a time.
+            let had = a.main.rec.received
+            if a.main.rec.streams && a.main.rec.asked <= had && a.main.rec.pcm.len() >= had + nako_desktop.LIVE_BYTES {
+                a.main.rec.asked = a.main.rec.pcm.len()
+                let name = a.main.rec.name.clone()
+                let new = a.main.rec.pcm[had..].to_vec()
+                take_job(a.ch, mut a.main, .Live { id, name, at: had, pcm: new })
+            }
             let now = std.sys.Clock.now()
             if now - a.main.rec.told < 80_000_000 { return }
             a.main.rec.told = now

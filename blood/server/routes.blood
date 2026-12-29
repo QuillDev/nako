@@ -17,7 +17,7 @@ pub enum Route {
     ChatDesktops, Desktops, CreateDesktop, StartDesktop, StopDesktop, PurgeDesktop, ViewDesktop, VideoDesktop,
     Machines, PairMachine, PollMachine, PublishMachine, ReportMachine, StopMachine, ForgetMachine, ViewMachine, VideoMachine,
     Modules, SetModule, ModuleAccount, Usage, UseReset,
-    Dictation, UpdateDictation, Transcribe, SendSpoken, CreateSpoken,
+    Dictation, UpdateDictation, Transcribe, LiveSpeech, SendSpoken, CreateSpoken,
     Mcp, McpCatalog, McpInstall, McpAdd, McpEnabled, McpRemove, McpTools, McpTest, McpSignIn, McpFlow, McpCancel, McpCallback,
     VaultLogins, SaveLogin, LoginSecret, LoginCode, RemoveLogin, ImportLogins, AgentPasskeys, SaveAgentPasskey, AssertPasskey, ProofOptions, ProvenSave, ProvenAssert, RemoveAgentPasskey,
     MasterStatus, SetMaster, VaultUnlock, VaultLock, VaultSave, VaultAssert, VaultSuggestions, VaultFill,
@@ -27,7 +27,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 217] = [
+priv const ROUTES: [(http.Method, str, Route); 218] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -166,6 +166,7 @@ priv const ROUTES: [(http.Method, str, Route); 217] = [
     (.Get, "/api/dictation", .Dictation),
     (.Post, "/api/dictation", .UpdateDictation),
     (.Post, "/api/dictation/transcribe", .Transcribe),
+    (.Post, "/api/dictation/live/{id}", .LiveSpeech),
     (.Post, "/api/dictation/send", .CreateSpoken),
     (.Post, "/api/sessions/{session}/spoken", .SendSpoken),
     (.Post, "/api/environments/{name}/stop", .StopEnvironment),
@@ -469,7 +470,7 @@ pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error
     if by.account.role == "owner" { return }
     let role = nako_agent.db.get_kv("portal:role:${by.account.account_id}")? ?? ""
     if role != by.account.role { fail Refused { status: 403, message: "Account access changed" } }
-    if !(member_chats(route) || is_work_route(route) || route is .SiteLink | .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
+    if !(member_chats(route) || is_work_route(route) || route is .SiteLink | .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .LiveSpeech | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
 }
 
 priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
@@ -567,7 +568,7 @@ priv fn changes(at: u64) -> bool { !(ROUTES[at].0 is .Get) || ROUTES[at].2 is .S
 pub fn route_of(meta: http.RequestMeta) -> Route { ROUTES[meta.route_id.to_u64()].2 }
 
 /// On a shared home, sends may have to ask another server, which blocks.
-priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_shared_route(route)) || is_desktop_route(route) || is_work_route(route) || route is .ReviewEvent | .AddCommentWatch | .WakeTest | .LocalRing | .Release | .StartRelease | .Send | .Create | .File | .SendNow | .RefreshModels | .Search | .Errors | .LogFilters | .LocalLocation | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .StartDevice | .SetModule | .ModuleAccount | .Usage | .UseReset | .Speak | .ModuleSpeak | .VoiceOptions | .ViewMachine | .Docs | .DocItem | .DocAsset | .DocSearch | .Environments | .StopEnvironment | .Dictation | .UpdateDictation | .Transcribe | .SendSpoken | .CreateSpoken | .McpTest | .McpSignIn | .McpCallback | .VaultUnlock | .SetMaster | .ImportLogins || takes_desk_token(route) }
+priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_shared_route(route)) || is_desktop_route(route) || is_work_route(route) || route is .ReviewEvent | .AddCommentWatch | .WakeTest | .LocalRing | .Release | .StartRelease | .Send | .Create | .File | .SendNow | .RefreshModels | .Search | .Errors | .LogFilters | .LocalLocation | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .StartDevice | .SetModule | .ModuleAccount | .Usage | .UseReset | .Speak | .ModuleSpeak | .VoiceOptions | .ViewMachine | .Docs | .DocItem | .DocAsset | .DocSearch | .Environments | .StopEnvironment | .Dictation | .UpdateDictation | .Transcribe | .LiveSpeech | .SendSpoken | .CreateSpoken | .McpTest | .McpSignIn | .McpCallback | .VaultUnlock | .SetMaster | .ImportLogins || takes_desk_token(route) }
 
 /// What a worker route needs settled before it leaves the main thread.
 priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
@@ -589,10 +590,10 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
     let by = caller_of(req, token, site)? ?? fail Refused { status: 401, message: "sign in" }
     check_member(route, by)?
     if is_work_route(route) { return admit_work(realm, request_id, by, Proof.of(req, site), site)? }
-    if route is .Send | .Create { realm.with_mutex { mut r => r.askers.insert(request_id, by.account.account_id.clone()) } }
+    if route is .Send | .Create | .LiveSpeech | .SendSpoken | .CreateSpoken { realm.with_mutex { mut r => r.askers.insert(request_id, by.account.account_id.clone()) } }
     if is_shared_route(route) && by.account.role != "owner" && member_chat(path_param(req), by.account.account_id)?.is_none() { fail Refused { status: 404, message: "" } }
     if route is .SetMaster { return admit_vault(route, req, realm, site)? }
-    if route is .Dictation | .UpdateDictation | .Transcribe { return admit_speech(realm, route, request_id, by.account.role == "owner")? }
+    if route is .Dictation | .UpdateDictation | .Transcribe | .LiveSpeech { return admit_speech(realm, route, request_id, by.account.role == "owner")? }
     if route is .SendSpoken | .CreateSpoken {
         if !Gateway.online() { fail offline() }
         if route is .SendSpoken && chat_of(session_param(req)?)?.is_none() { fail refuse("This chat isn't a portal thread, so it can't take new messages here") }
@@ -623,7 +624,7 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..ROUTES.len() {
-            let plan = if on_worker(ROUTES[i].2, site) { http.BodyPlan.Worker { max_bytes: .Some(if ROUTES[i].2 is .Transcribe { MAX_AUDIO } else if ROUTES[i].2 is .ReviewEvent | .ImportLogins | .SetModule | .SaveCustom | .Speak | .SendSpoken | .CreateSpoken || ROUTES[i].2 is .Create || is_shared_route(ROUTES[i].2) || takes_desk_token(ROUTES[i].2) { MAX_BODY } else if ROUTES[i].0 is .Post { 65_536 } else { 0 }) } } else if ROUTES[i].0 is .Post { http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) } } else { http.BodyPlan.Discard }
+            let plan = if on_worker(ROUTES[i].2, site) { http.BodyPlan.Worker { max_bytes: .Some(if ROUTES[i].2 is .Transcribe | .LiveSpeech { MAX_AUDIO } else if ROUTES[i].2 is .ReviewEvent | .ImportLogins | .SetModule | .SaveCustom | .Speak | .SendSpoken | .CreateSpoken || ROUTES[i].2 is .Create || is_shared_route(ROUTES[i].2) || takes_desk_token(ROUTES[i].2) { MAX_BODY } else if ROUTES[i].0 is .Post { 65_536 } else { 0 }) } } else if ROUTES[i].0 is .Post { http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) } } else { http.BodyPlan.Discard }
             b.add_with_plan(ROUTES[i].0, ROUTES[i].1, i.to_u32(), plan)?
         }
     }

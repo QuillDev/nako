@@ -2,8 +2,8 @@
 /// Routes run on worker threads. One task owns the program, another gets models ready, and the main thread saves settings.
 namespace nako_server
 
-/// `models` is the folder Blood Hex loads models from. Empty for Hex 3, which manages its own.
-pub struct HexCommand { priv words: Vec<str>, priv env: Vec<str>, priv models: str = "" }
+/// `models` is the folder Blood Hex loads models from. Empty for Hex 3, which manages its own. `cleaner` runs Hex 3's cleanup model, which Blood Hex can't outside macOS.
+pub struct HexCommand { priv words: Vec<str>, priv env: Vec<str>, priv models: str = "", priv cleaner: Vec<str> = [] }
 
 @derive(std.Json)
 pub struct SpeechSettings { enabled: bool = false, model: str = "cohere_transcribe", language: str = "en" }
@@ -46,7 +46,12 @@ pub struct SpeechDesk {
     priv admitting: Set<str> = Set.new(),
     /// Asks the database thread to read the settings.
     pub unread: bool = false,
+    /// Recordings that are still being made.
+    pub live: Vec<LiveSpeech> = [],
+    pub cleaning: Vec<Cleaning> = [], pub last_cleaning: u64 = 0,
 }
+
+pub fn SpeechDesk.language(d: SpeechDesk) -> str { d.settings.language.clone() }
 
 pub fn SpeechDesk.new() -> SpeechDesk { SpeechDesk { owners: Set.new() } }
 
@@ -54,8 +59,8 @@ priv const MAX_AUDIO: u64 = 26_214_400
 priv const MAX_CLIPS: u64 = 8
 priv const START_NS: u64 = 15_000_000_000
 
-/// `text` is what was typed before the recording.
-priv struct Spoken { id: str, session: str, text: str, files: Vec<Upload>, sound: Vec<u8>, voice: bool, proof: Proof }
+/// `text` is what was typed before the recording. `live` is one whose sound came while it was made, and `sound` is empty then.
+priv struct Spoken { id: str, session: str, text: str, files: Vec<Upload>, sound: Vec<u8>, live: Option<LiveSpeech>, voice: bool, proof: Proof }
 
 priv struct HexTrouble { why: str }
 
@@ -63,10 +68,17 @@ priv struct HexTrouble { why: str }
 pub fn HexCommand.find(given: str, user_home: str, env: Vec<str>) -> Option<HexCommand> needs { std.sys.Fs } fails { BadCommand } {
     if given != "" { return .Some(HexCommand { words: command_words(given, user_home)?, env: env.clone() }) }
     if installed_program("blood-hex", user_home, env) is .Some(path) {
-        return .Some(HexCommand { words: [path.clone(), "--db", ":memory:", "--headless-daemon", "--socket"], env: env.clone(), models: "$user_home/.local/share/hex/models" })
+        return .Some(HexCommand { words: [path.clone(), "--db", ":memory:", "--headless-daemon", "--socket"], env: env.clone(), models: "$user_home/.local/share/hex/models", cleaner: find_cleaner("$user_home/.local/share/hex", env) })
     }
     let path = installed_program("hex", user_home, env) ?? return .None
     .Some(HexCommand { words: [path, "service", "--embedded"], env: env.clone() })
+}
+
+priv fn find_cleaner(data: str, env: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let model = "$data/models/cleanup-v3"
+    let program = installed_program("$data/cleanup/hex", "", env) ?? return []
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$model/runtime.json")) ?? return []
+    ["setpriv", "--pdeathsig", "KILL", program, "dev", "cleanup-eval", "--model-dir", model, "--asr", "parakeet"]
 }
 
 priv fn installed_program(name: str, user_home: str, env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
@@ -290,17 +302,30 @@ priv fn wav_ms(b: [u8]) -> f64 {
     if rate == 0 { 0.0 } else { ((b.len() - 44) * 1000 / rate).to_f64() }
 }
 
+/// 16 kHz mono sound as a WAV file.
+priv fn pcm_wav(pcm: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(pcm.len() + 44)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + pcm.len()).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    // One channel of PCM.
+    out.push_u32_le(0x0001_0001)
+    out.push_u32_le(16_000)
+    out.push_u32_le(32_000)
+    // Two bytes a sample, 16 bits.
+    out.push_u32_le(0x0010_0002)
+    out.push_str("data")
+    out.push_u32_le(pcm.len().to_u32())
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Half a second of silence, which makes Blood Hex load its model.
 priv fn silent_wav() -> Vec<u8> {
-    let out: Vec<u8> = []
-    for b in std.bytes.of_str("RIFF") { out.push(b) }
-    for b in [164u8, 62, 0, 0] { out.push(b) }
-    for b in std.bytes.of_str("WAVEfmt ") { out.push(b) }
-    for b in [16u8, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0] { out.push(b) }
-    for b in std.bytes.of_str("data") { out.push(b) }
-    for b in [128u8, 62, 0, 0] { out.push(b) }
-    for _ in 0..16_000 { out.push(0) }
-    out
+    let pcm: Vec<u8> = []
+    for _ in 0..16_000 { pcm.push(0) }
+    pcm_wav(pcm)
 }
 
 /// The running Hex, started if need be.
@@ -582,7 +607,8 @@ priv fn transcribe_in_turn(req: http.Request, realm: std.sync.Shared<std.sync.Mu
     let kind = std.text.ascii_lower_str(nako_agent.text.trim((req.header("Content-Type") ?? "").split(";")[0]))
     if kind != "audio/wav" && kind != "audio/wave" && kind != "audio/x-wav" { fail refuse("Expected audio/wav body") }
     if req.body_bytes().len() > MAX_AUDIO { fail Refused { status: 413, message: "Recording is too large" } }
-    transcribe_queued(realm, command, req.body_bytes())?
+    let said = transcribe_queued(realm, command, req.body_bytes())?
+    Transcript { transcript: clean_words(realm, command, said.transcript), ..said }
 }
 
 pub fn transcribe_queued(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, audio: [u8]) -> Transcript
@@ -611,6 +637,7 @@ pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.s
 {
     match route {
         .UpdateDictation => json_reply(update_speech(req, realm, site.hex)?),
+        .LiveSpeech => answer_live(req, request, realm, site.hex)?,
         .Transcribe => json_reply(transcribe_in_turn(req, realm, site.hex)?),
         _ => {
             let owner = realm.with_mutex { mut r => r.speech.owners.shift_remove(request) }
@@ -620,19 +647,20 @@ pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.s
 }
 
 /// Takes a recording to send as a message, and answers before it is transcribed.
-pub fn take_spoken(route: Route, req: http.Request, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+pub fn take_spoken(route: Route, req: http.Request, request: u64, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
     needs { std.sys.Clock } fails { Refused }
 {
     if site.hex.is_none() { fail refuse("Hex is not installed on this server") }
     if !realm.with_mutex({ mut r => r.speech.settings.enabled }) { fail refuse("Dictation is turned off in Settings > Modules") }
     let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
-    if !is_wav(form.speech) { fail refuse("Expected WAV audio") }
+    if form.live == "" && !is_wav(form.speech) { fail refuse("Expected WAV audio") }
     let id = form.id.clone() ?? fail refuse("The message has no id")
     let admitted = realm.with_mutex { mut r =>
         r.hub.spoken.len() + r.speech.admitting.len() < MAX_CLIPS && !r.hub.spoken.any({ s => s.1.id == id }) && r.speech.admitting.insert(id.clone())
     }
     if !admitted { fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." } }
     defer realm.with_mutex { mut r => let _ = r.speech.admitting.remove(id) }
+    let live: Option<LiveSpeech> = if form.live == "" { .None } else { .Some(claim_live(realm, form.live, request)?) }
     let proof = Proof.of(req, site)
     let session = if route is .SendSpoken { session_param(req)? } else {
         let new = MessageForm { model: form.model.clone(), temporary: form.temporary, voice: form.voice }
@@ -644,7 +672,7 @@ pub fn take_spoken(route: Route, req: http.Request, line: std.sync.Channel<PeerW
     }
     let message = QueuedMessage { id: id.clone(), text: nako_agent.text.trim(form.text), timestamp: nako_agent.db.now() }
     realm.with_mutex { mut r =>
-        r.speech.spoken.push(Spoken { id: id.clone(), session: session.clone(), text: message.text.clone(), files: form.files.clone(), sound: form.speech.clone(), voice: form.voice, proof: proof.clone() })
+        r.speech.spoken.push(Spoken { id: id.clone(), session: session.clone(), text: message.text.clone(), files: form.files.clone(), sound: form.speech.clone(), live: live.clone(), voice: form.voice, proof: proof.clone() })
         r.hub.hearing(session, message)
     }
     json_reply(CreatedDelivery { session, sent: DeliveryFields { status: "hearing", id: .Some(id.clone()), row_id: .None, timestamp: .Some(message.timestamp) } })
@@ -665,7 +693,7 @@ pub fn keep_spoken(realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync
 }
 
 priv fn send_spoken(one: Spoken, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) -> (str, Option<i64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
-    let words = transcribe_queued(realm, site.hex, one.sound)?.transcript
+    let words = if one.live is .Some(l) { words_of_live(realm, site.hex, l)? } else { clean_words(realm, site.hex, transcribe_queued(realm, site.hex, one.sound)?.transcript) }
     if words == "" { fail refuse("No speech detected") }
     let text = if one.text == "" { words } else { "${one.text} $words" }
     let step = settle_ask(line, PeerFrom { route: .SendSpoken, proof: one.proof.clone(), voice: one.voice }, .Say { session: one.session.clone(), text: text.clone(), files: one.files.clone(), id: .Some(one.id.clone()), from: .None })?

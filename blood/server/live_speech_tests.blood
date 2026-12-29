@@ -1,0 +1,45 @@
+namespace nako_server
+
+/// Sound at one loudness, `ms` long.
+priv fn tone(level: u64, ms: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..ms * 16 { out.push((level & 255).to_u8()); out.push((level >> 8).to_u8()) }
+    out
+}
+
+priv fn sound_of(parts: Vec<(u64, u64)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_move(tone(p.0, p.1)) }
+    out
+}
+
+test "a recording is cut in a real pause, not in a short gap or before anything was said" {
+    let c = LiveCuts {}
+    assert c.hear(sound_of([(0, 6000)]).view_of()).is_none()
+    let short = LiveCuts {}
+    assert short.hear(sound_of([(3000, 4500), (0, 300), (3000, 1000)]).view_of()).is_none()
+    let long = LiveCuts {}
+    let end = long.hear(sound_of([(3000, 4500), (0, 800), (3000, 1000)]).view_of()) ?? 0
+    // Inside the pause, so neither side loses a word.
+    assert end > 4500 * 32 && end < 5300 * 32
+}
+
+test "words are transcribed ahead at a breath, and again only once more was said" {
+    let c = LiveCuts {}
+    let pcm = sound_of([(3000, 1000), (0, 300)])
+    let _ = c.hear(pcm.view_of())
+    assert c.wants_draft() && !c.is_drafted()
+    c.drafted()
+    pcm.append_move(tone(0, 400))
+    let _ = c.hear(pcm.view_of())
+    assert !c.wants_draft() && c.is_drafted()
+    pcm.append_move(tone(3000, 400))
+    let _ = c.hear(pcm.view_of())
+    assert !c.is_drafted()
+}
+
+test "pieces join into sentences" {
+    assert join_pieces(["Go to the settings page and", "Turn off notifications."]) == "Go to the settings page and turn off notifications."
+    assert join_pieces(["It arrived.", "", "Open a claim."]) == "It arrived. Open a claim."
+    assert join_pieces(["Ask them if", "ERP is down, and", "I can check."]) == "Ask them if ERP is down, and I can check."
+}

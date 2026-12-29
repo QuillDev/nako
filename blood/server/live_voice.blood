@@ -149,14 +149,23 @@ pub fn parse_live_ack(args: std.json.Value) -> (Vec<u64>, str) {
 
 // Voice model
 
-/// Talking needs the first words fast, so this doesn't follow the presets for work. Without this provider the default model answers.
+/// Small models that start talking fast, best first. The threads they start do the work on the owner's presets.
+priv fn front_pins() -> Vec<nako_agent.model.Pin> {
+    [
+        nako_agent.model.Pin { provider: "openrouter", model: "anthropic/claude-haiku-5.5", effort: "none" },
+        nako_agent.model.Pin { provider: "openai-codex", model: "gpt-6.2-sol", effort: "low", speed: "ultrafast" },
+    ]
+}
+
+/// The first of them with a login, else the default model.
 pub fn fast_voice_model(reach: nako_agent.model.Reach, config: std.json.Value, row: nako_agent.db.Session) -> nako_agent.model.TurnModel
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_gateway.Refused }
 {
-    let pin = nako_agent.model.Pin { provider: "openai-codex", model: "gpt-6.2-sol", effort: "low", speed: "ultrafast" }
     try {
-        let quick = nako_agent.model.pinned_model(reach, config, row, pin)?
-        if quick.routes.len() > 0 && quick.routes[0].problem == "" { return quick }
+        for pin in front_pins() {
+            let quick = nako_agent.model.pinned_model(reach, config, row, pin)?
+            if quick.routes.len() > 0 && quick.routes[0].provider == pin.provider && quick.routes[0].problem == "" { return quick }
+        }
         nako_agent.model.TurnModel { effort: "low", ..nako_agent.model.turn_model(reach, config, row, false)? }
     } catch {
         nako_agent.vault.BadToken { why } => fail nako_gateway.Refused { why },
@@ -244,6 +253,10 @@ pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared
             }
             let tts = resolve_live_tts(site)
             let fleet = seed_fleet_items(realm, session)?
+            let usual = nako_agent.db.get_kv("profile_preset:default")? ?? ""
+            let all = nako_agent.model.read_presets()?
+            let presets = [p.name.clone() for p in all if p.id == usual]
+            for p in all { if p.id != usual { presets.push(p.name.clone()) } }
             let snap = realm.with_mutex { mut r =>
                 r.speech.unread = true
                 r.live_voice.generation += 1
@@ -251,6 +264,7 @@ pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared
                 r.live_voice.last_reply = ""
                 r.live_voice.state.start(session, chat, tts.is_some(), now_ns)
                 r.live_voice.state.seed_fleet(fleet)
+                r.live_voice.state.presets = presets.clone()
                 r.live_voice.worker_due = true
                 r.live_voice.state.snapshot(now_ns, .None)
             }
@@ -325,9 +339,11 @@ pub fn live_voice_turn_finished(realm: std.sync.Shared<std.sync.Mutex<Realm>>, c
 priv fn doing_of(tool: LiveTool) -> str { nako_agent.text.trim("${tool.name.replace("mcp__nako__", "")} ${tool.context}") }
 
 /// Shows on the board which tool a thread started.
-pub fn live_voice_tool_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, tool: LiveTool) {
+pub fn live_voice_tool_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, tool: LiveTool) needs { std.sys.Clock } {
     if tool.state != "running" { return }
-    realm.with_mutex { mut r => if r.live_voice.state.active { r.live_voice.state.set_doing(session, doing_of(tool)) } }
+    let now_ns = std.sys.Clock.now()
+    let now_ms = wall_ms()
+    realm.with_mutex { mut r => if r.live_voice.state.active && session == r.live_voice.state.session { r.live_voice.state.tool_started(tool.name, now_ns, now_ms) } else if r.live_voice.state.active { r.live_voice.state.set_doing(session, doing_of(tool)) } }
 }
 
 /// Which thread a finished `spawn_thread` reached, whether it is new, and the title it was given.

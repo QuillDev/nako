@@ -225,3 +225,39 @@ test "talking over an update that is still being written gets answered once it i
     let .Some(req) = o.take_next_turn(5 * SEC) else { assert false; return }
     assert req.lane == .Owner && req.owner_text == "what's going on?" && req.prompt.contains("ERP")
 }
+
+test "handing work off is said before the brief is written and not repeated after" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.say_typed("look into the stripe retries", 2 * SEC, 2000)
+    let _ = o.take_next_turn(2 * SEC)
+    o.on_draft("on it, i'll get someone on that.", 2 * SEC)
+    let _ = o.read_audio(2 * SEC + 100_000_000)
+    assert o.voice.lines.len() == 0
+    let _ = o.read_audio(2 * SEC + 250_000_000)
+    assert o.voice.lines.len() == 1
+    o.tool_started("spawn_thread", 4 * SEC, 4000)
+    o.on_draft("NO_RE", 5 * SEC)
+    assert o.snapshot(5 * SEC, .None).reply_text == ""
+    o.on_turn_finished("success", "NO_REPLY", 5 * SEC, 5000)
+    let entries = o.snapshot(5 * SEC, .None).entries
+    assert entries.len() == 2 && entries[1].text == "on it, i'll get someone on that." && o.voice.lines.len() == 1
+}
+
+test "a silent hand-off still gets an on it, and a later line follows instead of cutting it off" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.say_typed("look into the stripe retries", 2 * SEC, 2000)
+    let _ = o.take_next_turn(2 * SEC)
+    o.tool_started("mcp__nako__spawn_thread", 3 * SEC, 3000)
+    o.on_turn_finished("success", "that didn't start.", 4 * SEC, 4000)
+    assert [l.text.clone() for l in o.voice.lines] == ["on it.", "that didn't start."]
+}
+
+test "new threads are offered the usual preset first" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.presets = ["BIG", "OTHER"]
+    o.say_typed("fix it", 2 * SEC, 2000)
+    assert o.take_next_turn(2 * SEC) is .Some(req) && req.prompt.contains("use BIG unless the owner names another")
+}

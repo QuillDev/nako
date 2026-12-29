@@ -87,6 +87,8 @@ pub struct ActiveLiveTurn {
     pub source: u64 = 0,
     pub started_at: u64 = 0,
     pub cued: bool = false,
+    /// What was already said before a tool ran.
+    pub said: str = "",
 }
 
 pub struct LiveTurnRequest {
@@ -108,6 +110,8 @@ pub struct LiveOrchestrator {
     pub hearing: DiveHearing = DiveHearing {},
     pub voice: DiveVoice,
     pub fleet: Vec<LiveFleetItem> = [],
+    /// The presets new threads can run on, the usual one first.
+    pub presets: Vec<str> = [],
     pub updates: Vec<FleetUpdate> = [],
     pub entries: Vec<LiveEntry> = [],
     pub turn: Option<ActiveLiveTurn> = .None,
@@ -433,11 +437,26 @@ priv fn is_silent_reply(text: str) -> bool {
     t == "" || t == "NO_REPLY" || t == "[NO_REPLY]"
 }
 
+/// The orchestrator runs a tool, so what it said until then is a whole line. Handing work off is never silent.
+pub fn LiveOrchestrator.tool_started(mut o: LiveOrchestrator, name: str, now_ns: u64, now_ms: u64) {
+    if !o.active || o.turn is .None { return }
+    if o.reply_text == "" && o.turn is .Some(t) && t.lane == .Owner && t.said == "" && name.ends_with("spawn_thread") { o.on_draft("on it.", now_ns) }
+    if o.reply_text == "" { return }
+    let .Some(now) = o.turn.clone() else { return }
+    let text = o.reply_text.clone()
+    o.voice.end_draft(now_ns)
+    o.push_entry(EntryNote { kind: if now.lane == .Background { "update" } else { "nako" }, text: text.clone(), sessions: sessions_of(o.updates, now.seqs) }, now_ms)
+    o.turn = .Some(ActiveLiveTurn { said: text, ..now })
+    o.reply_text = ""
+    o.reply_kind = ""
+}
+
 /// Streams a partial reply from the voice orchestrator into ElevenLabs sentence by sentence.
 pub fn LiveOrchestrator.on_draft(mut o: LiveOrchestrator, text: str, now_ns: u64) {
     if !o.active { return }
     let .Some(t) = o.turn.clone() else { return }
-    if is_silent_reply(text) { return }
+    // A silent answer isn't shown while it is being written either.
+    if is_silent_reply(text) || "NO_REPLY".starts_with(nako_agent.text.trim(text)) { return }
     o.reply_text = nako_agent.text.trim(text)
     o.reply_kind = if t.lane == .Background { "update" } else { "nako" }
     o.voice.draft(text, t.source, false, now_ns)
@@ -464,13 +483,21 @@ pub fn LiveOrchestrator.on_turn_finished(mut o: LiveOrchestrator, outcome: str, 
         return
     }
     let clean = nako_agent.text.trim(text)
+    // It said its piece before the tools ran.
+    if t.said != "" && (is_silent_reply(clean) || clean == t.said) {
+        o.speaking_text = t.said.clone()
+        o.sound_at = now_ns
+        return
+    }
     if t.lane == .Background && is_silent_reply(clean) {
         for u in mut o.updates { if t.seqs.contains(u.seq) && u.status == .Speaking { u.status = .Silent } }
         o.speaking_lane = .None
         o.speaking_seqs = []
         return
     }
-    if clean == "" { return }
+    if is_silent_reply(clean) { return }
+    // After an earlier line this follows it instead of cutting it off.
+    if t.said != "" { o.voice.draft(clean, t.source, false, now_ns) }
     o.voice.speak(clean, now_ns)
     if t.lane == .Background && !t.cued { o.voice.queue_cue(update_chime_pcm()) }
     o.speaking_lane = .Some(t.lane)
@@ -505,6 +532,7 @@ priv fn update_title(updates: Vec<FleetUpdate>, seq: u64) -> str {
 /// Pulls the next paced PCM chunk for the owner's speaker, and marks updates as Told once speech finishes cleanly.
 pub fn LiveOrchestrator.read_audio(mut o: LiveOrchestrator, now_ns: u64) -> Vec<u8> {
     if !o.active { return [] }
+    o.voice.settle_draft(now_ns)
     let pcm = o.voice.read(now_ns)
     if pcm.len() > 0 { o.speaking_heard = true; o.sound_at = now_ns }
     // The voice takes a moment to answer, so a short silence is not the end.
@@ -595,6 +623,7 @@ priv fn build_owner_prompt(o: LiveOrchestrator, said: str) -> str {
     if told != "" { parts.push(told) }
     let waiting = waiting_section(o)
     if waiting != "" { parts.push(waiting) }
+    if o.presets.len() > 0 { parts.push("[presets for new threads]\nuse ${o.presets[0]} unless the owner names another: ${std.text.join(o.presets, ", ")}") }
     parts.push("[owner speaking directly]\n$said")
     std.text.join(parts, "\n\n")
 }

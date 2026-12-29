@@ -5,6 +5,7 @@ namespace nako_server
 /// Samples are 48 kHz mono, two bytes each.
 priv const BYTES_PER_MS: u64 = 96
 priv const REPEAT_NS: u64 = 4_000_000_000
+priv const SETTLE_NS: u64 = 200_000_000
 
 /// Something to say. It is dropped once the voice's round has moved on. `first` starts a new reply.
 pub struct VoiceLine { pub round: u64, pub text: str, pub first: bool, pub builtin: bool }
@@ -72,10 +73,31 @@ priv fn DiveVoice.say_part(mut v: DiveVoice, mut u: Utterance, part: str) {
 pub fn DiveVoice.draft(mut v: DiveVoice, line: str, source: u64, ended: bool, now: u64) {
     if line == "" { return }
     let u = match v.now { .Some(old) if !old.done && old.source == source && line.starts_with(old.line) => old.clone(), _ => v.begin(line, source, now) }
+    if u.line != line { u.at = now }
     u.line = line.clone()
     let rest = line[u.said..].clone()
     let part = whole_sentences(if ended { "$rest " } else { rest.clone() })
     v.say_part(mut u, if part.len() > rest.len() { rest } else { part })
+    v.now = .Some(u)
+}
+
+/// Says a finished sentence at the end of a draft once nothing has followed it for a moment, as when the model goes on to write a tool call.
+pub fn DiveVoice.settle_draft(mut v: DiveVoice, now: u64) {
+    let .Some(u) = v.now.clone() else { return }
+    if u.done || u.said >= u.line.len() || now < u.at + SETTLE_NS || whole_sentences("${u.line} ") != "${u.line} " { return }
+    let rest = u.line[u.said..].clone()
+    v.say_part(mut u, rest)
+    v.now = .Some(u)
+}
+
+/// Says the rest of a draft. What is drafted next follows it.
+pub fn DiveVoice.end_draft(mut v: DiveVoice, now: u64) {
+    let .Some(u) = v.now.clone() else { return }
+    if u.done { return }
+    let rest = u.line[u.said..].clone()
+    v.say_part(mut u, rest)
+    u.done = true
+    u.at = now
     v.now = .Some(u)
 }
 

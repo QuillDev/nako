@@ -18,6 +18,7 @@ pub enum Route {
     Machines, PairMachine, PollMachine, PublishMachine, ReportMachine, StopMachine, ForgetMachine, ViewMachine, VideoMachine,
     Modules, SetModule, ModuleAccount, Usage, UseReset,
     Dictation, UpdateDictation, Transcribe, LiveSpeech, SendSpoken, CreateSpoken,
+    LiveStart, LivePoll, LiveStop,
     Mcp, McpCatalog, McpInstall, McpAdd, McpEnabled, McpRemove, McpTools, McpTest, McpSignIn, McpFlow, McpCancel, McpCallback,
     VaultLogins, SaveLogin, LoginSecret, LoginCode, RemoveLogin, ImportLogins, AgentPasskeys, SaveAgentPasskey, AssertPasskey, ProofOptions, ProvenSave, ProvenAssert, RemoveAgentPasskey,
     MasterStatus, SetMaster, VaultUnlock, VaultLock, VaultSave, VaultAssert, VaultSuggestions, VaultFill,
@@ -27,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 218] = [
+priv const ROUTES: [(http.Method, str, Route); 221] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -169,6 +170,9 @@ priv const ROUTES: [(http.Method, str, Route); 218] = [
     (.Post, "/api/dictation/live/{id}", .LiveSpeech),
     (.Post, "/api/dictation/send", .CreateSpoken),
     (.Post, "/api/sessions/{session}/spoken", .SendSpoken),
+    (.Post, "/api/live/start", .LiveStart),
+    (.Post, "/api/live/poll", .LivePoll),
+    (.Post, "/api/live/stop", .LiveStop),
     (.Post, "/api/environments/{name}/stop", .StopEnvironment),
     (.Get, "/api/mcp", .Mcp),
     (.Get, "/api/mcp/catalog", .McpCatalog),
@@ -528,6 +532,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(answer_secrets(route, req, realm, site.home)?),
         .MachineLoad => .Reply(machine_load_reply(realm)?),
         .Voice | .PutVoice | .RemoveVoice | .VoiceActive | .VoiceSpeed => .Reply(answer_voice(route, req, site.home)?),
+        .LiveStart | .LivePoll | .LiveStop => .Reply(answer_live_voice(route, req, realm, site)?),
         .VoiceClip => send_clip(req, request_id, realm, site)?,
         .ModuleFile => send_module_file(req, request_id, realm, site)?,
         .Log | .LogMessage | .LogContext => .Reply(answer_log(route, req, realm)?),
@@ -820,6 +825,7 @@ pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Chann
         tick_viewers(realm)
         tick_machines(realm)
         if background { flush_dives(realm) }
+        tick_live_voice(realm)
         tick_restart(realm, site)
         if background { if (try delete_idle_chats(realm, now_ms, site.home, site.server)) is .Err(err) { std.sys.Stdio.eprintln("portal: deleting idle temporary chats failed: ${std.text.show(err)}") } }
         if (try tick(realm, now_ms, background, site)) is .Err(err) { std.sys.Stdio.eprintln("portal: updating clients failed: ${std.text.show(err)}") }

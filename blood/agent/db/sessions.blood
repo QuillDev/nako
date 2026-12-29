@@ -78,8 +78,8 @@ pub fn in_account(account: str) -> sql.Query {
     sql"account_id = $account AND source = 'portal' AND user_id = 'member'"
 }
 
-// Dive guides stay addressable from the viewer, but are not user-facing threads.
-priv const LISTED: str = "hidden = 0 AND (source <> 'portal' OR coalesce(chat_id, '') NOT LIKE 'skydive-%')"
+// Dive guides and live voice orchestrator stay addressable from their views, not user-facing threads.
+priv const LISTED: str = "hidden = 0 AND (source <> 'portal' OR (coalesce(chat_id, '') NOT LIKE 'skydive-%' AND coalesce(chat_id, '') NOT LIKE 'live-voice-%'))"
 
 priv fn flag(on: bool) -> i64 { if on { 1 } else { 0 } }
 

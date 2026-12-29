@@ -42,8 +42,10 @@ pub enum AgentEvent {
     Ask { chat: str, request: PortalRequest },
     Settled { id: str },
     Steered { chat: str, id: str, row_id: Option<i64> },
-    /// A reply in a Dive chat as far as it is written.
+    /// A reply in a Dive or Live Voice chat as far as it is written.
     Draft { chat: str, text: str },
+    /// Live Voice orchestrator explicitly acknowledged background updates as told.
+    LiveAck { seqs: Vec<u64>, note: str },
     /// The chat list changed outside a request.
     SessionsChanged,
     SecretsChanged,

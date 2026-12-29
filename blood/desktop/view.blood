@@ -330,7 +330,7 @@ pub fn draw_rows(s: State, mut v: ui.View<Msg>) needs { Theme } {
     }
 }
 
-priv fn in_settings(s: State) -> bool { s.tab.len() > 0 && s.tab != "requests" && s.tab != "desktops" }
+priv fn in_settings(s: State) -> bool { s.tab.len() > 0 && s.tab != "requests" && s.tab != "desktops" && s.tab != "live" }
 
 pub fn draw_side(s: State, mut v: ui.View<Msg>) needs { Theme } {
     v.col("side", ui.Box { w: .Fixed(side_room(s, v.width())), h: .Fill, gap: 4.0, style: v.style(ui.Style { bg: ink(BG) }), pad: ui.Insets { left: 8.0, top: 0.0, right: 7.0, bottom: 8.0 } }) { mut v =>
@@ -349,6 +349,7 @@ pub fn draw_side(s: State, mut v: ui.View<Msg>) needs { Theme } {
         }
         // Settings and updates are the main window's.
         if s.beside { return }
+        draw_live_button(s, mut v)
         v.col("foot", ui.Box {}) { mut v =>
             v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
             v.row("bar", ui.Box { h: .Fixed(33.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, top: 5.0, right: 4.0, bottom: 0.0 } }) { mut v =>
@@ -591,7 +592,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
                 v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
             }
             if files_shown(s) && narrow(v.width()) { draw_chat_files(s, mut v); return }
-            if s.tab == "requests" { draw_requests(s, mut v) } else if s.tab == "desktops" { draw_desktops(s, mut v) } else if s.tab.len() > 0 { draw_settings(s, mut v) } else { draw_pane(s, mut v) }
+            if s.tab == "requests" { draw_requests(s, mut v) } else if s.tab == "desktops" { draw_desktops(s, mut v) } else if s.tab == "live" { draw_live_voice(s, mut v) } else if s.tab.len() > 0 { draw_settings(s, mut v) } else { draw_pane(s, mut v) }
             if files_shown(s) { draw_chat_files(s, mut v) }
         }
         v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenSearch)

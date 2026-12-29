@@ -193,6 +193,7 @@ priv fn turn_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str, s
     if private is .Some(instructions) {
         return private_options(row, chat, new_id(), picked, instructions)
     }
+    if is_live_voice_chat(chat) { return live_voice_options(setup, config, row, chat)? }
     let call: Option<DiveSeat> = if !is_dive_chat(chat) { .None } else { .Some(dive.clone() ?? no_dive_seat()) }
     if call is .Some(seat) && !seat.owner { return driver_options(setup, config, row, chat, seat, picked)? }
     let temporary = row.temporary != 0
@@ -254,6 +255,29 @@ priv fn driver_options(setup: AgentSetup, config: std.json.Value, row: nako_agen
         session: row.id.clone(), key: new_id(), routes: picked.routes.clone(), effort: picked.effort.clone(), preset: picked.instructions.clone(), system: nako_agent.skills.session_prompt(config, row.id, row.account_id, setup.home, "")?.text,
         prompts: nako_agent.prompts.own_prompts(config), tools: dive_driver_tools(), isolated: true, rules: .Some(nako_agent.model.HostRules {}), layers, allow_silent: seat.silent,
         root_home: setup.home.clone(), cwd, platform: row.source.clone(), chat_id: chat.clone(), max_rounds: nako_gateway.json_get(nako_gateway.json_get(config, "agent"), "max_turns").as_u64() ?? 60,
+    }
+}
+
+/// Fast, lean voice orchestrator options: fastest preset or low effort, compact prompt, fleet tools only.
+priv fn live_voice_options(setup: AgentSetup, config: std.json.Value, row: nako_agent.db.Session, chat: str) -> nako_agent.turn.TurnOptions
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_gateway.Refused }
+{
+    let picked = fast_voice_model(setup.reach, config, row)?
+    if picked.routes.len() == 0 {
+        picked.routes.push(nako_agent.model.Route { provider: "", model: "", wire: .Chat, base_url: "", key: "", problem: "no model provider is configured yet." })
+    }
+    let cwd = row.cwd.clone() ?? ""
+    if cwd == "" { cwd = nako_gateway.json_text(nako_gateway.json_get(config, "terminal"), "cwd") ?? "" }
+    if cwd == "" { cwd = setup.cwd.clone() }
+    let layers = nako_gateway.owner_layers(config, setup.home)
+    nako_agent.turn.TurnOptions {
+        session: row.id.clone(), key: new_id(), routes: picked.routes.clone(), effort: picked.effort.clone(),
+        system: nako_agent.prompts.prompt(config, "voice.live"),
+        prompts: nako_agent.prompts.own_prompts(config),
+        tools: live_voice_specs(), isolated: true, connected: true,
+        rules: .Some(nako_agent.model.HostRules { native: true, can_ask: false, steerable: true, owner_chat: true }),
+        handoff: .None, layers, allow_silent: true,
+        root_home: setup.home.clone(), cwd, platform: row.source.clone(), chat_id: chat.clone(), max_rounds: 8,
     }
 }
 
@@ -340,6 +364,12 @@ priv fn run_own_ask(desk: std.sync.Shared<std.sync.Mutex<Desk>>, ask: nako_gatew
         return .Some(if m.own.contains(ask.name) { call_member_tool(m, nako_agent.db.ToolCall { id: ask.id.clone(), name: ask.name.clone(), arguments: ask.args.clone() }) } else { nako_agent.tools.error("Unknown tool \"${ask.name}\"") })
     }
     if nako_gateway.is_access_tool(ask.name) { return .Some(change_access(desk, live, ask.name, ask.args)) }
+    if ask.name == "live_read_thread" { return .Some(run_live_read_thread(ask.args)) }
+    if ask.name == "live_ack_updates" {
+        let (seqs, note) = parse_live_ack(ask.args)
+        desk.with_mutex { mut d => d.news.push(AgentEvent.LiveAck { seqs, note }) }
+        return .Some(js_object([("ok", std.json.Value.Bool { value: true })]))
+    }
     if ask.name == "owner_requests" {
         desk.with_mutex { mut d => d.owner_calls.push(OwnerCall { session: ask.session.clone(), turn: ask.turn.clone(), step: 0, index: 0, args: ask.args.clone(), ask: ask.id.clone() }) }
         return .None
@@ -410,6 +440,17 @@ priv fn hand_out(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Cha
                     provide { nako_agent.turn.TurnStore.Db } { live.turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ToolEnded { index, result } })? }
                     continue
                 }
+                if call.name == "live_read_thread" {
+                    let result = run_live_read_thread(call.arguments)
+                    provide { nako_agent.turn.TurnStore.Db } { live.turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ToolEnded { index, result } })? }
+                    continue
+                }
+                if call.name == "live_ack_updates" {
+                    let (seqs, note) = parse_live_ack(call.arguments)
+                    desk.with_mutex { mut d => d.news.push(AgentEvent.LiveAck { seqs, note }) }
+                    provide { nako_agent.turn.TurnStore.Db } { live.turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ToolEnded { index, result: js_object([("ok", std.json.Value.Bool { value: true })]) } })? }
+                    continue
+                }
                 if call.name == "owner_requests" {
                     desk.with_mutex { mut d => d.owner_calls.push(OwnerCall { session: session.clone(), turn: job.turn.clone(), step: job.step, index, args: call.arguments.clone() }) }
                     continue
@@ -454,7 +495,7 @@ priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chann
             // A teammate's window gets only the finished answer, never what went on around the tools.
             .Text { text } => if !private {
                 live.with.round.push(text)
-                if is_dive_chat(live.with.chat) { news.push(AgentEvent.Draft { chat: live.with.chat.clone(), text: live.with.round.clone() }) }
+                if is_dive_chat(live.with.chat) || is_live_voice_chat(live.with.chat) { news.push(AgentEvent.Draft { chat: live.with.chat.clone(), text: live.with.round.clone() }) }
             },
             .ToolStarted { call } => {
                 if live.with.round != "" { let said = std.mem.take(mut live.with.round); send_text(mut live, mut news, said) }

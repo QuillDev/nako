@@ -71,6 +71,7 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
             for _ in 0..plan_own(realm, site) { crew.push_linear(fork { run_own(realm, site) }) }
             carry_posts(realm, calls, mut going)
             while may_run_dive(realm) { crew.push_linear(fork { run_dive(realm, site) }) }
+            if may_run_live_voice(realm) { crew.push_linear(fork { run_live_voice(realm, site) }) }
             // These start all day, so finished ones are let go here.
             if checks.len() > 0 && comments_rest(realm) { while (try checks.pop_linear()).ok() is .Some(w) { w.join_ok() } }
             if alerts.len() > 0 && pushes_rest(realm) { while (try alerts.pop_linear()).ok() is .Some(w) { w.join_ok() } }
@@ -93,6 +94,7 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
             ask_servers(realm, shared)
         }
         stop_dives(realm)
+        stop_live_voice(realm)
     }
     write_dive_notes(realm, site.home, mut logs)
 }

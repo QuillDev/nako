@@ -230,6 +230,7 @@ pub enum Msg {
     Preset(PresetOp),
     Models(ModelsOp),
     Voice(VoiceOp),
+    LiveVoice(LiveVoiceOp),
     Foot(FootOp),
     TypeIn { key: str, text: str },
     /// Sends a settings change.
@@ -368,6 +369,7 @@ pub struct State {
     pub machines: Machines = Machines {},
     pub viewer: Option<Viewer> = .None,
     pub view_asks: Vec<ViewAsk> = [],
+    pub live_voice: LiveVoiceState = LiveVoiceState {},
     /// Whether files dragged from another app are over the chat.
     pub dropping: bool = false,
     pub window: ui.WindowState = ui.WindowState {},
@@ -1444,6 +1446,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             s.new_shots.push(move shot)
         },
         .Viewed { name, seen } => return viewed(mut s, name, move seen),
+        .LiveVoice { snap, error } => heard_live_voice(mut s, snap, error),
         .ViewLost { name } => lost_viewer(mut s, name),
         .ViewFailed { name, error } => {
             lost_viewer(mut s, name)
@@ -1724,6 +1727,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Preset(op) => act_preset(mut s, move op),
         .Models(op) => return act_models(mut s, move op),
         .Voice(op) => act_voice(mut s, move op),
+        .LiveVoice(op) => return act_live_voice(mut s, move op),
         .Foot(op) => return act_foot(mut s, move op),
         .Master(op) => act_master(mut s, move op),
         .ShowSecret => { s.secret_shown = !s.secret_shown; show_dots(mut s) },

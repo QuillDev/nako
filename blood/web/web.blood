@@ -232,7 +232,7 @@ priv fn run_view(ch: Channels, mut m: Main) needs { Js, nako_desktop.Wire, std.s
 
 priv fn poll_view(ch: Channels, mut m: Main) needs { Js, nako_desktop.Wire, std.sys.Clock } {
     while ch.views.try_recv() is .Ok(ask) { m.view.asks.push(ask.clone()) }
-    if m.view.job != 0 || (m.view.asks.len() == 0 && (m.view.w.name.len() == 0 || std.sys.Clock.now() < m.view.due)) { return }
+    if m.view.job != 0 || (m.view.asks.len() == 0 && ((m.view.w.name.len() == 0 && !m.view.w.live_voice) || std.sys.Clock.now() < m.view.due)) { return }
     m.view.taken = std.mem.replace(mut m.view.asks, [])
     m.view.heard = std.mem.replace(mut m.view.sounds, [])
     m.view.w.plays = !m.view.bad && Js.can_watch() == 1

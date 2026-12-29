@@ -26,7 +26,7 @@ pub fn access_specs(s: nako_agent.db.Session, config: Config) -> Vec<nako_agent.
 
 priv fn is_access_chat(s: nako_agent.db.Session) -> bool {
     let chat = s.chat_id ?? ""
-    is_owner_session(s) && s.source == "portal" && chat != "" && chat != "inbox" && !["legacy-inbox-", "machine-", "skydive-"].any({ start => chat.starts_with(start) })
+    is_owner_session(s) && s.source == "portal" && chat != "" && chat != "inbox" && !["legacy-inbox-", "machine-", "skydive-", "live-voice-"].any({ start => chat.starts_with(start) })
 }
 
 pub fn is_access_tool(name: str) -> bool { name == "access_manage" || name == "team_permissions" }

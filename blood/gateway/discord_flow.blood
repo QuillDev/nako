@@ -487,6 +487,7 @@ priv fn reply_discord_with(job: DiscordReplyJob,
 ) needs { DiscordWeb } fails { Refused } {
     let at = parse_discord_chat(job.chat) ?? return
     if job.done.paused || job.done.text.len() == 0 || !(ask(.Current { chat: job.chat.clone() })? is .Yes) { return }
+    if job.done.outcome == "success" && nako_agent.text.trim(job.done.text) == "NO_REPLY" { return }
     if job.done.outcome == "failure" { let _ = ask(.Failed { job: job.clone() })? }
     if !at.owner_dm && job.done.outcome != "success" { let _ = post_discord_with(job.chat, job.reply_to, if job.done.notice { job.done.text.clone() } else { TURN_FAILED_NOTE.clone() }, ask, send, wait)?; return }
     let ids = post_discord_with(job.chat, job.reply_to, job.done.text, ask, send, wait)?

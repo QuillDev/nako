@@ -553,6 +553,7 @@ pub fn apply_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, e: AgentEvent,
             }
         },
         .LiveSent { session, started, title } => realm.with_mutex { mut r => r.live_voice.state.note_sent(session, started, title, now_ms) },
+        .LiveShow { title, files } => realm.with_mutex { mut r => r.live_voice.state.show(title, files, now_ms) },
         .LiveAck { seqs, note } => realm.with_mutex { mut r => r.live_voice.state.ack_updates(seqs, note) },
         .Steered { chat, id, row_id } => { realm.with_mutex { mut r => r.dives.steered(chat, id) }; if stream_session(chat)? is .Some(s) { realm.with_mutex { mut r => r.hub.steered(chat, s, id, row_id) } } }
     }

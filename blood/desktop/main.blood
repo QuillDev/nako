@@ -286,6 +286,7 @@ priv fn lay_blocks(mut s: State, mut w: Widths, sh: ui.Window, mut blocks: Vec<B
 priv fn ask_pictures(mut s: State) {
     let shown = s.mini_blocks.clone()
     shown.append_move(s.blocks.clone())
+    if s.tab == "live" { for e in s.live_voice.entries { shown.append_move(live_shown(e, 0.0)) } }
     while (try shown.pop()).ok() is .Some(b) {
         // The server checks attachments against saved messages. A live reply is not there yet.
         if b.key.starts_with("out-") || is_live(b) { continue }

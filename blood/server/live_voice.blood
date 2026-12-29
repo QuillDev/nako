@@ -31,11 +31,14 @@ pub fn LiveVoiceDesk.new() -> LiveVoiceDesk {
 pub const LIVE_READ_THREAD_SCHEMA: str = r#"{"type":"object","properties":{"session":{"type":"string","description":"Session ID or partial title of the thread to read."},"limit":{"type":"integer","minimum":1,"maximum":12,"description":"Number of recent messages to read (default 4)."}},"required":["session"],"additionalProperties":false}"#
 pub const LIVE_ACK_UPDATES_SCHEMA: str = r#"{"type":"object","properties":{"seqs":{"type":"array","items":{"type":"integer","minimum":1},"description":"Sequence numbers of waiting updates you just covered for the owner."},"note":{"type":"string","description":"Short summary of what you told the owner."}},"required":["seqs"],"additionalProperties":false}"#
 
+pub const LIVE_SHOW_SCHEMA: str = r#"{"type":"object","properties":{"session":{"type":"string","description":"Session ID or partial title of the thread."},"file":{"type":"string","description":"Part of the name of the one file to show, as listed by live_read_thread."}},"required":["session"],"additionalProperties":false}"#
+
 /// Lean, non-deferred toolset for the fast voice orchestrator.
 pub fn live_voice_specs() -> Vec<nako_agent.tools.ToolSpec> {
     let out: Vec<nako_agent.tools.ToolSpec> = [
         nako_agent.tools.ToolSpec { name: "live_read_thread", description: "Read the latest messages of any Portal thread by session ID or title substring so you can summarize it out loud.", schema: LIVE_READ_THREAD_SCHEMA.clone(), deferred: false },
         nako_agent.tools.ToolSpec { name: "live_ack_updates", description: "Mark waiting background update sequence numbers as already told to the owner so they are not repeated.", schema: LIVE_ACK_UPDATES_SCHEMA.clone(), deferred: false },
+        nako_agent.tools.ToolSpec { name: "live_show", description: "Show the owner pictures, videos or documents a Portal thread delivered, on the Live screen. Without file it shows everything from the thread's latest reply that has any.", schema: LIVE_SHOW_SCHEMA.clone(), deferred: false },
     ]
     let keep_portal: Vec<str> = ["spawn_thread", "group_list", "group_overview", "group_create", "group_update", "group_add", "group_remove", "preset_manage"]
     for s in nako_gateway.portal_specs() {
@@ -51,7 +54,25 @@ pub fn live_voice_specs() -> Vec<nako_agent.tools.ToolSpec> {
     out
 }
 
-pub fn is_live_voice_tool(name: str) -> bool { name == "live_read_thread" || name == "live_ack_updates" }
+pub fn is_live_voice_tool(name: str) -> bool { name == "live_read_thread" || name == "live_ack_updates" || name == "live_show" }
+
+/// An owner's Portal thread by its ID or part of its title.
+priv fn find_live_thread(query: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+    match nako_agent.db.get_session(query)? {
+        .Some(row) if is_owner_session(row) && row.source == "portal" => .Some(row),
+        _ => {
+            let lower_q = std.text.lower(query)
+            let rows = nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", account_id: "default", limit: 60 })?
+            let found: Option<nako_agent.db.Session> = .None
+            for r in rows {
+                if r.source != "portal" || r.hidden != 0 || !is_owner_session(r) { continue }
+                let title = std.text.lower(r.title.clone() ?? "")
+                if title.contains(lower_q) || r.id.starts_with(query) { found = .Some(r.clone()); break }
+            }
+            found
+        }
+    }
+}
 
 /// Runs `live_read_thread` directly on the DB thread (<1ms).
 pub fn run_live_read_thread(args: std.json.Value) -> std.json.Value needs { sql.Db } {
@@ -59,34 +80,60 @@ pub fn run_live_read_thread(args: std.json.Value) -> std.json.Value needs { sql.
     if query == "" { return nako_agent.tools.error("Provide a session ID or thread title.") }
     let limit = std.num.clamp(nako_gateway.json_get(args, "limit").as_i64() ?? 4, 1, 12)
     try {
-        let target: Option<nako_agent.db.Session> = match nako_agent.db.get_session(query)? {
-            .Some(row) if is_owner_session(row) && row.source == "portal" => .Some(row),
-            _ => {
-                let lower_q = std.text.lower(query)
-                let rows = nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", account_id: "default", limit: 60 })?
-                let found: Option<nako_agent.db.Session> = .None
-                for r in rows {
-                    if r.source != "portal" || r.hidden != 0 || !is_owner_session(r) { continue }
-                    let title = std.text.lower(r.title.clone() ?? "")
-                    if title.contains(lower_q) || r.id.starts_with(query) { found = .Some(r.clone()); break }
-                }
-                found
-            }
-        }
+        let target = find_live_thread(query)?
         let .Some(row) = target else { return nako_agent.tools.error("No matching Portal thread found for \"$query\".") }
         let window = nako_agent.db.message_window(row.id, .Newest, limit, .Spoken)?
+        let rules = MediaRules.compile()?
         let items: Vec<std.json.Value> = []
         for m in window.rows {
             let content = nako_agent.text.head_chars(nako_agent.text.squash(m.content ?? ""), 800)
             if content == "" { continue }
-            items.push(js_object([("role", js_text(m.role)), ("text", js_text(content))]))
+            let one: Vec<(str, std.json.Value)> = [("role", js_text(m.role)), ("text", js_text(content))]
+            let files = named_paths(rules, if m.role == "assistant" { "assistant" } else { "" }, m.content ?? "")
+            if files.len() > 0 { one.push(("files", nako_gateway.json_list([js_text(shown_name(f)) for f in files]))) }
+            items.push(js_object(one))
         }
         js_object([
             ("session", js_text(row.id)),
             ("title", js_text(row.title ?? "Untitled thread")),
             ("messages", nako_gateway.json_list(items)),
         ])
-    } catch { err => nako_agent.tools.error("Could not read that thread: ${std.text.show(err)}") }
+    } catch { _ => nako_agent.tools.error("Could not read that thread.") }
+}
+
+priv const SHOW_BACK: i64 = 40
+
+/// The files of the newest of `replies` that has any. With `name`, only those whose name holds it.
+pub fn files_to_show(rules: MediaRules, session: str, replies: Vec<(i64, str)>, name: str) -> Vec<LiveFile> {
+    let wanted = std.text.lower(name)
+    for (row, text) in replies {
+        let out: Vec<LiveFile> = []
+        for path in named_paths(rules, "assistant", text) {
+            if std.text.lower(shown_name(path)).contains(wanted) && !out.any({ f => f.path == path }) { out.push(LiveFile { session: session.clone(), path: path.clone(), row }) }
+        }
+        if out.len() > 0 { return out }
+    }
+    []
+}
+
+/// The thread's newest replies first.
+priv fn late_replies(session: str, most: i64) -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    let window = nako_agent.db.message_window(session, .Newest, most, .Spoken)?
+    let out = [(m.id, m.content.clone() ?? "") for m in window.rows if m.role == "assistant"]
+    out.sort_by_key({ r => -r.0 })
+    out
+}
+
+/// Runs `live_show`: what the model hears back, with the thread's title and the files to show.
+pub fn run_live_show(args: std.json.Value) -> (std.json.Value, str, Vec<LiveFile>) needs { sql.Db } {
+    let query = nako_agent.text.trim(nako_gateway.json_text(args, "session") ?? "")
+    if query == "" { return (nako_agent.tools.error("Provide a session ID or thread title."), "", []) }
+    try {
+        let .Some(row) = find_live_thread(query)? else { return (nako_agent.tools.error("No matching Portal thread found for \"$query\"."), "", []) }
+        let files = files_to_show(MediaRules.compile()?, row.id, late_replies(row.id, SHOW_BACK)?, nako_agent.text.trim(nako_gateway.json_text(args, "file") ?? ""))
+        if files.len() == 0 { return (nako_agent.tools.error("That thread has no such file. Ask it to make one and attach it."), "", []) }
+        (js_object([("shown", nako_gateway.json_list([js_text(shown_name(f.path)) for f in files]))]), row.title ?? "Untitled thread", files)
+    } catch { _ => (nako_agent.tools.error("Could not read that thread."), "", []) }
 }
 
 /// Parses `live_ack_updates` arguments into `(seqs, note)`.
@@ -127,9 +174,19 @@ pub fn fast_voice_model(reach: nako_agent.model.Reach, config: std.json.Value, r
     nako_agent.model.TurnModel { routes: picked.routes, effort: "low" }
 }
 
-// ElevenLabs settings resolution (Portal Voice settings first, then Dive module settings)
+// ElevenLabs settings resolution (the voice picked for talking live in the Dive module first, then the one that reads replies aloud)
 
 priv fn resolve_live_tts(site: Site) -> Option<LiveSettings> needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock } {
+    if (try nako_gateway.get_config()).ok() is .Some(cfg) {
+        let set = nako_gateway.json_get(saved_module(cfg.root, "skydive"), "settings")
+        let name = nako_gateway.json_text(set, "voice_key") ?? ""
+        let voice = nako_gateway.json_text(set, "voice_id") ?? ""
+        if name != "" && voice != "" {
+            if (nako_agent.vault.read_secret(site.home, name) ?? .None) is .Some(key) {
+                if live_voice_target(site.reach, key, voice, nako_gateway.json_text(set, "voice_delivery") ?? "") is .Some(s) { return .Some(s) }
+            }
+        }
+    }
     if (try saved_voice()).ok() is .Some(v) {
         let target: Option<VoiceProvider> = .None
         if v.active is .Some(id) {
@@ -141,16 +198,6 @@ priv fn resolve_live_tts(site: Site) -> Option<LiveSettings> needs { sql.Db, Por
         if target is .Some(p) {
             if (nako_agent.vault.read_secret(site.home, p.secret) ?? .None) is .Some(key) {
                 if live_voice_target(site.reach, key, p.voice, "") is .Some(set) { return .Some(set) }
-            }
-        }
-    }
-    if (try nako_gateway.get_config()).ok() is .Some(cfg) {
-        let set = nako_gateway.json_get(saved_module(cfg.root, "skydive"), "settings")
-        let name = nako_gateway.json_text(set, "voice_key") ?? ""
-        let voice = nako_gateway.json_text(set, "voice_id") ?? ""
-        if name != "" && voice != "" {
-            if (nako_agent.vault.read_secret(site.home, name) ?? .None) is .Some(key) {
-                if live_voice_target(site.reach, key, voice, nako_gateway.json_text(set, "voice_delivery") ?? "") is .Some(s) { return .Some(s) }
             }
         }
     }
@@ -171,7 +218,7 @@ priv fn seed_fleet_items(realm: std.sync.Shared<std.sync.Mutex<Realm>>, exclude_
         let status = statuses.lookup(row.id) ?? "idle"
         let title = row.title.clone() ?? ""
         if title == "" { title = "Untitled thread" }
-        let summary = nako_agent.text.head_chars(nako_agent.text.squash(last_assistant_reply(row.id)?), 180)
+        let summary = nako_agent.text.head_chars(clean_snippet(last_assistant_reply(row.id)?), 180)
         out.push(LiveFleetItem { session: row.id.clone(), chat, title, status, summary, updated_ms: (row.started_at * 1000.0).to_u64(), doing: realm.with_mutex { mut r => if r.hub.live_turn(row.id) is .Some(t) && t.tools.len() > 0 { doing_of(t.tools[t.tools.len() - 1]) } else { "" } } })
         if out.len() >= MAX_FLEET { break }
     }
@@ -265,10 +312,11 @@ pub fn live_voice_fleet_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, sig
     let title = realm.with_mutex { mut r => r.hub.titles.lookup(sig.session) ?? "" }
     if title == "" { title = row.title ?? "" }
     let summary = sig.summary.clone()
-    if summary == "" && (sig.status == DONE || sig.status == FAILED) { summary = last_assistant_reply(sig.session)? }
+    if summary == "" && (sig.status == DONE || sig.status == FAILED) { summary = clean_snippet(last_assistant_reply(sig.session)?) }
+    let files: Vec<LiveFile> = if sig.status == DONE { try { files_to_show(MediaRules.compile()?, sig.session, late_replies(sig.session, 1)?, "") } catch { regex.Refused { .. } => [], err => fail err } } else { [] }
     let now_ns = std.sys.Clock.now()
     let now_ms = wall_ms()
-    let clean = FleetSignal { title, summary, ..sig.clone() }
+    let clean = FleetSignal { title, summary, files, ..sig.clone() }
     realm.with_mutex { mut r => r.live_voice.state.fleet_event(clean, now_ns, now_ms) }
 }
 

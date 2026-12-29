@@ -1447,6 +1447,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         },
         .Viewed { name, seen } => return viewed(mut s, name, move seen),
         .LiveVoice { snap, error } => heard_live_voice(mut s, snap, error),
+        .LiveLevel(level) => live_level(mut s, level),
         .ViewLost { name } => lost_viewer(mut s, name),
         .ViewFailed { name, error } => {
             lost_viewer(mut s, name)

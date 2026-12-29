@@ -80,7 +80,7 @@ pub struct Watching {
     /// Whether a call is on, how it stands, which one it is, and what the microphone picked up since the last request.
     calling: bool = false, call: CallState = CallState {}, calls: u64 = 0, deadline: u64 = 0, mic: Vec<u8> = [],
     /// Live Voice Orchestrator mode (reuses the same duplex mic/speaker call channel).
-    pub live_voice: bool = false, live_started: bool = false, live_muted: bool = false, live_typed: str = "", live_interrupt: bool = false, live_err: str = "", live_last: str = "",
+    pub live_voice: bool = false, live_started: bool = false, live_muted: bool = false, live_typed: str = "", live_interrupt: bool = false, live_err: str = "", live_last: str = "", live_level: f32 = 0.0,
     hidden: bool = false,
     /// Whether this app can play a hosted desktop's video and a personal computer's, whether video shows this one, and whether it just stopped.
     pub plays: bool = false, pub plays_own: bool = false, pub video: bool = false, pub lost: bool = false,
@@ -123,13 +123,14 @@ priv fn stop_live_client(server: Server, mut w: Watching, calls: std.sync.Channe
     w.live_interrupt = false
     w.live_err = ""
     w.live_last = ""
+    w.live_level = 0.0
 }
 
 priv fn stop_watching(server: Server, mut w: Watching, calls: std.sync.Channel<CallAsk>) needs { Wire, std.sys.Clock } {
     hang_up(mut w, calls)
     let stop = if w.machine.len() == 0 && w.command == STOP { ",\"stop\":true" } else { "" }
     if w.ticket.len() > 0 { let _ = try view_call(server, w, "{\"action\":\"close\",\"ticket\":${std.json.encode<str>(w.ticket)}$stop}") }
-    w = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own, live_voice: w.live_voice, live_started: w.live_started, live_muted: w.live_muted, live_typed: w.live_typed.clone(), live_interrupt: w.live_interrupt, live_err: w.live_err.clone(), live_last: w.live_last.clone() }
+    w = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own, live_voice: w.live_voice, live_started: w.live_started, live_muted: w.live_muted, live_typed: w.live_typed.clone(), live_interrupt: w.live_interrupt, live_err: w.live_err.clone(), live_last: w.live_last.clone(), live_level: w.live_level }
 }
 
 /// What the viewer opens again after, as when the server restarts or someone else had the desktop.
@@ -221,6 +222,7 @@ priv fn listen(mut w: Watching, calls: std.sync.Channel<CallAsk>, heard: std.syn
 priv fn live_round(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, mut w: Watching, calls: std.sync.Channel<CallAsk>, news: std.sync.Channel<News>)
     needs { Wire, std.sys.Clock }
 {
+    let level: f32 = 0.0
     let raw = if !w.live_started {
         try { call(server, http.ClientRequest.post("${server.url}/api/live/start").with_json_body("{}"))? } catch {
             Refused { message, .. } => {
@@ -232,6 +234,7 @@ priv fn live_round(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server
     } else {
         let heard = std.mem.replace(mut w.mic, [])
         let from = if heard.len() > MOST_SOUND { heard.len() - MOST_SOUND } else { 0 }
+        level = loudness(heard.view_of(), 0)
         let body = "{\"muted\":${if w.live_muted { "true" } else { "false" }}"
         if !w.live_muted && heard.len() > from { body.push(",\"pcm\":\"${std.enc.base64_str(heard[from..heard.len()], .Standard)}\"") }
         let typed = std.mem.replace(mut w.live_typed, "")
@@ -251,9 +254,13 @@ priv fn live_round(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server
     let .Some(snap) = parsed else { w.wait_ns = 250_000_000; return }
     if snap.audio is .Some(b64) && b64.len() > 0 {
         if (try std.enc.base64_decode_vec(b64, .Standard)).ok() is .Some(pcm) && pcm.len() > 0 {
+            level = loudness(pcm.view_of(), 0)
             let _ = calls.send(CallAsk.Play(pcm))
         }
     }
+    // In steps, so a quiet room doesn't draw anything new.
+    level = (level * 12.0).round() / 12.0
+    if !w.hidden && level != w.live_level { w.live_level = level; tell(line, server, news, News.LiveLevel(level)) }
     if !snap.active {
         stop_live_client(server, mut w, calls, false)
         tell(line, server, news, News.LiveVoice { snap: .Some(snap), error: "" })

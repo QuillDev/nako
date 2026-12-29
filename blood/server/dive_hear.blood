@@ -12,6 +12,7 @@ priv const PAUSE: u64 = 28
 priv const LONG_PAUSE: u64 = 40
 priv const LONG_VOICED: u64 = 100
 priv const UNFINISHED_PAUSE: u64 = 75
+priv const PEEK_VOICED: u64 = 20
 priv const MOST_HELD: u64 = 3000
 priv const MOST_FRAMES: u64 = 1000
 priv const MOST_WORKING: u64 = 4
@@ -40,6 +41,8 @@ pub struct DiveHearing {
     priv last_clip: u64 = 0, priv draft: u64 = 0, priv drafting: bool = false, priv faint: u64 = 0, priv still: u64 = 0,
     /// Transcribed, but the owner may still be in the middle of a thought.
     priv held: str = "", priv silence: u64 = 0, priv muted: bool = false,
+    /// How much of the voice `peek` has given out.
+    priv peeked: u64 = 0,
 }
 
 /// Speech that stops here is probably a pause for thought.
@@ -256,6 +259,17 @@ priv fn DiveHearing.finish(mut h: DiveHearing, more: bool) {
     h.pieces.push(HeardPiece { clip, round: h.round, more })
     h.settle()
 }
+
+/// What is being said right now, each time 400 ms more of it is there. A clip that is waiting goes first.
+pub fn DiveHearing.peek(mut h: DiveHearing) -> Option<HeardClip> {
+    if h.voiced < h.peeked { h.peeked = 0 }
+    if h.voiced < h.peeked + PEEK_VOICED || h.drafting || h.clips.len() > 0 { return .None }
+    h.peeked = h.voiced
+    .Some(HeardClip { id: 0, wav: frames_wav(h.frames) })
+}
+
+/// `text` after the start of the same thought, if that is held back.
+pub fn DiveHearing.after_held(h: DiveHearing, text: str) -> str { if h.held == "" { text.clone() } else { "${h.held} $text" } }
 
 /// The text of a clip, or none when it couldn't be transcribed.
 pub fn DiveHearing.transcribed(mut h: DiveHearing, clip: u64, text: Option<str>) {

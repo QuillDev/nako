@@ -63,6 +63,49 @@ priv fn take_message(mut h: Heard, raw: str, id: Option<i64>) {
     }
 }
 
+/// Some MCP servers put the whole catalog on one data line. Keep the event
+/// limit, but let that line use the full event budget instead of just 1 MiB.
+priv struct Events { parser: http.SseParser = http.SseParser.new(), line: std.bytes.Bytes = std.bytes.Bytes.new(), after_cr: bool = false }
+
+priv fn finish_line(mut p: http.SseParser, mut line: std.bytes.Bytes) -> Option<http.SseEvent> fails { http.BadReply } {
+    if line.len() <= http.SSE_LINE_MAX {
+        line.push_byte(10)
+        let at: u64 = 0
+        return p.step(line.view_of(), mut at)?
+    }
+    let raw = line.view_of()
+    let start: u64 = if p.first_line && std.bytes.starts_with(raw, std.bytes.of_str("\u{feff}")) { 3 } else { 0 }
+    if !std.bytes.starts_with(raw[start..raw.len()], std.bytes.of_str("data:")) { fail http.BadReply { at: http.SSE_LINE_MAX } }
+    let from_byte = start + 5 + (if raw[start + 5] == 32 { 1 } else { 0 })
+    if p.has_data { p.data.push_byte(10) }
+    if p.data.len() + raw.len() - from_byte > http.SSE_DATA_MAX { fail http.BadReply { at: http.SSE_DATA_MAX } }
+    p.data.push_bytes(raw[from_byte..raw.len()])
+    p.has_data = true
+    p.first_line = false
+    .None
+}
+
+priv fn receive_events(mut stream: Events, chunk: [u8], mut heard: Heard, id: Option<i64>) fails { http.BadReply } {
+    let at: u64 = 0
+    while at < chunk.len() && heard.answer.is_none() {
+        if stream.after_cr {
+            stream.after_cr = false
+            if chunk[at] == 10 { at += 1; continue }
+        }
+        let end = std.bytes.find_byte2(chunk, at, chunk.len(), '\r', '\n')
+        if stream.line.len() + end - at > http.SSE_DATA_MAX + 9 { fail http.BadReply { at: http.SSE_DATA_MAX } }
+        stream.line.push_bytes(chunk[at..end])
+        if end == chunk.len() { break }
+        stream.after_cr = chunk[end] == 13
+        at = end + 1
+        let event = finish_line(mut stream.parser, mut stream.line)?
+        stream.line.clear()
+        let .Some(e) = event else { continue }
+        if e.id != "" { heard.last_id = e.id.clone() }
+        if e.data != "" && e.event == "message" { take_message(mut heard, e.data, id) }
+    }
+}
+
 /// One exchange. `resume` picks a broken stream up again after that event.
 priv fn exchange(r: Remote, body: str, id: Option<i64>, resume: str, left_ms: u64, cancel: std.tasks.CancelToken, mut heard: Heard) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, http.Tls }
@@ -88,11 +131,12 @@ priv fn exchange(r: Remote, body: str, id: Option<i64>, resume: str, left_ms: u6
             if kind.starts_with("application/json") {
                 take_message(mut heard, std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?), id)
             } else if kind.starts_with("text/event-stream") {
-                let parser = http.SseParser.new()
+                let stream = Events {}
                 while heard.answer.is_none() {
-                    let .Some(event) = s.next_sse_with_cancel(mut parser, cancel)? else { break }
-                    if event.id != "" { heard.last_id = event.id.clone() }
-                    if event.data != "" && event.event == "message" { take_message(mut heard, event.data, id) }
+                    let .Some(chunk) = s.next_chunk_with_cancel(cancel)? else { break }
+                    if (try receive_events(mut stream, chunk, mut heard, id)) is .Err(e) {
+                        return failed("Invalid or oversized MCP event at byte ${e.at}")
+                    }
                 }
             } else { return failed("Streamable HTTP error: Unexpected content type: $kind") }
             return Reply { answer: heard.answer.clone() ?? Answer { result: .Null, error: CLOSED }, session }

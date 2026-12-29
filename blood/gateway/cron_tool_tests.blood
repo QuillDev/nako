@@ -33,6 +33,10 @@ test "only a chat that may still act can touch scheduled jobs, and a refused cal
         assert ask_cron(mut data, create, ctx)?.contains("\"schedule\":\"every 2h\"")
         let job = job_named(data, "standup")?
         assert json_text(json_get(job, "origin"), "chat_id") == .Some("mine") && next_job_time(job, 0)? == .Some(7_200_000)
+        assert json_get(job, "enabled_toolsets").is_null()
+        assert ask_cron(mut data, r#"{"action":"create","name":"bare","prompt":"x","preset":"daily","schedule":"1h","enabled_toolsets":[]}"#, ctx)?.contains("bare")
+        assert json_get(job_named(data, "bare")?, "enabled_toolsets").is_array()
+        assert ask_cron(mut data, r#"{"action":"remove","job_id":"bare"}"#, ctx)?.starts_with("{\"removed\"")
         let saved = data.file.clone()
         assert ask_cron(mut data, r#"{"action":"run","job_id":"standup"}"#, ctx)?.contains("Nothing ran")
         assert ask_cron(mut data, r#"{"action":"edit","job_id":"standup","name":"other","schedule":"never"}"#, ctx)?.contains("Unrecognized schedule")

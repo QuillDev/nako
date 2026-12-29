@@ -5,6 +5,7 @@ namespace nako_server
 
 /// Wait briefly after a background update arrives so simultaneous completions bundle into one readout.
 priv const COALESCE_NS: u64 = 600_000_000
+priv const SILENCE_NS: u64 = 1_000_000_000
 /// Keep the live board and history bounded in memory.
 priv const MAX_FLEET: u64 = 32
 priv const MAX_UPDATES: u64 = 80
@@ -28,6 +29,8 @@ pub struct LiveFleetItem {
     pub status: str,
     pub summary: str,
     pub updated_ms: u64,
+    /// The tool it is running now, while it works.
+    pub doing: str = "",
 }
 
 pub struct FleetUpdate {
@@ -45,12 +48,14 @@ pub struct FleetUpdate {
 @derive(std.Json)
 pub struct LiveEntry {
     pub id: u64,
-    /// "owner", "nako", "update", "action", or "fleet"
+    /// "owner", "nako", "update" or "action"
     pub kind: str,
     pub text: str,
     pub session: str = "",
     pub title: str = "",
     pub at_ms: u64 = 0,
+    /// Every thread an update is about.
+    pub sessions: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -64,6 +69,8 @@ pub struct LiveSnapshot {
     pub hearing_text: str = "",
     pub reply_text: str = "",
     pub reply_kind: str = "",
+    /// The threads Nako is talking about right now.
+    pub about: Vec<str> = [],
     pub fleet: Vec<LiveFleetItem> = [],
     pub entries: Vec<LiveEntry> = [],
 }
@@ -106,6 +113,8 @@ pub struct LiveOrchestrator {
     priv speaking_seqs: Vec<u64> = [],
     priv speaking_heard: bool = false,
     priv speaking_text: str = "",
+    /// When the last sound went out, or the reply was finished.
+    priv sound_at: u64 = 0,
     priv last_update_ns: u64 = 0,
     priv next_seq: u64 = 1,
     priv next_entry: u64 = 1,
@@ -190,12 +199,13 @@ priv struct EntryNote {
     text: str,
     session: str = "",
     title: str = "",
+    sessions: Vec<str> = [],
 }
 
 priv fn LiveOrchestrator.push_entry(mut o: LiveOrchestrator, note: EntryNote, at_ms: u64) {
     let trimmed = nako_agent.text.trim(note.text)
     if trimmed == "" { return }
-    o.entries.push(LiveEntry { id: o.next_entry, kind: note.kind.clone(), text: trimmed, session: note.session.clone(), title: note.title.clone(), at_ms })
+    o.entries.push(LiveEntry { id: o.next_entry, kind: note.kind.clone(), text: trimmed, session: note.session.clone(), title: note.title.clone(), at_ms, sessions: note.sessions.clone() })
     o.next_entry += 1
     if o.entries.len() > MAX_ENTRIES {
         let drop = o.entries.len() - MAX_ENTRIES
@@ -203,9 +213,25 @@ priv fn LiveOrchestrator.push_entry(mut o: LiveOrchestrator, note: EntryNote, at
     }
 }
 
-/// Records an action the orchestrator took on a thread (e.g. spawned or steered).
-pub fn LiveOrchestrator.note_action(mut o: LiveOrchestrator, text: str, session: str, title: str, at_ms: u64) {
-    o.push_entry(EntryNote { kind: "action", text: text.clone(), session: session.clone(), title: title.clone() }, at_ms)
+/// Records that Nako started a thread, or passed something on to one.
+pub fn LiveOrchestrator.note_sent(mut o: LiveOrchestrator, session: str, started: bool, title: str, at_ms: u64) {
+    if !o.active || session == "" { return }
+    let name = title.clone()
+    if name == "" && o.fleet.find({ f => f.session == session }) is .Some(f) { name = f.title.clone() }
+    o.push_entry(EntryNote { kind: "action", text: if started { "started" } else { "told" }, session: session.clone(), title: name }, at_ms)
+}
+
+/// Shows what a thread on the board is doing.
+pub fn LiveOrchestrator.set_doing(mut o: LiveOrchestrator, session: str, doing: str) {
+    for f in mut o.fleet { if f.session == session { f.doing = doing.clone() } }
+}
+
+/// Follows status changes that aren't news, like a question answered in its own thread. A finished thread stays finished after it is read.
+pub fn LiveOrchestrator.follow_status(mut o: LiveOrchestrator, now: Map<str, str>) {
+    for f in mut o.fleet {
+        let next = now.lookup(f.session) ?? if f.status == WORKING || f.status == NEEDS_YOU { "idle" } else { f.status.clone() }
+        if next != f.status { f.status = next; f.doing = "" }
+    }
 }
 
 /// Applies a fleet status event from any owner Portal thread.
@@ -249,8 +275,6 @@ pub fn LiveOrchestrator.fleet_event(mut o: LiveOrchestrator, sig: FleetSignal, n
         o.updates = o.updates[drop..].to_vec()
     }
     o.last_update_ns = now_ns
-    let line = if clean_summary != "" { "$clean_title (${sig.status}): $clean_summary" } else { "$clean_title is ${sig.status}" }
-    o.push_entry(EntryNote { kind: "fleet", text: line, session: sig.session.clone(), title: clean_title }, now_ms)
 }
 
 /// Explicitly marks updates as told (e.g. when the owner asked about them in an owner turn and Nako answered).
@@ -304,6 +328,19 @@ pub fn LiveOrchestrator.set_muted(mut o: LiveOrchestrator, muted: bool) {
 pub fn LiveOrchestrator.set_hearing_draft(mut o: LiveOrchestrator, text: str) {
     if !o.active { return }
     o.hearing_text = nako_agent.text.trim(text)
+}
+
+/// The sound so far while the owner is still talking, to show their words early, with what `heard_so_far` needs back.
+pub fn LiveOrchestrator.listen_ahead(mut o: LiveOrchestrator) -> Option<(u64, HeardClip)> {
+    if !o.active || o.muted { return .None }
+    let clip = o.hearing.peek()?
+    .Some((o.next_entry, clip))
+}
+
+/// Shows early words, unless what they belong to was said in the meantime.
+pub fn LiveOrchestrator.heard_so_far(mut o: LiveOrchestrator, since: u64, text: str) {
+    if o.next_entry != since || !o.hearing.is_busy() { return }
+    o.set_hearing_draft(o.hearing.after_held(text))
 }
 
 /// Feeds 48 kHz mono PCM from the owner's microphone.
@@ -425,11 +462,14 @@ pub fn LiveOrchestrator.on_turn_finished(mut o: LiveOrchestrator, outcome: str, 
     o.speaking_round = o.voice.round
     o.speaking_seqs = t.seqs.clone()
     o.speaking_text = clean.clone()
+    o.sound_at = now_ns
     for u in mut o.updates { if t.seqs.contains(u.seq) && u.status == .Speaking { u.round = o.voice.round } }
     let first_session = if t.seqs.len() == 1 { update_session(o.updates, t.seqs[0]) } else { "" }
     let first_title = if t.seqs.len() == 1 { update_title(o.updates, t.seqs[0]) } else { "" }
-    o.push_entry(EntryNote { kind: if t.lane == .Background { "update" } else { "nako" }, text: clean, session: first_session, title: first_title }, now_ms)
+    o.push_entry(EntryNote { kind: if t.lane == .Background { "update" } else { "nako" }, text: clean, session: first_session, title: first_title, sessions: sessions_of(o.updates, t.seqs) }, now_ms)
 }
+
+priv fn sessions_of(updates: Vec<FleetUpdate>, seqs: Vec<u64>) -> Vec<str> { [u.session.clone() for u in updates if seqs.contains(u.seq)] }
 
 priv fn update_session(updates: Vec<FleetUpdate>, seq: u64) -> str {
     for u in updates { if u.seq == seq { return u.session.clone() } }
@@ -445,8 +485,9 @@ priv fn update_title(updates: Vec<FleetUpdate>, seq: u64) -> str {
 pub fn LiveOrchestrator.read_audio(mut o: LiveOrchestrator, now_ns: u64) -> Vec<u8> {
     if !o.active { return [] }
     let pcm = o.voice.read(now_ns)
-    if pcm.len() > 0 { o.speaking_heard = true }
-    if o.speaking_lane.is_some() && o.turn.is_none() && !o.voice.is_speaking(now_ns) {
+    if pcm.len() > 0 { o.speaking_heard = true; o.sound_at = now_ns }
+    // The voice takes a moment to answer, so a short silence is not the end.
+    if o.speaking_lane.is_some() && o.turn.is_none() && !o.voice.is_speaking(now_ns) && now_ns >= o.sound_at + SILENCE_NS {
         if o.speaking_seqs.len() > 0 {
             let line = o.speaking_text.clone()
             for u in mut o.updates {
@@ -484,6 +525,7 @@ pub fn LiveOrchestrator.snapshot(o: LiveOrchestrator, now_ns: u64, audio: Option
         hearing_text: o.hearing_text.clone(),
         reply_text: o.reply_text.clone(),
         reply_kind: o.reply_kind.clone(),
+        about: sessions_of(o.updates, o.speaking_seqs),
         fleet: o.fleet.clone(),
         entries: o.entries.clone(),
     }

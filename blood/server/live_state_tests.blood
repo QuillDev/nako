@@ -137,3 +137,55 @@ test "streaming speech and reply drafts appear in live snapshot and clear on fin
     let snap3 = o.snapshot(2 * SEC + 250_000_000, .None)
     assert snap3.reply_text == "" && snap3.reply_kind == "" && snap3.entries.len() == 2
 }
+
+test "threads being read out stay marked through a short silence, then are told" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "ERP", status: DONE, summary: "All good" }, 2 * SEC, 2000)
+    let _ = o.take_next_turn(3 * SEC)
+    o.on_turn_finished("success", "ERP is done.", 3 * SEC, 3000)
+    o.voice.lines = []
+    o.voice.sound = []
+    let _ = o.read_audio(3 * SEC + 100_000_000)
+    assert o.snapshot(3 * SEC + 500_000_000, .None).about == ["sess-1"]
+    let _ = o.read_audio(5 * SEC)
+    let _ = o.read_audio(7 * SEC)
+    let after = o.snapshot(7 * SEC, .None)
+    assert after.about.len() == 0 && o.updates[0].status == .Told
+    assert after.entries[after.entries.len() - 1].sessions == ["sess-1"]
+}
+
+test "the board follows an answered question but keeps a finished thread after it is read" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "asks", chat: "c1", title: "Merge", status: NEEDS_YOU, summary: "Merge it?" }, 2 * SEC, 2000)
+    o.fleet_event(FleetSignal { session: "ends", chat: "c2", title: "ERP", status: DONE, summary: "All good" }, 2 * SEC, 2000)
+    let now: Map<str, str> = Map.new()
+    now.insert("asks", WORKING.clone())
+    o.follow_status(now)
+    let fleet = o.snapshot(2 * SEC, .None).fleet
+    assert fleet.any({ f => f.session == "asks" && f.status == WORKING }) && fleet.any({ f => f.session == "ends" && f.status == DONE })
+}
+
+test "early words are dropped once something else was said" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    // 600 ms of a loud square wave.
+    let loud: Vec<u8> = []
+    for i in 0..28_800u64 { if i / 60 % 2 == 0 { loud.push(0x40); loud.push(0x1f) } else { loud.push(0xc0); loud.push(0xe0) } }
+    o.feed_mic(loud, 1 * SEC, 1000)
+    let .Some(early) = o.listen_ahead() else { assert false; return }
+    o.heard_so_far(early.0, "check the billing")
+    assert o.snapshot(1 * SEC, .None).hearing_text == "check the billing"
+    o.say_typed("never mind", 2 * SEC, 2000)
+    o.heard_so_far(early.0, "check the billing thread")
+    assert o.snapshot(2 * SEC, .None).hearing_text == ""
+}
+
+test "a spawn result says which thread it reached and whether it is new" {
+    let new = std.json.Value.parse("{\"title\":\"Stripe\",\"brief\":\"x\"}") ?? std.json.Value.Null
+    let old = std.json.Value.parse("{\"to\":\"s1\",\"brief\":\"x\"}") ?? std.json.Value.Null
+    assert sent_thread(new, "{\"session_id\":\"s2\"}") == .Some(("s2", true, "Stripe"))
+    assert sent_thread(old, "{\"session_id\":\"s1\"}") == .Some(("s1", false, ""))
+    assert sent_thread(new, "{\"error\":\"no\"}") is .None
+}

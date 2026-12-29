@@ -304,12 +304,17 @@ priv fn recording_row(s: State, mut v: ui.View<Msg>) needs { Theme } {
     dot_in(mut v, "dot", DANGER, 7.0)
     let rest = s.speech.secs % 60
     words_in(mut v, "time", "${s.speech.secs / 60}:${if rest < 10 { "0" } else { "" }}$rest", 11.0, SANS_MEDIUM, TEXT)
+    draw_voice_bars(mut v, s.speech.level, s.speech.falling, MUTED)
+}
+
+/// Bars that move with a voice at `level`, from 0 to 1.
+pub fn draw_voice_bars(mut v: ui.View<Msg>, level: f32, falling: bool, rgb: u32) needs { Theme } {
     v.row("wave", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 2.0, align: .Center }) { mut v =>
         let heights: [f32; 18] = [4.0, 9.0, 5.0, 16.0, 26.0, 12.0, 21.0, 7.0, 4.0, 5.0, 12.0, 19.0, 28.0, 16.0, 7.0, 14.0, 5.0, 4.0]
         // Quick to rise and slower to fall.
-        let motion = ui.motion.Spring { duration: if s.speech.falling { 0.3 } else { 0.1 }, bounce: 0.0 }
+        let motion = ui.motion.Spring { duration: if falling { 0.3 } else { 0.1 }, bounce: 0.0 }
         for i in 0..18u64 {
-            v.rect("bar-$i", ui.Box { w: .Fixed(2.0), h: .Fixed(2.0 + (s.speech.level * heights[i]).round()), style: v.style(ui.Style { bg: ink(MUTED), radius: 1.0, transition: .Curve(motion) }) })
+            v.rect("bar-$i", ui.Box { w: .Fixed(2.0), h: .Fixed(2.0 + (level * heights[i]).round()), style: v.style(ui.Style { bg: ink(rgb), radius: 1.0, transition: .Curve(motion) }) })
             v.spring_size()
         }
     }

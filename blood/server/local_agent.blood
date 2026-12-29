@@ -506,7 +506,10 @@ priv fn settle(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chann
                 if live.with.round != "" { let said = std.mem.take(mut live.with.round); send_text(mut live, mut news, said) }
                 news.push(AgentEvent.Tool { session: session.clone(), tool: LiveTool { id: call.id.clone(), name: call.name.clone(), context: if private { "" } else { tool_summary(call.arguments) }, state: "running" } })
             }
-            .ToolFinished { call, failed, .. } => {
+            .ToolFinished { call, failed, content } => {
+                if !failed && is_live_voice_chat(live.with.chat) && call.name.ends_with("spawn_thread") && sent_thread(call.arguments, content) is .Some(sent) {
+                    news.push(AgentEvent.LiveSent { session: sent.0.clone(), started: sent.1, title: sent.2.clone() })
+                }
                 live.with.reply_id = new_id()
                 news.push(AgentEvent.Tool { session: session.clone(), tool: LiveTool { id: call.id.clone(), name: call.name.clone(), context: if private { "" } else { tool_summary(call.arguments) }, state: if failed { "failed" } else { "done" } } })
             }

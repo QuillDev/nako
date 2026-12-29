@@ -157,6 +157,8 @@ pub enum News {
     Screen { name: str, shot: Pixels },
     Viewed { name: str, seen: Seen },
     LiveVoice { snap: Option<LiveSnapshot>, error: str },
+    /// How loud a live conversation is now, from 0 to 1.
+    LiveLevel(f32),
     /// The viewer lost its desktop and is opening it again.
     ViewLost { name: str },
     ViewFailed { name: str, error: str },

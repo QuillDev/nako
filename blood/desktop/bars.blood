@@ -5,7 +5,7 @@ namespace nako_desktop
 priv fn barred(s: State) -> Vec<ui.Id> {
     let root = ui.Id.root().child("all").child("root")
     let out: Vec<ui.Id> = []
-    if s.tab == "requests" || s.tab == "desktops" { out.push(root.child("page").child("scroll-${s.tab}")) } else if s.tab.len() > 0 { out.push(root.child("settings").child("body").child("page-${s.tab}")) } else {
+    if s.tab == "live" { out.push(live_scroll_id()); out.push(live_board_id()) } else if s.tab == "requests" || s.tab == "desktops" { out.push(root.child("page").child("scroll-${s.tab}")) } else if s.tab.len() > 0 { out.push(root.child("settings").child("body").child("page-${s.tab}")) } else {
         out.push(transcript_id())
         out.push(mini_id())
         out.push(threads_id())

@@ -111,10 +111,9 @@ priv fn new_job(args: std.json.Value, now: i64, ctx: nako_agent.tools.ToolContex
     let skills = if json_has(args, "skills") { json_get(args, "skills") } else { json_list([]) }
     let first: std.json.Value = match skills.at_view(0) { .Some(s) => s.to_owned(), .None => .Null }
     let off: std.json.Value = .Bool { value: false }
-    let none = json_list([])
     let job = json_object(
         ["skill", "preset", "base_url", "script", "monitor_script", "no_agent", "context_from", "timezone", "deliver", "failure_deliver", "attach_to_session", "enabled_toolsets", "workdir"],
-        [first, .Null, .Null, .Null, .Null, off.clone(), none.clone(), .Null, json_str("origin"), .Null, off.clone(), none.clone(), .Null],
+        [first, .Null, .Null, .Null, .Null, off.clone(), json_list([]), .Null, json_str("origin"), .Null, off.clone(), .Null, .Null],
     )
     for key in "preset script monitor_script no_agent context_from timezone deliver failure_deliver attach_to_session enabled_toolsets workdir".split(" ") {
         if json_has(args, key) { job = json_with(job, key, json_get(args, key)) }

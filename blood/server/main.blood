@@ -363,7 +363,7 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
         if setup.local.is_some() { crew.push_linear(fork { keep_local(realm, setup.local, setup.held, setup.port, setup.token) }) }
         if loads_nakopass(setup.site) { crew.push_linear(fork { keep_desktops(realm, setup.site) }) }
-        prepare_speech(realm)
+        prepare_speech(realm, setup.site.hex)
         hearing.join_ok()
         sending.join_ok()
         asking.join_ok()

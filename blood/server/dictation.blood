@@ -1,8 +1,9 @@
-/// Speech to text through Hex, a local program this server starts on first use and talks to over loopback HTTP.
+/// Speech to text through Hex, a local program this server starts on first use. Blood Hex is asked over a Unix socket, Hex 3 over loopback HTTP.
 /// Routes run on worker threads. One task owns the program, another gets models ready, and the main thread saves settings.
 namespace nako_server
 
-pub struct HexCommand { priv words: Vec<str>, priv env: Vec<str> }
+/// `models` is the folder Blood Hex loads models from. Empty for Hex 3, which manages its own.
+pub struct HexCommand { priv words: Vec<str>, priv env: Vec<str>, priv models: str = "" }
 
 @derive(std.Json)
 pub struct SpeechSettings { enabled: bool = false, model: str = "cohere_transcribe", language: str = "en" }
@@ -25,7 +26,8 @@ priv struct SpeechUpdate { enabled: Option<bool>, model: Option<str>, language: 
 @derive(std.Json)
 priv struct Transcript { transcript: str, @std.Json(rename: "durationMs") duration_ms: f64 }
 
-priv struct Hex { url: str, token: str }
+/// Blood Hex has a `folder` with its socket and the one `model` it loaded. Hex 3 has a `url` and `token`.
+priv struct Hex { url: str = "", token: str = "", folder: str = "", model: str = "" }
 
 /// Getting one model ready. A new `round` replaces the one before it.
 priv struct Preparing { round: u64 = 0, model: str = "", language: str = "", status: str = "idle", progress: Option<f64> = .None, error: Option<str> = .None }
@@ -57,13 +59,21 @@ priv struct Spoken { id: str, session: str, text: str, files: Vec<Upload>, sound
 
 priv struct HexTrouble { why: str }
 
-/// `given` is a full command line. Without one, `hex` is looked up in PATH and ~/.local/bin.
+/// `given` is a full command line for Hex 3. Without one, `blood-hex` and then `hex` are looked up in PATH and ~/.local/bin.
 pub fn HexCommand.find(given: str, user_home: str, env: Vec<str>) -> Option<HexCommand> needs { std.sys.Fs } fails { BadCommand } {
     if given != "" { return .Some(HexCommand { words: command_words(given, user_home)?, env: env.clone() }) }
-    let path = program_path("hex", env) ?? "$user_home/.local/bin/hex"
+    if installed_program("blood-hex", user_home, env) is .Some(path) {
+        return .Some(HexCommand { words: [path.clone(), "--db", ":memory:", "--headless-daemon", "--socket"], env: env.clone(), models: "$user_home/.local/share/hex/models" })
+    }
+    let path = installed_program("hex", user_home, env) ?? return .None
+    .Some(HexCommand { words: [path, "service", "--embedded"], env: env.clone() })
+}
+
+priv fn installed_program(name: str, user_home: str, env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let path = program_path(name, env) ?? "$user_home/.local/bin/$name"
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
     if !(st.kind is .File) || (st.mode & 0o111) == 0 { return .None }
-    .Some(HexCommand { words: [path, "service", "--embedded"], env: env.clone() })
+    .Some(path)
 }
 
 priv fn is_closing(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => r.speech.closing } }
@@ -111,12 +121,18 @@ pub fn keep_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<H
     let set = command.clone() ?? return
     while !is_closing(realm) {
         if !realm.with_mutex({ mut r => r.speech.starting }) { std.sys.Clock.sleep(std.time.millis(25)); continue }
-        let why = try { run_hex(realm, set)?; "" } catch {
+        let why = try { if set.models == "" { run_hex(realm, set)? } else { run_blood_hex(realm, set)? }; "" } catch {
             HexTrouble { why } => why,
             BadCommand { why } => why,
             std.sys.IoError { kind, .. } => "can't run ${set.words[0]}: ${kind.message()}",
         }
-        realm.with_mutex { mut r => r.speech.hex = .None; r.speech.models = .None; r.speech.starting = false; r.speech.start_error = why.clone() }
+        realm.with_mutex { mut r =>
+            r.speech.hex = .None
+            r.speech.models = .None
+            // Blood Hex ends without trouble when another model is wanted, and `starting` is that request.
+            if why != "" { r.speech.starting = false }
+            r.speech.start_error = why.clone()
+        }
     }
 }
 
@@ -167,9 +183,131 @@ priv fn run_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCommand) 
     let _ = child.wait_within(1_000_000_000)?
 }
 
+// Blood Hex
+
+priv struct ModelFile { id: str, name: str, file: str }
+
+priv fn model_files() -> Vec<ModelFile> {
+    [
+        ModelFile { id: "parakeet_unified_en", name: "Parakeet Unified English", file: "parakeet-unified-en-0.6b-Q8_0.gguf" },
+        ModelFile { id: "parakeet_v2", name: "Parakeet v2", file: "parakeet-tdt-0.6b-v2-Q8_0.gguf" },
+        ModelFile { id: "parakeet_v3", name: "Parakeet v3", file: "parakeet-tdt-0.6b-v3-Q8_0.gguf" },
+        ModelFile { id: "cohere_transcribe", name: "Cohere Transcribe", file: "cohere-transcribe-03-2026-Q8_0.gguf" },
+        ModelFile { id: "cohere_transcribe_2", name: "Cohere Transcribe 2", file: "cohere-transcribe-2.0-Q8_0.gguf" },
+        ModelFile { id: "cohere_transcribe_2_nano", name: "Cohere Transcribe 2 Nano", file: "cohere-transcribe-2.0-nano-Q8_0.gguf" },
+    ]
+}
+
+/// The models already on disk. Blood Hex can't download one without its window.
+priv fn models_on_disk(folder: str) -> Vec<SpeechModel> needs { std.sys.Fs } {
+    let out: Vec<SpeechModel> = []
+    for m in model_files() {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$folder/${m.file}")) ?? continue
+        if st.kind is .File { out.push(SpeechModel { id: m.id.clone(), name: m.name.clone(), installed: true, verified: true, download_bytes: 0, detects: false, languages: ["en"] }) }
+    }
+    out
+}
+
+/// Runs Blood Hex with the chosen model until another one is asked for or the server stops.
+priv fn run_blood_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCommand) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HexTrouble, BadCommand, std.sys.IoError } {
+    let model = realm.with_mutex { mut r => r.speech.settings.model.clone() }
+    let files = model_files()
+    let at = files.find_index({ m => m.id == model }) ?? fail HexTrouble { why: "Blood Hex doesn't have the model $model" }
+    let runtime = env_in(set.env, "XDG_RUNTIME_DIR")
+    let folder = "${if runtime == "" { "/tmp" } else { runtime }}/nako-hex-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+    // It doesn't notice this server dying, so the kernel ends it.
+    let cmd = std.sys.command(program_path("setpriv", set.env)?)
+    for word in ["--pdeathsig", "KILL"] { std.sys.arg(mut cmd, word) }
+    for word in set.words { std.sys.arg(mut cmd, word) }
+    std.sys.arg(mut cmd, "$folder/socket")
+    let env = [v.clone() for v in set.env if !v.starts_with("DISPLAY=") && !v.starts_with("WAYLAND_DISPLAY=") && !v.starts_with("BLOOD_HEX_")]
+    for v in ["BLOOD_HEX_HOME=$folder", "BLOOD_HEX_MODEL=${set.models}/${files[at].file}", "BLOOD_HEX_NO_DIALOG=1", "BLOOD_HEX_SILENT=1"] { env.push(v.clone()) }
+    cmd.env = .Some(env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let deadline = std.sys.Clock.now() + START_NS
+    let printed = std.bytes.Bytes.new()
+    let ready = false
+    while !is_closing(realm) {
+        let got = try { child.read_stdout_within(mut printed, 100_000_000)? } catch {
+            std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }; 1 }
+        }
+        if got == 0 { fail HexTrouble { why: "Blood Hex stopped" } }
+        if ready {
+            printed.clear()
+            if realm.with_mutex({ mut r => r.speech.hex.is_none() }) { return }
+        } else if std.text.from_utf8_lossy(printed.view_of()).contains("daemon ready:") {
+            ready = true
+            realm.with_mutex { mut r => r.speech.hex = .Some(Hex { folder: folder.clone(), model: model.clone() }); r.speech.starting = false }
+        } else if std.sys.Clock.now() >= deadline { fail HexTrouble { why: "Blood Hex took too long to start" } }
+    }
+}
+
+/// The words in Blood Hex's answer, `ok 512ms Some words`.
+priv fn heard_words(answer: str) -> str fails { HexTrouble } {
+    let line = nako_agent.text.trim(answer)
+    if !line.starts_with("ok ") { fail HexTrouble { why: if line.starts_with("err ") { "Blood Hex couldn't transcribe the recording" } else { "Blood Hex didn't answer" } } }
+    let rest = line[3..].clone()
+    let space = rest.find(" ") ?? return ""
+    nako_agent.text.trim(rest[space..])
+}
+
+priv fn ask_blood_hex(folder: str, audio: [u8]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { HexTrouble } {
+    let clip = "$folder/clip.wav"
+    defer { let _ = (try std.sys.Fs.remove(clip)).ok() }
+    let got = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(clip), .CreateNew, 0o600)?
+        let wrote = try std.sys.Fs.write_all(file, audio)
+        std.sys.Fs.close_quiet(move file)
+        wrote?
+        let conn = provide { std.sys.Unix.Live } { std.sys.Unix.connect("$folder/socket")? }
+        defer std.sys.Net.close_quiet(move conn)
+        std.sys.Net.send(conn, std.bytes.of_str("transcribe $clip\n"))?
+        std.sys.Net.set_nonblocking(conn, true)?
+        let until = std.sys.Clock.now() + 120_000_000_000
+        while true {
+            let n = try { std.sys.Net.recv_upto(conn, mut got, 65_536)? } catch {
+                std.sys.IoError { kind, path } => {
+                    if !(kind is .WouldBlock) || std.sys.Clock.now() > until { fail std.sys.IoError { kind, path } }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+            }
+            if n == 0 { break }
+        }
+    } catch { std.sys.IoError { .. } => fail HexTrouble { why: "Blood Hex didn't answer" } }
+    heard_words(std.text.from_utf8_lossy(got.view_of()))?
+}
+
+/// How long a WAV recording lasts, from the bytes per second in its header.
+priv fn wav_ms(b: [u8]) -> f64 {
+    let rate = b[28].to_u64() + b[29].to_u64() * 256 + b[30].to_u64() * 65_536 + b[31].to_u64() * 16_777_216
+    if rate == 0 { 0.0 } else { ((b.len() - 44) * 1000 / rate).to_f64() }
+}
+
+/// Half a second of silence, which makes Blood Hex load its model.
+priv fn silent_wav() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("RIFF") { out.push(b) }
+    for b in [164u8, 62, 0, 0] { out.push(b) }
+    for b in std.bytes.of_str("WAVEfmt ") { out.push(b) }
+    for b in [16u8, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0] { out.push(b) }
+    for b in std.bytes.of_str("data") { out.push(b) }
+    for b in [128u8, 62, 0, 0] { out.push(b) }
+    for _ in 0..16_000 { out.push(0) }
+    out
+}
+
 /// The running Hex, started if need be.
 priv fn need_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Hex needs { std.sys.Clock } fails { HexTrouble } {
     let running: Option<Hex> = realm.with_mutex { mut r =>
+        // Blood Hex holds one model, so another choice needs a new one.
+        if r.speech.hex is .Some(h) && h.folder != "" && h.model != r.speech.settings.model { r.speech.hex = .None }
         if r.speech.hex.is_none() && !r.speech.starting { r.speech.starting = true; r.speech.start_error = "" }
         r.speech.hex.clone()
     }
@@ -209,7 +347,8 @@ priv fn read_model(v: std.json.Value) -> Option<SpeechModel> {
     })
 }
 
-priv fn speech_models(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<SpeechModel> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { HexTrouble } {
+priv fn speech_models(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> Vec<SpeechModel> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { HexTrouble } {
+    if command is .Some(set) && set.models != "" { return models_on_disk(set.models) }
     let known: Option<Vec<SpeechModel>> = realm.with_mutex { mut r => r.speech.models.clone() }
     if known is .Some(all) { return all.clone() }
     let hex = need_hex(realm)?
@@ -296,7 +435,7 @@ priv fn hex_message(body: std.json.Value, otherwise: str) -> str {
 }
 
 /// Gets models ready one at a time, until the server stops.
-pub fn prepare_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+pub fn prepare_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let done: u64 = 0
     while !is_closing(realm) {
         let job = realm.with_mutex { mut r => r.speech.prep.clone() }
@@ -309,7 +448,10 @@ pub fn prepare_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std
         defer std.tasks.CancelSource.close(move over)
         let trouble = scope {
             let watcher = fork { watch_round(realm, job.round, call, over) }
-            let why = try { prepare_model(realm, job, call.token())?; "" } catch { HexTrouble { why } => why }
+            let why = try {
+                if command is .Some(set) && set.models != "" { let _ = transcribe_queued(realm, command, silent_wav())? } else { prepare_model(realm, job, call.token())? }
+                ""
+            } catch { HexTrouble { why } => why, Refused { message, .. } => message }
             over.cancel()
             watcher.join_ok()
             why
@@ -323,13 +465,13 @@ pub fn prepare_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std
 
 // Routes
 
-priv fn speech_state(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, with_models: bool) -> SpeechState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+priv fn speech_state(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, with_models: bool) -> SpeechState needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     let settings = realm.with_mutex { mut r => r.speech.settings.clone() }
     let state = SpeechState { settings: settings.clone(), available: command.is_some(), status: "idle", progress: .None, error: .None, models: .None }
     if command.is_none() { return state }
     let models: Vec<SpeechModel> = []
     if with_models || settings.enabled {
-        models = try { speech_models(realm)? } catch { HexTrouble { why } => return SpeechState { status: "error", error: .Some(why), ..state } }
+        models = try { speech_models(realm, command)? } catch { HexTrouble { why } => return SpeechState { status: "error", error: .Some(why), ..state } }
     }
     let prep = realm.with_mutex { mut r => r.speech.prep.clone() }
     if prep.status != "idle" && prep.model == settings.model && prep.language == settings.language {
@@ -368,7 +510,7 @@ priv fn save_settings(realm: std.sync.Shared<std.sync.Mutex<Realm>>, next: Speec
 }
 
 priv fn update_speech(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> SpeechState
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     let wrong = "Invalid dictation settings"
     let body = read_body<SpeechUpdate>(req, wrong)?
@@ -376,7 +518,7 @@ priv fn update_speech(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<R
     if !(raw is .Object { .. }) { fail refuse(wrong) }
     refuse_null(raw, ["enabled", "model", "language", "prepare"], wrong)?
     if command.is_none() { fail refuse("Hex is not installed on this server") }
-    let models = try { speech_models(realm)? } catch { HexTrouble { why } => fail Refused { status: 500, message: why } }
+    let models = try { speech_models(realm, command)? } catch { HexTrouble { why } => fail Refused { status: 500, message: why } }
     let old = realm.with_mutex { mut r => r.speech.settings.clone() }
     let next = old.clone()
     next.enabled = body.enabled ?? old.enabled
@@ -408,7 +550,7 @@ priv fn update_speech(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<R
 priv fn is_wav(b: [u8]) -> bool { b.len() >= 44 && std.bytes.eq(b[0..4], std.bytes.of_str("RIFF")) && std.bytes.eq(b[8..12], std.bytes.of_str("WAVE")) }
 
 priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, audio: [u8]) -> Transcript
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused, HexTrouble }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused, HexTrouble }
 {
     if command.is_none() { fail refuse("Hex is not installed on this server") }
     let settings = realm.with_mutex { mut r => r.speech.settings.clone() }
@@ -416,6 +558,7 @@ priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: 
     if audio.len() == 0 { fail refuse("No audio recorded") }
     if !is_wav(audio) { fail refuse("Expected WAV audio") }
     let hex = need_hex(realm)?
+    if hex.folder != "" { return Transcript { transcript: ask_blood_hex(hex.folder, audio)?, duration_ms: wav_ms(audio) } }
     let url = "${hex.url}/transcriptions?model="
     std.url.encode_component(mut url, settings.model)
     url.push("&language=")
@@ -434,7 +577,7 @@ priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: 
 
 /// Hex hears one clip at a time. A few more wait their turn.
 priv fn transcribe_in_turn(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> Transcript
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     let kind = std.text.ascii_lower_str(nako_agent.text.trim((req.header("Content-Type") ?? "").split(";")[0]))
     if kind != "audio/wav" && kind != "audio/wave" && kind != "audio/x-wav" { fail refuse("Expected audio/wav body") }
@@ -443,7 +586,7 @@ priv fn transcribe_in_turn(req: http.Request, realm: std.sync.Shared<std.sync.Mu
 }
 
 pub fn transcribe_queued(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, audio: [u8]) -> Transcript
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     let given: Option<u64> = realm.with_mutex { mut r =>
         if r.speech.clips >= MAX_CLIPS { Option<u64>.None } else {
@@ -464,7 +607,7 @@ pub fn transcribe_queued(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command:
 }
 
 pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     match route {
         .UpdateDictation => json_reply(update_speech(req, realm, site.hex)?),
@@ -508,7 +651,7 @@ pub fn take_spoken(route: Route, req: http.Request, line: std.sync.Channel<PeerW
 }
 
 /// Sends recordings as words, one at a time, until the server stops.
-pub fn keep_spoken(realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+pub fn keep_spoken(realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     while !is_closing(realm) {
         let waiting = realm.with_mutex { mut r => std.mem.replace(mut r.speech.spoken, []) }
         if waiting.len() == 0 { std.sys.Clock.sleep(std.time.millis(25)); continue }
@@ -521,7 +664,7 @@ pub fn keep_spoken(realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync
     }
 }
 
-priv fn send_spoken(one: Spoken, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) -> (str, Option<i64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+priv fn send_spoken(one: Spoken, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) -> (str, Option<i64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
     let words = transcribe_queued(realm, site.hex, one.sound)?.transcript
     if words == "" { fail refuse("No speech detected") }
     let text = if one.text == "" { words } else { "${one.text} $words" }

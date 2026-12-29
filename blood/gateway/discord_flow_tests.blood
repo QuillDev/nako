@@ -171,6 +171,13 @@ test "losing access before a reply, or while it waits out a rate limit, stops it
     assert gone.0.len() == 0 && gone.1.len() == 0
 }
 
+test "Discord skips a standalone NO_REPLY but posts an answer that mentions it" {
+    let quiet = post_done("owner-channel", "success", " \nNO_REPLY\n", 9, false)
+    assert quiet.0.len() == 0 && quiet.1.len() == 0
+    let answer = post_done("owner-channel", "success", "NO_REPLY is a marker", 9, false)
+    assert answer.0 == ["7001: NO_REPLY is a marker"]
+}
+
 test "only the owner's own DM sees why a turn failed, and no reply shows a file's path" {
     let shared = post_done("owner-channel", "failure", "secret reason", 9, false)
     assert shared.0 == ["7001: $TURN_FAILED_NOTE"] && shared.1 == ["failed: secret reason"]

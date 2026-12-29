@@ -622,7 +622,7 @@ priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: Stat
     for ask in std.mem.replace(mut s.view_asks, []) { let _ = l.views.send(ask.clone()) }
     poll_wake(mut s)
     for ask in std.mem.replace(mut s.voice_asks, []) { let _ = l.voice.send(ask.clone()) }
-    if s.near_top && !s.loading_older && !s.keep_place && s.error.len() == 0 && !s.stale {
+    if s.near_top && !s.loading_older && !s.keep_place && (s.error.len() == 0 || s.error != s.older_error) && !s.stale {
         ask_all(l.asks, l.pages, act(mut s, .Older))
         if s.loading_older { changed = true }
     }

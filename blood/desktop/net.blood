@@ -85,6 +85,7 @@ pub enum News {
     MiniOpened { page: Page, since: Option<i64> },
     MiniNotOpened { session: str, error: str },
     Older { page: Page, before: i64 },
+    NotOlder { session: str, error: str },
     Found { query: str, hits: Vec<SearchHit> },
     Frame { frame: Frame },
     Linked { linked: bool },
@@ -451,8 +452,13 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                     .Err(e) => .Some(News.MiniNotOpened { session: session.clone(), error: e.message }),
                 }
             },
-            .Older { session, before } =>
-                .Some(News.Older { page: read<Page>(server, "/api/sessions/${segment(session)}?paging=1&before=$before")?, before }),
+            .Older { session, before } => {
+                let got = try read<Page>(server, "/api/sessions/${segment(session)}?paging=1&before=$before")
+                match move got {
+                    .Ok(page) => .Some(News.Older { page, before }),
+                    .Err(e) => .Some(News.NotOlder { session: session.clone(), error: e.message }),
+                }
+            },
             .Search { query } =>
                 .Some(News.Found { query: query.clone(), hits: read<Vec<SearchHit>>(server, "/api/search?q=${segment(query)}")? }),
             .Send { session, id, text, files, voice } => {

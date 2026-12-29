@@ -53,6 +53,11 @@ pub enum ViewAsk {
     /// Whether the window went out of sight or came back.
     Hide(bool),
     Close,
+    LiveStart,
+    LiveStop,
+    LiveMute,
+    LiveSay(str),
+    LiveInterrupt,
 }
 
 /// The picture key for the viewer's screen. Desktop names can't hold a space.
@@ -74,6 +79,8 @@ pub struct Watching {
     signing_in: str = "", pointer: str = "", command: str = "", n: u64 = 0, live: bool = false, frame_at: u64 = 0, has_dive: bool = false, sound: Option<str> = .None, trouble: str = "", last: str = "",
     /// Whether a call is on, how it stands, which one it is, and what the microphone picked up since the last request.
     calling: bool = false, call: CallState = CallState {}, calls: u64 = 0, deadline: u64 = 0, mic: Vec<u8> = [],
+    /// Live Voice Orchestrator mode (reuses the same duplex mic/speaker call channel).
+    pub live_voice: bool = false, live_started: bool = false, live_muted: bool = false, live_typed: str = "", live_interrupt: bool = false, live_err: str = "", live_last: str = "",
     hidden: bool = false,
     /// Whether this app can play a hosted desktop's video and a personal computer's, whether video shows this one, and whether it just stopped.
     pub plays: bool = false, pub plays_own: bool = false, pub video: bool = false, pub lost: bool = false,
@@ -102,11 +109,27 @@ priv fn call_failed(mut w: Watching, calls: std.sync.Channel<CallAsk>, why: str)
     w.last = ""
 }
 
+priv fn stop_live_client(server: Server, mut w: Watching, calls: std.sync.Channel<CallAsk>, remote: bool) needs { Wire, std.sys.Clock } {
+    if !w.live_voice { return }
+    if w.calling { let _ = calls.send(CallAsk.End) }
+    w.calling = false
+    w.call = CallState {}
+    w.mic = []
+    if remote && w.live_started { let _ = try call(server, http.ClientRequest.post("${server.url}/api/live/stop").with_json_body("{}")) }
+    w.live_voice = false
+    w.live_started = false
+    w.live_muted = false
+    w.live_typed = ""
+    w.live_interrupt = false
+    w.live_err = ""
+    w.live_last = ""
+}
+
 priv fn stop_watching(server: Server, mut w: Watching, calls: std.sync.Channel<CallAsk>) needs { Wire, std.sys.Clock } {
     hang_up(mut w, calls)
     let stop = if w.machine.len() == 0 && w.command == STOP { ",\"stop\":true" } else { "" }
     if w.ticket.len() > 0 { let _ = try view_call(server, w, "{\"action\":\"close\",\"ticket\":${std.json.encode<str>(w.ticket)}$stop}") }
-    w = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own }
+    w = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own, live_voice: w.live_voice, live_started: w.live_started, live_muted: w.live_muted, live_typed: w.live_typed.clone(), live_interrupt: w.live_interrupt, live_err: w.live_err.clone(), live_last: w.live_last.clone() }
 }
 
 /// What the viewer opens again after, as when the server restarts or someone else had the desktop.
@@ -134,6 +157,7 @@ priv fn take_ask(server: Server, mut w: Watching, ask: ViewAsk, calls: std.sync.
             if command == STOP { hang_up(mut w, calls) }
         },
         .Call => if !w.calling {
+            if w.live_voice { stop_live_client(server, mut w, calls, true) }
             w.calls += 1
             w.trouble = ""
             w.last = ""
@@ -141,6 +165,26 @@ priv fn take_ask(server: Server, mut w: Watching, ask: ViewAsk, calls: std.sync.
             w.deadline = std.sys.Clock.now() + CALL_WAIT_NS
             let _ = calls.send(CallAsk.Start { id: w.calls })
         },
+        .LiveStart => {
+            if w.calling && !w.live_voice { hang_up(mut w, calls) }
+            if !w.live_voice {
+                w.live_voice = true
+                w.live_started = false
+                w.live_muted = false
+                w.live_typed = ""
+                w.live_interrupt = false
+                w.live_err = ""
+                w.live_last = ""
+                w.calls += 1
+                w.calling = true
+                w.mic = []
+                let _ = calls.send(CallAsk.Start { id: w.calls })
+            }
+        },
+        .LiveStop => stop_live_client(server, mut w, calls, true),
+        .LiveMute => if w.live_voice { w.live_muted = !w.live_muted; w.mic = [] },
+        .LiveSay(text) => if w.live_voice { w.live_typed = text.clone() },
+        .LiveInterrupt => if w.live_voice { w.live_interrupt = true },
         .Hide(hidden) => {
             w.hidden = hidden
             if !hidden || w.name.len() == 0 { return }
@@ -159,10 +203,69 @@ priv fn take_ask(server: Server, mut w: Watching, ask: ViewAsk, calls: std.sync.
 priv fn listen(mut w: Watching, calls: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) {
     while heard.try_recv() is .Ok(item) {
         match item {
-            .Sound { id, pcm } => if w.calling && w.calls == id && !w.call.muted { w.mic.append_move(pcm.clone()) },
-            .Lost { id, error } => if w.calling && w.calls == id { call_failed(mut w, calls, error) },
+            .Sound { id, pcm } => if w.calling && w.calls == id && !w.call.muted && !w.live_muted { w.mic.append_move(pcm.clone()) },
+            .Lost { id, error } => if w.calling && w.calls == id {
+                if w.live_voice {
+                    // Keep live voice running in text+playback mode if mic isn't available.
+                    w.calling = false
+                    w.live_err = error.clone()
+                    w.mic = []
+                } else {
+                    call_failed(mut w, calls, error)
+                }
+            },
         }
     }
+}
+
+priv fn live_round(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, mut w: Watching, calls: std.sync.Channel<CallAsk>, news: std.sync.Channel<News>)
+    needs { Wire, std.sys.Clock }
+{
+    let raw = if !w.live_started {
+        try { call(server, http.ClientRequest.post("${server.url}/api/live/start").with_json_body("{}"))? } catch {
+            Refused { message, .. } => {
+                stop_live_client(server, mut w, calls, false)
+                tell(line, server, news, News.LiveVoice { snap: .None, error: message })
+                return
+            }
+        }
+    } else {
+        let heard = std.mem.replace(mut w.mic, [])
+        let from = if heard.len() > MOST_SOUND { heard.len() - MOST_SOUND } else { 0 }
+        let body = "{\"muted\":${if w.live_muted { "true" } else { "false" }}"
+        if !w.live_muted && heard.len() > from { body.push(",\"pcm\":\"${std.enc.base64_str(heard[from..heard.len()], .Standard)}\"") }
+        let typed = std.mem.replace(mut w.live_typed, "")
+        if typed.len() > 0 { body.push(",\"typed\":${std.json.encode<str>(typed)}") }
+        if std.mem.replace(mut w.live_interrupt, false) { body.push(",\"interrupt\":true") }
+        body.push("}")
+        try { call(server, http.ClientRequest.post("${server.url}/api/live/poll").with_json_body(body))? } catch {
+            Refused { message, .. } => {
+                w.wait_ns = 500_000_000
+                tell(line, server, news, News.LiveVoice { snap: .None, error: message })
+                return
+            }
+        }
+    }
+    w.live_started = true
+    let parsed = (try std.json.decode<LiveSnapshot>(raw)).ok()
+    let .Some(snap) = parsed else { w.wait_ns = 250_000_000; return }
+    if snap.audio is .Some(b64) && b64.len() > 0 {
+        if (try std.enc.base64_decode_vec(b64, .Standard)).ok() is .Some(pcm) && pcm.len() > 0 {
+            let _ = calls.send(CallAsk.Play(pcm))
+        }
+    }
+    if !snap.active {
+        stop_live_client(server, mut w, calls, false)
+        tell(line, server, news, News.LiveVoice { snap: .Some(snap), error: "" })
+        return
+    }
+    let clean = LiveSnapshot { audio: .None, ..snap.clone() }
+    let mark = "${std.json.encode(clean)} ${w.live_err}"
+    if mark != w.live_last {
+        w.live_last = mark
+        tell(line, server, news, News.LiveVoice { snap: .Some(clean), error: w.live_err.clone() })
+    }
+    w.wait_ns = if w.hidden { 500_000_000 } else { 60_000_000 }
 }
 
 /// The Dive command to send now, or none. During a call every request carries sound.
@@ -270,9 +373,11 @@ pub fn view_round(line: std.sync.Shared<std.sync.Mutex<Server>>, mut server: Ser
     if now.turn != server.turn {
         // The old login can still close what it was watching.
         if w.name.len() == 0 || w.ticket.len() > 0 { stop_watching(server, mut w, calls) }
+        if w.live_voice { stop_live_client(server, mut w, calls, true) }
         server = now
     }
     listen(mut w, calls, heard)
+    if w.live_voice { live_round(line, server, mut w, calls, news) }
     if w.name.len() == 0 { return }
     // Nothing opens out of sight.
     if w.hidden && w.ticket.len() == 0 { w.wait_ns = 2_000_000_000; return }
@@ -296,13 +401,13 @@ pub fn answer_views(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
     let shown: str = ""
     let broken = false
     loop {
-        if w.name.len() == 0 {
+        if w.name.len() == 0 && !w.live_voice {
             let .Some(ask) = (try asks.recv()).ok() else { return }
             take_ask(server, mut w, ask, calls)
         } else {
             match asks.recv_timeout(w.wait_ns) {
                 .Ok(ask) => take_ask(server, mut w, ask, calls),
-                .Err(why) => if why is .Closed { stop_watching(server, mut w, calls); return },
+                .Err(why) => if why is .Closed { stop_live_client(server, mut w, calls, true); stop_watching(server, mut w, calls); return },
             }
         }
         while said.try_recv() is .Ok(item) {

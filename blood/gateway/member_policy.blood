@@ -8,7 +8,7 @@ priv const MEMBER_SCOPE: str = "member"
 pub fn is_guest_plan(p: TurnPlan) -> bool { match p.who { .Team { who } => who.scope == MEMBER_SCOPE && !who.team_workspace, _ => false } }
 
 /// A chat a member writes in as usual, private Google chats included. Private desktops have rules of their own.
-priv fn is_plain_chat(chat: str) -> bool { chat != "" && chat != "inbox" && !["machine-", "skydive-"].any({ start => chat.starts_with(start) }) }
+priv fn is_plain_chat(chat: str) -> bool { chat != "" && chat != "inbox" && !["machine-", "skydive-", "live-voice-"].any({ start => chat.starts_with(start) }) }
 
 priv fn check_member_row(s: nako_agent.db.Session, requester: str) needs { sql.Db } fails { sql.Error, Refused } {
     let gone = Refused { why: "Member chat unavailable" }

@@ -1,0 +1,139 @@
+/// Pure behavior tests for the Live Voice Orchestrator state machine.
+namespace nako_server
+
+priv const SEC: u64 = 1_000_000_000
+
+test "owner lane always takes priority over waiting background updates" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "sess-a", chat: "chat-a", title: "Billing fix", status: DONE, summary: "Tests passed" }, 2 * SEC, 2000)
+    o.say_typed("spin up a thread for auth", 2 * SEC + 100_000_000, 2100)
+
+    let .Some(req) = o.take_next_turn(3 * SEC) else { assert false; return }
+    assert req.lane == .Owner && req.owner_text == "spin up a thread for auth"
+    assert req.prompt.contains("Billing fix")
+    assert req.prompt.contains("[unannounced updates waiting in inbox")
+
+    // Owner turn finishes; simulate TTS worker popping the queued voice line and speaker draining.
+    o.on_turn_finished("success", "On it, starting that auth thread.", 3 * SEC + 200_000_000, 3200)
+    o.voice.lines = []
+    let _ = o.read_audio(5 * SEC)
+    let _ = o.read_audio(6 * SEC)
+
+    let .Some(req2) = o.take_next_turn(6 * SEC) else { assert false; return }
+    assert req2.lane == .Background && req2.seqs == [1]
+    assert req2.prompt.contains("Billing fix")
+}
+
+test "simultaneous fleet updates coalesce into one synthesis turn and never repeat after playing" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "ERP audit", status: DONE, summary: "All balances match" }, 2 * SEC, 2000)
+    o.fleet_event(FleetSignal { session: "sess-2", chat: "c2", title: "Bloodhex PR", status: NEEDS_YOU, summary: "Ready for merge ok" }, 2 * SEC + 200_000_000, 2200)
+    // Working updates the board without creating a spoken update.
+    o.fleet_event(FleetSignal { session: "sess-3", chat: "c3", title: "Docs sync", status: WORKING, summary: "" }, 2 * SEC + 250_000_000, 2250)
+
+    // Still inside the 600ms coalesce window after the second update.
+    assert o.take_next_turn(2 * SEC + 500_000_000).is_none()
+
+    // Once quiet, both updates bundle into one background turn.
+    let .Some(req) = o.take_next_turn(3 * SEC) else { assert false; return }
+    assert req.lane == .Background && req.seqs == [1, 2]
+    assert req.prompt.contains("ERP audit") && req.prompt.contains("Bloodhex PR")
+
+    // Speaking prepends the soft chime and delivers audio.
+    o.on_turn_finished("success", "Two updates: ERP audit passed and Bloodhex needs your merge ok.", 3 * SEC + 100_000_000, 3100)
+    let first_audio = o.read_audio(3 * SEC + 150_000_000)
+    assert first_audio.len() > 0
+
+    // Simulate ElevenLabs worker popping lines and speaker draining past played_until.
+    o.voice.lines = []
+    let _ = o.read_audio(5 * SEC)
+    let _ = o.read_audio(7 * SEC)
+
+    // Both updates are now marked Told and will NOT trigger again.
+    assert o.updates.len() == 2 && o.updates[0].status == .Told && o.updates[1].status == .Told
+    assert o.take_next_turn(8 * SEC).is_none()
+
+    // Next owner turn sees them under already-told context.
+    o.say_typed("tell bloodhex to merge", 9 * SEC, 9000)
+    let next = o.take_next_turn(9 * SEC + 10_000_000)
+    assert next is .Some(req3) && req3.lane == .Owner && req3.prompt.contains("[already told owner") && req3.prompt.contains("Bloodhex PR")
+}
+
+test "interrupting a background update mid-speech marks it interrupted instead of told" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "Deploy", status: FAILED, summary: "Migration timed out" }, 2 * SEC, 2000)
+
+    let turn = o.take_next_turn(3 * SEC)
+    assert turn is .Some(req) && req.lane == .Background
+    o.on_turn_finished("success", "Heads up, the deploy failed on migrations.", 3 * SEC + 100_000_000, 3100)
+
+    // Some audio reached the speaker, then owner barges in with a typed or spoken command.
+    let chunk = o.read_audio(3 * SEC + 150_000_000)
+    assert chunk.len() > 0
+    o.say_typed("hold on, check billing first", 3 * SEC + 200_000_000, 3200)
+
+    assert o.updates[0].status == .Interrupted
+    let next = o.take_next_turn(3 * SEC + 250_000_000)
+    assert next is .Some(req2) && req2.lane == .Owner && req2.prompt.contains("[interrupted earlier]")
+}
+
+test "silent background reply marks updates silent without speaking or chiming" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "Minor ping", status: DONE, summary: "Done" }, 2 * SEC, 2000)
+
+    let _ = o.take_next_turn(3 * SEC)
+    o.on_turn_finished("success", "NO_REPLY", 3 * SEC + 100_000_000, 3100)
+
+    assert o.updates[0].status == .Silent
+    assert o.read_audio(3 * SEC + 150_000_000).len() == 0
+    assert o.take_next_turn(5 * SEC).is_none()
+}
+
+test "explicit ack_updates prevents repeating an update answered in an owner turn" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "ERP", status: DONE, summary: "All good" }, 2 * SEC, 2000)
+    o.say_typed("did ERP finish?", 2 * SEC + 100_000_000, 2100)
+
+    let _ = o.take_next_turn(3 * SEC)
+    o.ack_updates([1], "Told owner ERP finished.")
+    o.on_turn_finished("success", "Yep, ERP just finished and all looks good.", 3 * SEC + 200_000_000, 3200)
+    o.voice.lines = []
+    let _ = o.read_audio(6 * SEC)
+    let _ = o.read_audio(8 * SEC)
+
+    assert o.updates[0].status == .Told
+    assert o.take_next_turn(9 * SEC).is_none()
+}
+
+test "duplicate fleet events and self events do not create duplicate updates" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.fleet_event(FleetSignal { session: "sess-live", chat: "live-voice-1", title: "Live", status: DONE, summary: "Self reply" }, 2 * SEC, 2000)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "Job A", status: DONE, summary: "Green" }, 2 * SEC, 2000)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "Job A", status: DONE, summary: "Green" }, 2 * SEC + 100_000_000, 2100)
+    assert o.fleet.len() == 1 && o.updates.len() == 1
+}
+
+test "streaming speech and reply drafts appear in live snapshot and clear on finish" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.set_hearing_draft("check the billing")
+    let snap1 = o.snapshot(1 * SEC + 100_000_000, .None)
+    assert snap1.hearing_text == "check the billing"
+
+    o.say_typed("check the billing thread", 2 * SEC, 2000)
+    let _ = o.take_next_turn(2 * SEC + 10_000_000)
+    o.on_draft("checking billing now", 2 * SEC + 50_000_000)
+    let snap2 = o.snapshot(2 * SEC + 60_000_000, .None)
+    assert snap2.hearing_text == "" && snap2.reply_text == "checking billing now" && snap2.reply_kind == "nako"
+
+    o.on_turn_finished("success", "checking billing now, all green.", 2 * SEC + 200_000_000, 2200)
+    let snap3 = o.snapshot(2 * SEC + 250_000_000, .None)
+    assert snap3.reply_text == "" && snap3.reply_kind == "" && snap3.entries.len() == 2
+}

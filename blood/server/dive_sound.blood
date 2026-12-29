@@ -38,43 +38,48 @@ pub fn feed_mic(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, path:
 
 // Nako's voice
 
-priv const LIVE_URL: str = "https://api.elevenlabs.io"
-priv const LIVE_PATH: str = "/v1/text-to-dialogue/stream-input?model_id=eleven_v4_turbo&output_format=pcm_48000"
+pub const LIVE_URL: str = "https://api.elevenlabs.io"
+pub const LIVE_PATH: str = "/v1/text-to-dialogue/stream-input?model_id=eleven_v4_turbo&output_format=pcm_48000"
 /// The first sound normally takes 120 ms, and under 600 ms at worst.
-priv const STALLED_NS: u64 = 1_000_000_000
-priv const LIVE_RETRY_NS: u64 = 30_000_000_000
-priv const ALIVE_NS: u64 = 10_000_000_000
+pub const STALLED_NS: u64 = 1_000_000_000
+pub const LIVE_RETRY_NS: u64 = 30_000_000_000
+pub const ALIVE_NS: u64 = 10_000_000_000
 priv const LIVE_WAIT_MS: u64 = 3000
 
 /// The owner's ElevenLabs voice, and where it is reached.
-priv struct LiveSettings { url: str, key: str, voice: str, delivery: str }
+pub struct LiveSettings { pub url: str, pub key: str, pub voice: str, pub delivery: str }
 
 /// A line on its way. Once any of it was `heard` it is never said again.
-priv struct PendingLine { line: VoiceLine, heard: bool = false }
+pub struct PendingLine { pub line: VoiceLine, pub heard: bool = false }
 
-priv struct LiveState { pending: Vec<PendingLine> = [], turns: u64 = 0, opened: u64 = 0, alive: u64 = 0, moved: u64 = 0 }
+pub struct LiveState { pub pending: Vec<PendingLine> = [], pub turns: u64 = 0, pub opened: u64 = 0, pub alive: u64 = 0, pub moved: u64 = 0 }
+
+/// Builds a LiveSettings URL from `reach` for the given ElevenLabs key and voice ID.
+pub fn live_voice_target(reach: nako_agent.model.Reach, key: str, voice: str, delivery: str) -> Option<LiveSettings> {
+    if key == "" || voice == "" { return .None }
+    let url = if reach.proxy != "" { "ws${reach.proxy["http".len()..]}/elevenlabs$LIVE_PATH" } else { "wss${LIVE_URL["https".len()..]}$LIVE_PATH" }
+    if (if reach.proxy != "" { !nako_agent.model.is_local_proxy(reach.proxy) } else { !nako_agent.model.may_dial(reach.secure, LIVE_URL) }) { return .None }
+    .Some(LiveSettings { url, key: key.clone(), voice: voice.clone(), delivery: delivery.clone() })
+}
 
 /// None without a voice, a key, or a way to reach it this server may use.
-priv fn live_settings(site: Site) -> Option<LiveSettings> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } {
+pub fn live_settings(site: Site) -> Option<LiveSettings> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } {
     let set = nako_gateway.json_get(saved_module(module_config(site, "skydive") ?? return .None, "skydive"), "settings")
     let name = nako_gateway.json_text(set, "voice_key") ?? ""
     let voice = nako_gateway.json_text(set, "voice_id") ?? ""
     if name == "" || voice == "" { return .None }
-    let reach = site.reach
-    let url = if reach.proxy != "" { "ws${reach.proxy["http".len()..]}/elevenlabs$LIVE_PATH" } else { "wss${LIVE_URL["https".len()..]}$LIVE_PATH" }
-    if (if reach.proxy != "" { !nako_agent.model.is_local_proxy(reach.proxy) } else { !nako_agent.model.may_dial(reach.secure, LIVE_URL) }) { return .None }
     let key = (nako_agent.vault.read_secret(site.home, name) ?? return .None) ?? return .None
-    .Some(LiveSettings { url, key, voice, delivery: nako_gateway.json_text(set, "voice_delivery") ?? "" })
+    live_voice_target(site.reach, key, voice, nako_gateway.json_text(set, "voice_delivery") ?? "")
 }
 
-priv fn drop_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn drop_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let old = std.mem.replace(mut conn, Vec.new_linear())
     Vec.drain_with(move old, { move c => nako_tls.Link.drop(move c) })
     st = LiveState {}
 }
 
 /// Opens the connection ahead of the first sentence. False when it can't be had.
-priv fn open_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+pub fn open_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
     drop_live(mut conn, mut st)
     // Whatever goes wrong isn't printed. The first message holds the key.
     try {
@@ -91,7 +96,7 @@ priv fn open_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSett
 }
 
 /// Sends one line. False when the connection is gone.
-priv fn say_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings, line: VoiceLine) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn say_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings, line: VoiceLine) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let how = if line.first && set.delivery != "" { "[${set.delivery}] " } else { "" }
     let said = js_object([("inputs", nako_gateway.json_list([js_object([("text", js_text("$how${line.text} ")), ("voice_id", js_text(set.voice)), ("new_turn", std.json.Value.Bool { value: line.first && st.turns > 0 })])])), ("flush", std.json.Value.Bool { value: true })])
     if line.first { st.turns += 1 }
@@ -146,7 +151,7 @@ priv fn add_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, rou
 }
 
 /// Starts the built-in voice on one line. None when ffmpeg can't be run.
-priv fn start_builtin(text: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState } {
+pub fn start_builtin(text: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState } {
     // Only plain text inside the filter. No quotes, escapes or filter syntax.
     let plain = nako_agent.text.trim(nako_gateway.replace_matches(text, r"[^a-zA-Z0-9.!?-]+", regex.PcreOptions {}, { _ => " " }))
     if plain == "" { return .None }
@@ -165,7 +170,7 @@ priv fn start_builtin(text: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, 
     .Some(move child)
 }
 
-priv fn drop_builtin(mut child: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+pub fn drop_builtin(mut child: Vec<std.sys.IoChild>) needs { std.sys.Process } {
     let old = std.mem.replace(mut child, Vec.new_linear())
     Vec.drain_with(move old, { move c => std.sys.IoChild.abort(move c) })
 }

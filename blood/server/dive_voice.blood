@@ -102,6 +102,17 @@ pub fn DiveVoice.lost_live(mut v: DiveVoice, unsaid: Vec<VoiceLine>, until: u64)
 
 pub fn DiveVoice.add_sound(mut v: DiveVoice, round: u64, sound: Vec<u8>) { if round == v.round { v.sound.append_cloned(sound) } }
 
+/// Whether any line is still waiting to be spoken or playing on the owner's speaker.
+pub fn DiveVoice.is_speaking(v: DiveVoice, now: u64) -> bool { v.lines.len() > 0 || v.sound.len() > 0 || (v.played_until > 0 && now < v.played_until) }
+
+/// Queues a short cue (like a background-update chime) ahead of the voice's sound buffer.
+pub fn DiveVoice.queue_cue(mut v: DiveVoice, sound: Vec<u8>) {
+    if sound.len() == 0 { return }
+    let next = sound.clone()
+    next.append_cloned(v.sound)
+    v.sound = next
+}
+
 /// Sound for the owner's app. It comes faster than it plays, so this hands out just enough to last until the next poll.
 pub fn DiveVoice.read(mut v: DiveVoice, now: u64) -> Vec<u8> {
     let ms: u64 = 1_000_000

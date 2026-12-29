@@ -433,7 +433,10 @@ priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolCo
         "slack_message" => plan_edit(args, ctx)?,
         "slack_file_download" => plan_download(args, ctx)?,
         "send_message" => plan_send(args, ctx, up, { key => module_env(up.home, key) })?,
-        _ => fail Refused { why: "Unknown tool \"$name\"" },
+        _ => {
+            if ctx.own.any({ s => s.name == name }) { return .Wait { platform: "own", id: ask_own(name, args, ctx, slack, discord, drive, news) } }
+            fail Refused { why: "Unknown tool \"$name\"" }
+        },
     }
     match plan {
         .Done { value } => .Done { value: value.clone() },

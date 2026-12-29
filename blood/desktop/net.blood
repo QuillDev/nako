@@ -156,6 +156,7 @@ pub enum News {
     MachineChanged { id: str, verb: str, error: str },
     Screen { name: str, shot: Pixels },
     Viewed { name: str, seen: Seen },
+    LiveVoice { snap: Option<LiveSnapshot>, error: str },
     /// The viewer lost its desktop and is opening it again.
     ViewLost { name: str },
     ViewFailed { name: str, error: str },

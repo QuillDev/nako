@@ -73,7 +73,7 @@ priv fn update(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut s:
     let server = msg is .EditServer
     let new_secret = msg is .Module(.NewSecret(_)) || msg is .Keep(.New)
     // Opening something takes a narrow window from the chat list.
-    let opens = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Tab(_) || msg is .TabList || msg is .Panel(.Own)
+    let opens = msg is .Pick(_) || msg is .NewChat || msg is .Found(_) || msg is .Tab(_) || msg is .TabList || msg is .Panel(.Own) || msg is .LiveVoice(.Open) || msg is .LiveVoice(.OpenThread(_))
     let slides = msg is .ToggleSide || msg is .Back
     ask_all(asks, pages, act(mut s, move msg))
     // The page stays under a phone's chat list, so its box has to let go of the keyboard.
@@ -190,6 +190,8 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
             ask_all(asks, pages, move wanted)
         }
         if run_boxes(mut s, mut w, mut lw.sh) { changed = true }
+        if step_live_voice_stream(mut s) { changed = true }
+        if follow_live_voice(mut s, mut lw.session.scene) { changed = true }
         let dive_stale = s.stale || s.window_w != s.dive_window.w || size.h != s.dive_window.h
         if s.stale { build_blocks(mut s); s.stale = false; changed = true }
         if make_folder(mut s, mut lw.sh) { changed = true }

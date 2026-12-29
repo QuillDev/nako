@@ -1,0 +1,357 @@
+/// Live Voice Orchestrator screen and bottom-left sidebar trigger.
+/// Runs on top of the shared full-duplex audio transport in `viewer.blood`, keeping the thread list on the left usable.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct LiveFleetItem {
+    pub session: str,
+    pub chat: str,
+    pub title: str,
+    pub status: str,
+    pub summary: str,
+    pub updated_ms: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct LiveEntry {
+    pub id: u64,
+    pub kind: str,
+    pub text: str,
+    pub session: str = "",
+    pub title: str = "",
+    pub at_ms: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct LiveSnapshot {
+    pub active: bool,
+    pub phase: str = "idle",
+    pub muted: bool = false,
+    pub session: str = "",
+    pub notice: str = "",
+    pub audio: Option<str> = .None,
+    pub hearing_text: str = "",
+    pub reply_text: str = "",
+    pub reply_kind: str = "",
+    pub fleet: Vec<LiveFleetItem> = [],
+    pub entries: Vec<LiveEntry> = [],
+}
+
+pub struct LiveVoiceState {
+    pub active: bool = false,
+    pub starting: bool = false,
+    pub phase: str = "idle",
+    pub muted: bool = false,
+    pub session: str = "",
+    pub notice: str = "",
+    pub error: str = "",
+    pub input: str = "",
+    pub hearing_target: str = "",
+    pub hearing_shown: str = "",
+    pub reply_target: str = "",
+    pub reply_shown: str = "",
+    pub reply_kind: str = "",
+    pub follow: bool = true,
+    pub bottom: f32 = 0.0,
+    pub fleet: Vec<LiveFleetItem> = [],
+    pub entries: Vec<LiveEntry> = [],
+}
+
+/// Advances `shown` smoothly toward `target` a few UTF-8 characters per frame so streamed text appears live.
+/// Preserves the matching prefix so speech revisions do not flicker stable words.
+pub fn step_stream_text(shown: str, target: str) -> str {
+    if target.len() == 0 { return "" }
+    if shown == target { return shown.clone() }
+    let sb = std.bytes.of_str(shown)
+    let tb = std.bytes.of_str(target)
+    let limit = std.num.min(sb.len(), tb.len())
+    let same: u64 = 0
+    while same < limit && sb[same] == tb[same] { same += 1 }
+    same = target.floor_char_boundary(same)
+    if same == target.len() { return target.clone() }
+    let rem: u64 = 0
+    let scan = same
+    while scan < tb.len() {
+        if (tb[scan] & 0xC0) != 0x80 { rem += 1 }
+        scan += 1
+    }
+    let step: u64 = if rem <= 2 { rem } else { std.num.max(2, (rem + 7) / 8) }
+    let end = same
+    let left = step
+    while end < tb.len() && left > 0 {
+        end += 1
+        while end < tb.len() && !target.is_char_boundary(end) { end += 1 }
+        left -= 1
+    }
+    target[0..end].clone()
+}
+
+/// Advances live voice streaming text while the Live pane is visible. Returns whether anything changed.
+pub fn step_live_voice_stream(mut s: State) -> bool {
+    if s.hidden || s.tab != "live" {
+        if s.live_voice.hearing_shown != s.live_voice.hearing_target { s.live_voice.hearing_shown = s.live_voice.hearing_target.clone() }
+        if s.live_voice.reply_shown != s.live_voice.reply_target { s.live_voice.reply_shown = s.live_voice.reply_target.clone() }
+        return false
+    }
+    let changed = false
+    let next_hearing = step_stream_text(s.live_voice.hearing_shown, s.live_voice.hearing_target)
+    if next_hearing != s.live_voice.hearing_shown { s.live_voice.hearing_shown = next_hearing; changed = true }
+    let next_reply = step_stream_text(s.live_voice.reply_shown, s.live_voice.reply_target)
+    if next_reply != s.live_voice.reply_shown { s.live_voice.reply_shown = next_reply; changed = true }
+    changed
+}
+
+pub fn live_scroll_id() -> ui.Id { ui.Id.root().child("all").child("root").child("live-pane").child("body") }
+
+/// Keeps the Live activity log scrolled to the newest text until the user scrolls up.
+pub fn follow_live_voice(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if s.tab != "live" { return false }
+    let id = live_scroll_id()
+    let .Some(range) = scene.scroll_range_for(id.bits) else { if s.live_voice.follow { scene.hold_end(id) }; return false }
+    let at = scene.scroll_of(id)
+    if at < s.live_voice.bottom - 2.0 { s.live_voice.follow = false }
+    if at >= range.most - 2.0 { s.live_voice.follow = true }
+    if s.live_voice.follow { scene.hold_end(id) }
+    let moved = s.live_voice.follow && at < range.most
+    s.live_voice.bottom = range.most
+    moved
+}
+
+pub enum LiveVoiceOp { Open, Start, Stop, Mute, Interrupt, Type(str), Send, OpenThread(str) }
+
+pub fn act_live_voice(mut s: State, move op: LiveVoiceOp) -> Vec<Ask> needs { std.sys.Clock } {
+    match move op {
+        .Open => {
+            open_tab(mut s, "live")
+            if !s.live_voice.active && !s.live_voice.starting {
+                s.live_voice.starting = true
+                s.live_voice.error = ""
+                s.view_asks.push(.LiveStart)
+            }
+            []
+        },
+        .Start => {
+            s.live_voice.starting = true
+            s.live_voice.error = ""
+            s.view_asks.push(.LiveStart)
+            []
+        },
+        .Stop => {
+            s.live_voice.active = false
+            s.live_voice.starting = false
+            s.live_voice.phase = "idle"
+            s.live_voice.muted = false
+            s.live_voice.notice = ""
+            s.live_voice.hearing_target = ""
+            s.live_voice.hearing_shown = ""
+            s.live_voice.reply_target = ""
+            s.live_voice.reply_shown = ""
+            s.live_voice.reply_kind = ""
+            s.view_asks.push(.LiveStop)
+            []
+        },
+        .Mute => {
+            if s.live_voice.active {
+                s.live_voice.muted = !s.live_voice.muted
+                s.view_asks.push(.LiveMute)
+            }
+            []
+        },
+        .Interrupt => {
+            if s.live_voice.active { s.view_asks.push(.LiveInterrupt) }
+            []
+        },
+        .Type(text) => {
+            s.live_voice.input = move text
+            []
+        },
+        .Send => {
+            let text = s.live_voice.input.trim()
+            if text.len() == 0 { return [] }
+            s.live_voice.input = ""
+            if !s.live_voice.active && !s.live_voice.starting {
+                s.live_voice.starting = true
+                s.view_asks.push(.LiveStart)
+            }
+            s.view_asks.push(.LiveSay(text))
+            []
+        },
+        .OpenThread(id) => act(mut s, .Pick(move id)),
+    }
+}
+
+pub fn heard_live_voice(mut s: State, snap: Option<LiveSnapshot>, error: str) {
+    s.live_voice.starting = false
+    if error.len() > 0 { s.live_voice.error = error.clone() }
+    let .Some(st) = snap else {
+        if error.len() > 0 { s.live_voice.active = false; s.live_voice.phase = "idle" }
+        return
+    }
+    s.live_voice.active = st.active
+    s.live_voice.phase = st.phase.clone()
+    s.live_voice.muted = st.muted
+    s.live_voice.session = st.session.clone()
+    s.live_voice.notice = st.notice.clone()
+    s.live_voice.hearing_target = st.hearing_text.clone()
+    if st.hearing_text.len() == 0 { s.live_voice.hearing_shown = "" }
+    s.live_voice.reply_target = st.reply_text.clone()
+    s.live_voice.reply_kind = st.reply_kind.clone()
+    if st.reply_text.len() == 0 { s.live_voice.reply_shown = "" }
+    s.live_voice.fleet = st.fleet.clone()
+    s.live_voice.entries = st.entries.clone()
+    if error.len() == 0 { s.live_voice.error = "" }
+}
+
+priv fn live_phase_label(lv: LiveVoiceState) -> str {
+    if lv.starting { return "connecting…" }
+    if !lv.active { return "off" }
+    match lv.phase {
+        "speaking" => "speaking",
+        "thinking" => "thinking…",
+        "hearing" => "hearing…",
+        "muted" => "muted",
+        _ => "listening",
+    }
+}
+
+priv fn live_phase_ink(lv: LiveVoiceState) -> u32 {
+    if !lv.active { return FAINT }
+    match lv.phase {
+        "speaking" => PRIMARY,
+        "thinking" => INFO,
+        "hearing" => SUCCESS,
+        "muted" => WARNING,
+        _ => SUCCESS,
+    }
+}
+
+priv fn fleet_status_ink(status: str) -> u32 {
+    match status {
+        "working" => PRIMARY,
+        "needs you" => WARNING,
+        "failed" => DANGER,
+        "done" => SUCCESS,
+        _ => FAINT,
+    }
+}
+
+/// Bottom-left trigger in the sidebar, above the version/settings footer bar.
+pub fn draw_live_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !is_owner(s) || !s.linked || !s.me.connected { return }
+    let on = s.tab == "live"
+    let active = s.live_voice.active || s.live_voice.starting
+    let label = if active { "Live · ${live_phase_label(s.live_voice)}" } else { "Live" }
+    let bg: Option<ui.Color> = if on { veil(0.10) } else if active { tint(PRIMARY, 0.14) } else { .None }
+    let st = v.style(ui.Style { focus_look: .Button, radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), bg, hover_bg: veil(0.06) })
+    v.row("live-voice", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.LiveVoice(.Open))
+        v.describe(0, "Live voice orchestrator")
+        icon_in(s, mut v, "icon", if active { "mic_green" } else { "mic" }, 15.0, if on || active { 1.0 } else { 0.6 })
+        line_in(mut v, "label", label, 13.0, if active { SANS_MEDIUM } else { SANS }, if on || active { TEXT } else { MUTED })
+        if active { dot_in(mut v, "dot", live_phase_ink(s.live_voice), 7.0) }
+    }
+}
+
+priv fn draw_live_fleet_row(s: State, mut v: ui.View<Msg>, item: LiveFleetItem, ix: u64) needs { Theme } {
+    let st = v.style(ui.Style { focus_look: .Button, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), hover_bg: veil(0.06) })
+    v.row_ix(ix, ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.LiveVoice(.OpenThread(item.session.clone())))
+        dot_in(mut v, "dot", fleet_status_ink(item.status), 7.0)
+        v.col("info", ui.Box { gap: 1.0 }) { mut v =>
+            v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                line_in(mut v, "title", item.title, 13.0, SANS_MEDIUM, TEXT)
+                words_in(mut v, "status", item.status, 11.0, SANS, MUTED)
+            }
+            if item.summary.len() > 0 { line_in(mut v, "sum", item.summary, 12.0, SANS, MUTED) }
+        }
+    }
+}
+
+priv fn draw_live_entry(s: State, mut v: ui.View<Msg>, e: LiveEntry) needs { Theme } {
+    let (who, rgb, bg) = match e.kind {
+        "owner" => ("you", MUTED, Option<ui.Color>.None),
+        "nako" => ("nako", PRIMARY, Option<ui.Color>.None),
+        "update" => (if e.title.len() > 0 { "update · ${e.title}" } else { "update" }, INFO, tint(INFO, 0.08)),
+        "action" => ("orchestrator", SUCCESS, Option<ui.Color>.None),
+        _ => (if e.title.len() > 0 { e.title.clone() } else { "fleet" }, FAINT, Option<ui.Color>.None),
+    }
+    let st = v.style(ui.Style { radius: 8.0, bg, pad: ui.Insets.xy(10.0, 6.0), hover_bg: if e.session.len() > 0 { veil(0.05) } else { bg } })
+    v.col_ix(e.id, ui.Box { gap: 2.0, style: st }) { mut v =>
+        if e.session.len() > 0 { v.on_click(.LiveVoice(.OpenThread(e.session.clone()))) }
+        words_in(mut v, "who", who, 11.0, SANS_MEDIUM, rgb)
+        words_in(mut v, "text", e.text, 13.0, SANS, if e.kind == "fleet" { MUTED } else { TEXT })
+    }
+}
+
+/// Main-pane Live Voice view. Keeps the left thread sidebar usable while running.
+pub fn draw_live_voice(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let lv = s.live_voice
+    let active = lv.active || lv.starting
+    v.col("live-pane", ui.Box { h: .Fill, style: v.style(ui.Style { bg: ink(BG) }) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 16.0, top: 1.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+            if !side_docked(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
+            words_in(mut v, "title", "Live", 14.0, SANS_MEDIUM, TEXT)
+            dot_in(mut v, "dot", live_phase_ink(lv), 7.0)
+            words_in(mut v, "phase", live_phase_label(lv), 12.0, SANS, MUTED)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            if lv.active && lv.phase == "speaking" {
+                small_button(mut v, "interrupt", "Interrupt", true, .LiveVoice(.Interrupt))
+            }
+            if lv.active {
+                small_button(mut v, "mute", if lv.muted { "Unmute" } else { "Mute" }, true, .LiveVoice(.Mute))
+                pill_button(mut v, "stop", "End", false, true, .LiveVoice(.Stop))
+            } else {
+                pill_button(mut v, "start", if lv.starting { "Starting…" } else { "Start" }, true, !lv.starting, .LiveVoice(.Start))
+            }
+        }
+        drags_window(s, mut v)
+        if lv.error.len() > 0 {
+            let fill = tint(DANGER, 0.14) ?? ui.Color.clear()
+            v.row("error", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(fill), pad: ui.Insets.xy(16.0, 7.0) }) }) { mut v =>
+                words_in(mut v, "text", lv.error, 13.0, SANS, DANGER)
+            }
+        }
+        if lv.notice.len() > 0 {
+            v.row("notice", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: ink(SECOND), pad: ui.Insets.xy(16.0, 5.0) }) }) { mut v =>
+                line_in(mut v, "text", lv.notice, 12.0, SANS, MUTED)
+            }
+        }
+        v.scroll("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("center", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                v.col("column", ui.Box { max_w: COLUMN_W, gap: 16.0 }) { mut v =>
+                    if lv.fleet.len() > 0 {
+                        v.col("fleet", ui.Box { gap: 2.0 }) { mut v =>
+                            v.row("label", ui.Box { pad: ui.Insets.xy(10.0, 2.0) }) { mut v => words_in(mut v, "text", "threads", 11.0, SANS_MEDIUM, FAINT) }
+                            let shown = std.num.min(lv.fleet.len(), 10)
+                            for i in 0..shown { draw_live_fleet_row(s, mut v, lv.fleet[i], i) }
+                        }
+                        v.rect("sep", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
+                    }
+                    v.col("log", ui.Box { gap: 6.0 }) { mut v =>
+                        v.row("label", ui.Box { pad: ui.Insets.xy(10.0, 2.0) }) { mut v => words_in(mut v, "text", "activity", 11.0, SANS_MEDIUM, FAINT) }
+                        if lv.entries.len() == 0 && lv.hearing_shown.len() == 0 && lv.reply_shown.len() == 0 {
+                            v.row("empty", ui.Box { pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                                words_in(mut v, "text", if active { "talk naturally, or type below. i'll keep up with your threads in the background." } else { "press start to talk live with nako." }, 13.0, SANS, MUTED)
+                            }
+                        } else {
+                            for e in lv.entries { draw_live_entry(s, mut v, e) }
+                            if lv.hearing_shown.len() > 0 {
+                                draw_live_entry(s, mut v, LiveEntry { id: 900_000_001, kind: "owner", text: lv.hearing_shown.clone() })
+                            }
+                            if lv.reply_shown.len() > 0 {
+                                draw_live_entry(s, mut v, LiveEntry { id: 900_000_002, kind: if lv.reply_kind == "update" { "update" } else { "nako" }, text: lv.reply_shown.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.col("dock", ui.Box { align: .Center, pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+            v.row("bar", ui.Box { max_w: COLUMN_W, gap: 8.0, align: .Center }) { mut v =>
+                field_in(mut v, "live-input", if active { "Or type to live nako…" } else { "Type to start live mode…" }, lv.input, { move text => .LiveVoice(.Type(move text)) }, 36.0)
+                v.on_key(.Enter, ui.Mods {}, .LiveVoice(.Send))
+                draw_send(s, mut v, "send", "Send to live voice", lv.input.trim().len() > 0, .LiveVoice(.Send))
+            }
+        }
+    }
+}

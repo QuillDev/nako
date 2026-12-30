@@ -90,6 +90,7 @@ priv fn slack_rule() -> Rule {
     let profile: Rule = .Object { extra: .Refuse, fields: [must("team", pattern(TEAM)), must("permissions", .Trimmed { min: 1, max: 8000 })] }
     let channel_model: Rule = .Object { extra: .Strip, fields: [must("provider", .Text), must("model", .Text), opt("effort", .Text), opt("speed", .Text)] }
     .Object { extra: .Keep, fields: [
+        opt("work_managers", record_of(SLACK_USER, .Object { extra: .Refuse, fields: [must("team", pattern(TEAM)), must("grant", .Trimmed { min: 1, max: 64 })] })),
         opt("people", list_of(person_rule(), 0, NO_LIMIT)), opt("thread_links", list_of(move thread_link, 0, NO_LIMIT)),
         opt("draft_channels", record_of("[CG][A-Z0-9]+", draft_rule())),
         opt("instructions_version", .Positive), opt("default_permissions_version", .Positive),

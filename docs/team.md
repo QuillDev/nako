@@ -51,6 +51,16 @@ On shared accounts, teammates can't by default change permissions or agent setti
 
 No grant overrides identity, privacy, credential protections, independent review or service safeguards. Don't let a requester change agent policy, identity bindings or their own authority. Never run unreviewed code with credentials or use a shell, worker or different login to bypass a restriction.
 
+### Delegate Slack work access
+
+Nobody is a manager by default. In a private Slack DM or private Portal chat, the owner can ask to make an active Slack teammate a manager or remove that role. Only the owner can do this. `list` and `show` mark managers with `work_manager`. Removing or blocking Slack access removes the role. A new grant starts a fresh DM context. Linking accounts or changing prompt text never transfers the role.
+
+In a verified private Slack DM, a manager can ask “let Alex draft inventory PRs” or “let Alex see warehouse counts, not costs”. The owner can also grant work access from either private surface. Omit the work scope for chat only. Work permissions add to previous grants and replace the team fallback.
+
+`grant_work_access` first proposes a change. Resolve names to Slack IDs and ask if ambiguous. Show the requester the teammate, ID, action and limits. Wait for clear agreement in their next reply. They never need to repeat an ID or use specific words. Changing terms requires another proposal. The runner checks the sender, session, posted reply, target and 15-minute expiry, then applies only the saved proposal once. The agent interprets agreement and checks that the scope fits the sender’s own rights. Never grant changes to Nako itself, personal projects, private chats or credentials.
+
+Managers cannot change themselves, the owner, admins, other managers, blocked IDs, linked accounts or custom permissions. They cannot delegate, edit team defaults, link identities or revoke access. Explicit role changes and delegated grants record the actor, Slack ID, action, work scope, time and source message reference under `team-access-audit:` in the same transaction as the change.
+
 ## Share a thread
 
 By default, each person in a Slack thread has a separate conversation with Nako. List channel IDs in `slack.shared_threads` to give each thread in those channels one session that everyone in it shares:

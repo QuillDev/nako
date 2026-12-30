@@ -48,7 +48,7 @@ priv fn request_admission_from(mut data: AccessData, platform: str, user: str, n
     AdmissionRows.swap(mut data, key, was, entry)?
 }
 
-/// Records the owner's decision and replaces a note that hasn't gone out. Use the same transaction as the grant. False when nothing was pending.
+/// Records the access decision and replaces a note that hasn't gone out. Use the same transaction as the grant. False when nothing was pending.
 pub fn resolve_admission(platform: str, user: str, accept: bool) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
     let data = AccessData {}
     provide { AccessRows.Db, AdmissionRows.Db } { resolve_admission_from(mut data, platform, user, accept)? }
@@ -67,7 +67,7 @@ priv fn resolve_admission_from(mut data: AccessData, platform: str, user: str, a
 
 priv fn admission_note(status: str) -> str {
     match status {
-        "accept" => "the owner approved your access. send me your request again to get started.",
+        "accept" => "your access was approved. send me your request again to get started.",
         "decline" => "the owner declined your access request.",
         _ => "i sent your access request to the owner. it’s pending. i’ll let you know when they decide.",
     }

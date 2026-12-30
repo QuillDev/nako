@@ -87,9 +87,9 @@ priv fn command_run(a: SlackErrand) -> std.json.Value needs { sql.Db, SlackWeb, 
 
 /// Runs one command and returns the JSON to print.
 pub fn run_slack_errand(home: str, at: ConnectorProxies, a: SlackErrand) -> std.json.Value
-    needs { sql.Db, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.sys.IoError }
+    needs { sql.Db, nako_sqlite.C, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.sys.IoError }
 {
     let keys = slack_keys(home, at)
-    if keys.bot == "" { fail Refused { why: "SLACK_BOT_TOKEN isn't set" } }
+    if keys.bot == "" { fail Refused { why: "Slack has no bot token" } }
     provide { ChatWire.Live } { provide { SlackWeb.Http(keys) } { command_run(a)? } }
 }

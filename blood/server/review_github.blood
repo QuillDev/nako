@@ -32,7 +32,7 @@ pub service ReviewWeb {
 }
 
 pub layer ReviewWeb.Live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site): ReviewWeb
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     fn github(url: str, body: str) -> GitHubSaid fails { nako_gateway.Refused } { ask_github(realm, site, url, body)? }
     fn forget_login() { realm.with_mutex { mut r => r.review.login = "" } }
@@ -41,7 +41,7 @@ pub layer ReviewWeb.Live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
         nako_gateway.call_portal(door, path, .Some(body.clone()))?
     }
     fn slack(channel: str, user: str, ts: str) -> Vec<str> fails { nako_gateway.Refused } {
-        let keys = nako_gateway.account_keys(site.home, site.proxies, "slack")
+        let keys = nako_gateway.slack_account_keys(site.home, site.proxies)
         nako_gateway.slack_replies(keys, channel, user, ts)?
     }
     fn rest(ms: u64) -> bool {

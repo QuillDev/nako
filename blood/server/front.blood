@@ -68,6 +68,11 @@ priv layer FrontApi(token: str, slack: std.sync.Shared<std.sync.Mutex<nako_gatew
             let platform = req.param(0) ?? ""
             let took = req.param(1) ?? ""
             if platform != "slack" && platform != "discord" { return .Reply(refusal(Refused { status: 404, message: "" })) }
+            if took == "again" {
+                let said = if platform == "slack" { slack.with_mutex { mut l => l.gather_slack(slack_news); l.redial() } } else { discord.with_mutex { mut l => l.gather_discord(discord_news); l.redial() } }
+                nako_gateway.end_link(platform)
+                return .Reply(http.Response.text(200, said).with_content_type("application/json; charset=utf-8"))
+            }
             let upto: Option<u64> = if took == "off" { .None } else { .Some(std.num.parse_u64(took) ?? 0) }
             let said = if platform == "slack" { slack.with_mutex { mut l => l.gather_slack(slack_news); l.reply(upto) } } else { discord.with_mutex { mut l => l.gather_discord(discord_news); l.reply(upto) } }
             if upto is .None { nako_gateway.end_link(platform) }

@@ -7,9 +7,11 @@ pub struct AccountKeys { pub platform: str, api: str, token: str, secure: nako_a
 /// A module's variable: this process's own, else the home's .env.
 pub fn module_setting(home: str, name: str) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } { module_env(home, name) }
 
-pub fn account_keys(home: str, at: ConnectorProxies, platform: str) -> AccountKeys needs { std.sys.Fs, nako_agent.tools.ToolState } {
+/// On the database thread.
+pub fn account_keys(home: str, at: ConnectorProxies, platform: str) -> AccountKeys needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
     let slack = platform == "slack"
-    AccountKeys { platform: platform.clone(), secure: at.secure.clone(), api: if slack { proxy_or(at, at.slack, SLACK_API) } else { proxy_or(at, at.discord, DISCORD_API) }, token: module_env(home, if slack { "SLACK_BOT_TOKEN" } else { "DISCORD_BOT_TOKEN" }) }
+    let token = try { token_from(home, get_config()?, platform, "bot_token", if slack { "SLACK_BOT_TOKEN" } else { "DISCORD_BOT_TOKEN" }) } catch { _ => "" }
+    AccountKeys { platform: platform.clone(), secure: at.secure.clone(), api: if slack { proxy_or(at, at.slack, SLACK_API) } else { proxy_or(at, at.discord, DISCORD_API) }, token }
 }
 
 pub fn slack_account(id: str) -> str needs { SlackWeb } fails { Refused } {
@@ -31,6 +33,11 @@ pub fn discord_account(id: str) -> str needs { DiscordWeb } fails { Refused } {
         && flag_or_missing(u, "bot") && flag_or_missing(u, "system") && !json_flag(u, "bot") && !json_flag(u, "system")
     if !known { fail Refused { why: "Couldn't find a Discord user with this ID" } }
     join_filled([shown.as_str() ?? "", "@$name"], " ")
+}
+
+/// Slack's, off the database thread.
+pub fn slack_account_keys(home: str, at: ConnectorProxies) -> AccountKeys needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    AccountKeys { platform: "slack", secure: at.secure.clone(), api: proxy_or(at, at.slack, SLACK_API), token: chat_token(home, at, "slack", "bot_token", "SLACK_BOT_TOKEN") }
 }
 
 /// Asks the platform. It blocks, so never from the database thread.

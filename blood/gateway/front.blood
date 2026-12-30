@@ -66,6 +66,9 @@ pub fn FrontLine.reply(mut l: FrontLine, took: Option<u64>) -> str {
     l.answer(n)
 }
 
+/// Before a platform is connected again: what it brought so far stays for Nako.
+pub fn FrontLine.redial(mut l: FrontLine) -> str { l.ready = false; l.refused = 0; l.why = ""; "{\"again\":true}" }
+
 /// Ends the front's connection to a platform.
 pub fn end_link(platform: str) needs { nako_agent.tools.ToolState } { nako_agent.tools.ToolState.stop(if platform == "slack" { SLACK_LINK } else { DISCORD_LINK }) }
 
@@ -73,7 +76,7 @@ priv fn is_wanted(line: std.sync.Shared<std.sync.Mutex<FrontLine>>) -> bool { li
 
 /// Holds Slack's connection for as long as Nako wants it. The tokens are read again for each connection.
 pub fn hold_slack(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<SlackNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
-    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_sqlite.C, tls.Tls, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while !over.wait_timeout(100_000_000) {
         nako_agent.tools.ToolState.go_on(SLACK_LINK)
@@ -90,7 +93,7 @@ pub fn hold_slack(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sy
 
 /// The same for Discord. A bot that Discord refuses waits until it is turned off and on.
 pub fn hold_discord(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<DiscordNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
-    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_sqlite.C, tls.Tls, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while !over.wait_timeout(100_000_000) {
         nako_agent.tools.ToolState.go_on(DISCORD_LINK)
@@ -124,6 +127,9 @@ priv fn ask_front(door: FrontDoor, path: str) -> Option<std.json.Value> needs { 
 
 /// Tells the front that a platform was turned off.
 pub fn leave_front(door: FrontDoor, platform: str) needs { ChatWire } { let _ = ask_front(door, "$platform/off") }
+
+/// Has the front connect a platform again. False when it is an older one that can't, or doesn't answer.
+priv fn redial_front(door: FrontDoor, platform: str) -> bool needs { ChatWire } { ask_front(door, "$platform/again") is .Some(said) && json_flag(said, "again") }
 
 priv struct FrontCursor { took: u64 = 0, batch: Vec<std.json.Value> = [], was: str = "" }
 

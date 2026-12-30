@@ -144,3 +144,12 @@ test "a Slack message no worker had begun goes to the next connection once, and 
         assert delivered == ["1.1", "2.1", "3.1", "4.1"]
     }
 }
+
+test "connecting again keeps the messages the front still holds, and waits for the new connection" {
+    let line = FrontLine.new(1)
+    take_slack(mut line, .Ready)
+    take_slack(mut line, .Event { team: "TEAM", event: parse_json(r#"{"ts":"1.1"}"#)? })
+    assert json_flag(parse_json(line.redial())?, "again")
+    let said = parse_json(line.reply(.Some(0)))?
+    assert !json_flag(said, "ready") && json_get(said, "items").len() == 1
+}

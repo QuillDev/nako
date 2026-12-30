@@ -18,9 +18,16 @@ let job = null, reply = new Uint8Array(0), fileCount = 0
 const bytes = (p, n) => new Uint8Array(wasm.memory.buffer, p >>> 0, n >>> 0), words = (p, n) => decoder.decode(bytes(p, n))
 /** Gives the size of `data`, and copies it when there is room. */
 const hand = (data, p, n) => { if (!data) return -1; if (n >>> 0 >= data.length) bytes(p, data.length).set(data); return data.length }
-function pass(data, go) { const p = wasm.blood_alloc(data.length || 1, 16) >>> 0; bytes(p, data.length).set(data); try { return go(p, data.length) } finally { wasm.blood_free(p, data.length || 1) } }
+function pass(data, go) {
+  const length = data.length || 1, p = wasm.blood_alloc(length, 16) >>> 0
+  bytes(p, data.length).set(data)
+  const result = go(p, data.length)
+  // A trapped export retires the instance. Free only after a successful return.
+  if (!host.signal.aborted) wasm.blood_free(p, length)
+  return result
+}
 function guard(go) {
-  if (over) return
+  if (over || host.signal.aborted) return
   try { return go() } catch (e) {
     over = true; host.stop(); console.error(e)
     const at = wasm.__blood_last_trap_ptr() >>> 0, v = new DataView(wasm.memory.buffer), n = v.getUint32(at + 12, true)

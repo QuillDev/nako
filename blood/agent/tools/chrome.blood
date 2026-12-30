@@ -45,7 +45,7 @@ priv fn wait_on(ask: BrowserAsk, ms: i64) needs { std.sys.Clock, ToolState } fai
     std.sys.Clock.sleep(std.time.millis(ms))
 }
 
-priv fn hang_up(move conn: Vec<nako_tls.Link>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } { Vec.drain_with(move conn, { move c => nako_tls.Link.drop(move c) }) }
+priv fn hang_up(move conn: Vec<nako_tls.Link>) needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } { Vec.drain_with(move conn, { move c => nako_tls.Link.drop(move c) }) }
 
 /// Asks Chrome to quit, so it can save its profile.
 priv fn quit_chrome(move c: std.sys.IoChild) needs { std.sys.Process } {
@@ -54,13 +54,13 @@ priv fn quit_chrome(move c: std.sys.IoChild) needs { std.sys.Process } {
     std.sys.IoChild.abort(move c)
 }
 
-priv fn drop_tab(move t: Tab) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn drop_tab(move t: Tab) needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     let Tab { key: _, endpoint: _, conn, target: _, sent: _, waiting: _, replies: _, loads: _, busy: _, chrome } = move t
     hang_up(move conn)
     Vec.drain_with(move chrome, { move c => quit_chrome(move c) })
 }
 
-pub fn drop_browsers(move r: BrowserRoom) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+pub fn drop_browsers(move r: BrowserRoom) needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     let BrowserRoom { tabs, desktops: _ } = move r
     Vec.drain_with(move tabs, { move t => drop_tab(move t) })
 }
@@ -71,7 +71,7 @@ priv fn tab_at(r: BrowserRoom, key: str) -> Option<u64> {
 }
 
 /// Ends a session's connection, and the Chrome started for it.
-pub fn close_browser(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+pub fn close_browser(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str) needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     match move room.with_mutex({ mut r => take_tab(mut r, key) }) { .Some(t) => drop_tab(move t), .None => {} }
 }
 
@@ -81,7 +81,7 @@ priv fn take_tab(mut r: BrowserRoom, key: str) -> Option<Tab> {
 }
 
 /// Remembers which session a desktop's name now stands for. When it stood for another allocation, that one's connection ends and `old` names it.
-pub fn note_desktop(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, name: str, move claim: DesktopClaim) -> DesktopClaim needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+pub fn note_desktop(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, name: str, move claim: DesktopClaim) -> DesktopClaim needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     match move claim {
         .Missing => .Missing,
         .Refused { why } => .Refused { why },
@@ -214,7 +214,7 @@ priv fn keep_chrome(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str
 
 priv enum TabClaim { Ready, Wait, Gone, Yours { endpoint: str, target: str } }
 
-priv fn claim_tab(mut r: BrowserRoom, key: str, fresh: bool) -> TabClaim needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn claim_tab(mut r: BrowserRoom, key: str, fresh: bool) -> TabClaim needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let i = tab_at(r, key) ?? return .Gone
     hear_tab(mut r.tabs[i])
     if r.tabs[i].busy { return .Wait }
@@ -225,7 +225,7 @@ priv fn claim_tab(mut r: BrowserRoom, key: str, fresh: bool) -> TabClaim needs {
 
 /// Connects to a page: a new one when `fresh`, else the one used last, or the first.
 priv fn open_tab(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, fresh: bool)
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     let key = ask.page.key.clone()
     let usual = env_var("NAKO_BROWSER_CDP_URL")
@@ -246,7 +246,7 @@ priv fn open_tab(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: B
 }
 
 priv fn connect_tab(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, given: str, target: str, fresh: bool)
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     let endpoint = start_chrome(room, settings, given, ask)?
     let page = std.json.Value.Null
@@ -280,7 +280,7 @@ priv fn use_conn(mut r: BrowserRoom, key: str, target: str, mut next: Vec<nako_t
 }
 
 /// Reads what has arrived. When the connection has ended, every call still waiting on it fails.
-priv fn hear_tab(mut t: Tab) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn hear_tab(mut t: Tab) needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if t.conn.len() == 0 { return }
     while true {
         let ended = false
@@ -307,7 +307,7 @@ priv fn note_message(mut t: Tab, raw: str) {
     if t.waiting.remove(id) { t.replies.insert(id, m) }
 }
 
-priv fn send_cdp(mut r: BrowserRoom, key: str, method: str, params: std.json.Value) -> Option<i64> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn send_cdp(mut r: BrowserRoom, key: str, method: str, params: std.json.Value) -> Option<i64> needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let i = tab_at(r, key) ?? return .None
     if r.tabs[i].conn.len() == 0 { return .None }
     r.tabs[i].sent += 1
@@ -322,7 +322,7 @@ priv fn send_cdp(mut r: BrowserRoom, key: str, method: str, params: std.json.Val
 }
 
 /// None once the connection is gone, and `Some(None)` while the answer is still due.
-priv fn look_for(mut r: BrowserRoom, key: str, id: i64) -> Option<Option<std.json.Value>> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn look_for(mut r: BrowserRoom, key: str, id: i64) -> Option<Option<std.json.Value>> needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let i = tab_at(r, key) ?? return .None
     if !r.tabs[i].replies.contains(id) { hear_tab(mut r.tabs[i]) }
     if r.tabs[i].replies.remove(id) is .Some(m) { return .Some(.Some(m)) }
@@ -338,7 +338,7 @@ priv fn forget_reply(mut r: BrowserRoom, key: str, id: i64) {
 
 /// Sends one DevTools command and waits for its answer. Other calls go on meanwhile, so a dialog can be closed while a script waits on it.
 priv fn cdp(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, method: str, params: std.json.Value) -> std.json.Value
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     open_tab(room, settings, ask, false)?
     let key = ask.page.key.clone()
@@ -354,7 +354,7 @@ priv fn cdp(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: Browse
     .Null
 }
 
-priv fn loads_of(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str) -> u64 needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn loads_of(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str) -> u64 needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     room.with_mutex { mut r =>
         let n: u64 = 0
         if tab_at(r, key) is .Some(i) { hear_tab(mut r.tabs[i]); n = r.tabs[i].loads }

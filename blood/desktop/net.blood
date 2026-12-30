@@ -634,7 +634,7 @@ pub fn watch_text(w: OpenChat) -> str {
 priv linear enum Socket { Plain { conn: http.WsConn }, Secure { conn: nako_tls.Wss } }
 
 priv fn go_live(server: Server) -> Socket
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks } fails { Refused }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks } fails { Refused }
 {
     let url = socket_url(server)
     if url.starts_with("wss://") {
@@ -645,7 +645,7 @@ priv fn go_live(server: Server) -> Socket
     match move made { .Ok(conn) => Socket.Plain { conn }, .Err(_) => fail Refused { message: DROPPED } }
 }
 
-priv fn Socket.say(mut l: Socket, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+priv fn Socket.say(mut l: Socket, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls } fails { Refused } {
     let now: Socket = move l
     let ok = match move now {
         .Plain { conn } => { let sent = (try conn.send_text(text, std.sys.Clock.now() + PING_NS)).ok() is .Some(_); l = Socket.Plain { conn }; sent },
@@ -654,7 +654,7 @@ priv fn Socket.say(mut l: Socket, text: str) needs { std.sys.Net, std.sys.Poll, 
     if !ok { fail Refused { message: DROPPED } }
 }
 
-priv fn Socket.ping(mut l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+priv fn Socket.ping(mut l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls } fails { Refused } {
     let now: Socket = move l
     let ok = match move now {
         .Plain { conn } => { let sent = (try conn.send_ping(b"", std.sys.Clock.now() + PING_NS)).ok() is .Some(_); l = Socket.Plain { conn }; sent },
@@ -664,7 +664,7 @@ priv fn Socket.ping(mut l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 }
 
 /// Waits up to `POLL_NS` for a message. `.None` means nothing arrived in time, and an answered ping is empty.
-priv fn Socket.next_soon(mut l: Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+priv fn Socket.next_soon(mut l: Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls } fails { Refused } {
     let until = std.sys.Clock.now() + POLL_NS
     let now: Socket = move l
     let got: Option<Option<str>> = match move now {
@@ -675,7 +675,7 @@ priv fn Socket.next_soon(mut l: Socket) -> Option<str> needs { std.sys.Net, std.
 }
 
 /// `.None` once the connection has dropped.
-priv fn hear_plain(mut conn: http.WsConn, until: u64) -> Option<Option<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn hear_plain(mut conn: http.WsConn, until: u64) -> Option<Option<str>> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let got = try conn.next_event(until)
     match got {
         .Ok(.Some(.Message(.Text(text)))) => .Some(.Some(text.clone())),
@@ -686,13 +686,13 @@ priv fn hear_plain(mut conn: http.WsConn, until: u64) -> Option<Option<str>> nee
     }
 }
 
-priv fn Socket.end(move l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } {
+priv fn Socket.end(move l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls } {
     match move l { .Plain { conn } => http.WsConn.abort(move conn), .Secure { conn } => nako_tls.Wss.close(move conn) }
 }
 
 /// Reads one connection until it drops or `stop`.
 priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, watch: std.sync.Channel<OpenChat>, stop: std.tasks.CancelToken, mut open: OpenChat)
-    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks }
+    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks }
     fails { Refused }
 {
     let conn = go_live(server)?
@@ -729,7 +729,7 @@ priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Serve
 
 /// Follows /ws until `stop`, reconnecting when it drops. `watch` carries the open chat.
 pub fn follow_events(line: std.sync.Shared<std.sync.Mutex<Server>>, news: std.sync.Channel<News>, watch: std.sync.Channel<OpenChat>, stop: std.tasks.CancelToken)
-    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks }
+    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks }
 {
     let open = OpenChat {}
     // The bad certificate already reported, and for which login, so it is said once and not at every retry.

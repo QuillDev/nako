@@ -1,0 +1,2 @@
+/// Android and web depend on the desktop package. Its main still needs to provide the native host.
+Package { name: "nako_app", entry: "nako_desktop.main" }

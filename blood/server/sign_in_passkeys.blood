@@ -12,7 +12,7 @@ priv struct PasskeySaved { status: str, @std.Json(omit_empty: true) passkey: Opt
 priv struct RegisterAsk { home: str, url: str, selector: str, click_text: str, account: str, name: str, label: str, until: u64 }
 
 /// Fills `a` as it goes, so what was made is also removed when this fails halfway.
-priv fn open_authenticator(mut a: Authenticator, mut t: SignInTab, mut h: PrivateHold) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn open_authenticator(mut a: Authenticator, mut t: SignInTab, mut h: PrivateHold) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     keep_hold(mut h)?
     t.news = []
     let _ = t.ask("WebAuthn.enable", [("enableUI", js_flag(false))])?
@@ -22,7 +22,7 @@ priv fn open_authenticator(mut a: Authenticator, mut t: SignInTab, mut h: Privat
 }
 
 /// Takes the passkey out of Chrome again, also in a stopped turn. Closing the connection does the same.
-priv fn close_authenticator(a: Authenticator, mut t: SignInTab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+priv fn close_authenticator(a: Authenticator, mut t: SignInTab) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     if a.script != "" { t.tidy("Page.removeScriptToEvaluateOnNewDocument", [("identifier", js_text(a.script))]) }
     t.tidy("Runtime.evaluate", [("expression", js_text(NATIVE_OFF))])
     if a.id != "" { t.tidy("WebAuthn.removeVirtualAuthenticator", [("authenticatorId", js_text(a.id))]) }
@@ -31,7 +31,7 @@ priv fn close_authenticator(a: Authenticator, mut t: SignInTab) needs { std.sys.
     t.news = []
 }
 
-priv fn kept_passkeys(a: Authenticator, mut t: SignInTab) -> Vec<std.json.Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn kept_passkeys(a: Authenticator, mut t: SignInTab) -> Vec<std.json.Value> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     list_items(nako_gateway.json_get(t.ask("WebAuthn.getCredentials", [("authenticatorId", js_text(a.id))])?, "credentials"))
 }
 
@@ -41,7 +41,7 @@ priv fn reported(a: Authenticator, t: SignInTab, method: str) -> Vec<std.json.Va
 }
 
 /// Presses the button given by selector or text, else the only passkey button. Answers why it couldn't, or "".
-priv fn press_passkey_button(mut t: SignInTab, selector: str, click_text: str, register: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn press_passkey_button(mut t: SignInTab, selector: str, click_text: str, register: bool) -> str needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     if selector != "" { return if t.is_true(CLICK_SELECTOR, [js_text(selector)])? { "" } else { "No visible element matched selector $selector." } }
     if click_text != "" {
         let said = t.run(CLICK_TEXT, [js_text(std.text.lower(nako_agent.text.trim(click_text)))], CDP_NS)?
@@ -61,14 +61,14 @@ priv fn passkey_param(k: SavedPasskey) -> std.json.Value {
 }
 
 /// Lends one saved passkey to the page, and takes it back whatever happens.
-priv fn use_passkey(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, e: PasskeyEntry, early: bool) -> PasskeyUse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn use_passkey(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, e: PasskeyEntry, early: bool) -> PasskeyUse needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let a = Authenticator { id: "", script: "" }
     let done = try { lend_passkey(mut a, mut f, mut t, mut h, s, e, early)? }
     close_authenticator(a, mut t)
     done?
 }
 
-priv fn lend_passkey(mut a: Authenticator, mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, e: PasskeyEntry, early: bool) -> PasskeyUse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn lend_passkey(mut a: Authenticator, mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, e: PasskeyEntry, early: bool) -> PasskeyUse needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let until = std.num.min(f.plan.until, std.sys.Clock.now() + 10_000 * MS)
     open_authenticator(mut a, mut t, mut h)?
     // Making it took a few steps, so the page and the hold are checked again.
@@ -98,7 +98,7 @@ priv fn lend_passkey(mut a: Authenticator, mut f: SignInFlow, mut t: SignInTab, 
 }
 
 /// Makes the page ask for the passkey. Answers whether it may ask now, and why not when something went wrong.
-priv fn ask_for_passkey(a: Authenticator, mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, early: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn ask_for_passkey(a: Authenticator, mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, early: bool) -> (bool, str) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     if reported(a, t, "WebAuthn.credentialAsserted").len() > 0 { return (true, "") }
     if !early { return (true, click_passkey(f, mut t, mut h, s)?) }
     if s.chooser_has { let _ = choose_way(mut f, mut t, s)? } else { let _ = enter_account(mut f, mut t, mut h, s)? }
@@ -111,7 +111,7 @@ priv fn ask_for_passkey(a: Authenticator, mut f: SignInFlow, mut t: SignInTab, m
 
 // Registering
 
-priv fn catch_passkey(mut a: Authenticator, ask: RegisterAsk, mut t: SignInTab, mut h: PrivateHold) -> (Option<std.json.Value>, str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn catch_passkey(mut a: Authenticator, ask: RegisterAsk, mut t: SignInTab, mut h: PrivateHold) -> (Option<std.json.Value>, str) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     open_authenticator(mut a, mut t, mut h)?
     keep_hold(mut h)?
     let why = press_passkey_button(mut t, ask.selector, ask.click_text, true)?
@@ -127,7 +127,7 @@ priv fn catch_passkey(mut a: Authenticator, ask: RegisterAsk, mut t: SignInTab, 
 }
 
 /// Has the site make a passkey, saves it in the vault and takes it out of Chrome.
-priv fn register_passkey(ask: RegisterAsk, mut t: SignInTab, mut h: PrivateHold) -> PasskeySaved needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag, Refused } {
+priv fn register_passkey(ask: RegisterAsk, mut t: SignInTab, mut h: PrivateHold) -> PasskeySaved needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag, Refused } {
     if ask.url != "" { if (t.address() ?? "") != ask.url { t.go(ask.url, std.num.max(ask.until, std.sys.Clock.now() + 3_000 * MS))? } }
     let live = t.address()?
     let shown = clean_uri(live)

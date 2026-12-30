@@ -31,7 +31,7 @@ pub fn loads_nakopass(site: Site) -> bool { site.background && site.extension !=
 /// Looks after hosted desktops until the server stops: Nakopass every five seconds, idle and finished ones every five minutes.
 /// Only with the extension. Without it `may_run_reaper` does the second part.
 pub fn keep_desktops(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     let reap_at = std.sys.Clock.now() + REAP_NS
     while !is_closing(realm) {
@@ -49,7 +49,7 @@ pub fn keep_desktops(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
 
 /// Loads it into a desktop that was just opened, so the first page there has it.
 pub fn load_on_open(r: DesktopRoot, name: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     if !loads_nakopass(site) { return }
     let until = std.sys.Clock.now() + 10_000_000_000
@@ -95,7 +95,7 @@ priv fn chrome_run(port: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.
 
 /// False when something else uses the desktop, so it is worth another try soon. `opened` also tries where a load failed a moment ago.
 priv fn load_nakopass(r: DesktopRoot, d: HostedDesktop, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, opened: bool) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     let dir = "${r.root}/${d.name}"
     if !is_there("$dir/$OWNER_MARK") { return true }
@@ -137,7 +137,7 @@ priv fn desk_token(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails {
 
 /// Loads the extension when this Chrome lacks it, and stores the values in it. Answers what went wrong, in words of its own.
 priv fn provision(port: u64, run: str, folder: str, values: ExtensionValues) -> str
-    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+    needs { tls.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
 {
     let t = connect_devtools(port, run, "") ?? return "Chrome didn't answer"
     defer SignInTab.close(move t)
@@ -148,7 +148,7 @@ priv fn provision(port: u64, run: str, folder: str, values: ExtensionValues) -> 
 }
 
 /// Writes them from a hidden page of the extension's own, which shows no tab.
-priv fn store_values(mut t: SignInTab, values: ExtensionValues) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nako_agent.tools.ToolState } {
+priv fn store_values(mut t: SignInTab, values: ExtensionValues) -> bool needs { tls.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nako_agent.tools.ToolState } {
     let made = t.send("Target.createTarget", [("url", js_text("$EXTENSION/manifest.json")), ("background", js_flag(true)), ("hidden", js_flag(true))], LOAD_NS, false) ?? return false
     let target = nako_gateway.json_text(made, "targetId") ?? return false
     let done = (try write_values(mut t, target, values)).ok() ?? false
@@ -157,7 +157,7 @@ priv fn store_values(mut t: SignInTab, values: ExtensionValues) -> bool needs { 
     done
 }
 
-priv fn write_values(mut t: SignInTab, target: str, values: ExtensionValues) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nako_agent.tools.ToolState } fails { Snag } {
+priv fn write_values(mut t: SignInTab, target: str, values: ExtensionValues) -> bool needs { tls.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nako_agent.tools.ToolState } fails { Snag } {
     let joined = t.send("Target.attachToTarget", [("targetId", js_text(target)), ("flatten", js_flag(true))], LOAD_NS, false)?
     t.session = nako_gateway.json_text(joined, "sessionId") ?? return false
     let script = STORE_VALUES.replace("VALUES", std.json.encode(values))

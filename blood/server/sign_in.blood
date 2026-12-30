@@ -113,17 +113,17 @@ priv fn has_arrived(s: PageState, target: std.url.Url) -> bool {
 
 // The page
 
-priv fn read_page(mut t: SignInTab, expected: str, wait: u64) -> PageState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn read_page(mut t: SignInTab, expected: str, wait: u64) -> PageState needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let said = t.run(SIGN_IN_PAGE, [js_text(std.text.lower(expected))], wait)?
     std.json.decode<PageState>(said.encode()) ?? fail Snag { why: "The page could not be read" }
 }
 
-priv fn click_kind(mut t: SignInTab, kind: str, expected: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } { t.is_true(CLICK_KIND, [js_text(kind), js_text(std.text.lower(expected))])? }
+priv fn click_kind(mut t: SignInTab, kind: str, expected: str) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } { t.is_true(CLICK_KIND, [js_text(kind), js_text(std.text.lower(expected))])? }
 
-priv fn submit_form(mut t: SignInTab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } { if !click_kind(mut t, "submit", "")? { t.press("Enter", 13)? } }
+priv fn submit_form(mut t: SignInTab) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } { if !click_kind(mut t, "submit", "")? { t.press("Enter", 13)? } }
 
 /// Waits up to six seconds for the page to change, and answers what it shows then.
-priv fn await_change(f: SignInFlow, mut t: SignInTab, before: PageState) -> PageState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn await_change(f: SignInFlow, mut t: SignInTab, before: PageState) -> PageState needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let until = std.num.min(f.plan.until, std.sys.Clock.now() + 6_000 * MS)
     let mark = before.mark()
     while std.sys.Clock.now() < until {
@@ -136,7 +136,7 @@ priv fn await_change(f: SignInFlow, mut t: SignInTab, before: PageState) -> Page
 }
 
 /// A page can show an error just before it goes on to the next one, so after a passkey an error counts only once it stays.
-priv fn next_page(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold) -> Option<PageState> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn next_page(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold) -> Option<PageState> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let until = std.num.min(f.plan.until, std.sys.Clock.now() + 3_000 * MS)
     if f.asserted.is_none() || f.tried_password || f.tried_totp {
         while std.sys.Clock.now() < f.plan.until {
@@ -172,7 +172,7 @@ priv fn is_allowed_page(f: SignInFlow, s: PageState) -> bool {
 }
 
 /// The account YouTube shows in its menu, or "" when that isn't one clear account.
-priv fn youtube_account(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn youtube_account(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> str needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let until = std.num.min(f.plan.until, std.sys.Clock.now() + 2_500 * MS)
     let opened = false
     let switched = false
@@ -194,7 +194,7 @@ priv fn youtube_account(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: 
 
 // Steps
 
-priv fn arrived(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> FlowStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn arrived(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> FlowStep needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let before = match t.watch { .Some(w) => w.revision, .None => 0 }
     let actual = if s.youtube { youtube_account(f, mut t, mut h, s)? } else { (s.signed_in ?? "").clone() }
     keep_hold(mut h)?
@@ -222,7 +222,7 @@ priv fn passkey_pending(url: str) -> FlowStep {
 }
 
 /// None when the page is still the one that was read, for a site this login is for, showing no other account.
-priv fn check_target(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, kind: str) -> Option<FlowStep> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn check_target(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState, kind: str) -> Option<FlowStep> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     keep_hold(mut h)?
     let live = t.address()?
     if live != s.url || !allowed_on(live, f.plan.login.uris) {
@@ -257,7 +257,7 @@ priv fn matching_passkey(f: SignInFlow, s: PageState) -> Option<PasskeyEntry> ne
 }
 
 /// Presses the passkey button. Answers why it couldn't, or "".
-priv fn click_passkey(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn click_passkey(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> str needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     keep_hold(mut h)?
     if f.plan.selector != "" || f.plan.click_text != "" { return press_passkey_button(mut t, f.plan.selector, f.plan.click_text, false)? }
     if !s.passkey_option { return "" }
@@ -265,7 +265,7 @@ priv fn click_passkey(f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: Pa
 }
 
 /// None when a passkey has no part in this page.
-priv fn try_passkey(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn try_passkey(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     if !f.plan.passkeys || s.device_prompt { return .None }
     let by_hand = f.plan.selector != "" || f.plan.click_text != ""
     // Google can ask for a passkey as soon as the account is given.
@@ -297,7 +297,7 @@ priv fn try_passkey(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: 
     .Some(passkey_pending(s.url))
 }
 
-priv fn blockers(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn blockers(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     if s.failed { return .Some(ask_owner(f, s, "failed", "auth_error", s.problem ?? "Site rejected the sign-in step.")) }
     if s.captcha { return .Some(ask_owner(f, s, "needs_user_action", "captcha", "CAPTCHA challenge requires owner completion on the desktop.")) }
     if s.nudge && f.dismissed < 3 && click_kind(mut t, "dismiss_nudge", "")? {
@@ -324,7 +324,7 @@ priv fn blockers(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: Pag
 }
 
 /// Presses what leads to a password, code or account. Answers whether it pressed anything.
-priv fn choose_way(mut f: SignInFlow, mut t: SignInTab, s: PageState) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn choose_way(mut f: SignInFlow, mut t: SignInTab, s: PageState) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let ways: Vec<(bool, str, str)> = [
         (s.password_option && f.plan.login.password != "" && !f.tried_password, "password_option", "select_password"),
         (s.totp_option && f.plan.login.totp != "" && !f.tried_totp, "totp_option", "select_totp"),
@@ -343,7 +343,7 @@ priv fn choose_way(mut f: SignInFlow, mut t: SignInTab, s: PageState) -> bool ne
     false
 }
 
-priv fn enter_account(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn enter_account(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let .Some(field) = s.identifier.clone() else { return .None }
     if f.named_on.contains(s.origin) { return .None }
     keep_hold(mut h)?
@@ -360,7 +360,7 @@ priv fn enter_account(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s
     .Some(.Again)
 }
 
-priv fn enter_password(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn enter_password(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let .Some(field) = s.password.clone() else { return .None }
     if f.tried_password { return .Some(ask_owner(f, s, "failed", "password_not_accepted", "Password step did not advance; refusing to retry credentials.")) }
     if f.plan.login.password == "" { return .Some(ask_owner(f, s, "needs_user_action", "missing_password", "Site asked for a password, but the selected $TITLE login has no password saved.")) }
@@ -374,7 +374,7 @@ priv fn enter_password(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, 
     .Some(.Again)
 }
 
-priv fn enter_code(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn enter_code(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> Option<FlowStep> needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let .Some(field) = s.totp.clone() else { return .None }
     if f.tried_totp { return .Some(ask_owner(f, s, "failed", "totp_not_accepted", "TOTP code did not advance; refusing to retry.")) }
     if f.plan.login.totp == "" { return .Some(ask_owner(f, s, "needs_user_action", "missing_totp", "Site asked for an authenticator code, but this $TITLE login has no TOTP saved.")) }
@@ -393,7 +393,7 @@ priv fn enter_code(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: P
     .Some(.Again)
 }
 
-priv fn take_step(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> FlowStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn take_step(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: PageState) -> FlowStep needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     if has_arrived(s, f.target) { return arrived(mut f, mut t, mut h, s)? }
     if s.url == "about:blank" { return .Idle }
     if !is_allowed_page(f, s) { return .Done(SignOutcome { status: "origin_mismatch", url: s.url.clone(), reason: "origin_mismatch", message: "The page left the expected sign-in site." }) }
@@ -405,7 +405,7 @@ priv fn take_step(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, s: Pa
     .Idle
 }
 
-priv fn walk_pages(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, first: str) -> SignOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn walk_pages(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, first: str) -> SignOutcome needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let l = f.plan.login.clone()
     if !same_account(l.username, f.expected) && f.expected != "" { return SignOutcome { status: "account_mismatch", url: first.clone(), reason: "account_mismatch", message: "Selected credential does not belong to the requested account." } }
     if !matches_site(f.target, l.uris, l.rp_ids) { return SignOutcome { status: "origin_mismatch", url: first.clone(), reason: if f.plan.entry.is_some() { "rp_id_mismatch" } else { "origin_mismatch" }, message: "The credential does not match this site." } }
@@ -431,7 +431,7 @@ priv fn walk_pages(mut f: SignInFlow, mut t: SignInTab, mut h: PrivateHold, firs
 priv fn ms_from(at: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - at) / MS }
 
 /// Opens the address and signs in there. No secret leaves this function, in its answer or in why it failed.
-priv fn run_sign_in(plan: SignInPlan, picked: str, vault_ms: u64, mut t: SignInTab, mut h: PrivateHold) -> SignInResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
+priv fn run_sign_in(plan: SignInPlan, picked: str, vault_ms: u64, mut t: SignInTab, mut h: PrivateHold) -> SignInResult needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Snag } {
     let started = std.sys.Clock.now()
     let secrets: Vec<str> = [plan.login.password.clone(), plan.login.totp.clone()]
     if plan.entry is .Some(e) { secrets.push(e.key.private_key.clone()) }

@@ -69,7 +69,7 @@ priv fn read_proxies(secure: nako_agent.model.Secure) -> nako_gateway.ConnectorP
 }
 
 /// Reads the front's settings, which are the server's own, and runs it.
-priv fn start_front() needs { nako_sqlite.C, http.Tls, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict, regex.Refused } {
+priv fn start_front() needs { nako_sqlite.C, tls.Tls, http.Tls, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict, regex.Refused } {
     let home = std.path.parent(setting("NAKO_BLOOD_DB")?) ?? "."
     let port = std.num.parse_u64(setting("NAKO_BLOOD_PORT")?) ?? fail Missing { name: "NAKO_BLOOD_PORT" }
     // Only what reading the Drive settings and Google's queue needs.
@@ -137,7 +137,7 @@ priv const STARTERS: u64 = 3
 priv const HELPERS_OVER: str = "helpers-over"
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, nako_tls.Native, nako_rs256.Native, http.DnsLookup, std.tasks.PoolTasks, nako_sqlite.C } {
+    provide { std.os.Libc, std.sys.Host, tls.Unaudited, nako_tls.Native, nako_rs256.Native, http.DnsLookup, std.tasks.PoolTasks, nako_sqlite.C } {
         let args = std.os.args()
         let asked = command_args(args)
         if is_command(asked) { provide { http.tls.Live, std.sys.ProcSys, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()) } { return run_cli(asked) } }
@@ -153,7 +153,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn start(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Host, nako_tls.Native, nako_rs256.Native, http.Tls, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
+priv fn start(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Host, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
     if args.len() == 1 && args[0] == "front" {
         return try { provide { nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()) } { start_front()? }; 0 } catch {
             Missing { name } => { std.sys.Stdio.eprintln("Set $name"); 2 }
@@ -165,7 +165,7 @@ priv fn start(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Host, nako_tls.
 
 /// Everything a server holds from its start to its end. Kept out of `main`, which Blood 0.0.20 refuses to build once it grows too large:
 /// it says only "the request is invalid".
-priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, http.Tls, std.sys.Host, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
+priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, std.sys.Host, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
     try {
         let setup = read_setup()?
         if std.sys.Env.var("NAKO_BLOOD_SLOT") is .Some(slot) { reserve_slot(mut setup, slot)? }
@@ -276,7 +276,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Nati
 }
 
 priv fn release_room(move room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
 {
     std.sync.Shared.release_with(move room, { move m => nako_agent.tools.drop_browsers(std.sync.Mutex.into_inner(move m)) })
 }
@@ -305,7 +305,7 @@ priv fn plan_crews(background: bool, chats: nako_gateway.ConnectorKeys, jobs: bo
 
 /// Runs Slack and Discord beside the server. They start in their own function because Blood 0.0.20 refuses to build this many tasks in one.
 priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
-    needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
     let slack_news = slack.news
@@ -349,8 +349,17 @@ priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.C
         defer nako_gateway.close_cron(cron.calls, cron.jobs, cron.turns, host.news, cron.stop)
         // `serve` closes these too, but it can fail before it gets that far.
         defer readers.close()
-        provide { SlowWorker(setup.site, realm, line, hub, launches) } { chat_crew.push_linear(fork { readers.run() }) }
-        serve(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, drive, chats, cron, run_jobs, crews, line)?
+        chat_crew.push_linear(fork { provide { SlowWorker(setup.site, realm, line, hub, launches) } { readers.run() } })
+        // Blood 0.0.27 refuses to fork these and the turn workers in the same function.
+        scope {
+            let servers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            defer Vec.drain_with(move servers, { move w => w.join_ok() })
+            // These end last, so a tool still running can finish its call.
+            servers.push_linear(fork { nako_agent.mcp.run_launches(launches) })
+            // Without this no server is ever started and no login renewed.
+            if !setup.site.read_only { servers.push_linear(fork { nako_agent.mcp.keep_servers(hub, launches, setup.site.home) }) }
+            serve(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, drive, chats, cron, run_jobs, crews, line)?
+        }
     }
 }
 
@@ -370,7 +379,7 @@ priv fn help_models(agy_calls: std.os.Fd)
 /// The three speech tasks, and the one that loads Nakopass into desktops, and the one that starts provider sign-ins, Dive calls and passes over idle desktops and on a shared home asks other servers for approvals, and the private API if it has a port. All end once the realm is closing.
 /// In their own function for the same reason as `serve_all`.
 priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
-    needs { std.os.Libc, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     scope {
         let hearing = fork { keep_hex(realm, setup.site.hex) }
@@ -391,32 +400,29 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
 
 /// The turns' workers, the model helpers, the speech tasks and the one that writes answers to help requests. In their own function for the same reason as `serve_all`.
 priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, workers: u64, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
-    needs { nako_sqlite.C, std.os.Libc, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { nako_sqlite.C, std.os.Libc, tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
         crew.push_linear(fork { keep_voice(realm, hub, setup, calls, line) })
+        crew.push_linear(fork { provide { nako_gateway.ReplyModel.Live } { nako_gateway.work_replies(replies, checks, written) } })
         for _ in 0..workers { crew.push_linear(fork { nako_agent.turn.work(jobs, news) }) }
-        provide { nako_gateway.ReplyModel.Live } { crew.push_linear(fork { nako_gateway.work_replies(replies, checks, written) }) }
         help_models(agy_calls)
     }
 }
 
 /// Starts every task, then serves until a stop signal.
 priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
-    needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
     let host_calls = host.calls
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
-        // These end last, so a tool still running can finish its call.
-        crew.push_linear(fork { nako_agent.mcp.run_launches(launches) })
+        // Signal the MCP tasks before joining the workers, including if startup fails.
         defer launches.close()
-        // Without this no server is ever started and no login renewed.
-        if !setup.site.read_only { crew.push_linear(fork { nako_agent.mcp.keep_servers(hub, launches, setup.site.home) }) }
         defer { hub.with_mutex { mut h => h.close() }; nako_agent.tools.ToolState.stop(nako_agent.mcp.CLOSING) }
         follow_servers(setup.site)?
         let workers = if setup.site.read_only { 0 } else { crews.workers }

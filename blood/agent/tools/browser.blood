@@ -54,7 +54,7 @@ priv fn as_number(args: std.json.Value, key: str) -> std.json.Value {
 
 /// Runs a helper for code, or for browser_vault. May take as long as the page does.
 pub fn browse(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk) -> BrowserSaid
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState }
 {
     try {
         if ask.name == "capture_screenshot" {
@@ -68,7 +68,7 @@ pub fn browse(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: Brow
 }
 
 priv fn run_helper(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, mut hand: Option<BrowserHand>) -> std.json.Value
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     match ask.name {
         "new_tab" => {
@@ -106,7 +106,7 @@ priv fn run_helper(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings:
 
 /// A place on the page as one in the browser's window. None outside a desktop, or while the page is being replaced.
 priv fn hand_at(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, x: std.json.Value, y: std.json.Value) -> Option<BrowserHand>
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState }
 {
     if ask.page.endpoint == "" { return .None }
     let across = x.as_f64() ?? return .None
@@ -125,7 +125,7 @@ pub fn hand_in(window: std.json.Value, x: f64, y: f64) -> Option<BrowserHand> {
 
 /// The value of an expression, waiting for a promise.
 priv fn page_js(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, expression: str) -> std.json.Value
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     let said = cdp(room, settings, ask, "Runtime.evaluate", fields([("expression", text(expression)), ("returnByValue", yes_no(true)), ("awaitPromise", yes_no(true))]))?
     if said.get_view("exceptionDetails") is .Some(wrong) {
@@ -138,7 +138,7 @@ priv fn page_js(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: Br
 }
 
 priv fn go_to(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, url: str) -> std.json.Value
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     let _ = cdp(room, settings, ask, "Page.enable", std.json.object().finish())?
     let before = loads_of(room, ask.page.key)
@@ -151,7 +151,7 @@ priv fn go_to(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: Brow
 }
 
 priv fn wait_for_load(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, seconds: f64) -> bool
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     let late = std.sys.Clock.now() + (std.num.clamp(seconds, 0.0, 1_000_000.0) * 1_000_000_000.0).to_u64()
     while std.sys.Clock.now() < late {
@@ -164,7 +164,7 @@ priv fn wait_for_load(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settin
 }
 
 priv fn fill(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, selector: str, value: str) -> Option<BrowserHand>
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     let found = page_js(room, settings, ask, "(() => { const el = document.querySelector(${text(selector).encode()}); if (!el) return null; el.focus(); if ('value' in el) el.value = ''; const r = el.getBoundingClientRect(); const w = $WINDOW; return { x: r.left + r.width / 2, y: r.top + r.height / 2 + w.top, width: w.width, height: w.height }; })()")?
     if !found.is_object() { fail Raised { why: "No element matches $selector" } }
@@ -175,7 +175,7 @@ priv fn fill(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: Brows
 
 /// Saves a picture of the page in the session's folder and answers its path.
 priv fn take_picture(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk) -> str
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
 {
     let given = ask.args.get("full_page") ?? std.json.Value.Null
     let full = given.as_bool() ?? !(given.is_null() || given.as_str() == .Some("") || given.as_f64() == .Some(0.0))

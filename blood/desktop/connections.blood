@@ -13,6 +13,8 @@ pub struct WorkAccount {
     @std.Json(rename: "regularChats") pub regular_chats: bool = false,
     /// Whether Nako may also change things, which older sign-ins didn't allow.
     pub write: bool = false,
+    /// The ERP's own site, when the server knows it.
+    pub site: str = "",
 }
 
 @derive(std.Json)
@@ -399,9 +401,13 @@ priv fn draw_service_body(s: State, mut v: ui.View<Msg>, d: ServiceDialog) needs
         .Google { products, expanded } => draw_google_form(s, mut v, products, expanded),
         .Application => {
             let id = typed_in(s, "client-id")
+            para(mut v, "how", "Create a personal application for the ERP, grant only the permissions it needs, then create a credential. The secret is shown once.")
+            for r in s.set.accounts.services ?? [] {
+                if r.service == "erp" && r.site.len() > 0 { v.row("links", ui.Box {}) { mut v => link_button(s, mut v, "guide", "Setup guide", true, "${r.site}/preferences#mcp") } }
+            }
             v.col("client", ui.Box { gap: 6.0 }) { mut v =>
                 words_in(mut v, "label", "Client ID", 13.0, SANS, TEXT)
-                field_in(mut v, "id", "From the ERP", id, { move text => Msg.TypeIn { key: "client-id", text } }, 36.0)
+                field_in(mut v, "id", "From your personal application", id, { move text => Msg.TypeIn { key: "client-id", text } }, 36.0)
             }
             v.col("secret", ui.Box { gap: 6.0 }) { mut v =>
                 words_in(mut v, "label", "Client secret", 13.0, SANS, TEXT)

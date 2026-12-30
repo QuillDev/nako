@@ -46,6 +46,8 @@ priv struct WorkStatus {
     service: str, status: str, @std.Json(omit_empty: true) label: Option<str> = .None, @std.Json(omit_empty: true) application: Option<bool> = .None,
     @std.Json(omit_empty: true) revision: Option<str> = .None, @std.Json(omit_empty: true) products: Option<Vec<str>> = .None, @std.Json(omit_empty: true) write: Option<bool> = .None,
     @std.Json(rename: "regularChats", omit_empty: true) regular: Option<bool> = .None,
+    /// The ERP's own site, which has the guide to making an application.
+    @std.Json(omit_empty: true) site: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -492,6 +494,8 @@ pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.syn
                 let services = [work_status(site, ticket.account, s) for s in ["github", "erp", "google"]]
                 let ready = (try google_client(site, work_state(site, ticket.account, "google")?.config, work_callback(site, "google"))).is_ok()
                 services.retain { s => s.service != "google" || s.status != "shared" || ready }
+                let web = web_origin_of(nako_gateway.json_text(nako_gateway.json_get(saved_module(work_state(site, ticket.account, "erp")?.config, "erp"), "settings"), "web_url") ?? "")
+                if web != "" { for i in 0..services.len() { if services[i].service == "erp" { services[i].site = .Some(web.clone()) } } }
                 json_reply(WorkList { services })
             }
             .StartService => {

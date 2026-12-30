@@ -128,7 +128,7 @@ pub fn finish_server(mut s: State) {
     if !std.mem.replace(mut s.foot.started, false) || !s.updates_on { return }
     let platform = release_channel(s.on_phone)
     let expected = ""
-    if s.foot.release is .Some(r) && r.apps.contains(platform) && r.installed is .Some(version) && is_newer(version, s.app_version) { expected = version.clone() }
+    if s.foot.release is .Some(r) && r.apps.contains(platform) && r.installed is .Some(version) && nako.update.is_newer(version, s.app_version) { expected = version.clone() }
     prepare_app(mut s, expected)
 }
 

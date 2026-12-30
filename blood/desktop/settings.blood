@@ -199,7 +199,8 @@ pub enum TabAsk {
     Service { turn: u64, service: str, path: str, body: str, does: str, error: str },
     /// `turn` is the dialog that saves, or zero for a switch in the list.
     SetModule { turn: u64, name: str, turning_on: bool, body: str },
-    FindAccount { turn: u64, name: str, field: str, id: str },
+    /// `tokens` are ones typed in but not saved yet, as JSON.
+    FindAccount { turn: u64, name: str, field: str, id: str, tokens: str },
     /// With `fresh`, a name already in use is refused instead of replaced.
     MakeSecret { turn: u64, field: str, name: str, body: str, fresh: bool },
     ChangePresets { turn: u64, path: str, body: str },
@@ -579,9 +580,9 @@ pub fn answer_tabs(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync
                         std.json.Bad { .. } => News.ModuleNotSaved { turn, name: name.clone(), turning_on: false, error: "The server sent a bad reply" },
                     }
                 },
-                .FindAccount { turn, name, field, id } => {
+                .FindAccount { turn, name, field, id, tokens } => {
                     try {
-                        let said = call(server, http.ClientRequest.post("${server.url}/api/modules/${segment(name)}/account").with_json_body("{\"id\":${std.json.encode<str>(id)}}"))?
+                        let said = call(server, http.ClientRequest.post("${server.url}/api/modules/${segment(name)}/account").with_json_body("{\"id\":${std.json.encode<str>(id)},\"tokens\":$tokens}"))?
                         News.AccountFound { turn, field: field.clone(), account: .Some(std.json.decode<ModuleAccount>(said)?), error: "" }
                     } catch {
                         Refused { message } => News.AccountFound { turn, field: field.clone(), account: .None, error: message },

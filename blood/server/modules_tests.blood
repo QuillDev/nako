@@ -62,6 +62,17 @@ test "the ERP address must be https, or on this machine, with nothing after the 
     }
 }
 
+priv fn saved_chat(on: bool, id: str) -> std.json.Value { std.json.Value.parse("{\"enabled\":$on,\"settings\":{\"my_account\":\"$id\"}}") ?? std.json.Value.Null }
+
+test "picking an account or turning the module on makes it the owner, and no other save does" {
+    assert new_owner(.Null, saved_chat(true, "U1")) == .Some("U1")
+    assert new_owner(saved_chat(true, "U1"), saved_chat(true, "U2")) == .Some("U2")
+    assert new_owner(saved_chat(false, "U1"), saved_chat(true, "U1")) == .Some("U1")
+    assert new_owner(saved_chat(true, "U1"), saved_chat(true, "U1")) is .None
+    assert new_owner(saved_chat(true, "U1"), saved_chat(false, "U1")) is .None
+    assert new_owner(saved_chat(true, "U1"), saved_chat(true, "")) is .None
+}
+
 test "only a real DM is offered for alerts" {
     let scope = "a".repeat(32)
     assert dm_channel("slack", "D2:owner:U1") == "D2" && dm_channel("slack", "D3:$scope:dm:U2") == "D3"

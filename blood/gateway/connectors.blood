@@ -65,6 +65,9 @@ pub struct Seat {
     want: Option<str> = .None,
     /// The account the connection was made for. None once everything it started is over.
     on: Option<str> = .None,
+    /// Which tokens are saved now, and which the connection was made with.
+    tokens: str = "",
+    on_tokens: str = "",
     /// It was told to end.
     ending: bool = false,
     /// It has its tokens, whether or not the platform answers yet.
@@ -149,6 +152,7 @@ pub fn DiscordLine.release(move l: DiscordLine) {
 priv fn take_seat(mut k: Seat, draining: bool, handed_over: bool) -> Option<str> {
     if draining || handed_over { return .None }
     k.on = k.want.clone()
+    k.on_tokens = k.tokens.clone()
     k.on.clone()
 }
 
@@ -371,7 +375,7 @@ priv fn keep_discord_news(mut left: Vec<DiscordNews>, enabled: bool) {
 
 /// Ends the front's connection too when the module was turned off. After any other end it keeps listening.
 priv fn tell_front(front: FrontDoor, platform: str, seat: std.sync.Shared<std.sync.Mutex<Seat>>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
-    if front.url == "" || seat.with_mutex({ mut k => k.want.is_some() }) { return }
+    if front.url == "" || seat.with_mutex({ mut k => k.want.is_some() && k.tokens == k.on_tokens }) { return }
     provide { ChatWire.Live } { leave_front(front, platform) }
 }
 
@@ -480,6 +484,9 @@ priv fn wanted_account(c: Config, platform: str) -> Option<str> {
     if account == "" || text_matches(if platform == "slack" { SLACK_USER } else { "[0-9]{17,20}" }, account) { .Some(account.clone()) } else { .None }
 }
 
+/// Changes whenever a platform's tokens are saved, so the connection is made again with the new ones.
+pub fn tokens_key(platform: str) -> str { "module:$platform:default:tokens" }
+
 /// Whether the module is still on, for the same owner account.
 priv fn is_same_connector(c: Config, platform: str, account: str) -> bool { wanted_account(c, platform) == .Some(account.clone()) }
 
@@ -491,7 +498,7 @@ priv fn look_again(looked: std.sync.Shared<std.sync.Mutex<Looked>>, platform: st
     if was.at > 0 && now < was.at + 1_000_000_000 { return false }
     // Settings that can't be read refuse every message anyway, so they don't end the connection.
     let found: Option<Config> = try { .Some(get_config()?) } catch { Refused { .. } => .None, e => fail e }
-    if found is .Some(c) { let want = wanted_account(c, platform); seat.with_mutex { mut k => k.want = want.clone() } }
+    if found is .Some(c) { let want = wanted_account(c, platform); let tokens = nako_agent.db.get_kv(tokens_key(platform))? ?? ""; seat.with_mutex { mut k => k.want = want.clone(); k.tokens = tokens.clone() } }
     let answered = sql"SELECT count(answered) FROM owner_requests".scalar_opt<i64>()? ?? 0
     let handed = sql"SELECT count(handback) FROM owner_requests".scalar_opt<i64>()? ?? 0
     looked.with_mutex { mut k => k = Looked { at: now, answered, handed } }
@@ -504,7 +511,7 @@ priv enum SeatNow { Empty, Open { account: str }, Changed, Ending }
 priv fn seat_now(mut k: Seat) -> SeatNow {
     let on = k.on.clone() ?? return .Empty
     if k.ending { return .Ending }
-    if k.want == k.on { return .Open { account: on } }
+    if k.want == k.on && k.tokens == k.on_tokens { return .Open { account: on } }
     k.ending = true
     .Changed
 }

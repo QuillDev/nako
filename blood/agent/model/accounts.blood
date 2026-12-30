@@ -221,6 +221,14 @@ pub fn save_owner_key(home: str, provider: str, value: Option<str>) needs { std.
     replace_private(path, body)?
 }
 
+/// Sets variables in the home's .env and keeps the rest.
+pub fn save_env(home: str, values: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = "$home/.env"
+    let body = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
+    for (name, value) in values { body = env_with(body, name, .Some(value.clone())) }
+    replace_private(path, body)?
+}
+
 priv fn replace_private(path: str, body: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let temp = "$path.tmp.${nako_agent.tools.random_name()}"
     errdefer { let _ = (try std.sys.Fs.remove(temp)).ok() }

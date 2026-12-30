@@ -85,6 +85,17 @@ test "after an account change the next connection waits for the old one, and tak
     assert take_seat(mut seat, true, false) is .None && take_seat(mut seat, false, true) is .None
 }
 
+test "new tokens end the connection made with the old ones, for the same owner account" {
+    let seat = Seat { want: .Some("UOWNER"), tokens: "1" }
+    let _ = take_seat(mut seat, false, false)
+    assert seat_now(mut seat) is .Open { .. }
+    seat.tokens = "2"
+    assert seat_now(mut seat) is .Changed
+    leave_seat(mut seat)
+    let _ = take_seat(mut seat, false, false)
+    assert seat_now(mut seat) is .Open { .. }
+}
+
 test "a Discord message no worker had begun goes to the next connection once, and nowhere when the module is off" {
     for off in [false, true] {
         let seat = Seat { on: .Some(DISCORD_OWNER), want: wanted_account(replaced_accounts(off)?, "discord") }

@@ -48,6 +48,38 @@ pub fn account_name(keys: AccountKeys, id: str) -> str needs { http.Tls, std.sys
     }
 }
 
+pub fn with_bot_token(keys: AccountKeys, token: str) -> AccountKeys { AccountKeys { token: token.clone(), ..keys.clone() } }
+
+priv fn slack_accepts(method: str, as_app: bool, name: str) needs { SlackWeb } fails { Refused } {
+    let r = SlackWeb.send(method, json_object([], []), as_app)?
+    if is_slack_refusal(json_text(r.body, "error") ?? "") { fail Refused { why: "Slack doesn't accept this $name" } }
+    let _ = checked_reply(method, r)?
+}
+
+/// Discord's flags for an application that may read messages, in a verified bot or a small one.
+priv const READS_MESSAGES: i64 = 786432
+
+priv fn discord_accepts() needs { DiscordWeb } fails { Refused } {
+    let r = DiscordWeb.send("GET", "/applications/@me", "")?
+    if r.status == 401 { fail Refused { why: "Discord doesn't accept this bot token" } }
+    if r.status < 200 || r.status >= 300 { fail Refused { why: "Discord answered HTTP ${r.status}" } }
+    if ((json_get(r.body, "flags").as_i64() ?? 0) & READS_MESSAGES) == 0 { fail Refused { why: "Turn on Message Content Intent on the bot's page first" } }
+}
+
+/// Asks the platform whether it takes these tokens. "" is one that wasn't given. It blocks, so never from the database thread.
+pub fn check_tokens(keys: AccountKeys, bot: str, app: str) needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let slack = keys.platform == "slack"
+    if !may_carry(keys.secure, keys.api, if slack { SLACK_API } else { DISCORD_API }) { fail Refused { why: "This server can't reach ${if slack { "Slack" } else { "Discord" }} yet" } }
+    provide { ChatWire.Live } {
+        if slack {
+            provide { SlackWeb.Http(SlackKeys { api: keys.api.clone(), bot: bot.clone(), app: app.clone(), secure: keys.secure.clone() }) } {
+                if bot != "" { slack_accepts("auth.test", false, "bot token")? }
+                if app != "" { slack_accepts("apps.connections.open", true, "app token")? }
+            }
+        } else if bot != "" { provide { DiscordWeb.Http(keys.api, bot, "", keys.secure) } { discord_accepts()? } }
+    }
+}
+
 /// A channel's shown name. `person` marks a direct message, which goes by the other person's own name.
 pub struct ChannelName { pub name: str, pub person: bool }
 

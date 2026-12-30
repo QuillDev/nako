@@ -91,3 +91,22 @@ test "settings that link the owner to a teammate or share an identity are refuse
     assert (try read_config(owner)).is_err()
     assert (try read_config(shared)).is_err()
 }
+
+test "another bot's chat in a free channel is chat-only, and closes when the channel stops being free or the bot is blocked" {
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        data.values.insert("config:default", TEST_CONFIG.replace("\"team_preset\"", "\"free_response_channels\":[\"CFREE\"],\"team_preset\""))
+        let c = config_from(data)?
+        let who = audience_from(data, c, "slack", .Some("CFREE:12.1:bot:team:BOTHER"), .Some("thread"), .Some("BOTHER"), .None)?
+        assert who is .Team { who: mate } && mate.scope == BOT_SCOPE && !mate.team_workspace && mate.accounts is .None && mate.profile is .None
+        assert audience_from(data, c, "slack", .Some("CFREE:bot:team:BOTHER"), .Some("channel"), .Some("BOTHER"), .None)? is .Team { .. }
+        // The sender must be the bot the chat is keyed by, in a channel, in a free channel.
+        assert audience_from(data, c, "slack", .Some("CFREE:bot:team:BOTHER"), .Some("channel"), .Some("BOTHER2"), .None)? is .Nobody
+        assert audience_from(data, c, "slack", .Some("CFREE:bot:team:BOTHER"), .Some("dm"), .Some("BOTHER"), .None)? is .Nobody
+        assert audience_from(data, c, "slack", .Some("C1:bot:team:BOTHER"), .Some("channel"), .Some("BOTHER"), .None)? is .Nobody
+        assert audience_from(data, c, "slack", .Some("CFREE:bot:team:UMATE"), .Some("channel"), .Some("UMATE"), .None)? is .Nobody
+        data.values.insert("access:default:slack-blocked", r#"["BOTHER"]"#)
+        assert audience_from(data, c, "slack", .Some("CFREE:bot:team:BOTHER"), .Some("channel"), .Some("BOTHER"), .None)? is .Nobody
+        assert parse_slack_chat("CFREE:bot:team:BOTHER") is .Some(_) && parse_slack_chat("CFREE:guest:team:BOTHER") is .None
+    }
+}

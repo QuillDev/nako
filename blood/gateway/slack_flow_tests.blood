@@ -321,8 +321,9 @@ priv fn flow_plan(mut w: World, mut book: SlackLedger, mut s: SlackState, given:
 priv fn flow_route(mut w: World, mut book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer
     needs { SlackWeb, SlackRecords, AccessRows } fails { sql.Error, Refused }
 {
-    let begun = begin_message(book, mut s, team, event)?
+    let begun = begin_message(mut book, mut s, team, event)?
     if begun is .Contact { m: from } { flow_contact(mut w, mut book.data, s.me, from)?; return .No }
+    if begun is .Plan { .. } || begun is .Held { .. } { return begun.clone() }
     let .Message { m } = begun else { return .No }
     let me = s.me.clone()
     let bot = s.bot_id.clone()
@@ -770,7 +771,7 @@ test "asking someone else in a pending request's thread leaves it alone, and a c
     assert corrected.stuck == "" && corrected.w.posts == ["C1/-: i couldn’t produce an answer for this request."]
 }
 
-test "outside free channels only a mention gets an answer, and bots get none anywhere, whoever they claim to be" {
+test "other bots get chat-only chats of their own in free channels, never as a person, and none elsewhere or from Nako itself" {
     let steps: Vec<Step> = [.Allow { users: ["UOTHERBOT"] }, mate("100.1", "C1", "is the deploy green?", "")]
     let fields: Vec<str> = [
         r#""user":"UBOT","bot_id":"BSELF","text":"my own post""#, r#""bot_id":"BSELF","subtype":"bot_message","text":"my own webhook""#,
@@ -786,9 +787,24 @@ test "outside free channels only a mention gets an answer, and bots get none any
     steps.push(.Tasks { n: 1 })
     let heard = play([.Raw { team: "TEAM", event: sent.clone() }, .Raw { team: "TEAM", event: sent.clone() }, .Tasks { n: 1 }], false)?
     assert heard.stuck == "" && heard.w.tasks.len() == 1 && heard.w.tasks[0].user == "UMATE" && !heard.w.tasks[0].owner && heard.w.tasks[0].text.contains("from ChatGPT")
+    // Bots outside free channels and in DMs still get nothing.
+    steps.push(.Raw { team: "TEAM", event: r#"{"type":"message","channel":"C1","channel_type":"channel","ts":"131.1","bot_id":"BOTHER3","subtype":"bot_message","text":"<@UBOT> not a free channel"}"# })
+    steps.push(.Raw { team: "TOTHER", event: r#"{"type":"message","channel":"CFREE","channel_type":"channel","ts":"132.1","bot_id":"BOTHER4","subtype":"bot_message","text":"<@UBOT> from another workspace"}"# })
     let r = play(steps, false)?
-    assert r.stuck == "" && r.w.tasks.len() == 1 && r.w.tasks[0].text.ends_with("control")
-    assert r.w.judged.len() == 1 && r.w.judged[0].contains("control") && r.w.posts.len() == 0 && r.w.eyes == ["120.1"]
+    assert r.stuck == "" && r.w.posts.len() == 0
+    let people: Vec<SlackTask> = [t.clone() for t in r.w.tasks if !t.chat.contains(":bot:team:")]
+    assert people.len() == 1 && people[0].text.ends_with("control")
+    let bots: Vec<SlackTask> = [t.clone() for t in r.w.tasks if t.chat.contains(":bot:team:")]
+    assert bots.len() == 3
+    for t in bots {
+        // Keyed by the bot, never by a person it claims to be, and told it is a bot.
+        assert t.user.starts_with("B") && t.chat.ends_with(":bot:team:${t.user}") && !t.owner && t.event.workspace is .None
+        assert t.text.starts_with("[Slack: from bot ${t.user}") && t.text.contains("another AI bot") && !t.text.split("\n")[0].contains("UMATE") && !t.text.split("\n")[0].contains("UOTHERBOT")
+    }
+    assert bots.any({ t => t.user == "BOTHER" }) && bots.any({ t => t.user == "BOTHER2" }) && bots.any({ t => t.user == "BNOTLISTED" })
+    assert !r.w.tasks.any({ t => t.user == "BSELF" || t.user == "BOTHER3" || t.user == "BOTHER4" || t.text.contains("this too") })
+    // Untagged bot posts go to the judge like anyone's. Tagged ones skip it.
+    assert r.w.judged.len() == 2 && r.w.judged.any({ j => j.contains("alert: deploy failed") }) && r.w.judged.any({ j => j.contains("control") })
 }
 
 test "in a free channel the requester can cancel or correct pending work from the channel, without the judge" {

@@ -125,11 +125,12 @@ priv fn wait_for(id: str) -> bool needs { SlackDesk, std.sys.Clock } fails { Ref
 priv fn start_now(me: SlackSelf, plan: SlackPlan, recent: str, seen: bool) -> bool needs { SlackWeb, SlackDesk, ChatImages, std.sys.Clock } {
     try {
         let now = plan.clone()
-        if !plan.owner { now.facts = slack_facts(me, plan.m.user, plan.m.channel)? }
+        let person = !plan.owner && bot_chat(plan.chat) is .None
+        if person { now.facts = slack_facts(me, plan.m.user, plan.m.channel)? }
         if plan.m.files.len() > 0 && (plan.owner || plan.event.workspace is .Some(_)) && !plan.command && plan.got is .None {
             if !plan.owner && !(SlackDesk.ask(.Current { chat: plan.chat.clone(), facts: now.facts.clone() })? is .Yes) { return false }
             now.got = .Some(take_slack_files(me, plan))
-            if !plan.owner { now.facts = slack_facts(me, plan.m.user, plan.m.channel)? }
+            if person { now.facts = slack_facts(me, plan.m.user, plan.m.channel)? }
         }
         SlackDesk.ask(.Start { plan: now, recent: recent.clone(), seen })? is .Yes
     } catch { Refused { .. } => false }
@@ -199,10 +200,12 @@ pub fn handle_slack(me: SlackSelf, bot_id: str, team: str, event: std.json.Value
     let begun = SlackDesk.ask(.Begin { team: team.clone(), event: event.clone() })?
     if begun is .Contact { m: from } { ask_access(me, from)?; return }
     if begun is .Linking { m: from } { give_link_code(me, from)?; return }
-    let .Message { m } = begun else { return }
-    let next = route_after_lookup(me, bot_id, m, { facts, posted, quick =>
-        SlackDesk.ask(.Route { team: team.clone(), m: m.clone(), facts: facts.clone(), posted, quick })?
-    })?
+    let next: SlackAnswer = .No
+    if begun is .Message { m } {
+        next = route_after_lookup(me, bot_id, m, { facts, posted, quick =>
+            SlackDesk.ask(.Route { team: team.clone(), m: m.clone(), facts: facts.clone(), posted, quick })?
+        })?
+    } else if begun is .Plan { .. } || begun is .Held { .. } { next = begun.clone() } else { return }
     while next is .Held { plan } {
         let held = plan.clone()
         std.sys.Clock.sleep(std.time.millis(25))
@@ -225,7 +228,9 @@ priv fn may_tell(me: SlackSelf, chat: str, notice: bool) -> bool needs { SlackWe
     let at = parse_slack_chat(chat) ?? return false
     try {
         let channel: str = chat_channel(at.base).clone()
-        let facts = if at.user.len() == 0 { slack_channel_facts(channel)? } else { slack_facts(me, at.user, channel)? }
+        let facts = if at.user.len() == 0 { slack_channel_facts(channel)? }
+            else if bot_chat(chat) is .Some(_) { SlackFacts { user: at.user.clone(), channel: channel.clone(), person: .None, member: false, channel_type: "" } }
+            else { slack_facts(me, at.user, channel)? }
         SlackDesk.ask(.Current { chat: chat.clone(), facts, notice })? is .Yes
     } catch { Refused { .. } => false }
 }

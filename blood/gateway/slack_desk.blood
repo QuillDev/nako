@@ -342,8 +342,36 @@ priv fn incoming_message(me: SlackSelf, team: str, event: std.json.Value) -> Opt
     .Some(m)
 }
 
-priv fn begin_message(book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer needs { SlackRecords, AccessRows } fails { sql.Error, Refused } {
-    let m = incoming_message(s.me, team, event) ?? return .No
+/// Another bot's post in a free-response channel. It gets a chat of its own, keyed by its bot id, whose turns have no tools.
+priv fn begin_bot(mut book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer needs { SlackRecords, AccessRows } fails { sql.Error, Refused } {
+    let post = slack_bot_post(s.me, s.bot_id, event) ?? return .No
+    let m = post.m.clone()
+    if team.len() == 0 || team != s.me.team || !real_ids(m) || has_google_answer(event) { return .No }
+    let c = config_from(book.data)?
+    if !c.module_enabled("slack") || !free_channels(c).contains(m.channel) || list_from(book.data, "slack-blocked")?.contains(post.bot) { return .No }
+    if mentions_link_from(book.data, event)? || !first_time(mut s, m) { return .No }
+    let name: str = if post.name.len() > 0 && !mentions_link_from(book.data, json_str(post.name))? { post.name.clone() } else { "" }
+    if name.len() > 0 { s.names.insert(post.bot.clone(), name.clone()) }
+    SlackRecords.log(mut book, LogEvent { platform: "slack", kind: "message", channel: m.channel.clone(), message_id: .Some(m.ts.clone()), thread_id: m.thread.clone(), user_id: .Some(post.bot.clone()), user_name: if name.len() > 0 { .Some(name.clone()) } else { .None }, text: .Some(m.text.clone()) })?
+    let words = slack_words(m, s.me)
+    if words.said.len() == 0 { log_decision(mut book, m, "ignored", .Some("empty"))?; return .No }
+    let base: str = match m.thread { .Some(t) => "${m.channel}:$t", .None => m.channel.clone() }
+    let direct = m.mentions(s.me)
+    let at: str = match m.thread { .Some(t) => "thread $t", .None => "top-level" }
+    let shown = if name.len() > 0 { " ($name)" } else { "" }
+    let origin = "[Slack: from bot ${post.bot}$shown, another AI bot, not a person; $at in channel ${m.channel}${if direct { " (mentioned you)" } else { " (free-response)" }}; you are <@${if s.me.bot_user.len() > 0 { s.me.bot_user.clone() } else { "unknown" }}>]\n"
+    s.count += 1
+    let plan = SlackPlan {
+        id: "slack-${s.count}", chat: "$base:bot:team:${post.bot}", said: words.said.clone(), text: "$origin${words.body}", owner: false, command: false, direct, joins: "", sheets: false,
+        kind: if m.thread is .Some(_) { "thread" } else { "channel" },
+        facts: SlackFacts { user: post.bot.clone(), channel: m.channel.clone(), person: .None, member: false, channel_type: "" },
+        event: ChatEvent { team: team.clone(), internal: false, workspace: .None, draft: .None }, m: m.clone(),
+    }
+    take_on(mut book, mut s, plan)?
+}
+
+priv fn begin_message(mut book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer needs { SlackRecords, AccessRows } fails { sql.Error, Refused } {
+    let m = incoming_message(s.me, team, event) ?? return begin_bot(mut book, mut s, team, event)?
     if m.user != s.me.my_account && !first_time(mut s, m) { return .No }
     let c = config_from(book.data)?
     let who = identity_from(book.data, c, s.me, m.user, m.channel)?
@@ -683,7 +711,7 @@ priv fn recent_past(book: SlackLedger, mut s: SlackState, m: SlackMessage, past:
     let rows: Vec<LogRow> = if m.thread is .Some(_) || past is .None { SlackRecords.recent(book, m.channel, m.thread)? } else { [] }
     let source = asked_by(rows, m.thread)
     let messages = match past {
-        .Some(all) => visible_from(book.data, c, s.me, s.bot_id, all, people, PastRules { until: m.ts.clone(), thread: m.thread.clone(), feedback_bot: feedback.clone() })?,
+        .Some(all) => visible_from(book.data, c, s.me, s.bot_id, all, people, PastRules { until: m.ts.clone(), thread: m.thread.clone(), feedback_bot: feedback.clone(), banter: free_channels(c).contains(m.channel) })?,
         .None => logged_past(book, c, s.me, rows, m.ts, m.thread, people)?,
     }
     let until = source.clone()
@@ -803,7 +831,7 @@ priv fn desk_answer(mut book: SlackLedger, mut s: SlackState, ask: SlackAsk) -> 
     needs { AccessRows, SlackRecords, sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused }
 {
     match ask {
-        .Begin { team, event } => begin_message(book, mut s, team, event)?,
+        .Begin { team, event } => begin_message(mut book, mut s, team, event)?,
         .Route { team, m, facts, posted, quick } => route_message(mut book, mut s, team, m, facts, posted, quick)?,
         .Follow { plan } => take_on(mut book, mut s, plan)?,
         .Handled { event } => { slack_handled(mut s, event); .Yes }

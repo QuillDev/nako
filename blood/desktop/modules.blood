@@ -11,16 +11,21 @@ pub struct ModuleDestination { pub target: str, pub label: str }
 pub struct ModuleField {
     pub key: str,
     pub label: str,
-    /// "text", "longtext", "number", "switch", "list", "secret" or "preset".
+    /// "text", "longtext", "number", "switch", "list", "secret", "preset" or "token".
     pub kind: str,
     pub setup_prompt: Option<str> = .None,
     pub destinations: Option<Vec<ModuleDestination>> = .None,
     pub accounts: Option<Vec<ModuleAccount>> = .None,
     pub choices: Option<Vec<ModuleAccount>> = .None,
+    /// Whether a "token" is there already.
+    pub saved: Option<bool> = .None,
 }
 
 @derive(std.Json)
-pub struct ModuleInfo { pub name: str, pub title: str, pub custom: bool = false, pub enabled: bool, pub error: Option<str>, pub fields: Vec<ModuleField> = [], pub settings: Map<str, std.json.Value> = Map.new(), pub client: Option<ModuleClient> = .None }
+pub struct ModuleStep { pub text: str, pub link: Option<str> = .None, pub label: Option<str> = .None }
+
+@derive(std.Json)
+pub struct ModuleInfo { pub name: str, pub title: str, pub custom: bool = false, pub enabled: bool, pub error: Option<str>, pub fields: Vec<ModuleField> = [], pub settings: Map<str, std.json.Value> = Map.new(), pub client: Option<ModuleClient> = .None, pub guide: Vec<ModuleStep> = [] }
 
 /// A multi-line box and what's typed in it.
 pub struct TextBox { pub text: str = "", pub edit: Editor = Editor {} }
@@ -36,6 +41,10 @@ pub struct ModuleForm {
     /// What's typed in each one-line box. For a list, the entry not added yet.
     pub typed: Map<str, str> = Map.new(),
     pub boxes: Map<str, TextBox> = Map.new(),
+    /// The new tokens being typed.
+    pub tokens: Map<str, HiddenBox> = Map.new(),
+    pub guide: Vec<ModuleStep> = [],
+    pub guide_open: bool = false,
     /// Set while an account is being looked up.
     pub looking: bool = false,
     /// Opened because the module can't be turned on yet, so saving turns it on too.
@@ -60,6 +69,8 @@ pub enum ModuleOp {
     Add(str),
     Drop { key: str, item: str },
     Edit { key: str, op: EditOp },
+    Token { key: str, change: ui.FieldChange },
+    Guide(bool),
     Save,
     Setup { label: str, prompt: str },
     Ask(str),
@@ -116,14 +127,26 @@ priv fn settings_of(mut f: ModuleForm) -> str {
     std.json.encode(out)
 }
 
+/// The tokens typed in, as JSON.
+priv fn tokens_of(f: ModuleForm) -> str {
+    let out: Map<str, str> = Map.new()
+    for (key, b) in f.tokens.entries() { let text = b.text.trim(); if text.len() > 0 { out.insert(key.clone(), text.clone()) } }
+    std.json.encode(out)
+}
+
+priv fn clear_tokens(mut f: ModuleForm) {
+    for key in f.tokens.keys() { if f.tokens.remove(key) is .Some(b) { let gone = b.clone(); std.text.zeroize(mut gone.text) } }
+}
+
 pub fn open_module(mut s: State, name: str, turn_on: bool) {
     let found: Option<ModuleInfo> = .None
     for m in s.set.modules ?? [] { if m.name == name { found = .Some(m.clone()) } }
     let .Some(m) = found else { return }
-    let f = ModuleForm { turn: s.set.module.turn + 1, name: m.name.clone(), title: m.title.clone(), fields: m.fields.clone(), values: m.settings.clone(), turn_on }
+    let f = ModuleForm { turn: s.set.module.turn + 1, name: m.name.clone(), title: m.title.clone(), fields: m.fields.clone(), values: m.settings.clone(), turn_on, guide: m.guide.clone(), guide_open: m.fields.any({ x => x.kind == "token" && x.saved != .Some(true) }) }
     for field in m.fields {
         if field.kind == "secret" { s.tab_asks.push(.Read { part: "secrets", path: "/api/secrets" }) }
         if field.kind == "preset" { s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" }) }
+        if field.kind == "token" { f.tokens.insert(field.key.clone(), HiddenBox {}) }
         let saved = saved_text(f, field.key)
         if field.kind == "longtext" { let end = saved.len(); f.boxes.insert(field.key.clone(), TextBox { text: saved, edit: Editor { anchor: end, caret: end, plain: true, least: 3, most: 12 } }) } else if field.kind == "text" { f.typed.insert(field.key.clone(), saved) } else if field.kind == "number" {
             let number: str = if m.settings.lookup(field.key) is .Some(v) && v.is_number() { std.json.encode(v) } else { "" }
@@ -146,6 +169,7 @@ pub fn close_module(mut s: State) {
         clear_secret(mut s)
         s.set.error = ""
     }
+    if !back { clear_tokens(mut s.set.module) }
     s.modal = if back { .Module } else { .None }
 }
 
@@ -177,7 +201,7 @@ pub fn act_module(mut s: State, move op: ModuleOp) -> Vec<Ask> needs { std.sys.C
             s.set.unfolded = ""
             s.set.module.error = ""
             s.set.module.looking = true
-            s.tab_asks.push(.FindAccount { turn: s.set.module.turn, name: s.set.module.name.clone(), field: key, id: wanted.clone() })
+            s.tab_asks.push(.FindAccount { turn: s.set.module.turn, name: s.set.module.name.clone(), field: key, id: wanted.clone(), tokens: tokens_of(s.set.module) })
         },
         .Menu { key, x, y } => { s.set.typed.insert("menu-filter", ""); s.set.menu_x = x; s.set.menu_y = y; s.set.unfolded = key },
         .CloseMenu => s.set.unfolded = "",
@@ -201,12 +225,14 @@ pub fn act_module(mut s: State, move op: ModuleOp) -> Vec<Ask> needs { std.sys.C
             s.set.module.values.insert(key, list_value(items))
         },
         .Edit { key, op } => if s.set.module.boxes.remove(key) is .Some(b) { let now = b.clone(); now.edit.ops.push(op); s.set.module.boxes.insert(key, now) },
+        .Token { key, change } => if s.set.module.tokens.remove(key) is .Some(b) { let now = b.clone(); edit_dots(mut now.text, mut now.dots, change); s.set.module.tokens.insert(key, now) },
+        .Guide(open) => s.set.module.guide_open = open,
         .Save => {
             if s.set.module.looking { return [] }
             s.set.module.error = ""
             s.set.module.saving = true
             let settings = settings_of(mut s.set.module)
-            let body = if s.set.module.turn_on { "{\"enabled\":true,\"settings\":$settings}" } else { "{\"settings\":$settings}" }
+            let body = "{${if s.set.module.turn_on { "\"enabled\":true," } else { "" }}\"settings\":$settings,\"tokens\":${tokens_of(s.set.module)}}"
             s.tab_asks.push(.SetModule { turn: s.set.module.turn, name: s.set.module.name.clone(), turning_on: s.set.module.turn_on, body })
         },
         .Setup { label, prompt } => { s.set.unfolded = ""; s.modal = .ModuleSetup { label, prompt } },
@@ -241,6 +267,7 @@ pub fn module_saved(mut s: State, turn: u64, move modules: Vec<ModuleInfo>) {
     if turn == 0 { s.set.busy = false; return }
     if turn != s.set.module.turn { return }
     s.set.module.saving = false
+    clear_tokens(mut s.set.module)
     if !(s.modal is .None) { s.set.unfolded = ""; s.modal = .None }
 }
 
@@ -460,6 +487,10 @@ priv fn draw_field(s: State, mut v: ui.View<Msg>, f: ModuleField) needs { Theme 
         "number" => control_row(s, mut v, f) { mut v =>
             v.row("place", ui.Box { w: .Fixed(96.0) }) { mut v => field_in(mut v, "typed", f.label, typed) { move text => Msg.Module(.Type { key: key.clone(), text }) } }
         },
+        "token" => v.col("labeled", ui.Box { gap: 6.0 }) { mut v =>
+            field_label(s, mut v, f)
+            if s.set.module.tokens.lookup(f.key) is .Some(b) { nako.ui.entry(mut v, "typed", f.label, if f.saved == .Some(true) { "Saved. Paste a new one to replace it." } else { "Paste the token" }, b.dots, box_look(34.0)) { move change => Msg.Module(.Token { key: key.clone(), change }) } }
+        },
         "secret" | "preset" => control_row(s, mut v, f) { mut v => draw_picker_pill(s, mut v, f) },
         _ => {
             if f.kind == "text" && (f.accounts is .Some(_) || f.destinations is .Some(_)) {
@@ -476,6 +507,24 @@ priv fn draw_field(s: State, mut v: ui.View<Msg>, f: ModuleField) needs { Theme 
                 } else { field_in(mut v, "typed", "", typed) { move text => Msg.Module(.Type { key: key.clone(), text }) } }
             }
         },
+    }
+}
+
+/// How to set the module up, step by step.
+priv fn draw_guide(s: State, mut v: ui.View<Msg>, f: ModuleForm) needs { Theme } {
+    if f.guide.len() == 0 { return }
+    v.col("guide", ui.Box { gap: 10.0 }) { mut v =>
+        if !f.guide_open { ghost_with_icon(s, mut v, "show", "", "Setup steps", "chevron_down", .Module(.Guide(true))); return }
+        for i in 0..f.guide.len() {
+            let step = f.guide[i].clone()
+            v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                v.row("number", ui.Box { w: .Fixed(14.0) }) { mut v => words_in(mut v, "text", "${i + 1}.", 13.0, SANS, MUTED) }
+                v.col("step", ui.Box { gap: 6.0 }) { mut v =>
+                    words_in(mut v, "text", step.text, 13.0, SANS, TEXT)
+                    if step.link is .Some(url) { small_button(mut v, "open", step.label ?? "Open", true, .OpenLink(url.clone()), CARD) }
+                }
+            }
+        }
     }
 }
 
@@ -556,7 +605,7 @@ pub fn draw_module(s: State, mut v: ui.View<Msg>) needs { Theme } {
         .ModuleSecret { field } => draw_new_secret(s, mut v, field),
         _ => {
             let f = s.set.module.clone()
-            module_frame(s, mut v, f.title, "", MODULE_W, false, true, { mut v => for field in f.fields { v.col("field-${field.key}", ui.Box {}) { mut v => draw_field(s, mut v, field) } } }) { mut v =>
+            module_frame(s, mut v, f.title, "", MODULE_W, false, true, { mut v => draw_guide(s, mut v, f); for field in f.fields { v.col("field-${field.key}", ui.Box {}) { mut v => draw_field(s, mut v, field) } } }) { mut v =>
                 if f.error.len() > 0 { problem(s, mut v, f.error) }
                 big_button(mut v, "save", if f.turn_on { "Turn on" } else { "Save" }, PRIMARY, !f.saving && !f.looking, .Module(.Save))
             }

@@ -29,7 +29,14 @@ pub enum FieldRule {
 /// `fallback` is JSON, or "" when there is none.
 pub struct FieldSpec { pub key: str, pub label: str, pub kind: str, pub rule: FieldRule, pub fallback: str = "", pub setup: str = "", pub destinations: bool = false }
 
-pub struct ModuleSpec { pub name: str, pub title: str, pub fields: Vec<FieldSpec> }
+/// A token kept in .env, never in the settings. `source` is what it looks like, and `shape` says so.
+pub struct TokenSpec { pub key: str, pub label: str, pub env: str, pub source: str, pub shape: str }
+
+/// One step of setting a module up, with a page to open when it has a `link`.
+@derive(std.Json)
+pub struct GuideStep { pub text: str, @std.Json(omit_empty: true) pub link: Option<str> = .None, @std.Json(omit_empty: true) pub label: Option<str> = .None }
+
+pub struct ModuleSpec { pub name: str, pub title: str, pub fields: Vec<FieldSpec>, pub tokens: Vec<TokenSpec> = [], pub guide: Vec<GuideStep> = [] }
 
 priv struct BadValue { why: str }
 
@@ -42,6 +49,31 @@ priv const DISCORD_ID: str = "^(?:[0-9]{17,20})?$$"
 
 priv fn field(key: str, label: str, kind: str, rule: FieldRule, fallback: str) -> FieldSpec {
     FieldSpec { key: key.clone(), label: label.clone(), kind: kind.clone(), rule: rule.clone(), fallback: fallback.clone() }
+}
+
+/// The Slack app Nako needs, as Slack's page for new apps reads it.
+priv const SLACK_APP: str = r#"{"display_information":{"name":"Nako"},"features":{"app_home":{"home_tab_enabled":false,"messages_tab_enabled":true,"messages_tab_read_only_enabled":false},"bot_user":{"display_name":"Nako","always_online":true},"slash_commands":[{"command":"/model","description":"Choose a model","usage_hint":"[name]","should_escape":false}]},"oauth_config":{"scopes":{"bot":["app_mentions:read","channels:history","channels:read","chat:write","commands","files:read","files:write","groups:history","groups:read","im:history","im:read","im:write","mpim:history","mpim:read","reactions:read","reactions:write","users:read"]}},"settings":{"event_subscriptions":{"bot_events":["app_mention","message.channels","message.groups","message.im","message.mpim"]},"org_deploy_enabled":false,"socket_mode_enabled":true,"token_rotation_enabled":false}}"#
+
+priv fn slack_guide() -> Vec<GuideStep> {
+    let link = "https://api.slack.com/apps?new_app=1&manifest_json="
+    std.url.encode_component(mut link, SLACK_APP)
+    [
+        GuideStep { text: "Create the Slack app. Its settings are filled in for you.", link: .Some(link), label: .Some("Create Slack app") },
+        GuideStep { text: "In Basic Information, under App-Level Tokens, generate a token with the connections:write scope. That's the app token." },
+        GuideStep { text: "In Install App, install it to your workspace and copy the Bot User OAuth Token. That's the bot token." },
+        GuideStep { text: "In Slack, open your profile, press the three dots and copy your member ID. Paste it under My account, which makes you Nako's owner there." },
+        GuideStep { text: "Turn it on and DM Nako in Slack. In a channel, invite Nako first." },
+    ]
+}
+
+priv fn discord_guide() -> Vec<GuideStep> {
+    [
+        GuideStep { text: "Create an application on Discord's developer page.", link: .Some("https://discord.com/developers/applications"), label: .Some("Open Discord developers") },
+        GuideStep { text: "In Bot, turn on Message Content Intent. Then reset the token and copy it. That's the bot token." },
+        GuideStep { text: "In OAuth2, under URL Generator, pick the bot scope. Allow it to view channels, send messages, send messages in threads, read message history, add reactions and attach files. Open the link to add Nako to your server." },
+        GuideStep { text: "In Discord, turn on Developer Mode under Advanced settings. Right-click your name and copy your user ID. Paste it under My account, which makes you Nako's owner there." },
+        GuideStep { text: "Turn it on and DM Nako in Discord." },
+    ]
 }
 
 priv fn document_fields() -> Vec<FieldSpec> {
@@ -110,8 +142,13 @@ pub fn shipped_modules() -> Vec<ModuleSpec> {
             field("client", "Web OAuth client JSON", "secret", .Secret, "null"),
             field("workspace_domains", "Workspace domains", "list", .Domains, "[]"),
         ] },
-        ModuleSpec { name: "discord", title: "Discord", fields: [account.clone()] },
-        ModuleSpec { name: "slack", title: "Slack", fields: [FieldSpec { rule: .Matches { source: SLACK_ID.clone() }, ..account.clone() }] },
+        ModuleSpec { name: "discord", title: "Discord", fields: [account.clone()], guide: discord_guide(), tokens: [
+            TokenSpec { key: "bot_token", label: "Bot token", env: "DISCORD_BOT_TOKEN", source: "[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", shape: "A bot token has three parts with dots between them" },
+        ] },
+        ModuleSpec { name: "slack", title: "Slack", fields: [FieldSpec { rule: .Matches { source: SLACK_ID.clone() }, ..account.clone() }], guide: slack_guide(), tokens: [
+            TokenSpec { key: "bot_token", label: "Bot token", env: "SLACK_BOT_TOKEN", source: "xoxb-[A-Za-z0-9-]+", shape: "The bot token starts with xoxb-" },
+            TokenSpec { key: "app_token", label: "App token", env: "SLACK_APP_TOKEN", source: "xapp-[A-Za-z0-9-]+", shape: "The app token starts with xapp-" },
+        ] },
         ModuleSpec { name: "desktops", title: "Desktops", fields: [] },
         ModuleSpec { name: "skydive", title: "Dive (experimental)", fields: [
             field("save_calls", "Save logs of calls on your own computer", "switch", .Flag, "false"),

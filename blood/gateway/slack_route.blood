@@ -72,6 +72,29 @@ pub fn slack_message(me: SlackSelf, v: std.json.Value) -> Option<SlackMessage> {
     })
 }
 
+/// Another app's post in a channel, with its bot id and the name it shows.
+pub struct SlackBotPost { pub m: SlackMessage, pub bot: str, pub name: str }
+
+/// Another bot's post in a channel or private channel, as Slack sent it. Never Nako's own, never in a DM, and never without a known id of our own.
+pub fn slack_bot_post(me: SlackSelf, own_bot: str, v: std.json.Value) -> Option<SlackBotPost> {
+    if (json_text(v, "type") ?? "") != "message" || own_bot.len() == 0 { return .None }
+    for key in ["user", "bot_id", "text", "thread_ts", "channel_type", "subtype", "username"] { if !text_or_missing(v, key) { return .None } }
+    let bot = json_text(v, "bot_id") ?? return .None
+    let user = json_text(v, "user") ?? ""
+    if !is_platform_id(bot, "B", 1, NO_LIMIT) || bot == own_bot || (me.bot_user.len() > 0 && user == me.bot_user) { return .None }
+    let subtype = json_text(v, "subtype") ?? ""
+    if subtype != "" && subtype != "bot_message" && subtype != "file_share" && subtype != "thread_broadcast" { return .None }
+    let channel = json_text(v, "channel") ?? ""
+    let channel_type = json_text(v, "channel_type") ?? return .None
+    if !is_platform_id(channel, "CG", 1, NO_LIMIT) || (channel_type != "channel" && channel_type != "group") { return .None }
+    let ts = json_text(v, "ts") ?? ""
+    if ts.len() == 0 { return .None }
+    let raw = json_text(json_get(v, "bot_profile"), "name") ?? json_text(v, "username") ?? ""
+    let name = nako_agent.text.head(nako_agent.text.trim(replace_matches(raw, r"[<>\p{Cc}\x{2028}\x{2029}]", regex.PcreOptions {}, { _ => " " })), 80)
+    let m = SlackMessage { kind: "message", channel, channel_type, user: bot.clone(), ts, files: [], text: json_text(v, "text") ?? "", thread: json_text(v, "thread_ts"), parent_user: "" }
+    .Some(SlackBotPost { m, bot, name })
+}
+
 pub fn SlackMessage.mentions(m: SlackMessage, me: SlackSelf) -> bool { me.bot_user.len() > 0 && m.text.contains("<@${me.bot_user}>") }
 
 /// The DM itself, or the channel thread the message sits in.

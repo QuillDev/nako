@@ -90,7 +90,8 @@ priv fn mentions_link_from(data: AccessData, v: std.json.Value) -> bool needs { 
 }
 
 /// Which earlier messages count. `dm` limits a direct chat to these admitted message ids.
-pub struct PastRules { pub limit: u64 = 15, pub until: str, pub thread: Option<str> = .None, pub feedback_bot: str = "", pub dm: Option<Vec<str>> = .None, pub dm_user: str = "" }
+/// `banter` shows other bots' posts too, as in a free-response channel.
+pub struct PastRules { pub limit: u64 = 15, pub until: str, pub thread: Option<str> = .None, pub feedback_bot: str = "", pub dm: Option<Vec<str>> = .None, pub dm_user: str = "", pub banter: bool = false }
 
 /// The messages that may be shown, newest first. `people` holds Slack's answer about each author; a missing one hides them.
 pub fn visible_past(c: Config, me: SlackSelf, bot_id: str, all: Vec<SlackPast>, people: Map<str, SlackPerson>, r: PastRules) -> Vec<SlackPast>
@@ -116,7 +117,8 @@ priv fn visible_from(data: AccessData, c: Config, me: SlackSelf, bot_id: str, al
         if out.len() >= r.limit && m.ts != root { continue }
         if ts_value(m.ts) >= ts_value(r.until) || mentions_link_from(data, m.raw)? { continue }
         let feedback = r.feedback_bot.len() > 0 && m.bot == r.feedback_bot && m.ts == root
-        if !feedback && (!ours || (m.bot.len() > 0 && m.bot != bot_id)) {
+        let banter = r.banter && r.dm is .None && !feedback && !ours && bot_id.len() > 0 && is_platform_id(m.bot, "B", 1, NO_LIMIT) && m.bot != bot_id
+        if !feedback && !banter && (!ours || (m.bot.len() > 0 && m.bot != bot_id)) {
             if m.user.len() == 0 || !is_from_person(me, m.raw) { continue }
             if !admitted.contains(m.user) { admitted.insert(m.user.clone(), (r.dm is .Some(_) && m.user == r.dm_user) || admits_from(data, c, me, m.user, people.lookup(m.user))?) }
             if !(admitted.lookup(m.user) ?? false) { continue }
@@ -124,6 +126,7 @@ priv fn visible_from(data: AccessData, c: Config, me: SlackSelf, bot_id: str, al
         if out.len() == r.limit { out.truncate(r.limit - 1) }
         let shown = m.clone()
         if feedback { shown.user = r.feedback_bot.clone() }
+        if banter { shown.user = m.bot.clone() }
         out.push(shown)
     }
     out

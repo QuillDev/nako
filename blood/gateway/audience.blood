@@ -45,6 +45,25 @@ pub struct Teammate {
 
 pub enum Audience { Nobody, Owner, Team { who: Teammate } }
 
+/// The scope of another bot's chat in a free-response channel. Its turns only talk.
+pub const BOT_SCOPE: str = "bot"
+
+pub struct BotChat { pub channel: str, pub bot: str }
+
+/// Another bot's chat in a free-response channel: `<channel>[:<thread>]:bot:team:<bot id>`.
+pub fn bot_chat(chat: str) -> Option<BotChat> {
+    let m = regex.compile_pcre(r"\A([CG][A-Z0-9]+)(?::\d{1,12}\.\d{1,6})?:bot:team:(B[A-Z0-9]+)\z") ?? return .None
+    let caps = m.captures_at(chat, 0) ?? return .None
+    let c = caps[1] ?? return .None
+    let b = caps[2] ?? return .None
+    .Some(BotChat { channel: chat[c.lo..c.hi].clone(), bot: chat[b.lo..b.hi].clone() })
+}
+
+/// Whether a bot may still talk in its chat: the channel is still free-response and the bot isn't blocked.
+priv fn bot_chat_open(data: AccessData, c: Config, b: BotChat, sender: str) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    b.bot == sender && c.module_enabled("slack") && free_channels(c).contains(b.channel) && !list_from(data, "slack-blocked")?.contains(sender)
+}
+
 /// The chat a scope suffix must sit on, or none when the sender or chat type is not valid.
 priv fn matches_chat(c: Config, source: str, kind: str, sender: str, chat: str, scope: str) -> bool {
     // A shared thread names no sender. Blocks, allow lists and the verified event still apply to each one.
@@ -105,6 +124,10 @@ priv fn audience_from(data: AccessData, c: Config, source: str, chat: Option<str
     let key = chat ?? ""
     let type_name = kind ?? ""
     if user.len() == 0 || key.len() == 0 || !c.module_enabled(source) { return .Nobody }
+    if source == "slack" && bot_chat(key) is .Some(b) {
+        let open = (type_name == "channel" || type_name == "thread") && bot_chat_open(data, c, b, user)?
+        return if open { .Team(Teammate { scope: BOT_SCOPE.clone(), account_id: .None, accounts: .None, draft_only: false, team_workspace: false, profile: .None }) } else { .Nobody }
+    }
     if !(if source == "slack" { is_slack_user(user) } else { is_digits(user, 1, 20) }) { return .Nobody }
     if type_name != "dm" && type_name != "channel" && type_name != "thread" { return .Nobody }
     let allowed = list_from(data, "$source-users")?

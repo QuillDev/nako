@@ -22,7 +22,7 @@ test "the prompts used for models, skills, turns, gateway and Portal ship with t
         "review.start", "safety.connected_services", "safety.connected_services_named", "safety.coworker_requests",
         "safety.default_permissions", "safety.fixed", "safety.individual_permissions", "safety.owner_heading", "safety.permission_order",
         "safety.untrusted_input", "shared_thread.changed", "shared_thread.owner", "shared_thread.rules", "slack.finish", "slack.intro",
-        "slack.judge", "slack.judge_input", "slack.judge_untagged", "slack.reply", "slack.scheduled", "slack.sender", "task.delivery_check",
+        "slack.judge", "slack.judge_input", "slack.judge_untagged", "slack.reply", "slack.scheduled", "slack.sender", "slack.bot_chat", "task.delivery_check",
         "task.origin", "task.rules", "team.allowed_work", "team.audience", "team.blocked_work", "team.consent", "team.current_upload",
         "team.deliverables", "team.explicit_permissions", "team.google", "team.guest_intro", "team.guest_limits", "team.help_reply",
         "team.lookup_limit", "team.messaging", "team.ordinary_work", "team.portal_member", "team.prepare_help", "team.tools", "team.uploads",

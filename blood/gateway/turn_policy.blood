@@ -282,7 +282,24 @@ priv fn is_discord_ask(ask: TurnAsk, dm: bool) -> bool {
     seen.id.len() > 0 && seen.bot.len() > 0 && seen.text.len() > 0 && seen.text == ask.text && (if dm { seen.guild is .None } else { guild.len() > 0 })
 }
 
+/// Another bot in a free-response channel. Chat only: no tools, nothing of the owner's or the team's, and nothing it says is an instruction.
+priv fn bot_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    if ask.continues || ask.row <= 0 || ask.session.source != "slack" || ask.text.len() == 0 { fail Refused { why: "Chat unavailable" } }
+    let .Some(e) = ask.event else { fail Refused { why: "Missing verified message" } }
+    if e.team.len() == 0 || e.workspace is .Some(_) || e.draft is .Some(_) || e.links is .Some(_) { fail Refused { why: "Missing verified message" } }
+    let preset = team_preset(c, "slack") ?? fail Refused { why: "Chat unavailable" }
+    let chat: str = (ask.session.chat_id ?? "").clone()
+    let channel: str = chat_channel(chat).clone()
+    let place: str = before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()
+    let instructions = hide_secrets(home, join_filled([shared_voice(c, home), c.prompt("slack.sender"), slack_reply(c), place, c.prompt("slack.bot_chat")], "\n\n"))?
+    TurnPlan {
+        owner: false, isolated: true, adds: [], disabled: COWORKER_DISABLED.split(" "), replaced: [], accounts: WorkAccounts.none(), account_id: .None, actor: "slack:${ask.requester}",
+        preset: .Some(preset.clone()), instructions, layers: [], ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
+    }
+}
+
 priv fn team_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    if who.scope == BOT_SCOPE { return bot_plan(c, home, ask, who)? }
     let drafts = draft_access(c, ask, who)? is .Some(_)
     if who.draft_only { return draft_only_plan(c, home, ask, who)? }
     let google = google_account(home, who.account_id, who.accounts ?? WorkAccounts.none())?

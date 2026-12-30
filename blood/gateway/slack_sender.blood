@@ -226,11 +226,12 @@ pub struct SlackChat { pub base: str, pub suffix: str, pub user: str }
 
 /// Splits a chat key into where it is and who it belongs to.
 pub fn parse_slack_chat(chat: str) -> Option<SlackChat> {
-    let m = regex.compile_pcre(r":(?:shared|(?:owner(?:-channel)?|(?:guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+))\z") ?? return .None
+    let m = regex.compile_pcre(r":(?:shared|(?:owner(?:-channel)?|(?:guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)|bot:team):([UWB][A-Z0-9]+))\z") ?? return .None
     let caps = m.captures_at(chat, 0) ?? return .None
     let whole = caps[0] ?? return .None
     let base: str = chat[0..whole.lo].clone()
     let user: str = match caps[1] { .Some(at) => chat[at.lo..at.hi].clone(), .None => if is_shared_key("slack", chat) { "" } else { return .None } }
+    if user.starts_with("B") && bot_chat(chat) is .None { return .None }
     let channel = chat_channel(base)
     if !is_platform_id(channel, "CDG", 1, NO_LIMIT) { return .None }
     if channel.len() < base.len() && !is_timestamp(base[channel.len() + 1..base.len()], NO_LIMIT, NO_LIMIT) { return .None }
@@ -259,6 +260,7 @@ pub fn slack_chat_current(me: SlackSelf, chat: str, f: SlackFacts, linked_turn: 
 
 priv fn chat_current_from(data: AccessData, me: SlackSelf, chat: str, f: SlackFacts, linked_turn: Option<str>) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let .Some(at) = parse_slack_chat(chat) else { return false }
+    if bot_chat(chat) is .Some(b) { return f.channel == b.channel && f.user == b.bot && bot_chat_open(data, config_from(data)?, b, f.user)? }
     let shared = at.suffix == SHARED
     if f.user.len() == 0 || (!shared && at.user != f.user) || chat_channel(at.base) != f.channel { return false }
     let c = config_from(data)?

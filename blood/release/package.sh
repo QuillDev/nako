@@ -10,6 +10,7 @@ install -m755 "$binary" "$work/app/nako"
 cp -r "$repo/extensions/nako-passkeys" "$work/app/extensions/"
 [[ -f $repo/blood/web/dist/nako.wasm ]] || { echo "Run blood/web/build.sh first" >&2; exit 1; }
 cp -r "$repo/blood/web/dist" "$work/app/web"
+bash "$repo/blood/listen/build.sh" "$work/app"
 cp "$here/install.sh" "$work/app/scripts/"
 cp -r "$here/systemd" "$here/systemd-pair" "$work/app/scripts/"
 echo "$version" >"$work/app/VERSION"

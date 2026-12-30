@@ -9,6 +9,8 @@ pub struct WorkContext {
     /// The logins alone, to notice when they change. Two people whose logins are blocked have the same.
     pub revisions: str,
     pub github: str = "", pub erp: str = "", pub google: str = "",
+    /// Whether the person has saved secrets of their own.
+    pub secrets: bool = false,
     /// How the names of the person's own ERP tools start.
     pub erp_prefix: str = "", pub erp_name: str = "",
     /// Who asked, and the message behind the turn, or "". An ERP change is saved once for each message.
@@ -109,6 +111,17 @@ priv fn add_google(mut w: WorkEnv, ctx: ToolContext, scope: str) needs { std.sys
     add_env(mut w, "NAKO_GOOGLE_USER_ACCOUNT", l.label)
 }
 
+/// The variable a person's own secret is in. The prefix keeps it from replacing one a command needs, such as PATH.
+priv fn own_secret_env(name: str) -> str { "MY_$name" }
+
+priv fn add_own_secrets(mut w: WorkEnv, own: Vec<nako_agent.vault.Secret>) {
+    for s in own {
+        add_env(mut w, own_secret_env(s.name), s.value)
+        // Hiding a very short value would hide ordinary words.
+        if nako_agent.text.units(s.value) >= 6 { w.secrets.push(s.clone()) }
+    }
+}
+
 /// The environment of one launch. None when the sender lost access while the logins were read.
 priv fn work_env(ctx: ToolContext, base: Vec<str>) -> Option<WorkEnv> needs { std.sys.Fs, HostTools } fails { std.sys.IoError } {
     let w = WorkEnv { env: base.clone() }
@@ -119,6 +132,7 @@ priv fn work_env(ctx: ToolContext, base: Vec<str>) -> Option<WorkEnv> needs { st
     if work.erp != "" { w.env.retain { e => !matches(r"^(NAKO_)?(ERP|FMS)_.*(TOKEN|SECRET|API_KEY)\z", env_name(e)) } }
     if work.github != "" { add_github(mut w, ctx, work.scope, is_own(work.github))? }
     if is_own(work.google) { add_google(mut w, ctx, work.scope)? }
+    if work.secrets { add_own_secrets(mut w, HostTools.own_secrets(ctx)) }
     if !HostTools.may_work(ctx) { return .None }
     if w.secrets.len() > 0 {
         for b in std.crypto.sha256(std.bytes.of_str(std.text.join([s.value.clone() for s in w.secrets], "\0"))) { std.text.push_hex_u64(mut w.mark, b.to_u64(), 2) }

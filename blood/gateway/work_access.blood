@@ -43,7 +43,7 @@ pub fn work_context(c: Config, p: TurnPlan, sent: SentMessage) -> Option<nako_ag
     if p.owner || revisions == "" || is_machine_chat(s.chat_id ?? "") { return .None }
     let own = nako_agent.tools.WorkContext { account: p.account_id.clone() ?? "", scope: sha256_hex("${p.actor}:$revisions"), revisions, erp: p.accounts.erp.clone() ?? "", erp_prefix: erp_prefix(c), erp_name: erp_name(c), actor: p.actor.clone(), event: human_event(p, sent) }
     // A guest runs nothing on this machine, so only the ERP's tools use a login.
-    if !is_guest_plan(p) { own.github = p.accounts.github.clone() ?? ""; own.google = p.accounts.google.clone() ?? "" }
+    if !is_guest_plan(p) { own.github = p.accounts.github.clone() ?? ""; own.google = p.accounts.google.clone() ?? ""; own.secrets = p.accounts.secrets is .Some(_) }
     .Some(own)
 }
 

@@ -125,6 +125,7 @@ priv fn service_words(c: Config, a: WorkAccounts, google: Option<GoogleAccount>)
     if a.github is .Some(_) { out.push(c.prompt("accounts.github")) }
     if a.erp is .Some(_) { out.push(c.prompt("accounts.service", [("service", "erp")])) }
     if own_login(a.google) { out.push(match google { .Some(g) => c.prompt("accounts.google_tools", [("account", describe_google(g)), ("label", g.label.clone())]), .None => c.prompt("accounts.google_expired") }) }
+    if a.secrets is .Some(_) { out.push(c.prompt("accounts.secrets")) }
     for name in ["github", "erp"] {
         let revision = if name == "github" { a.github.clone() } else { a.erp.clone() }
         let rule = c.prompt(if revision is .None { "accounts.shared" } else if own_login(revision) { "accounts.connected" } else { "accounts.blocked" })

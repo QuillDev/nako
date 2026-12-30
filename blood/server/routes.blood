@@ -474,7 +474,7 @@ pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error
     if by.account.role == "owner" { return }
     let role = nako_agent.db.get_kv("portal:role:${by.account.account_id}")? ?? ""
     if role != by.account.role { fail Refused { status: 403, message: "Account access changed" } }
-    if !(member_chats(route) || is_work_route(route) || route is .SiteLink | .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .LiveSpeech | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
+    if !(member_chats(route) || is_work_route(route) || route is .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret | .SiteLink | .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .LiveSpeech | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
 }
 
 priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
@@ -529,7 +529,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Commands => .Reply(commands_reply(site.home)?),
         .Processes | .ProcessLog => .Reply(answer_processes(route, req)?),
         .VaultLogins | .SaveLogin | .LoginSecret | .LoginCode | .RemoveLogin | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .ProofOptions | .ProvenSave | .ProvenAssert | .RemoveAgentPasskey | .MasterStatus | .VaultSuggestions | .VaultFill => .Reply(answer_vault(route, req, .Some(by), realm, site)?),
-        .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(answer_secrets(route, req, realm, site.home)?),
+        .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(if by.account.role == "owner" { answer_secrets(route, req, realm, site.home)? } else { answer_own_secrets(route, req, realm, site.home, by.account.account_id)? }),
         .MachineLoad => .Reply(machine_load_reply(realm)?),
         .Voice | .PutVoice | .RemoveVoice | .VoiceActive | .VoiceSpeed => .Reply(answer_voice(route, req, site.home)?),
         .LiveStart | .LivePoll | .LiveStop => .Reply(answer_live_voice(route, req, realm, site)?),

@@ -53,27 +53,46 @@ healthy() {
   done
   return 1
 }
-# The two slots' own ports. Everyone else uses the proxy's.
-slot_ports() { [[ $1 == a ]] && echo "8771 8772" || echo "8773 8774"; }
+# Each new process reserves its own two loopback listeners. Older installs used fixed ports.
+slot_ports() {
+  case $1 in
+    a) echo '8771 8772';;
+    b) echo '8773 8774';;
+    *) cat "$servers/slot-$1" 2>/dev/null || true;;
+  esac
+}
 fill_slot() {
-  local ports; ports=($(slot_ports "$1"))
   ln -sfn "$2" "$root/slots/$1.new" && mv -T "$root/slots/$1.new" "$root/slots/$1"
-  printf 'NAKO_SHARED_HOME=1\nNAKO_BLOOD_SERVE_PORT=%s\nNAKO_BLOOD_SERVE_LOCAL_PORT=%s\n' "${ports[@]}" >"$root/slots/$1.env"
+  printf 'NAKO_SHARED_HOME=1\nNAKO_BLOOD_SLOT=%s\n' "$1" >"$root/slots/$1.env"
+  rm -f -- "$servers/slot-$1"
 }
 is_on() { systemctl --user -q is-active "nako-server@$1.service"; }
-# The file the server that has the home's work writes its ports to.
-serving() { local db; db=$(sed -n 's/^NAKO_BLOOD_DB=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/nako/server.env" | tail -1 | tr -d "\"'"); cat "$(dirname "$db")/servers/serving" 2>/dev/null || true; }
-update_pair() {
-  local new=a was=b i sick=0
-  # The last update's old server may still have work, such as a command a chat left running. It saves its turns when stopped.
-  if is_on a && is_on b; then
-    if [[ $(serving) == "$(slot_ports a)" ]]; then was=b; else was=a; fi
-    systemctl --user stop "nako-server@$was.service"
-    # A newer build may have landed while the old server finished its tools. Check once, not in a loop.
-    local next
-    if next=$(latest) && [[ $next != "$version" ]]; then version=$next; download; fi
-  fi
-  if is_on a; then new=b was=a; elif is_on b; then new=a was=b; else die "no server is running, so there is nothing to update beside"; fi
+serving() { cat "$servers/serving" 2>/dev/null || true; }
+serves() {
+  local ports
+  ports=$(slot_ports "$1")
+  [[ -n $ports && $ports == "$(serving)" ]]
+}
+update_rolling() {
+  local new=1 was= i sick=0 slot link state db
+  db=$(sed -n 's/^NAKO_BLOOD_DB=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/nako/server.env" | tail -1 | tr -d "\"'")
+  [[ -n $db ]] || die "can't locate the serving server"
+  local servers retired=()
+  servers="$(dirname "$db")/servers"
+  # Never recycle an instance that is running, starting, or still shutting down.
+  for link in "$root"/slots/*; do
+    [[ -L $link ]] || continue
+    slot=${link##*/}
+    [[ $slot =~ ^([ab]|[1-9][0-9]*)$ ]] || continue
+    state=$(systemctl --user show --property=ActiveState --value "nako-server@$slot.service")
+    case $state in
+      inactive|failed) retired+=("$link" "$link.env" "$servers/slot-$slot");;
+      active) if serves "$slot"; then was=$slot; fi;;
+    esac
+  done
+  [[ -n $was ]] || die "can't identify the active release; nothing changed"
+  if (( ${#retired[@]} )); then rm -f -- "${retired[@]}"; fi
+  while [[ -L $root/slots/$new ]]; do ((new+=1)); done
   fill_slot "$new" "$dest"
   if [[ -d $dest/scripts/systemd-pair ]]; then cp "$dest"/scripts/systemd-pair/* "$units/"; systemctl --user daemon-reload; fi
   systemctl --user reset-failed "nako-server@$new.service" 2>/dev/null || true
@@ -81,14 +100,14 @@ update_pair() {
   # The new server takes new traffic as soon as it answers.
   for ((i = 0; i < 2400; i++)); do
     is_on "$new" || break
-    if [[ $(serving) == "$(slot_ports "$new")" ]] && curl -fsS --max-time 3 "$health" >/dev/null 2>&1; then
+    if serves "$new" && curl -fsS --max-time 3 "$health" >/dev/null 2>&1; then
       systemctl --user disable "nako-server@$was.service" 2>/dev/null || true
       systemctl --user enable "nako-server@$new.service"
       ln -sfn "$dest" "$root/current.new" && mv -T "$root/current.new" "$root/current"
       say "updated ${old##*/} -> $version"; return
     fi
     # It took over but doesn't answer, so the old one gets the work back.
-    if [[ $(serving) == "$(slot_ports "$new")" ]] && ((++sick > 60)); then break; fi
+    if serves "$new" && ((++sick > 60)); then break; fi
     sleep 1
   done
   systemctl --user stop "nako-server@$new.service" || true
@@ -96,11 +115,17 @@ update_pair() {
   die "$version didn't take over; still on ${old##*/}"
 }
 prune() {
+  local slot kept=()
+  for slot in "$root"/slots/*; do
+    if [[ -L $slot ]]; then kept+=("$(readlink -f "$slot")"); fi
+  done
   ls -1dt "$root"/releases/*/ | sed 's:/$::' | tail -n +4 | while read -r dir; do
-    [[ $dir == "$dest" || $dir == "$old" || $dir == "$(readlink -f "$root/slots/a")" || $dir == "$(readlink -f "$root/slots/b")" ]] || rm -rf -- "$dir"
+    [[ $dir == "$dest" || $dir == "$old" ]] && continue
+    for slot in "${kept[@]}"; do [[ $dir != "$slot" ]] || continue 2; done
+    rm -rf -- "$dir"
   done
 }
-if [[ -d $root/slots ]]; then update_pair; prune; exit 0; fi
+if [[ -d $root/slots ]]; then update_rolling; prune; exit 0; fi
 running=; systemctl --user -q is-active nako-server.service && running=1
 use "$dest"
 # The first install only places the files. The switch from the TypeScript starts the service.

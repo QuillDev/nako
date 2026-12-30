@@ -1,4 +1,4 @@
-"""Runs the installer against two slots with a pretend systemctl that starts the real programs: python3 install_pair.py <server binary>."""
+"""Runs the installer against overlapping releases with a pretend systemctl that starts the real programs: python3 install_pair.py <server binary>."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
 import hashlib, json, shutil, signal, socket, subprocess, tarfile, tempfile, time, urllib.request
 here = os.path.dirname(os.path.abspath(__file__)); top = tempfile.mkdtemp(prefix="nako-install-"); bad = 0
@@ -16,9 +16,10 @@ a = [x for x in sys.argv[1:] if x not in ("--user", "-q")]; top = {top!r}; open(
 def pid(u):
     try: p = int(open(f"{{top}}/run/{{u}}").read()); s = open(f"/proc/{{p}}/stat").read().rsplit(")", 1)[1].split()[0]; return p if s != "Z" else 0
     except (OSError, ValueError): return 0
+if a[0] == "show": print("active" if pid(a[-1]) else "inactive")
 if a[0] == "is-active": sys.exit(0 if pid(a[1]) else 3)
 if a[0] == "start" and "@" in a[1] and not pid(a[1]):
-    slot = a[1].split("@")[1][0]; env = {{**json.load(open(top + "/base.json")), **dict(l.strip().split("=", 1) for l in open(f"{root}/slots/{{slot}}.env"))}}
+    slot = a[1].split("@")[1].split(".")[0]; env = {{**json.load(open(top + "/base.json")), **dict(l.strip().split("=", 1) for l in open(f"{root}/slots/{{slot}}.env"))}}
     p = subprocess.Popen([f"{root}/slots/{{slot}}/nako"], env=env, cwd=top, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(f"{{top}}/log-{{slot}}", "a"), start_new_session=True); open(f"{{top}}/run/{{a[1]}}", "w").write(str(p.pid))
 if a[0] == "stop" and pid(a[1]): os.kill(pid(a[1]), signal.SIGTERM); time.sleep(1)
 '''); os.chmod(top + "/bin/systemctl", 0o755); json.dump(base, open(top + "/base.json", "w"))
@@ -44,28 +45,46 @@ def until(f, secs=30):
         time.sleep(0.1)
     return False
 def current(): return os.path.basename(os.path.realpath(root + "/current"))
-def logs(): return "".join(open(f"{top}/log-{s}").read()[-600:] for s in "ab" if os.path.exists(f"{top}/log-{s}"))
+def logs(): return "".join(open(f"{top}/log-{s}").read()[-600:] for s in ["a", "1", "2", "3", "4", "5"] if os.path.exists(f"{top}/log-{s}"))
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); files = s.getsockname()[1]
 # The installer adds ?t=..., which Python's own file server drops.
 web_files = subprocess.Popen([sys.executable, "-m", "http.server", str(files), "--bind", "127.0.0.1", "--directory", top + "/out"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); front = None
 try:
     os.rename(release("1.0"), root + "/releases/1.0"); os.symlink(root + "/releases/1.0", root + "/current"); os.symlink(root + "/releases/1.0", root + "/slots/a")
-    ports = subprocess.run(["bash", "-c", "source <(grep '^slot_ports()' \"$1\"); slot_ports a", "_", here + "/../release/install.sh"], capture_output=True, text=True).stdout.split()
+    # Upgrade from the original two-slot installer.
+    ports = (8771, 8772)
     open(root + "/slots/a.env", "w").write(f"NAKO_SHARED_HOME=1\nNAKO_BLOOD_SERVE_PORT={ports[0]}\nNAKO_BLOOD_SERVE_LOCAL_PORT={ports[1]}\n")
     front = subprocess.Popen([sys.argv[1], "front"], env={**base, "NAKO_BLOOD_FRONT_PORTAL_PORT": str(web), "NAKO_BLOOD_FRONT_LOCAL_PORT": str(local)}, cwd=top, stderr=open(top + "/front", "w"))
     ctl("start", "nako-server@a.service"); check("the first slot serves through the proxy", until(health), logs())
-    publish("2.0"); r = install(); check("an update moves to the other slot", r.returncode == 0 and on("b") and current() == "2.0" and health(), [r, logs()])
+    publish("2.0"); r = install(); check("an update moves to the other slot", r.returncode == 0 and on("1") and current() == "2.0" and health(), [r, logs()])
     check("the old server stops by itself", until(lambda: not on("a")), logs())
     token = open(home + "/local-token").read().strip(); a = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{local}/health", headers={"Authorization": "Bearer " + token}), timeout=5).status
     check("the private API follows", a == 200, a)
-    calls = open(top + "/calls").read(); check("the next boot starts the new slot, and nothing was restarted", "enable nako-server@b.service" in calls and "disable nako-server@a.service" in calls and "restart" not in calls and "stop" not in calls, calls)
+    calls = open(top + "/calls").read(); check("the next boot starts the new slot, and nothing was restarted", "enable nako-server@1.service" in calls and "disable nako-server@a.service" in calls and "restart" not in calls and "stop" not in calls, calls)
     r = install(); check("nothing happens when it is up to date", r.returncode == 0 and "already on 2.0" in r.stdout, r)
-    publish("3.0", "#!/bin/sh\nexit 1\n"); r = install(); check("a release that can't start leaves the running one alone", r.returncode == 1 and on("b") and not on("a") and current() == "2.0" and health(), [r, logs()])
-    publish("4.0"); r = install(); check("the next good release still installs", r.returncode == 0 and on("a") and current() == "4.0" and until(lambda: not on("b")) and health(), [r, logs()])
-    # Started by hand, the other slot takes over, and the old server still lingers when the next update comes.
-    wanted = open(root + "/slots/b.env").read().split("SERVE_PORT=")[1].split()[0]; ctl("start", "nako-server@b.service")
-    until(lambda: open(home + "/servers/serving").read().split()[0] == wanted); both = on("a") and on("b")
-    publish("5.0"); r = install(); check("an update beside two running servers ends the one that no longer serves", both and "stop nako-server@a.service" in open(top + "/calls").read() and r.returncode == 0 and current() == "5.0" and health(), [both, r, logs()])
+    publish("3.0", "#!/bin/sh\nexit 1\n"); r = install(); check("a release that can't start leaves the running one alone", r.returncode == 1 and on("1") and not on("2") and current() == "2.0" and health(), [r, logs()])
+    publish("4.0"); r = install(); check("the next good release still installs", r.returncode == 0 and on("2") and current() == "4.0" and until(lambda: not on("1")) and health(), [r, logs()])
+    # Hold each retiring process past its linger period like a chat waiting on a slow tool.
+    held = {}
+    before = os.path.getsize(top + "/calls")
+    try:
+        previous = "2"
+        for version, slot in [("5.0", "1"), ("6.0", "3"), ("7.0", "4"), ("8.0", "5")]:
+            publish(version); start = time.monotonic(); r = install()
+            print(f"overlapping install: {time.monotonic() - start:.2f}s")
+            if r.returncode or not on(slot):
+                check("another update with earlier work still running", False, [r, logs()]); break
+            assert until(lambda: "does the home's work now" in open(top + "/log-" + slot).read())
+            pid = int(open(f"{top}/run/nako-server@{previous}.service").read())
+            os.kill(pid, signal.SIGSTOP); held[previous] = pid
+            check(f"{version} serves through the proxy with {len(held)} older servers", current() == version and health() and open(home + "/servers/serving").read() == open(home + "/servers/slot-" + slot).read(), [r, logs()])
+            previous = slot
+        check("all older servers keep their releases and receive no stop", len(held) == 4 and all(on(s) and os.path.isfile(f"{root}/slots/{s}/nako") for s in held) and "stop nako-server@" not in open(top + "/calls").read()[before:], logs())
+    finally:
+        for pid in held.values(): os.kill(pid, signal.SIGCONT)
+    check("all older servers finish normally", until(lambda: all(not on(s) for s in held)) and health(), logs())
+    publish("9.0"); r = install()
+    check("another update reclaims retired instances and files", r.returncode == 0 and current() == "9.0" and on("1") and not os.path.exists(root + "/releases/4.0") and health(), [r, logs()])
 finally:
     for f in os.listdir(top + "/run"):
         try: os.kill(int(open(f"{top}/run/{f}").read()), signal.SIGKILL)

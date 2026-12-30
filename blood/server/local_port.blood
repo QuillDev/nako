@@ -158,11 +158,11 @@ priv layer LocalTick(realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Ticker
 }
 
 /// Serves the private API until the server stops. When its port can't be had, the whole server stops, since a caller can't tell a missing one from another program's.
-pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<LocalPort>, held: u64, main_port: u16, main_token: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
+pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<LocalPort>, held: u64, main_port: u16, main_token: str, reserved: Option<i32>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
     let local = set.clone() ?? return
     let config = http.PipeConfig { client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 } }
     try {
-        let (server, handle) = bind_or_take(held, http.ServerConfig { port: local.listens, tick_ms: .Some(100), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
+        let (server, handle) = bind_or_take(held, http.ServerConfig { port: local.listens, tick_ms: .Some(100), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } }, reserved)?
         defer http.ServerHandle.release(move handle)
         std.sys.Stdio.eprintln("private API on http://127.0.0.1:${local.port}. Anyone with its token is the owner")
         save_local_url(local)

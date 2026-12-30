@@ -459,6 +459,9 @@ priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
     defer Vec.drain_with(move conn, { move c => nako_tls.Link.drop(move c) })
     let child: Vec<std.sys.IoChild> = Vec.new_linear()
     defer Vec.drain_with(move child, { move c => std.sys.IoChild.abort(move c) })
+    let ear: Vec<std.sys.IoChild> = Vec.new_linear()
+    defer Vec.drain_with(move ear, { move c => std.sys.IoChild.abort(move c) })
+    let listener = Listener {}
     let st = LiveState {}
     let queue: Vec<VoiceLine> = []
     let speaking: u64 = 0
@@ -509,6 +512,7 @@ priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
             if out.len() > 0 { realm.with_mutex { mut r => r.live_voice.state.voice.add_sound(speaking, std.bytes.Bytes.into_vec(move out)) } }
             if !open { drop_builtin(mut child) }
         }
+        if run_listener(realm, site.hex, mut ear, mut listener) { st.moved = std.num.max(st.moved, std.sys.Clock.now()) }
         if clip is .Some(c) {
             let said: Option<Transcript> = try transcribe_queued(realm, site.hex, c.wav.view_of())
             // A trailing "um" says that more is coming, so it stays in.

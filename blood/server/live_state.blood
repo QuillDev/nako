@@ -362,6 +362,9 @@ pub fn LiveOrchestrator.listen_ahead(mut o: LiveOrchestrator) -> Option<(u64, He
     .Some((o.next_entry, clip))
 }
 
+/// The words so far of what a listener hears.
+pub fn LiveOrchestrator.heard_live(mut o: LiveOrchestrator, text: str) { if text != "" { o.heard_so_far(o.next_entry, text) } }
+
 /// Shows early words, unless what they belong to was said in the meantime.
 pub fn LiveOrchestrator.heard_so_far(mut o: LiveOrchestrator, since: u64, text: str) {
     if o.next_entry != since || !o.hearing.is_busy() { return }

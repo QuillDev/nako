@@ -106,3 +106,31 @@ test "in free conversation, what was said during a slow transcription joins the 
     h.transcribed(ids[1], .Some("The disc was full."))
     assert sent_by(mut h) == ["That one failed. The disc was full."]
 }
+
+/// What the listener is told, with neighboring sound as one "sound".
+priv fn told(mut h: DiveHearing) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in std.mem.replace(mut h.sound, []) {
+        let one = match s { .Sound(_) => "sound", .End { clip } => "end $clip", .Drop => "drop" }
+        if one != "sound" || out.len() == 0 || out[out.len() - 1] != "sound" { out.push(one) }
+    }
+    out
+}
+
+test "a listener gets the sound as it comes, and a sentence it was finishing survives losing it" {
+    let h = DiveHearing { patient: true, streams: true }
+    h.listen(loud(3000))
+    assert told(mut h) == ["sound"] && h.clips.len() == 0
+    for _ in 0..5 { h.listen(loud(0)) }
+    assert told(mut h) == ["sound", "end 1"] && h.clips.len() == 0
+    h.transcribed(1, .Some("Archive the report"))
+    assert sent_by(mut h) == ["Archive the report"]
+    for n in [3000u64, 0, 0, 0, 0, 0] { h.listen(loud(n)) }
+    assert told(mut h) == ["sound", "end 2"]
+    h.lose_stream()
+    assert h.clips.len() == 1 && h.clips[0].id == 2
+    h.clips = []
+    h.transcribed(2, .Some("Then send it"))
+    assert sent_by(mut h) == ["Then send it"]
+    assert hear_levels(mut h, [3000, 0, 0, 0, 0, 0], ["Thanks"]) == ["Thanks"]
+}

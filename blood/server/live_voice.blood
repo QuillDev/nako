@@ -3,7 +3,7 @@ namespace nako_server
 
 /// Auto-stop if no client polls for 60 seconds (e.g. window closed without calling stop).
 priv const LIVE_STALE_NS: u64 = 60_000_000_000
-priv const MAX_LIVE_PCM_B64: u64 = 128_000
+priv const MAX_LIVE_PCM_B64: u64 = 700_000
 
 @derive(std.Json)
 priv struct LivePollBody {

@@ -73,6 +73,9 @@ priv const CANCEL: str = "{\"kind\":\"cancel_task\"}"
 priv const CALL_WAIT_NS: u64 = 45_000_000_000
 /// The most sound one request carries: 350 ms.
 priv const MOST_SOUND: u64 = 33_600
+/// Live Voice keeps what a slow connection holds up. One request carries at most 5 seconds, and 60 are kept.
+priv const LIVE_SOUND: u64 = 480_000
+priv const LIVE_KEPT: u64 = 5_760_000
 
 pub struct Watching {
     pub name: str = "", pub machine: str = "", instance: str = "", pub ticket: str = "", hash: str = "", revision: Option<i64> = .None, events: Vec<str> = [], pub tries: u64 = 0, wait_ns: u64 = 0,
@@ -233,16 +236,19 @@ priv fn live_round(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server
         }
     } else {
         let heard = std.mem.replace(mut w.mic, [])
-        let from = if heard.len() > MOST_SOUND { heard.len() - MOST_SOUND } else { 0 }
+        if heard.len() > LIVE_KEPT { heard = heard[heard.len() - LIVE_KEPT..].to_vec() }
+        let most = std.num.min(heard.len(), LIVE_SOUND)
+        if !w.live_muted { w.mic = heard[most..].to_vec() }
         level = loudness(heard.view_of(), 0)
         let body = "{\"muted\":${if w.live_muted { "true" } else { "false" }}"
-        if !w.live_muted && heard.len() > from { body.push(",\"pcm\":\"${std.enc.base64_str(heard[from..heard.len()], .Standard)}\"") }
+        if !w.live_muted && most > 0 { body.push(",\"pcm\":\"${std.enc.base64_str(heard[..most], .Standard)}\"") }
         let typed = std.mem.replace(mut w.live_typed, "")
         if typed.len() > 0 { body.push(",\"typed\":${std.json.encode<str>(typed)}") }
         if std.mem.replace(mut w.live_interrupt, false) { body.push(",\"interrupt\":true") }
         body.push("}")
         try { call(server, http.ClientRequest.post("${server.url}/api/live/poll").with_json_body(body))? } catch {
             Refused { message, .. } => {
+                if !w.live_muted { w.mic = heard }
                 w.wait_ns = 500_000_000
                 tell(line, server, news, News.LiveVoice { snap: .None, error: message })
                 return

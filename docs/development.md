@@ -30,7 +30,7 @@ Read the [architecture](architecture.md) first. The [agent](../blood/agent/) cal
 
 ### Portal chat attachments
 
-Owner chats accept files up to 5 GiB each. Keep small files in the message form. For larger files, send consecutive pieces of at most 8 MiB to `POST /api/upload?size=<bytes>&at=<offset>`. Pass the returned ticket as `id` on later pieces and as the contents of a multipart `upload` part with the original filename. The server links a complete file into `attachments` on send. Both server slots use the same private `attaching` folder. The next new upload clears abandoned files older than a day. Team uploads and preview limits are separate.
+Owner chats accept files up to 5 GiB each. Keep small files in the message form. For larger files, send consecutive pieces of at most 8 MiB to `POST /api/upload?size=<bytes>&at=<offset>`. Pass the returned ticket as `id` on later pieces and as the contents of a multipart `upload` part with the original filename. The server links a complete file into `attachments` on send. All server instances use the same private `attaching` folder. The next new upload clears abandoned files older than a day. Team uploads and preview limits are separate.
 
 ### Context
 

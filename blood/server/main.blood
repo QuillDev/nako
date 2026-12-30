@@ -2,7 +2,7 @@ namespace nako_server
 
 /// `background` says this server owns the work that must happen once per home: renewing MCP logins, waking snoozed chats,
 /// sending answers, Slack and Discord.
-priv struct Setup { held: u64, drain_ms: u64, background: bool, local: Option<LocalPort>, db: str, site: Site, portal_db: str, token: str, port: u16 }
+priv struct Setup { held: u64, reserved: Option<i32> = .None, private_listener: Option<i32> = .None, drain_ms: u64, background: bool, local: Option<LocalPort>, db: str, site: Site, portal_db: str, token: str, port: u16 }
 priv struct Missing { name: str }
 priv struct TooFewThreads { limit: u64, need: u64 }
 priv struct OldSchema { file: str, parts: Vec<str> }
@@ -107,6 +107,23 @@ priv fn read_setup() -> Setup needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     }
 }
 
+/// A rolling install gives each process its own listeners. The proxy still uses the same public ports.
+priv fn reserve_slot(mut setup: Setup, slot: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Missing } {
+    if setup.site.server == "" || setup.held != 0 || (std.num.parse_u64(slot) ?? 0) == 0 { fail Missing { name: "NAKO_BLOOD_SLOT to a shared server number" } }
+    let (port, fd) = reserve_listener()?
+    setup.port = port
+    setup.reserved = .Some(fd)
+    let private_port: u16 = 0
+    if setup.local is .Some(local) {
+        let (other, listener) = reserve_listener()?
+        private_port = other
+        setup.local = .Some(LocalPort { listens: other, ..local.clone() })
+        setup.private_listener = .Some(listener)
+    }
+    nako_gateway.make_private_dir("${setup.site.home}/servers")?
+    nako_gateway.write_private("${setup.site.home}/servers/slot-$slot", "$port $private_port")?
+}
+
 /// Threads for this one, the eight tasks `serve` keeps, those that connect MCP servers, answer Antigravity and look at Claude logins, the one that
 /// ends late calls, the one speech setup starts, and the one that asks other servers for approvals and starts provider sign-ins and Dive calls. Past the machine's limit a task would wait forever for a thread, without an error.
 priv const OTHER_THREADS: u64 = 13 + nako_agent.mcp.CONNECTORS + nako_agent.model.AGY_CALLS + nako_agent.model.LOOKERS
@@ -151,6 +168,7 @@ priv fn start(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Host, nako_tls.
 priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, http.Tls, std.sys.Host, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
     try {
         let setup = read_setup()?
+        if std.sys.Env.var("NAKO_BLOOD_SLOT") is .Some(slot) { reserve_slot(mut setup, slot)? }
         let read_only = setup.site.read_only
         // Held until the process ends or hands over, so two servers never both do this home's background work.
         // Beside a server it can take over from, this one starts without that work. `serve` checks that there is one.
@@ -361,7 +379,7 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
         let asking = fork { keep_asks(realm, setup.site.server != "" && !setup.site.read_only, setup.site, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }, calls, hub) }
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
-        if setup.local.is_some() { crew.push_linear(fork { keep_local(realm, setup.local, setup.held, setup.port, setup.token) }) }
+        if setup.local.is_some() { crew.push_linear(fork { keep_local(realm, setup.local, setup.held, setup.port, setup.token, setup.private_listener) }) }
         if loads_nakopass(setup.site) { crew.push_linear(fork { keep_desktops(realm, setup.site) }) }
         prepare_speech(realm, setup.site.hex)
         hearing.join_ok()
@@ -425,7 +443,7 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
                 defer leave(setup.site.home, name)
                 if setup.background && realm.with_mutex({ mut r => r.handover.lease }) < 0 && !may_stand_by(setup.site) { fail nako_gateway.Refused { why: "another Nako that can't hand over does this home's background work" } }
                 if setup.site.server != "" && realm.with_mutex({ mut r => r.handover.lease }) >= 0 { serve_here(setup.site.home, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 })? }
-                let (server, handle) = bind_or_take(setup.held, http.ServerConfig { port: setup.port, tick_ms: .Some(25), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
+                let (server, handle) = bind_or_take(setup.held, http.ServerConfig { port: setup.port, tick_ms: .Some(25), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } }, setup.reserved)?
                 defer http.ServerHandle.release(move handle)
                 provide { nako_gateway.ConnectorTick(slack.news, slack.calls, slack.work, slack.jobs, slack.turn_news, slack.turns, slack.state, slack.looked, slack.stop, slack.seat, discord.news, discord.calls, discord.work, discord.jobs, discord.turn_news, discord.turns, discord.state, discord.looked, discord.stop, discord.seat, drive.jobs, drive.turn_news, drive.turns, drive.state, crews.chat, chat_setup, host.news) } {
                     provide { nako_gateway.HostTick(host.calls, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, drive.turns, setup.site.reach, setup.background) } {

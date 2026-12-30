@@ -117,7 +117,7 @@ priv fn slack_envelope(heard: nako_tls.Heard, now: () -> str from { now }, queue
 
 /// Reads one connection until it ends. Returns whether Slack had accepted it.
 priv fn read_socket(url: str, news: std.sync.Channel<SlackNews>, stop: std.tasks.CancelToken) -> bool
-    needs { SlackWeb, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } fails { nako_tls.Refused }
+    needs { SlackWeb, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks } fails { nako_tls.Refused }
 {
     let ready = false
     let conn = nako_tls.Link.open(url)?
@@ -139,7 +139,7 @@ priv fn is_slack_refusal(error: str) -> bool {
 
 /// Keeps a connection open until `stop`, waiting longer after each failure, up to a minute.
 pub fn run_slack_socket(secure: nako_agent.model.Secure, news: std.sync.Channel<SlackNews>, stop: std.tasks.CancelToken)
-    needs { SlackWeb, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks }
+    needs { SlackWeb, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks }
 {
     let wait: u64 = 1
     while !stop.is_cancelled() {

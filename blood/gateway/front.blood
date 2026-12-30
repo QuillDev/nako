@@ -73,7 +73,7 @@ priv fn is_wanted(line: std.sync.Shared<std.sync.Mutex<FrontLine>>) -> bool { li
 
 /// Holds Slack's connection for as long as Nako wants it. The tokens are read again for each connection.
 pub fn hold_slack(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<SlackNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while !over.wait_timeout(100_000_000) {
         nako_agent.tools.ToolState.go_on(SLACK_LINK)
@@ -90,7 +90,7 @@ pub fn hold_slack(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sy
 
 /// The same for Discord. A bot that Discord refuses waits until it is turned off and on.
 pub fn hold_discord(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<DiscordNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { tls.Tls, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while !over.wait_timeout(100_000_000) {
         nako_agent.tools.ToolState.go_on(DISCORD_LINK)

@@ -129,7 +129,7 @@ priv fn discord_envelope(mut pulse: DiscordPulse, mut s: DiscordSession, mut end
 }
 
 priv fn read_discord_socket(url: str, token: str, mut s: DiscordSession, news: std.sync.Channel<DiscordNews>, stop: std.tasks.CancelToken) -> DiscordEnd
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } fails { nako_tls.Refused }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks } fails { nako_tls.Refused }
 {
     let conn = nako_tls.Link.open(url)?
     // Code 1000 would end the session, so nothing could be resumed.
@@ -162,7 +162,7 @@ priv fn discord_socket_warning(allowed: bool) -> Option<DiscordNews> {
 
 /// Goes on from session `from` and returns the one it ends with. Keeps a connection open until `stop`, waiting longer after each failure, up to a minute.
 pub fn run_discord_socket(secure: nako_agent.model.Secure, gateway: str, token: str, news: std.sync.Channel<DiscordNews>, stop: std.tasks.CancelToken, from: DiscordSession = DiscordSession {}) -> DiscordSession
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks }
 {
     if discord_socket_warning(may_open_socket(secure, gateway, "discord.gg")) is .Some(warning) { let _ = news.send(warning.clone()); return DiscordSession {} }
     let s = from.clone()

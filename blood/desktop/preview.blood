@@ -188,7 +188,7 @@ priv fn draw_table(s: State, mut v: ui.View<Msg>, page: PreviewPage, room: f32) 
 priv fn step_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, enabled: bool, move msg: Msg, opacity: f32 = 1.0) needs { Theme } { icon_button(s, mut v, key, icon, label, move msg, opacity, false, .Auto, enabled) }
 
 pub fn draw_preview(s: State, mut v: ui.View<Msg>, file: FileRef) needs { Theme } {
-    let p = s.preview.clone()
+    let p = s.preview
     let table = p.page is .Some(page) && page.table
     let w: f32 = if p.page is .Some(page) { if page.table { std.num.min(std.num.max(sum(columns_of(page.rows), 0) + 42.0, 400.0), 980.0) } else { TEXT_W } } else { 420.0 }
     w = std.num.min(w, v.width() - 32.0)

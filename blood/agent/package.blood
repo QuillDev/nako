@@ -3,8 +3,9 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "brotli", source: .Blood, caps: [] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "regex", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

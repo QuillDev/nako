@@ -72,14 +72,14 @@ pub fn live_settings(site: Site) -> Option<LiveSettings> needs { nako_sqlite.C, 
     live_voice_target(site.reach, key, voice, nako_gateway.json_text(set, "voice_delivery") ?? "")
 }
 
-pub fn drop_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn drop_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState) needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let old = std.mem.replace(mut conn, Vec.new_linear())
     Vec.drain_with(move old, { move c => nako_tls.Link.drop(move c) })
     st = LiveState {}
 }
 
 /// Opens the connection ahead of the first sentence. False when it can't be had.
-pub fn open_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+pub fn open_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings) -> bool needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
     drop_live(mut conn, mut st)
     // Whatever goes wrong isn't printed. The first message holds the key.
     try {
@@ -96,7 +96,7 @@ pub fn open_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSetti
 }
 
 /// Sends one line. False when the connection is gone.
-pub fn say_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings, line: VoiceLine) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn say_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings, line: VoiceLine) -> bool needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let how = if line.first && set.delivery != "" { "[${set.delivery}] " } else { "" }
     let said = js_object([("inputs", nako_gateway.json_list([js_object([("text", js_text("$how${line.text} ")), ("voice_id", js_text(set.voice)), ("new_turn", std.json.Value.Bool { value: line.first && st.turns > 0 })])])), ("flush", std.json.Value.Bool { value: true })])
     if line.first { st.turns += 1 }
@@ -106,7 +106,7 @@ pub fn say_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettin
 }
 
 /// Hears what came within a moment. False when the voice failed.
-priv fn hear_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn hear_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if conn.len() == 0 { return true }
     let quiet = false
     let looked = false
@@ -179,13 +179,13 @@ pub fn drop_builtin(mut child: Vec<std.sys.IoChild>) needs { std.sys.Process } {
 
 /// Looks after a call's sound until the call ends or `over`. Transcribing holds up her voice, but she is quiet while the owner talks.
 pub fn keep_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)
-    needs { http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     carry_sound(realm, lease, site, over)
 }
 
 priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)
-    needs { http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let (speaks, hears) = realm.with_mutex { mut r =>
         let i = r.dives.at(lease) ?? return (false, false)

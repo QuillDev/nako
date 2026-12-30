@@ -62,6 +62,7 @@ priv fn restart_words(line: str, user_home: str, read_only: bool) -> Vec<str> ne
 
 priv fn read_proxies(secure: nako_agent.model.Secure) -> nako_gateway.ConnectorProxies needs { std.sys.Env } fails { Missing } {
     nako_gateway.ConnectorProxies {
+        db: setting("NAKO_BLOOD_DB")?,
         slack: std.sys.Env.var("NAKO_BLOOD_SLACK_API") ?? "", slack_files: std.sys.Env.var("NAKO_BLOOD_SLACK_FILES") ?? "",
         discord: std.sys.Env.var("NAKO_BLOOD_DISCORD_API") ?? "", discord_gateway: std.sys.Env.var("NAKO_BLOOD_DISCORD_GATEWAY") ?? "", discord_files: std.sys.Env.var("NAKO_BLOOD_DISCORD_FILES") ?? "",
         secure: secure.clone(), front: match front_port()? { .Some(port) => nako_gateway.FrontDoor { url: "http://127.0.0.1:$port", token: setting("NAKO_BLOOD_TOKEN")? }, .None => nako_gateway.FrontDoor {} },

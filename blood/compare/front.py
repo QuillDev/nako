@@ -51,6 +51,10 @@ try:
     check("one connection each the whole time", most == {"slack": 1, "discord": 1} and sum(m == "apps.connections.open" for m, _, _ in slack) == 1, most)
     config["modules"]["slack"]["enabled"] = False; put("config:default", config); until("Slack to be left", lambda: not opened_now["slack"]); check("turning Slack off ends the front's connection, and only that one", len(opened_now["discord"]) == 1)
     config["modules"]["slack"]["enabled"] = True; put("config:default", config); until("Slack again", lambda: opened_now["slack"])
+    a = answers(); opens = sum(m == "apps.connections.open" for m, _, _ in slack); others = opened_now["discord"][:]; held_by = opened_now["slack"][0]
+    put("module:slack:default:tokens", "1"); until("a new Slack connection", lambda: opened_now["slack"] and opened_now["slack"][0] is not held_by); time.sleep(1.5)
+    say("UMATE", "C1", "<@UBOT> zcount redialed"); until("the answer after it", lambda: answers()[0] == a[0] + 1)
+    check("Slack connects again by itself, with the front, Nako and Discord left alone", answers()[0] == a[0] + 1 and front.poll() is None and srv.poll() is None and opened_now["discord"] == others and sum(m == "apps.connections.open" for m, _, _ in slack) == opens + 1, [answers(), a])
     front.kill(); front.wait(); time.sleep(1); front = subprocess.Popen([sys.argv[1], "front"], env=on, cwd=top + "/w", stderr=open(top + "/front-log", "w")); until("the front's own restart", lambda: opened_now["slack"] and opened_now["discord"]); time.sleep(1)
     a = answers(); say("UMATE", "C1", "<@UBOT> zcount last"); dsay("zdiscord last"); until("answers after the front restarted", lambda: answers() == (a[0] + 1, a[1] + 1)); check("Nako goes on after the front itself restarted", answers() == (a[0] + 1, a[1] + 1), answers())
     check("no token is in the front's log", not any(x in open(top + "/front-log").read() for x in ("fake-", "made-up")))

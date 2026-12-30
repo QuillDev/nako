@@ -3,10 +3,10 @@
 namespace nako_server
 
 /// A change on its way from a worker to the database thread.
-priv struct ModuleSave { id: u64, name: str, enabled: Option<bool>, settings: Option<std.json.Value>, account: Option<PickedAccount>, tokens: Vec<(str, str)>, proof: Proof }
+priv struct ModuleSave { id: u64, name: str, enabled: Option<bool>, settings: Option<std.json.Value>, account: Option<PickedAccount>, reconnect: bool, proof: Proof }
 
 /// What a worker needs to look up an account, read before the request leaves the database thread.
-priv struct ModuleTicket { proof: Proof, keys: nako_gateway.AccountKeys, linked: Vec<str> }
+priv struct ModuleTicket { proof: Proof, keys: nako_gateway.AccountKeys, linked: Vec<str>, home: str, was: std.json.Value }
 
 priv enum ModuleAnswer { Saved { view: std.json.Value }, Failed { status: u16, message: str } }
 
@@ -35,15 +35,15 @@ priv struct ModuleField {
     key: str, label: str, kind: str,
     @std.Json(omit_empty: true) setup_prompt: Option<str>, @std.Json(omit_empty: true) destinations: Option<Vec<Destination>>,
     @std.Json(omit_empty: true) accounts: Option<Vec<PickedAccount>>, @std.Json(omit_empty: true) choices: Option<Vec<PickedAccount>>,
-    /// Whether a token is there. The token itself is never sent.
-    @std.Json(omit_empty: true) saved: Option<bool>,
+    /// Whether a token that isn't picked is in .env. The token itself is never sent.
+    @std.Json(omit_empty: true) in_env: Option<bool>,
 }
 
 @derive(std.Json)
 priv struct ClientView { programs: Vec<ClientProgram>, files: Vec<str>, can: Vec<str> }
 
 @derive(std.Json)
-priv struct ModuleView { @std.Json(omit_empty: true) client: Option<ClientView>, name: str, title: str, @std.Json(omit_empty: true) custom: Option<bool>, enabled: bool, error: Option<str>, fields: Vec<ModuleField>, settings: std.json.Value, guide: Vec<GuideStep> }
+priv struct ModuleView { @std.Json(omit_empty: true) client: Option<ClientView>, name: str, title: str, @std.Json(omit_empty: true) custom: Option<bool>, enabled: bool, error: Option<str>, fields: Vec<ModuleField>, settings: std.json.Value, guide: Vec<GuideStep>, reconnects: bool }
 
 @derive(sql.Row)
 priv struct KnownChat { chat_id: Option<str>, display_name: Option<str>, user_id: Option<str> }
@@ -129,7 +129,7 @@ priv fn settings_problem(one: Listed, config: std.json.Value, names: Vec<str>, h
     let s = try { read_settings(m, saved)? } catch { BadValue { why } => return .Some(why) }
     if m.name == "erp" && nako_gateway.json_get(s, "client_id").is_null() != nako_gateway.json_get(s, "client_secret").is_null() { return .Some("Settings: Select both ERP application secrets") }
     if wrong_secret(m, s, names) is .Some(why) { return .Some(why.clone()) }
-    for t in m.tokens { if trimmed_setting(home, t.env) == "" { return .Some("Add the ${std.text.lower(t.label)}") } }
+    for t in m.tokens { if (nako_gateway.json_text(s, t.key) ?? "") == "" && trimmed_setting(home, t.env) == "" { return .Some("Choose the ${std.text.lower(t.label)}") } }
     match m.name {
         "google" => google_problem(s, home),
         "erp" => erp_problem(s, config, home),
@@ -234,6 +234,9 @@ priv fn account_choices(m: ModuleSpec, current: std.json.Value) -> Vec<PickedAcc
     provide { ModuleSyntax.Live } { account_options(m, now, out, linked, chats) }
 }
 
+/// What an ID typed under My account must look like.
+priv fn account_rule(m: ModuleSpec) -> FieldRule { match m.fields.find({ f => f.key == "my_account" }) { .Some(f) => f.rule.clone(), .None => .Text } }
+
 priv fn imported_chat(id: str) -> bool { std.text.ascii_lower_str(id).starts_with("legacy-") }
 
 priv fn account_options(m: ModuleSpec, now: str, saved: Vec<PickedAccount>, linked: Vec<str>, chats: Vec<KnownChat>) -> Vec<PickedAccount> needs { ModuleSyntax } {
@@ -241,7 +244,7 @@ priv fn account_options(m: ModuleSpec, now: str, saved: Vec<PickedAccount>, link
     for chat in chats {
         if imported_chat(chat.chat_id ?? "") { continue }
         let id = chat.user_id.clone() ?? ""
-        if id == "" || out.any({ a => a.id == id }) || linked.contains(id) || (try module_value(m.fields[0].rule, .Some(nako_agent.tools.text(id)))).is_err() { continue }
+        if id == "" || out.any({ a => a.id == id }) || linked.contains(id) || (try module_value(account_rule(m), .Some(nako_agent.tools.text(id)))).is_err() { continue }
         let name = nako_agent.text.trim(chat.display_name ?? "")
         out.push(PickedAccount { label: if name == "" { id.clone() } else { "$name · $id" }, id })
     }
@@ -310,7 +313,7 @@ priv fn module_views(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
         let enabled = nako_gateway.json_flag(saved, "enabled")
         let kept = nako_gateway.json_get(saved, "settings")
         let shown = std.json.object()
-        let fields: Vec<ModuleField> = [ModuleField { key: t.key.clone(), label: t.label.clone(), kind: "token", setup_prompt: .None, destinations: .None, accounts: .None, choices: .None, saved: .Some(trimmed_setting(site.home, t.env) != "") } for t in m.tokens]
+        let fields: Vec<ModuleField> = []
         for f in m.fields {
             let value = nako_gateway.json_get(kept, f.key)
             if f.kind == "secret" && !is_vault_name(names, value) { value = .Null }
@@ -320,13 +323,13 @@ priv fn module_views(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
                 destinations: if f.destinations { .Some(places.clone()) } else { .None },
                 accounts: if f.key == "my_account" { .Some(account_choices(m, value)?) } else { .None },
                 choices: module_choices(m, f, site.home, config, realm),
-                saved: .None,
+                in_env: match m.tokens.find({ t => t.key == f.key }) { .Some(t) => .Some(trimmed_setting(site.home, t.env) != ""), .None => .None },
             })
             shown.push(f.key, value)
         }
         let error: Option<str> = if !enabled && one.broken == "" { if one.own.is_some() { nako_agent.db.get_kv(stopped_key(m.name))? } else { .None } } else { match settings_problem(one, config, names, site.home) { .Some(why) => .Some(why.clone()), .None => if one.own.is_some() && site.background { realm.with_mutex({ mut r => r.own.problem(m.name) }) } else { idle_reason(m.name)? } } }
         let client: Option<ClientView> = if one.own is .Some(own) && own.client is .Some(c) && shares_client(own, config, names, site.home)? { .Some(ClientView { programs: c.programs.clone(), files: c.files.clone(), can: c.can.clone() }) } else { .None }
-        out.push(ModuleView { client, name: m.name.clone(), title: m.title.clone(), custom: if one.custom { .Some(true) } else { .None }, enabled, error, fields, settings: shown.finish(), guide: m.guide.clone() })
+        out.push(ModuleView { client, name: m.name.clone(), title: m.title.clone(), custom: if one.custom { .Some(true) } else { .None }, enabled, error, fields, settings: shown.finish(), guide: m.guide.clone(), reconnects: enabled && m.tokens.len() > 0 })
     }
     std.json.Value.parse(std.json.encode(out)) ?? std.json.Value.Null
 }
@@ -357,9 +360,9 @@ pub fn modules_reply(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
     json_reply(module_views(site, realm)?)
 }
 
-pub fn admit_module(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, name: str, proof: Proof, site: Site) needs { sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+pub fn admit_module(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, name: str, proof: Proof, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let talks = name == "slack" || name == "discord"
-    let ticket = ModuleTicket { proof: proof.clone(), keys: nako_gateway.account_keys(site.home, site.proxies, name), linked: if talks { linked_ids(name)? } else { [] } }
+    let ticket = ModuleTicket { proof: proof.clone(), keys: nako_gateway.account_keys(site.home, site.proxies, name), linked: if talks { linked_ids(name)? } else { [] }, home: site.home.clone(), was: nako_gateway.json_get(saved_module(model_config()?, name), "settings") }
     realm.with_mutex { mut r => r.modules.tickets.insert(request, ticket.clone()) }
 }
 
@@ -367,7 +370,7 @@ pub fn admit_module(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64,
 priv fn look_up(ticket: ModuleTicket, given: str) -> PickedAccount needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
     let m = (shipped_modules().find({ m => m.name == ticket.keys.platform && m.fields.any({ f => f.key == "my_account" }) }) ?? fail refuse("This module has no personal account")).clone()
     let id = nako_agent.text.trim(given)
-    if id == "" || (try check_value(m.fields[0].rule, .Some(nako_agent.tools.text(id)))).is_err() { fail refuse("Enter a valid ${m.title} user ID") }
+    if id == "" || (try check_value(account_rule(m), .Some(nako_agent.tools.text(id)))).is_err() { fail refuse("Enter a valid ${m.title} user ID") }
     if ticket.linked.contains(id) { fail refuse(LINKED) }
     let label = try { nako_gateway.account_name(ticket.keys, id)? } catch { nako_gateway.Refused { why } => fail refuse(why) }
     PickedAccount { label: "$label · $id", id }
@@ -391,17 +394,22 @@ priv fn read_change(req: http.Request) -> (Option<bool>, Option<std.json.Value>)
     (enabled, settings)
 }
 
-/// The tokens typed in, by the variable each is kept in.
-priv fn read_tokens(m: ModuleSpec, req: http.Request) -> Vec<(str, str)> fails { Refused } {
-    let given = nako_gateway.json_get(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON"), "tokens")
+/// The tokens behind the secrets picked in `settings` that differ from `was`, by the variable each stands in for.
+priv fn picked_tokens(m: ModuleSpec, home: str, settings: std.json.Value, was: std.json.Value) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
     let out: Vec<(str, str)> = []
     for t in m.tokens {
-        let value = nako_agent.text.trim(nako_gateway.json_text(given, t.key) ?? "")
-        if value == "" { continue }
+        let name = nako_gateway.json_text(settings, t.key) ?? ""
+        if name == "" || nako_gateway.json_text(was, t.key) == .Some(name.clone()) { continue }
+        let value = nako_agent.text.trim((nako_agent.vault.read_secret(home, name) ?? Option<str>.None) ?? fail refuse("${t.label}: select an existing vault secret"))
         if !nako_gateway.text_matches(t.source, value) { fail refuse(t.shape) }
         out.push((t.env.clone(), value))
     }
     out
+}
+
+/// Whether another token was picked, or a pick was cleared.
+priv fn repicked(m: ModuleSpec, was: std.json.Value, now: std.json.Value) -> bool {
+    m.tokens.any({ t => (nako_gateway.json_text(was, t.key) ?? "") != (nako_gateway.json_text(now, t.key) ?? "") })
 }
 
 priv fn token_for(tokens: Vec<(str, str)>, key: str) -> str { for (name, value) in tokens { if name.ends_with(key) { return value.clone() } }; "" }
@@ -409,7 +417,8 @@ priv fn token_for(tokens: Vec<(str, str)>, key: str) -> str { for (name, value) 
 /// Runs on a worker, since looking up an account asks Slack or Discord.
 pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
     let ticket = realm.with_mutex({ mut r => r.modules.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
-    let tokens: Vec<(str, str)> = match shipped_modules().find({ m => m.name == ticket.keys.platform }) { .Some(m) => read_tokens(m, req)?, .None => [] }
+    let given = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    let tokens: Vec<(str, str)> = match shipped_modules().find({ m => m.name == ticket.keys.platform }) { .Some(m) => picked_tokens(m, ticket.home, nako_gateway.json_get(given, "settings"), ticket.was)?, .None => [] }
     let bot = token_for(tokens, "_BOT_TOKEN")
     if bot != "" { ticket.keys = nako_gateway.with_bot_token(ticket.keys, bot) }
     if route is .ModuleAccount {
@@ -426,7 +435,7 @@ pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.s
             if id != "" { account = .Some(look_up(ticket, id)?) }
         }
     }
-    realm.with_mutex { mut r => r.modules.saves.push(ModuleSave { id: request, name: path_param(req), enabled, settings: settings.clone(), account: account.clone(), tokens: tokens.clone(), proof: ticket.proof.clone() }) }
+    realm.with_mutex { mut r => r.modules.saves.push(ModuleSave { id: request, name: path_param(req), enabled, settings: settings.clone(), account: account.clone(), reconnect: nako_gateway.json_flag(given, "reconnect"), proof: ticket.proof.clone() }) }
     while !is_closing(realm) {
         if realm.with_mutex({ mut r => r.modules.answers.shift_remove(request) }) is .Some(done) {
             match done {
@@ -440,7 +449,7 @@ pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.s
 }
 
 /// Saves what workers checked, on the database thread. Never blocks.
-pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers } {
+pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers } {
     for w in realm.with_mutex({ mut r => std.mem.replace(mut r.modules.waits, []) }) {
         let connected = nako_gateway.ConnectorReach.delivers(w.name) ?? true
         if !connected && std.sys.Clock.now() < w.until { realm.with_mutex { mut r => r.modules.waits.push(w.clone()) }; continue }
@@ -468,13 +477,6 @@ pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, t
     }
 }
 
-/// Puts new tokens in .env. One set in the server's own environment would win over it, so that is refused.
-priv fn save_tokens(home: str, tokens: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { Refused } {
-    if tokens.len() == 0 { return }
-    for (name, _) in tokens { if nako_agent.tools.ToolState.env().any({ e => e.starts_with("$name=") }) { fail refuse("$name is set in the server's environment. Change it there") } }
-    nako_agent.model.save_env(home, tokens) ?? fail refuse("The tokens couldn't be saved in .env")
-}
-
 /// The account a save makes the owner on Slack or Discord: one that was just picked, or the picked one when the module is turned on.
 /// Other saves leave an owner who was taken off the list alone.
 priv fn new_owner(was: std.json.Value, now: std.json.Value) -> Option<str> {
@@ -492,10 +494,9 @@ priv fn make_owner(platform: str, id: str) needs { sql.Db } fails { sql.Error, n
 }
 
 /// The write lock is taken before the settings are read, so another server's edit isn't lost.
-priv fn save_module(change: ModuleSave, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+priv fn save_module(change: ModuleSave, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let one = (listed_modules(site.home).find({ l => l.spec.name == change.name }) ?? fail refuse("There is no module named \"${change.name}\"")).clone()
     let names = vault_names(site.home) ?? []
-    save_tokens(site.home, change.tokens)?
     sql.tx_write { mut tx =>
         provide { sql.InTx(tx.id()) } {
             let config = model_config()?
@@ -507,6 +508,8 @@ priv fn save_module(change: ModuleSave, site: Site) needs { sql.Db, std.sys.Fs, 
                 let settings = nako_gateway.json_get(next, "settings")
                 for f in one.spec.fields { settings = nako_agent.mcp.put(settings, f.key, .None) }
                 for f in one.spec.fields { if given_field(given, f.key) is .Some(v) { settings = nako_agent.mcp.put(settings, f.key, .Some(v.clone())) } }
+                // A cleared pick goes back to .env.
+                for t in one.spec.tokens { if (nako_gateway.json_text(settings, t.key) ?? "") == "" { settings = nako_agent.mcp.put(settings, t.key, .None) } }
                 if change.account is .Some(a) {
                     if linked_ids(change.name)?.contains(a.id) { fail refuse(LINKED) }
                     settings = nako_agent.mcp.put(settings, "my_account", .Some(nako_agent.tools.text(a.id)))
@@ -518,7 +521,8 @@ priv fn save_module(change: ModuleSave, site: Site) needs { sql.Db, std.sys.Fs, 
             let all = nako_agent.mcp.put(config, "modules", .Some(nako_agent.mcp.put(nako_gateway.json_get(config, "modules"), change.name, .Some(next.clone()))))
             if nako_gateway.json_flag(next, "enabled") && settings_problem(one, all, names, site.home) is .Some(why) { fail refuse(why) }
             if change.enabled == .Some(true) && one.own is .Some(m) { agree_own(m)? }
-            if change.tokens.len() > 0 { nako_agent.db.set_kv(nako_gateway.tokens_key(change.name), "${std.sys.Clock.now()}")? }
+            let fresh = repicked(one.spec, nako_gateway.json_get(was, "settings"), nako_gateway.json_get(next, "settings"))
+            if fresh || (change.reconnect && one.spec.tokens.len() > 0) { nako_agent.db.set_kv(nako_gateway.tokens_key(change.name), "${std.sys.Clock.now()}")? }
             try {
                 nako_gateway.put_config(all)?
                 if (change.name == "slack" || change.name == "discord") && new_owner(was, next) is .Some(id) { make_owner(change.name, id)? }

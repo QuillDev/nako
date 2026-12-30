@@ -29,7 +29,7 @@ pub enum FieldRule {
 /// `fallback` is JSON, or "" when there is none.
 pub struct FieldSpec { pub key: str, pub label: str, pub kind: str, pub rule: FieldRule, pub fallback: str = "", pub setup: str = "", pub destinations: bool = false }
 
-/// A token kept in .env, never in the settings. `source` is what it looks like, and `shape` says so.
+/// What a "secret" field that holds a platform's token must look like. `shape` says so. Without a pick, the token comes from `env`.
 pub struct TokenSpec { pub key: str, pub label: str, pub env: str, pub source: str, pub shape: str }
 
 /// One step of setting a module up, with a page to open when it has a `link`.
@@ -125,6 +125,7 @@ priv fn provider_field(options: Vec<(str, str)>) -> FieldSpec {
 
 /// In the order Settings lists them.
 pub fn shipped_modules() -> Vec<ModuleSpec> {
+    let bot = field("bot_token", "Bot token", "secret", .Secret, "null")
     let account = field("my_account", "My account", "text", .Matches { source: DISCORD_ID.clone() }, "\"\"")
     [
         ModuleSpec { name: "review", title: "Pull request reviews", fields: review_fields() },
@@ -142,10 +143,10 @@ pub fn shipped_modules() -> Vec<ModuleSpec> {
             field("client", "Web OAuth client JSON", "secret", .Secret, "null"),
             field("workspace_domains", "Workspace domains", "list", .Domains, "[]"),
         ] },
-        ModuleSpec { name: "discord", title: "Discord", fields: [account.clone()], guide: discord_guide(), tokens: [
+        ModuleSpec { name: "discord", title: "Discord", fields: [bot.clone(), account.clone()], guide: discord_guide(), tokens: [
             TokenSpec { key: "bot_token", label: "Bot token", env: "DISCORD_BOT_TOKEN", source: "[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", shape: "A bot token has three parts with dots between them" },
         ] },
-        ModuleSpec { name: "slack", title: "Slack", fields: [FieldSpec { rule: .Matches { source: SLACK_ID.clone() }, ..account.clone() }], guide: slack_guide(), tokens: [
+        ModuleSpec { name: "slack", title: "Slack", fields: [bot.clone(), field("app_token", "App token", "secret", .Secret, "null"), FieldSpec { rule: .Matches { source: SLACK_ID.clone() }, ..account.clone() }], guide: slack_guide(), tokens: [
             TokenSpec { key: "bot_token", label: "Bot token", env: "SLACK_BOT_TOKEN", source: "xoxb-[A-Za-z0-9-]+", shape: "The bot token starts with xoxb-" },
             TokenSpec { key: "app_token", label: "App token", env: "SLACK_APP_TOKEN", source: "xapp-[A-Za-z0-9-]+", shape: "The app token starts with xapp-" },
         ] },

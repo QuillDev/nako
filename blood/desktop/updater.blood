@@ -31,12 +31,6 @@ pub enum AppUpdate { Idle, Checking, Latest, Downloading, Ready { version: str, 
 
 pub enum UpdateAsk { Check, Prepare { login: u64, expected: str }, Install { path: str } }
 
-@derive(std.Json)
-priv struct Build { version: Option<str>, url: str, signature: str, size: Option<u64>, notes: Option<str> }
-
-@derive(std.Json)
-priv struct BuildList { version: str, notes: Option<str>, platforms: Map<str, Build> = Map.new() }
-
 /// Where this program is, which build it is, and what it may take updates from. On a phone, Windows and macOS `program` only names the folder for downloads.
 pub struct Install { pub list: str, pub key: str, pub program: str, pub version: str, pub phone: bool, pub auto: bool, pub test_tls: bool }
 
@@ -62,119 +56,41 @@ pub fn this_install(test_tls: bool) -> Install needs { nako.native.Mobile, nako.
     }
 }
 
-/// A version's numbers, and what comes after its dash.
-priv fn version_parts(version: str) -> Option<(Vec<u64>, Vec<str>)> {
-    let v = version.trim().split("+")[0].clone()
-    if v.starts_with("v") || v.starts_with("V") { v = cut(v, 1, v.len()) }
-    let dash = v.find("-") ?? v.len()
-    let nums = [number_of(p) for p in cut(v, 0, dash).split(".")]
-    if nums.len() != 3 { return .None }
-    let core: Vec<u64> = []
-    for n in nums { if n is .Some(x) { core.push(x) } else { return .None } }
-    .Some((core, if dash + 1 < v.len() { cut(v, dash + 1, v.len()).split(".") } else { [] }))
+priv const STAGE_PREFIX: str = ".nako-blood-update-"
+
+priv fn update_platform(phone: bool) -> str {
+    if phone { PHONE_PLATFORM.clone() } else if std.os.target() is .Windows { WINDOWS_PLATFORM.clone() } else if std.os.target() is .MacOs { MAC_PLATFORM.clone() } else { PLATFORM.clone() }
 }
 
-priv fn number_of(text: str) -> Option<u64> {
-    if text.len() == 0 || text.len() > 18 { return .None }
-    let n: u64 = 0
-    for i in 0..text.len() { let c = text.byte(i); if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u64() }
-    .Some(n)
+/// The same key also signs other apps. Check the signed filename on platforms that publish one.
+priv fn signed_for(phone: bool, version: str) -> nako.update.Note {
+    if !phone && !(std.os.target() is .Windows | .MacOs) { return .Version }
+    let suffix = if phone { "apk" } else { "zip" }
+    .VersionAndFile("nako-$version-${update_platform(phone)}.$suffix")
 }
 
-/// Whether `a` comes after `b`. A build with a dash comes before the release it leads to.
-pub fn is_newer(a: str, b: str) -> bool {
-    let .Some(x) = version_parts(a) else { return false }
-    let .Some(y) = version_parts(b) else { return false }
-    for i in 0..3u64 { if x.0[i] != y.0[i] { return x.0[i] > y.0[i] } }
-    if x.1.len() == 0 || y.1.len() == 0 { return x.1.len() == 0 && y.1.len() > 0 }
-    for i in 0..std.num.min(x.1.len(), y.1.len()) {
-        if x.1[i] == y.1[i] { continue }
-        let m = number_of(x.1[i])
-        let n = number_of(y.1[i])
-        if m is .Some(p) && n is .Some(q) { return p > q }
-        // A number comes before a word.
-        if m is .Some(_) || n is .Some(_) { return m is .None }
-        return x.1[i] > y.1[i]
+priv fn update_error(e: nako.update.Error) -> Refused {
+    let message = match e {
+        .Address => "The update's address isn't allowed",
+        .Offline => "Couldn't reach the update server",
+        .Http(code) => return Refused { message: "The update server answered HTTP $code", status: code },
+        .Redirects => "The update's address leads nowhere",
+        .InvalidList => "The update server sent something unexpected",
+        .Incomplete => "The update didn't download in full",
+        .Unsigned => "The update isn't signed by Nako",
+        .WrongVersion => "The update was signed for another version",
+        .WrongFile => "The update is for another app",
+        .Missing => "The update has no ${if std.os.target() is .Windows { WINDOWS_PROGRAM } else { PROGRAM }} in it",
+        .Damaged => "The update is damaged",
+        .Write | .Swap => "Couldn't put the update in place",
     }
-    x.1.len() > y.1.len()
-}
-
-priv fn on_this_machine(url: str) -> bool { may_dial(url, true) }
-
-/// Reads a public file. It carries no login, and only follows https links.
-priv fn fetch(url: str, most: u64, test_tls: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused } {
-    let at = url.clone()
-    for _ in 0..6u64 {
-        if !may_dial(at, test_tls) || !(at.starts_with("https://") || on_this_machine(at)) { fail Refused { message: "The update's address isn't allowed" } }
-        let ask = http.ClientRequest.get(at).with_max_response_bytes(most).with_timeout(http.ClientTimeout { headers_ms: 30_000, total_ms: 600_000, idle_ms: 30_000 })
-        let next = try {
-            let stream = nako_tls.open(ask, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) })?
-            defer http.HttpStream.close(move stream)
-            if stream.is_redirect() { stream.header("Location") ?? "" } else {
-                if !stream.is_ok() { fail Refused { message: "The update server answered HTTP ${stream.status()}", status: stream.status().to_u32() } }
-                return stream.read_all_bytes()?
-            }
-        } catch {
-            Refused { message, status } => fail Refused { message, status },
-            _ => fail Refused { message: "Couldn't reach the update server" },
-        }
-        if next.starts_with("/") && !next.starts_with("//") {
-            let host = at.find_from("/", 8) ?? at.len()
-            next = "${cut(at, 0, host)}$next"
-        }
-        at = next
-    }
-    fail Refused { message: "The update's address leads nowhere" }
-}
-
-priv fn number_at(zip: Vec<u8>, at: u64, wide: u64) -> u64 fails { Refused } {
-    if at + wide > zip.len() { fail Refused { message: "The update is damaged" } }
-    let n: u64 = 0
-    for i in 0..wide { n += zip[at + i].to_u64() << (8 * i) }
-    n
-}
-
-/// The file called `name` in a zip archive, wherever it is in there.
-pub fn unzip_one(zip: Vec<u8>, name: str) -> Vec<u8> fails { Refused } {
-    let damaged = "The update is damaged"
-    if zip.len() < 22 { fail Refused { message: damaged } }
-    let end = zip.len() - 22
-    let last = end - std.num.min(end, 65_535)
-    while number_at(zip, end, 4)? != 0x06054b50 { if end == last { fail Refused { message: damaged } }; end -= 1 }
-    let many = number_at(zip, end + 10, 2)?
-    let at = number_at(zip, end + 16, 4)?
-    for _ in 0..many {
-        if number_at(zip, at, 4)? != 0x02014b50 { fail Refused { message: damaged } }
-        let named = number_at(zip, at + 28, 2)?
-        let here = at
-        let _ = number_at(zip, at + 46 + named, 0)?
-        let path = std.text.from_utf8_lossy(zip.view_of()[at + 46..at + 46 + named])
-        at += 46 + named + number_at(zip, at + 30, 2)? + number_at(zip, at + 32, 2)?
-        if path != name && !path.ends_with("/$name") { continue }
-        let small = number_at(zip, here + 20, 4)?
-        let full = number_at(zip, here + 24, 4)?
-        let from = number_at(zip, here + 42, 4)?
-        if full > MOST_UPDATE || number_at(zip, from, 4)? != 0x04034b50 { fail Refused { message: damaged } }
-        from += 30 + number_at(zip, from + 26, 2)? + number_at(zip, from + 28, 2)?
-        let _ = number_at(zip, from + small, 0)?
-        let packed = zip.view_of()[from..from + small]
-        let way = number_at(zip, here + 10, 2)?
-        let out: Vec<u8> = if way == 0 { packed.to_vec() } else if way == 8 { (try std.compress.deflate.inflate_raw(packed, full)).ok() ?? [] } else { [] }
-        if out.len() != full || std.hash.crc32(out).to_u64() != number_at(zip, here + 16, 4)? { fail Refused { message: damaged } }
-        return out
-    }
-    fail Refused { message: "The update has no $name in it" }
+    Refused { message }
 }
 
 priv fn staged_name(version: str) -> str {
     let out: str = ""
     for i in 0..version.len() { let c = cut(version, i, i + 1); out.push(if all_of(lower(c), "abcdefghijklmnopqrstuvwxyz0123456789.-_") { c } else { "_" }) }
-    ".nako-blood-update-$out"
-}
-
-/// Removes builds left beside the program, except `keep`.
-priv fn tidy(folder: str, keep: str) needs { std.sys.Fs } {
-    for e in (try std.sys.Fs.list(folder)).ok() ?? [] { if e.name.starts_with(".nako-blood-update-") && e.name != keep { let _ = try std.sys.Fs.remove(std.path.join(folder, e.name)) } }
+    "$STAGE_PREFIX$out"
 }
 
 /// Looks for a newer build. Downloads it, checks its signature and leaves it beside the program.
@@ -182,46 +98,25 @@ priv fn find_update(own: Install, manual: bool, expected: str, had: Option<AppUp
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
 {
     let url = if manual && (own.list == WINDOWS_LIST || own.list == PHONE_LIST || own.list == MAC_LIST) { "${own.list}?t=${std.sys.Clock.now()}" } else { own.list.clone() }
-    let list = try { std.json.decode<BuildList>(std.text.from_utf8_lossy(fetch(url, 1_048_576, own.test_tls)?))? } catch {
+    let feed = nako.update.Feed { url, system: update_platform(own.phone), current: own.version.clone(), loopback_only: own.test_tls, strict: true }
+    let latest = try { nako.update.latest(feed, expected)? } catch {
         // Replacing latest.json briefly removes the old file.
-        Refused { message, status } => { if status == 404 && expected != "" { return .Latest }; fail Refused { message } },
-        std.json.Bad { .. } => fail Refused { message: "The update server sent something unexpected" },
+        nako.update.Error.Http(404) => if expected != "" { return .Latest } else { fail update_error(.Http(404)) },
+        e => fail update_error(e),
     }
-    let .Some(build) = list.platforms.lookup(if own.phone { PHONE_PLATFORM } else if std.os.target() is .Windows { WINDOWS_PLATFORM } else if std.os.target() is .MacOs { MAC_PLATFORM } else { PLATFORM }) else { return .Latest }
-    let version = (build.version ?? list.version).trim().clone()
-    if !is_newer(version, own.version) || is_newer(expected, version) { return .Latest }
-    let notes = build.notes ?? list.notes ?? ""
+    let .Some(build) = latest else { return .Latest }
+    let version = build.version.clone()
+    let notes = build.notes.clone()
     if had is .Some(.Ready { version: old, path, signature, .. }) && old == version && signature == build.signature && ((try std.sys.Fs.exists(path)).ok() ?? false) { return .Ready { version, notes, path: path.clone(), signature: signature.clone() } }
     let folder = std.path.parent(own.program) ?? fail Refused { message: "Couldn't find where this app is installed" }
     let _ = news.send(News.AppUpdated(AppUpdate.Downloading))
-    let zip = fetch(build.url, MOST_UPDATE, own.test_tls)?
-    if build.size is .Some(size) && size != zip.len() { fail Refused { message: "The update didn't download in full" } }
-    // Nothing in the archive is read before its signature is checked.
-    let note = nako_tls.signed_note(zip.view_of(), build.signature, own.key) ?? fail Refused { message: "The update isn't signed by Nako" }
-    // The list isn't signed, so the version in the signed note must be the one it offers. That stops an old build passing as a new one.
-    if !note.split("\t").contains("version:$version") { fail Refused { message: "The update was signed for another version" } }
-    // The same key signs the Rust app's APK, so the signed name must be this app's.
-    if own.phone && !note.split("\t").contains("file:nako-$version-$PHONE_PLATFORM.apk") { fail Refused { message: "The update is for another app" } }
-    if std.os.target() is .Windows && !note.split("\t").contains("file:nako-$version-$WINDOWS_PLATFORM.zip") { fail Refused { message: "The update is for another app" } }
-    if std.os.target() is .MacOs && !note.split("\t").contains("file:nako-$version-$MAC_PLATFORM.zip") { fail Refused { message: "The update is for another app" } }
-    let program = if own.phone || std.os.target() is .MacOs { zip } else { unzip_one(zip, if std.os.target() is .Windows { WINDOWS_PROGRAM } else { PROGRAM })? }
-    let name = staged_name(version)
-    let to = std.path.join(folder, name)
-    tidy(folder, "")
-    try {
-        if std.os.target() is .Windows { std.sys.Fs.make_dir_all(folder)? }
-        if std.os.target() is .MacOs {
-            let config = std.path.parent(folder) ?? "."
-            std.sys.Fs.make_dir_all(std.path.parent(config) ?? ".")?
-            if !std.sys.Fs.exists(config)? { std.sys.Fs.create_dir_mode(config, 0o700)? }
-            if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 0o700)? }
-        }
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$to.part"), .CreateNew, if std.os.target() is .MacOs { 0o600 } else { 0o755 })?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, program)?
-        std.sys.Fs.sync(fd, .Stable)?
-        std.sys.Fs.rename("$to.part", to)?
-    } catch { std.sys.IoError { .. } => fail Refused { message: "Can't write to $folder, where this app is installed" } }
+    let zip = try { nako.update.download(feed, build, own.key, signed_for(own.phone, version), MOST_UPDATE)? } catch { e => fail update_error(e) }
+    let program = if own.phone || std.os.target() is .MacOs { zip } else {
+        let name = if std.os.target() is .Windows { WINDOWS_PROGRAM } else { PROGRAM }
+        try { nako.update.unzip_one(zip, name, MOST_UPDATE)? } catch { e => fail update_error(e) }
+    }
+    nako.update.tidy(folder, STAGE_PREFIX)
+    let to = nako.update.stage(folder, staged_name(version), program) ?? fail Refused { message: "Can't write to $folder, where this app is installed" }
     .Ready { version, notes, path: to, signature: build.signature.clone() }
 }
 
@@ -229,7 +124,7 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
     needs { nako.native.Mobile, nako.native.Files, nako_macos.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
 {
     if own.list.len() == 0 { return }
-    tidy(std.path.parent(own.program) ?? return, "")
+    nako.update.tidy(std.path.parent(own.program) ?? return, STAGE_PREFIX)
     let had: Option<AppUpdate> = .None
     let wait = FIRST_CHECK_NS
     let tidied = false
@@ -254,15 +149,15 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
                 // A cached archive can change after download. Hand ditto only the exact bytes we check again.
                 let ok = false
                 if had is .Some(.Ready { version, signature, path: cached, .. }) && path == cached {
-                    if (try std.sys.Fs.read_regular_bounded(path, MOST_UPDATE)).ok() is .Some(zip) && nako_tls.signed_note(zip.view_of(), signature, own.key) is .Some(_) {
+                    if (try std.sys.Fs.read_regular_bounded(path, MOST_UPDATE)).ok() is .Some(zip) && (try nako.update.verify(zip.view_of(), signature, own.key, version, signed_for(false, version))).is_ok() {
                         ok = nako_macos.swap(zip.view_of(), version)
                     }
                 }
-                tidy(std.path.parent(own.program) ?? return, "")
+                nako.update.tidy(std.path.parent(own.program) ?? return, STAGE_PREFIX)
                 let _ = news.send(if ok { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't install the update. Make sure Nako is in a writable Applications folder and try again.")) })
                 continue
             }
-            let done = if std.os.target() is .Windows { nako.native.replace_program(path) } else { (try std.sys.Fs.rename(path, own.program)).ok() is .Some(_) }
+            let done = nako.update.replace_program(path, own.program)
             let _ = news.send(if done { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't put the update in place")) })
             continue
         }
@@ -325,8 +220,6 @@ pub fn poll_app(mut s: State) -> bool needs { std.sys.Clock } {
 
 /// Once the windows are closed, the new build takes this one’s place.
 pub fn relaunch(own: Install) -> u8 needs { nako.native.Files, nako_macos.C, std.sys.Env, std.sys.ProcSys } {
-    if std.os.target() is .Windows { return if nako.native.restart() { 0 } else { 1 } }
     if std.os.target() is .MacOs { return if nako_macos.restart() { 0 } else { 1 } }
-    std.sys.exec_replace(own.program, [own.program.clone()], std.sys.Env.snapshot()) ?? return 1
-    return 1
+    nako.update.restart_program(own.program)
 }

@@ -20,7 +20,7 @@ pub struct ActiveMember { pub account: str, pub name: str, pub role: str }
 pub fn access_specs(s: nako_agent.db.Session, config: Config) -> Vec<nako_agent.tools.ToolSpec> {
     if !is_access_chat(s) { return [] }
     let out = [nako_agent.tools.ToolSpec { name: "access_manage", description: MANAGE_ABOUT.clone(), schema: MANAGE_SCHEMA.clone(), deferred: true }]
-    if default_profile(config) is .Some(_) { out.push(nako_agent.tools.ToolSpec { name: "team_permissions", description: TEAM_ABOUT.clone(), schema: TEAM_SCHEMA.clone(), deferred: true }) }
+    if default_profile(config) is .Some(_) { out.push(work_access_spec(true)); out.push(nako_agent.tools.ToolSpec { name: "team_permissions", description: TEAM_ABOUT.clone(), schema: TEAM_SCHEMA.clone(), deferred: true }) }
     out
 }
 
@@ -29,7 +29,7 @@ priv fn is_access_chat(s: nako_agent.db.Session) -> bool {
     is_owner_session(s) && s.source == "portal" && chat != "" && chat != "inbox" && !["legacy-inbox-", "machine-", "skydive-", "live-voice-"].any({ start => chat.starts_with(start) })
 }
 
-pub fn is_access_tool(name: str) -> bool { name == "access_manage" || name == "team_permissions" }
+pub fn is_access_tool(name: str) -> bool { name == WORK_ACCESS || name == "access_manage" || name == "team_permissions" }
 
 /// Runs one of these on the database thread. `t` holds the message the turn answers.
 pub fn call_access_tool(t: OwnerTurn, name: str, args: std.json.Value, members: Vec<ActiveMember>) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } {
@@ -39,6 +39,7 @@ pub fn call_access_tool(t: OwnerTurn, name: str, args: std.json.Value, members: 
             let ask = t.ask.clone()
             if !is_access_chat(ask.session) || !takes_instruction(ask) || said_by(ask.session.id, ask.requester, ask.row)? is .None || !owner_trusted(t)? { fail Refused { why: PRIVATE_ONLY.clone() } }
             if sql"SELECT active FROM messages WHERE id = ${ask.row}".scalar_opt<i64>()? != Option<i64>.Some(1) { fail Refused { why: PRIVATE_ONLY.clone() } }
+            if name == WORK_ACCESS { return propose_access(get_config()?, ask, t.sent, args, true)? }
             if name == "access_manage" { manage_lists(args, ask.text)? } else { manage_team(args, ask.text, members)? }
         } }?
     } catch { Refused { why } => tool_error(why), _ => tool_error("The database failed. Nothing changed.") }
@@ -85,6 +86,10 @@ priv fn manage_lists(args: std.json.Value, said: str) -> std.json.Value needs { 
     let now = if action == "remove" { access_remove(list, ids)? } else if default_profile(c) is .Some(_) && (list == "slack-users" || list == "discord-users") {
         grant_access(c, if list == "slack-users" { "slack" } else { "discord" }, ids)?
     } else { access_add(list, ids)? }
+    if (action == "remove" && list == "slack-users") || (action == "add" && list == "slack-blocked") {
+        let slack = without_managers(c.slack(), ids)
+        if slack != c.slack() { save_slack(c, slack)? }
+    }
     json_object(["list", "ids"], [json_str(list), json_strings(now)])
 }
 
@@ -218,7 +223,7 @@ priv fn is_teammate(c: Config, person: std.json.Value) -> bool {
 }
 
 /// How `list` and `show` present someone. `inactive` names the IDs without access.
-priv fn shown_person(r: Roster, person: std.json.Value) -> std.json.Value {
+priv fn shown_person(c: Config, r: Roster, person: std.json.Value) -> std.json.Value {
     let names = ids_of(person)
     let values = [json_get(person, k) for k in names]
     let account = json_text(person, "portal_account") ?? ""
@@ -227,6 +232,7 @@ priv fn shown_person(r: Roster, person: std.json.Value) -> std.json.Value {
     let off = ids_of(person)
     off.retain { k => !r.active(k, json_text(person, k) ?? "") }
     if label is .Some(name) { names.push("name"); values.push(json_str(name)) }
+    if json_text(person, "slack_id") is .Some(id) && manager_for(c, id) { names.push("work_manager"); values.push(.Bool { value: true }) }
     if off.len() > 0 { names.push("inactive"); values.push(json_strings(off)) }
     json_object(names, values)
 }
@@ -246,7 +252,7 @@ priv fn list_team(c: Config, r: Roster, team: str) -> std.json.Value needs { sql
         let person = person_for(c, person_source(key), id) ?? json_object([key.clone()], [json_str(id)])
         if !is_teammate(c, person) { continue }
         for k in ids_of(person) { let _ = seen.insert("$k:${json_text(person, k) ?? ""}") }
-        let shown = shown_person(r, person)
+        let shown = shown_person(c, r, person)
         if !json_has(shown, "name") && json_text(person, "slack_id") is .Some(user) {
             let name = nako_agent.db.get_kv("slack:team-contact:$team:$user")? ?? ""
             if name == "" {
@@ -360,7 +366,7 @@ priv fn edit_team(c: Config, a: TeamAsk, r: Roster, defaults: Profile, said: str
     if admit && slack_id is .Some(id) && r.blocked.contains(id) { fail Refused { why: "Unblock this Slack ID first." } }
     if !admit && !r.active(a.ids[0], json_text(a.given, a.ids[0]) ?? "") { fail Refused { why: "Choose an active team member from list." } }
     let original = person.clone()
-    let shown = if admit { person.clone() } else { shown_person(r, person) }
+    let shown = if admit { person.clone() } else { shown_person(c, r, person) }
     if a.action != "show" {
         person = changed_person(person, a)
         check_connections(person)?
@@ -406,7 +412,8 @@ priv fn revoke_access(c: Config, platform: str, user: str) needs { sql.Db } fail
         if hit { found = true }
         next.push(if hit { json_with(p.to_owned(), "prompt_version", count_up(p, "prompt_version")) } else { p.to_owned() })
     }
-    if found { save_slack(c, json_with(c.slack(), "people", json_list(next)))? }
+    let slack = if platform == "slack" { without_managers(c.slack(), [user.clone()]) } else { c.slack() }
+    if found { save_slack(c, json_with(slack, "people", json_list(next)))? } else if slack != c.slack() { save_slack(c, slack)? }
 }
 
 priv fn unlink_person(c: Config, given: std.json.Value, key: str) -> std.json.Value needs { sql.Db } fails { sql.Error, Refused } {

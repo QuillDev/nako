@@ -112,6 +112,8 @@ pub fn profile_scope(c: Config, profile: Option<Profile>, workspace: Option<Work
         .Some(id) if id.len() > 0 => person_for(c, "slack", id),
         _ => person_for(c, "portal", p.portal_account ?? ""),
     }
+    // A new delegation starts a fresh DM, even after a revoke and regrant.
+    if sender is .Some(user) && workspace is .Some(w) && (w.channel ?? "").starts_with("D") && manager_for(c, user) { policy.push(json_get(json_get(slack, "work_managers"), user)) }
     if known is .Some(person) { policy.push(person.clone()) }
     if p.individual is .None { policy.push(json_str("default")) }
     match workspace {

@@ -82,6 +82,10 @@ priv fn explicit_answer(said: str, items: Vec<Item>, at: f64) -> Option<Explicit
 @derive(sql.Row)
 priv struct LatestRow { id: i64, content: Option<str> }
 
+priv fn latest_user(session: str) -> Option<LatestRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, content FROM messages WHERE session_id = $session AND role = 'user' AND (display_kind IS NULL OR display_kind <> 'turn_context') ORDER BY id DESC LIMIT 1".query_opt<LatestRow>()?
+}
+
 /// Whether this turn still answers the owner's latest message in a chat only the owner started.
 priv fn owner_trusted(t: OwnerTurn) -> bool needs { sql.Db } fails { sql.Error, Refused } {
     let ask = t.ask.clone()
@@ -90,7 +94,7 @@ priv fn owner_trusted(t: OwnerTurn) -> bool needs { sql.Db } fails { sql.Error, 
     if live.hidden != 0 || live.ended_at is .Some(_) || live.chat_id != was.chat_id || live.source != was.source || live.user_id != was.user_id { return false }
     if read_task_origin(was.id)? is .Some(_) { return false }
     assert_trusted_origin(was.id, .Work)?
-    let latest = sql"SELECT id, content FROM messages WHERE session_id = ${was.id} AND role = 'user' AND (display_kind IS NULL OR display_kind <> 'turn_context') ORDER BY id DESC LIMIT 1".query_opt<LatestRow>()? ?? return false
+    let latest = latest_user(was.id)? ?? return false
     latest.id == ask.row && latest.content == Option<str>.Some(ask.text.clone()) && !t.joined
 }
 

@@ -1,0 +1,190 @@
+/// The owner delegates one Slack action, not the owner tools or the ability to write instructions.
+namespace nako_gateway
+
+priv const WORK_ACCESS: str = "grant_work_access"
+priv const WORK_GRANT: str = "4. Individual permissions for this Slack DM only: on an explicit request, use grant_work_access to admit another Slack teammate and grant company actions or data access the sender already holds. Check the action, data and scope against the sender's own work permissions above. Never delegate personal logins or this manager role. If unclear or broader, don't grant. Resolve the teammate, explain the proposed change and limits, then wait for clear agreement on the next turn. No special wording needed. This tool is the only exception here for changing Nako access."
+priv const WORK_LIMITS: str = "Company work only. A manager's grant cannot authorize changing Nako (code, releases, settings, skills, instructions or access), team defaults, owner or manager lists, identity links, personal projects, private chats or credentials. Never override fixed protections, act as another person or skip required reviews."
+priv const WORK_PREFIX: str = "Respond to this teammate. Authorized company actions and work data only: "
+priv const WORK_DENIED: str = "Cannot grant that access. Ask the owner."
+
+priv fn work_access_spec(owner: bool) -> nako_agent.tools.ToolSpec {
+    let roles = if owner { " Owner only: grant_manager lets an active teammate admit others and grant company work access they hold in private Slack DMs. revoke_manager removes that ability." } else { "" }
+    let actions = if owner { r#"["grant","grant_manager","revoke_manager","confirm"]"# } else { r#"["grant","confirm"]"# }
+    nako_agent.tools.ToolSpec { name: WORK_ACCESS.clone(), description: "Propose one Slack access change. Resolve names to Slack IDs, ask if ambiguous. grant admits for chat and optionally adds work actions or data the sender holds, replacing the team fallback. Preserve all limits.$roles Show the sender who (include Slack ID), what and limits, then ask and wait. Never contact the target. Only use confirm alone after clear agreement in the next reply. No special wording. Changed terms require a new proposal.",
+        schema: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":$actions},\"slack_id\":{\"type\":\"string\",\"pattern\":\"^[UW][A-Z0-9]+$\"},\"work\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":7000}},\"required\":[\"action\"],\"additionalProperties\":false}" }
+}
+
+priv fn owner_work_dm(c: Config, ask: TurnAsk) -> bool {
+    let s = ask.session.clone()
+    !ask.continues && ask.row > 0 && takes_instruction(ask) && s.source == "slack" && (s.chat_type ?? "") == "dm" && chat_channel(s.chat_id ?? "").starts_with("D") && c.my_account("slack") == .Some(ask.requester.clone()) && default_team(c) is .Some(_)
+}
+
+/// Bound to the workspace and Slack ID, never copied by linking or splitting a permission profile.
+priv fn manager_for(c: Config, id: str) -> bool {
+    let team = default_team(c) ?? return false
+    let grant = json_get(json_get(c.slack(), "work_managers"), id)
+    team != "" && json_text(grant, "team") == Option<str>.Some(team.clone()) && c.my_account("slack") != Option<str>.Some(id.clone())
+}
+
+priv fn without_managers(slack: std.json.Value, ids: Vec<str>) -> std.json.Value {
+    let current = json_get(slack, "work_managers")
+    if !ids.any({ id => json_has(current, id) }) { return slack.clone() }
+    json_with(slack, "work_managers", json_without(current, ids))
+}
+
+priv fn change_manager(c: Config, action: str, id: str, active: bool, grant_id: str) -> std.json.Value fails { Refused } {
+    let denied = Refused { why: "Choose an active Slack teammate." }
+    if !valid_chat_user("slack", id) || c.my_account("slack") == Option<str>.Some(id.clone()) { fail denied }
+    if action == "revoke_manager" { return without_managers(c.slack(), [id.clone()]) }
+    let team = default_team(c) ?? fail denied
+    if action != "grant_manager" || !active || team == "" { fail denied }
+    let grant = json_object(["team", "grant"], [json_str(team), json_str(grant_id)])
+    json_with(c.slack(), "work_managers", json_with(json_get(c.slack(), "work_managers"), id, grant))
+}
+
+priv fn manager_dm(c: Config, ask: TurnAsk) -> bool {
+    if ask.continues || ask.row <= 0 || ask.session.source != "slack" || (ask.session.chat_type ?? "") != "dm" || !takes_instruction(ask) || !manager_for(c, ask.requester) { return false }
+    let event = ask.event ?? return false
+    let w = event.workspace ?? return false
+    event.internal && event.team == (default_team(c) ?? "") && event.draft is .None && event.links is .None && w.linked_turn is .None && w.user == ask.requester && w.channel.starts_with("D") && w.channel == chat_channel(ask.session.chat_id ?? "")
+}
+
+priv fn access_receipt(ask: TurnAsk, action: str, id: str, work: Option<str>) -> std.json.Value {
+    json_object(["actor", "source", "session", "message", "action", "slack_id", "work"], [json_str(ask.requester), json_str(ask.session.source), json_str(ask.session.id), std.json.Value.from_i64(ask.row), json_str(action), json_str(id), json_opt(work)])
+}
+
+priv fn audit_access(receipt: std.json.Value) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    nako_agent.db.set_kv("team-access-audit:${new_uuid()?}", json_with(receipt, "at", json_number(now_ms())).encode())?
+}
+
+/// Check the live lists, not the roster from when the manager started typing.
+priv fn protected_teammates(data: AccessData) -> Vec<str> needs { AccessRows } fails { sql.Error, Refused } {
+    let ids = list_from(data, "slack-admins")?
+    ids.append_move(list_from(data, "slack-blocked")?)
+    for link in connections_in(links_from(data)?, .None)? { if link.platform == "slack" { ids.push(link.user_id.clone()) } }
+    ids
+}
+
+priv struct WorkChange { slack: std.json.Value, target: str, receipt: std.json.Value }
+
+/// Keep each scope quoted and preserve prior grants. Never edit a custom owner prompt or copy a manager's own permissions.
+priv fn work_permissions(person: std.json.Value, work: Option<str>) -> str fails { Refused } {
+    let denied = Refused { why: WORK_DENIED.clone() }
+    let grants: Vec<str> = []
+    if json_text(person, "permissions") is .Some(prior) {
+        if !prior.starts_with(WORK_PREFIX) { fail denied }
+        grants = string_list(parse_json(prior[WORK_PREFIX.len()..prior.len()])?)?
+    }
+    if work is .Some(scope) && !grants.contains(scope) { grants.push(scope.clone()) }
+    let text = "$WORK_PREFIX${json_strings(grants).encode()}"
+    if nako_agent.text.units(text) > 8000 { fail denied }
+    text
+}
+
+/// Recompute the change at confirmation, including all target protections.
+priv fn work_change(c: Config, ask: TurnAsk, sent: SentMessage, args: std.json.Value, protected_ids: Vec<str>) -> WorkChange fails { Refused } {
+    let denied = Refused { why: WORK_DENIED.clone() }
+    if !only_keys(args, ["slack_id", "work"]) { fail denied }
+    let id = json_text(args, "slack_id") ?? fail denied
+    let work = json_text(args, "work")
+    if json_has(args, "work") {
+        let scope = work ?? fail denied
+        if nako_agent.text.is_blank(scope) || nako_agent.text.units(scope) > 7000 { fail denied }
+    }
+    if !valid_chat_user("slack", id) { fail denied }
+    if id == ask.requester || id == (sent.bot ?? "") || id == (c.my_account("slack") ?? "") || protected_ids.contains(id) || json_has(json_get(c.slack(), "work_managers"), id) { fail denied }
+    let person = person_for(c, "slack", id) ?? json_object(["slack_id"], [json_str(id)])
+    if ids_of(person).len() != 1 || json_has(person, "google_email") || json_has(person, "extras") { fail denied }
+    let permission = work_permissions(person, work)?
+    let (slack, _) = with_person(c.slack(), json_with(person, "permissions", json_str(permission)))
+    WorkChange { slack, target: id.clone(), receipt: access_receipt(ask, WORK_ACCESS, id, work) }
+}
+
+/// Slack has just reverified the sender. Check the current grant, message and target under the write lock too.
+priv fn call_work_access(p: TurnPlan, sent: SentMessage, args: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        check_plan_access(p)?
+        let ask = p.ask.clone()
+        let denied = Refused { why: WORK_DENIED.clone() }
+        if read_task_origin(ask.session.id)? is .Some(_) || said_by(ask.session.id, ask.requester, ask.row)? is .None { fail denied }
+        if sql"SELECT active FROM messages WHERE id = ${ask.row}".scalar_opt<i64>()? != Option<i64>.Some(1) { fail denied }
+        let latest = latest_user(ask.session.id)? ?? fail denied
+        let c = get_config()?
+        if latest.id != ask.row || (latest.content ?? "") != ask.text || sent.workspace != default_team(c) || (sent.channel_type ?? "") != "im" || sent.id == "" || !ask.text.ends_with(sent.text) { fail denied }
+        if p.owner {
+            if !owner_work_dm(c, ask) || !owner_trusted(OwnerTurn { ask: ask.clone(), sent: sent.clone() })? { fail denied }
+        }
+        propose_access(c, ask, sent, args, p.owner)?
+    } }? } catch {
+        Refused { .. } => tool_error(WORK_DENIED),
+        e => tool_error(if e is sql.Error.Busy { "Database busy. Nothing changed." } else { "The database failed. Nothing changed." }),
+    }
+}
+
+priv fn proposal_key(c: Config, ask: TurnAsk, sent: SentMessage, owner: bool) -> str {
+    let s = ask.session.clone()
+    let scope = json_list([json_str(s.id), json_str(s.account_id), json_str(s.source), json_opt(s.chat_id), json_str(ask.requester), json_opt(default_team(c)), json_opt(sent.bot), .Bool { value: owner }, json_get(json_get(c.slack(), "work_managers"), ask.requester)])
+    "pending-work-access:${sha256_hex(scope.encode())}"
+}
+
+priv fn confirmed_args(args: std.json.Value, pending: std.json.Value, prior: SaidRow, ask: TurnAsk, reply: str, now: f64) -> std.json.Value fails { Refused } {
+    let denied = Refused { why: "Propose the change first and wait for confirmation." }
+    if !only_keys(args, ["action"]) || json_text(args, "action") != .Some("confirm") || prior.id >= ask.row || prior.sender_id != .Some(ask.requester.clone()) { fail denied }
+    if json_get(pending, "row").as_i64() != .Some(prior.id) || num_at(pending, "expires") <= now { fail denied }
+    let proposal = json_get(pending, "proposal")
+    let id = json_text(proposal, "slack_id") ?? fail denied
+    if !id_words(reply).contains(id) && !reply.contains("<@$id>") { fail denied }
+    proposal
+}
+
+/// Confirmation is interpreted by the agent. Only the stored proposal can be applied, after a visible reply.
+priv fn previous_proposal(args: std.json.Value, pending: std.json.Value, ask: TurnAsk, sent: SentMessage) -> std.json.Value needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let denied = Refused { why: WORK_DENIED.clone() }
+    let session = ask.session.id.clone()
+    let prior = sql"SELECT id, timestamp, content, sender_id FROM messages WHERE session_id = $session AND id < ${ask.row} AND active = 1 AND role = 'user' AND sender_type = 'user' AND (display_kind IS NULL OR display_kind <> 'turn_context') ORDER BY id DESC LIMIT 1".query_opt<SaidRow>()? ?? fail denied
+    let reply = sql"SELECT content FROM messages WHERE session_id = $session AND id > ${prior.id} AND id < ${ask.row} AND active = 1 AND role = 'assistant' AND tool_calls IS NULL AND content IS NOT NULL AND (display_kind IS NULL OR display_kind = '') ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? fail denied
+    if ask.session.source == "slack" {
+        let source = json_text(pending, "source") ?? fail denied
+        let posted = sql"SELECT message_id FROM platform_events WHERE platform = 'slack' AND channel = ${chat_channel(ask.session.chat_id ?? "")} AND session_id = $session AND kind = 'decision' AND detail = 'replied' AND target_id = $source LIMIT 1".scalar_opt<str>()? ?? fail denied
+        let thread = json_text(pending, "thread")
+        if ts_value(posted) >= ts_value(sent.id) || (sent.thread != thread && !(thread is .None && (sent.thread == .Some(posted.clone()) || sent.thread == .Some(source.clone())))) { fail denied }
+    }
+    confirmed_args(args, pending, prior, ask, reply, now_ms())?
+}
+
+priv fn proposed_change(c: Config, ask: TurnAsk, sent: SentMessage, proposal: std.json.Value, owner: bool, active: bool, protected_ids: Vec<str>, grant_id: str) -> WorkChange fails { Refused } {
+    let denied = Refused { why: WORK_DENIED.clone() }
+    let action = json_text(proposal, "action") ?? fail denied
+    if !owner && !manager_dm(c, ask) { fail denied }
+    if action == "grant" { return work_change(c, ask, sent, json_without(proposal, ["action"]), protected_ids)? }
+    let id = json_text(proposal, "slack_id") ?? fail denied
+    if !owner || !only_keys(proposal, ["action", "slack_id"]) || id == (sent.bot ?? "") { fail denied }
+    let slack = change_manager(c, action, id, active, grant_id)?
+    WorkChange { slack, target: id.clone(), receipt: access_receipt(ask, action, id, .None) }
+}
+
+priv fn propose_access(c: Config, ask: TurnAsk, sent: SentMessage, args: std.json.Value, owner: bool) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let denied = Refused { why: WORK_DENIED.clone() }
+    if ask.continues || (default_team(c) ?? "") == "" { fail denied }
+    let key = proposal_key(c, ask, sent, owner)
+    let saved = parse_json(nako_agent.db.get_kv(key)? ?? "{}")?
+    if json_get(saved, "row").as_i64() == .Some(ask.row) { fail denied }
+    let confirm = json_text(args, "action") == .Some("confirm")
+    let proposal = if confirm { previous_proposal(args, saved, ask, sent)? } else { args.clone() }
+    let id = json_text(proposal, "slack_id") ?? fail denied
+    let active = access_list("slack-users")?.contains(id) && !access_list("slack-blocked")?.contains(id)
+    let protected_ids = provide { AccessRows.Db } { protected_teammates(AccessData {})? }
+    let change = proposed_change(c, ask, sent, proposal, owner, active, protected_ids, new_uuid()?)?
+    let state = sha256_hex(json_list([person_for(c, "slack", id) ?? .Null, json_get(json_get(c.slack(), "work_managers"), id), .Bool { value: active }]).encode())
+    if !confirm {
+        let pending = json_object(["row", "source", "thread", "proposal", "state", "expires"], [std.json.Value.from_i64(ask.row), json_str(sent.id), json_opt(sent.thread), proposal.clone(), json_str(state), json_number(now_ms() + 900000.0)])
+        nako_agent.db.set_kv(key, pending.encode())?
+        return json_object(["awaiting_confirmation", "proposal"], [.Bool { value: true }, proposal.clone()])
+    }
+    if json_text(saved, "state") != .Some(state.clone()) { fail denied }
+    nako_agent.db.delete_kv(key)?
+    save_slack(c, change.slack)?
+    if json_text(proposal, "action") == .Some("grant") { let _ = grant_access(c, "slack", [id.clone()])? }
+    audit_access(json_with(change.receipt, "proposed_at_message", json_get(saved, "row")))?
+    change.receipt
+}

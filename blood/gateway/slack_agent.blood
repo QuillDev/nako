@@ -170,6 +170,10 @@ priv fn pass_on(mut all: SlackTurns, l: Run<SlackLive>, session: str, mut done: 
 
 /// Runs a tool that reads or writes requests. These need the database, so no worker sees them.
 priv fn run_own_tool(mut live: Run<SlackLive>, call: nako_agent.db.ToolCall) -> std.json.Value needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, OwnerRequests } {
+    if call.name == WORK_ACCESS {
+        if live.with.worker || live.joined || live.with.lost || !offers_tool(live.with.plan, WORK_ACCESS) { return tool_error(WORK_DENIED) }
+        return call_work_access(live.with.plan, live.with.sent, call.arguments)
+    }
     if call.name == "owner_requests" {
         let t = OwnerTurn { ask: live.with.plan.ask.clone(), sent: live.with.sent.clone(), joined: live.joined, used: live.with.used, private_chats: live.with.private_chats }
         let said = call_owner_tool(mut t, call.arguments)
@@ -186,10 +190,14 @@ priv fn hear_own_tool(mut live: Run<SlackLive>, step: u64, index: u64, result: s
 }
 
 /// The tools only this plan's sender gets.
-priv fn own_specs(p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec> { if p.owner { owner_specs(p) } else { help_specs(p) } }
+priv fn own_specs(p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec> {
+    let specs = if p.owner { owner_specs(p) } else { help_specs(p) }
+    if p.adds.contains(WORK_ACCESS) { specs.push(work_access_spec(p.owner)) }
+    specs
+}
 
 /// A teammate's request reaches the owner only after Slack confirms them again.
-priv fn needs_check(p: TurnPlan, name: str) -> bool { !p.owner && p.ask.session.source == "slack" && name != "prepare_owner_help" }
+priv fn needs_check(p: TurnPlan, name: str) -> bool { (!p.owner || name == WORK_ACCESS) && p.ask.session.source == "slack" && name != "prepare_owner_help" }
 
 priv fn hold_check(mut l: SlackLive, job: nako_agent.turn.Job) -> Option<SlackCheck> {
     let .Tool { index, call } = job.work else { return .None }

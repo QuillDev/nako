@@ -26,7 +26,7 @@ priv fn app_secret(home: str, name: str) -> str needs { std.sys.Fs, std.sys.Cloc
 /// The saved token, or a new one when it is due, was sealed for other credentials, or is `refused`, which the ERP just turned down.
 /// Stopping `turn` ends a sign-in. It blocks, so never call it from the database thread.
 pub fn app_token(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, app: AppLogin, refused: str, turn: str) -> str
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { AppFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { AppFailed }
 {
     let id = app_secret(home, app.id)?
     let secret = app_secret(home, app.secret)?
@@ -51,7 +51,7 @@ priv fn kept_token(home: str, key: str, refused: str) -> Option<str> needs { std
 
 /// The credentials go only to the ERP's own address. A redirect isn't followed, and a refusal's body isn't shown.
 priv fn ask_app_token(secure: nako_agent.model.Secure, app: AppLogin, id: str, secret: str, turn: str) -> str
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { AppFailed }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { AppFailed }
 {
     if app.base == "" || !nako_agent.model.may_dial(secure, app.base) { fail AppFailed { why: APP_AWAY.clone() } }
     let o = std.json.object()
@@ -62,16 +62,14 @@ priv fn ask_app_token(secure: nako_agent.model.Secure, app: AppLogin, id: str, s
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch_until(turn, call, std.sys.Clock.now() + APP_MS * MS)
     defer nako_agent.tools.ToolState.unwatch(watched)
-    provide { nako_tls.OpenSsl(secure.test_ca) } {
-        try {
-            let q = http.ClientRequest.post("${app.base}/auth/token/application").with_json_body(body).with_header("accept", "application/json")?
-                .with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: APP_MS, total_ms: APP_MS, idle_ms: APP_MS })
-            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) }, call.token())?
-            defer http.HttpStream.close(move s)
-            if !s.is_ok() { fail AppFailed { why: "ERP application sign-in failed (${s.status()})" } }
-            std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(call.token())?)
-        } catch { AppFailed { why } => fail AppFailed { why }, _ => fail AppFailed { why: "The ERP couldn't be reached" } }
-    }
+    try {
+        let q = http.ClientRequest.post("${app.base}/auth/token/application").with_json_body(body).with_header("accept", "application/json")?
+            .with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: APP_MS, total_ms: APP_MS, idle_ms: APP_MS })
+        let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) }, call.token())?
+        defer http.HttpStream.close(move s)
+        if !s.is_ok() { fail AppFailed { why: "ERP application sign-in failed (${s.status()})" } }
+        std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(call.token())?)
+    } catch { AppFailed { why } => fail AppFailed { why }, _ => fail AppFailed { why: "The ERP couldn't be reached" } }
 }
 
 pub const APP_AWAY: str = "The ERP can't be reached from this server. It needs the provider proxy or NAKO_BLOOD_HTTPS=1"
@@ -93,7 +91,7 @@ priv fn read_app_token(raw: str, now: f64) -> Option<AppToken> {
 /// One request to a server, with the application's token when it has one. A refused token is replaced once and the request repeated, as in the
 /// TypeScript. No header or login of an older entry goes along, no redirect is followed, and a refusal's body isn't shown.
 priv fn send_as(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, c: ServerConfig, r: Remote, id: Option<i64>, method: str, params: std.json.Value, turn: str, timeout_ms: u64) -> Reply
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let .Some(app) = c.app else { return send_remote(secure_of(hub), r, id, method, params, turn, timeout_ms) }
     if app.base == "" { return failed(APP_AWAY) }

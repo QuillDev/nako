@@ -51,7 +51,7 @@ priv fn unpack(body: Vec<u8>, how: str) -> Option<Vec<u8>> {
 
 /// Follows redirects, as the TypeScript does. Stopping the turn ends it.
 pub fn open_link(secure: nako_agent.model.Secure, ask: LinkAsk, turn: str) -> LinkReply
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, ToolState }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, ToolState }
 {
     let at = std.url.parse(nako_agent.text.trim(ask.url)) ?? return link_problem("The link isn't a valid address")
     let home = at.origin()
@@ -60,38 +60,36 @@ pub fn open_link(secure: nako_agent.model.Secure, ask: LinkAsk, turn: str) -> Li
     defer std.tasks.CancelSource.close(move call)
     let watched = ToolState.watch(turn, call)
     defer ToolState.unwatch(watched)
-    provide { nako_tls.OpenSsl(secure.test_ca) } {
-        for hop in 0..MOST_HOPS + 1 {
-            let refused = link_refusal(secure, at.href(), hop > 0)
-            if refused != "" { return link_problem(refused) }
-            try {
-                let q = link_request(ask, at, at.origin() == home, post)?
-                let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true }, call.token())?
-                defer http.HttpStream.close(move s)
-                let next = if s.is_redirect() { s.header("location") ?? "" } else { "" }
-                if next == "" {
-                    // Reading it all in one call stops at 8 MB.
-                    let raw: Vec<u8> = []
-                    while s.next_chunk_with_cancel(call.token())? is .Some(piece) {
-                        raw.append_copy(piece)
-                        if raw.len() > MOST_HELD { return link_problem("The link's answer is too large") }
-                    }
-                    let body = unpack(raw, s.header("content-encoding") ?? "") ?? return link_problem("The link's answer couldn't be unpacked")
-                    return LinkReply { status: s.status(), url: at.href(), kind: s.header("content-type") ?? "", body }
+    for hop in 0..MOST_HOPS + 1 {
+        let refused = link_refusal(secure, at.href(), hop > 0)
+        if refused != "" { return link_problem(refused) }
+        try {
+            let q = link_request(ask, at, at.origin() == home, post)?
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true }, call.token())?
+            defer http.HttpStream.close(move s)
+            let next = if s.is_redirect() { s.header("location") ?? "" } else { "" }
+            if next == "" {
+                // Reading it all in one call stops at 8 MB.
+                let raw: Vec<u8> = []
+                while s.next_chunk_with_cancel(call.token())? is .Some(piece) {
+                    raw.append_copy(piece)
+                    if raw.len() > MOST_HELD { return link_problem("The link's answer is too large") }
                 }
-                if s.status() < 307 { post = false }
-                at = at.resolve(next) ?? return link_problem("The link redirects to an address that can't be used")
-            } catch {
-                http.ClientError.Request { kind, .. } => return link_problem(if kind is .Cancelled { "interrupted by the user" } else { "Couldn't open the link: ${std.text.show(kind)}" }),
-                _ => return link_problem("Couldn't open the link"),
+                let body = unpack(raw, s.header("content-encoding") ?? "") ?? return link_problem("The link's answer couldn't be unpacked")
+                return LinkReply { status: s.status(), url: at.href(), kind: s.header("content-type") ?? "", body }
             }
+            if s.status() < 307 { post = false }
+            at = at.resolve(next) ?? return link_problem("The link redirects to an address that can't be used")
+        } catch {
+            http.ClientError.Request { kind, .. } => return link_problem(if kind is .Cancelled { "interrupted by the user" } else { "Couldn't open the link: ${std.text.show(kind)}" }),
+            _ => return link_problem("Couldn't open the link"),
         }
     }
     link_problem("The link redirected too many times")
 }
 
 priv fn open_aside(secure: nako_agent.model.Secure, ask: LinkAsk, turn: str) -> LinkReply
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, ToolState }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, ToolState }
 {
     let got = open_link(secure, ask, turn)
     ToolState.give_thread()
@@ -100,7 +98,7 @@ priv fn open_aside(secure: nako_agent.model.Secure, ask: LinkAsk, turn: str) -> 
 
 /// Opens links side by side while threads are free, and the rest in turn. The answers keep the order.
 pub fn open_links(secure: nako_agent.model.Secure, asks: Vec<LinkAsk>, turn: str) -> Vec<LinkReply>
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, ToolState }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, ToolState }
 {
     let aside: u64 = 0
     while aside + 1 < asks.len() && ToolState.take_thread() { aside += 1 }

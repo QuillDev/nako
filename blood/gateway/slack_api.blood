@@ -7,16 +7,16 @@ pub struct SlackKeys { pub api: str, pub bot: str, pub app: str, pub files: str 
 pub const SLACK_API: str = "https://slack.com/api"
 
 /// One request and its whole answer. Redirects are never followed.
-pub shareable service ChatWire { fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError }; }
+pub service ChatWire { fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError }; }
 
-pub layer ChatWire.Live(test_ca: str): ChatWire needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
-    fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { provide { nako_tls.OpenSsl(test_ca) } { nako_tls.ask(req)? } }
+pub layer ChatWire.Live: ChatWire needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { nako_tls.ask(req)? }
 }
 
 pub struct SlackReply { pub status: u16, pub retry_after: u64, pub body: std.json.Value }
 
 /// One request to Slack. Tasks can share it, so slow calls stay off the database thread.
-pub shareable service SlackWeb {
+pub service SlackWeb {
     fn send(method: str, body: std.json.Value, as_app: bool) -> SlackReply fails { Refused };
     /// Reads the files a text names.
     fn attached(text: str) -> Attached;

@@ -174,7 +174,7 @@ priv fn drive_file_id(raw: str) -> Option<str> {
 
 /// Runs on a worker, since Google is asked for the file's name.
 pub fn answer_add_watch(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let proof = realm.with_mutex({ mut r => r.watch.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let entry = read_body<WatchEntry>(req, WATCH_ENTRY)?
@@ -203,7 +203,7 @@ pub fn answer_add_watch(req: http.Request, request: u64, realm: std.sync.Shared<
 
 /// Looks the file up on Drive.
 priv fn find_drive_file(link: str, home: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> WatchedFile
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let id = drive_file_id(link) ?? fail refuse("That isn't a Google Drive link or file id")
     let meta = drive_meta(id, realm, site)?
@@ -217,7 +217,7 @@ priv const WATCH_ABOUT: str = "Watch a Google Drive file's comments when someone
 priv const WATCH_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove"]},"file":{"description":"Drive link or file id, for add and remove","type":"string"},"home":{"description":"Portal session id of a chat that should get the owner's own comments instead","type":"string"}},"required":["action"]}"#
 
 pub fn use_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     provide { DriveDesk.Remote(realm) } {
         try { run_watch(site, args, ctx, realm)? } catch { Refused { message, .. } => nako_agent.tools.error(message), _ => nako_agent.tools.error("The database failed.") }
@@ -225,7 +225,7 @@ pub fn use_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolCon
 }
 
 priv fn run_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { DriveDesk, nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+    needs { DriveDesk, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     provide { nako_sqlite.OpenAs(site.db, true) } { check_watching(site)? }
     let action = nako_agent.tools.arg_text(args, "action")
@@ -273,7 +273,7 @@ priv fn login_field(stored: std.json.Value, client: std.json.Value, key: str) ->
 
 /// A new access token, saved for the other programs that use this login.
 priv fn renew_drive(path: str, client_path: str, site: Site) -> RawReply
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused, ServiceDown }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused, ServiceDown }
 {
     let stored = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? fail refuse("The Google sign-in for Drive can't be read")
     let refresh = saved_text(stored, "refresh_token")
@@ -328,7 +328,7 @@ priv fn is_passing(status: i64, body: str) -> bool {
 
 /// Google's record of a file. Its refusal is shown to the owner, and a passing one is tried again for a while.
 priv fn drive_meta(id: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> std.json.Value
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let files = drive_login(site)?
     if !is_there(files.0) { fail refuse("No Google sign-in for Drive") }

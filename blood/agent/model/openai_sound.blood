@@ -76,7 +76,7 @@ priv fn ask_sound(mut child: std.sys.IoChild, mut pipe: nako_agent.tools.Pipe, t
 
 /// Submit only once. A slow render or a missing file is looked up by receipt, never replaced.
 priv fn openai_sound(prompt: str, seconds: std.json.Value, cancel: std.tasks.CancelToken) -> Clip
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoSound, std.sys.IoError }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoSound, std.sys.IoError }
 {
     let codex = nako_agent.tools.which("codex")
     if codex == "" { fail NoSound { why: NO_PLUGIN } }
@@ -115,25 +115,23 @@ priv fn openai_sound(prompt: str, seconds: std.json.Value, cancel: std.tasks.Can
 
 /// Only accept Sound's signed file links. No redirects, provider headers or diagnostic URLs.
 priv fn sound_file(link: std.json.Value, wav: bool, cancel: std.tasks.CancelToken) -> Vec<u8>
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     let size = count(link, "size")
     if size <= 0 || size > (if wav { 116_000_000 } else { 10_485_760 }) { return [] }
     let url = text_at(at(link, "_meta"), "openai/downloadUrl")
     if !like(r"^https://sdmnt[a-z0-9]+\.oaiusercontent\.com/", url) { return [] }
-    provide { nako_tls.OpenSsl("") } {
-        try {
-            let q = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 120_000, idle_ms: 60_000 })
-            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { max_body_bytes: .Some(size.to_u64()) }, cancel)?
-            defer http.HttpStream.close(move s)
-            if s.status() != 200 { return [] }
-            let body: Vec<u8> = []
-            while s.next_chunk_with_cancel(cancel)? is .Some(piece) {
-                if body.len() + piece.len() > size.to_u64() { return [] }
-                body.append_copy(piece)
-            }
-            if body.len() != size.to_u64() || (wav && (body.len() <= 44 || !body.view_of().starts_with(b"RIFF") || !body.view_of()[8..].starts_with(b"WAVE"))) { return [] }
-            body
-        } catch { http.ClientError.Request { .. } => [], http.ClientError.Response { .. } => [] }
-    }
+    try {
+        let q = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 120_000, idle_ms: 60_000 })
+        let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { max_body_bytes: .Some(size.to_u64()) }, cancel)?
+        defer http.HttpStream.close(move s)
+        if s.status() != 200 { return [] }
+        let body: Vec<u8> = []
+        while s.next_chunk_with_cancel(cancel)? is .Some(piece) {
+            if body.len() + piece.len() > size.to_u64() { return [] }
+            body.append_copy(piece)
+        }
+        if body.len() != size.to_u64() || (wav && (body.len() <= 44 || !body.view_of().starts_with(b"RIFF") || !body.view_of()[8..].starts_with(b"WAVE"))) { return [] }
+        body
+    } catch { http.ClientError.Request { .. } => [], http.ClientError.Response { .. } => [] }
 }

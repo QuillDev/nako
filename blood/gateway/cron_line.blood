@@ -292,7 +292,7 @@ priv fn keep_running(home: str, news: std.sync.Shared<std.sync.Mutex<HostNews>>,
 
 /// Runs jobs until `close_cron`, or not at all when `on` is false. It blocks, so give it its own task.
 pub fn run_cron(home: str, on: bool, calls: std.sync.Channel<CronCall>, jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, stop: std.tasks.CancelSource, size: CronCrew)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     if !on { return }
     news.with_mutex { mut n => n.cron.runners = size.runners }

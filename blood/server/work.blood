@@ -304,7 +304,7 @@ priv fn google_client(site: Site, config: std.json.Value, back: str) -> GoogleCl
 priv fn check_erp(config: std.json.Value) fails { LoginRefused } { if !nako_gateway.erp_on(config) { fail LoginRefused {} } }
 
 priv fn renew_work(site: Site, service: str, login: WorkLogin, client: Option<GoogleClient>, config: std.json.Value) -> WorkLogin
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     if client is .Some(c) && login.google is .Some(g) { return google_login(site.reach, c, g.products, g.write, g.disclosure, .Renewal { token: login.refresh.clone() ?? fail LoginRefused {} })? }
     if service != "erp" { fail LoginRefused {} }
@@ -315,7 +315,7 @@ priv fn renew_work(site: Site, service: str, login: WorkLogin, client: Option<Go
 
 /// The account's login, renewed first when it is due. A login the service refuses is removed.
 priv fn active_login(site: Site, account: str, service: str, revision: str) -> WorkLogin
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     // A read-only server renews and removes nothing, so it needs no turn.
     if site.read_only { return held_login(site, account, service, revision)? }
@@ -323,7 +323,7 @@ priv fn active_login(site: Site, account: str, service: str, revision: str) -> W
 }
 
 priv fn held_login(site: Site, account: str, service: str, revision: str) -> WorkLogin
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     let state = work_state(site, account, service)?
     let home = state.home.clone()
@@ -360,7 +360,7 @@ priv fn held_login(site: Site, account: str, service: str, revision: str) -> Wor
 }
 
 priv fn work_status(site: Site, account: str, service: str) -> WorkStatus
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
 {
     try {
         let revision = work_state(site, account, service)?.revision ?? return WorkStatus { service: service.clone(), status: "shared" }
@@ -405,7 +405,7 @@ priv fn work_cookie(move r: http.Response, service: str, value: str, seconds: u6
 
 /// The link opened in the browser, then the browser's return from the service.
 priv fn answer_return(service: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused, std.os.Errno }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused, std.os.Errno }
 {
     if !(req.method() is .Get) { return go_to(WORK_FAILED) }
     let cookie: Option<str> = match http.Cookie.get(req.header("Cookie") ?? "", cookie_name(site)) { .Some(token) => .Some(nako_gateway.sha256_hex(token)), .None => .None }
@@ -462,7 +462,7 @@ priv fn begin_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: WorkTi
 }
 
 priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused }
 {
     if route is .ConnectGithub {
         let given = read_body<GithubToken>(req, "")?.token
@@ -476,7 +476,7 @@ priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm:
 
 /// Runs on a worker, since the services may take 12 seconds to answer and another process may be using the login.
 pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
 {
     if route is .ErpCallback | .GoogleCallback { return (try answer_return(if route is .ErpCallback { "erp" } else { "google" }, req, realm, site)).ok() ?? go_to(WORK_FAILED) }
     let ticket = realm.with_mutex({ mut r => r.work.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }

@@ -1,7 +1,7 @@
 /// Tools supplied by the program around the agent, such as sending a Slack message.
 namespace nako_agent.tools
 
-pub shareable service HostTools {
+pub service HostTools {
     /// Always found through tool_search, never sent with a request. Built-in names win over these.
     fn specs() -> Vec<ToolSpec>;
     /// Runs on a worker, so it may block. The arguments already fit the tool's schema.

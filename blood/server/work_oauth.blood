@@ -77,40 +77,38 @@ priv fn erp_address(reach: nako_agent.model.Reach, origin: str, url: str) -> str
 priv struct RawReply { status: i64, text: str, expiration: str, retry_after: str }
 
 priv fn send_work(reach: nako_agent.model.Reach, url: str, headers: Vec<(str, str)>, body: Option<(str, str)>, most: u64) -> RawReply
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ServiceDown }
 {
     send_to(reach, work_address(reach, url)?, headers, body, most)?
 }
 
 priv fn send_to(reach: nako_agent.model.Reach, at: str, headers: Vec<(str, str)>, body: Option<(str, str)>, most: u64) -> RawReply
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ServiceDown }
 {
-    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
-        try {
-            let q = match body {
-                .Some((kind, text)) => http.ClientRequest.post(at).with_text_body(text).with_header("content-type", kind)?,
-                .None => http.ClientRequest.get(at),
-            }
-            q = q.with_header("accept", "application/json")?.with_header("user-agent", "Nako")?
-            for (name, value) in headers { q = q.with_header(name, value)? }
-            q = q.with_timeout(http.ClientTimeout { connect_ms: WORK_MS, headers_ms: WORK_MS, total_ms: WORK_MS, idle_ms: WORK_MS })
-            let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) })?
-            defer http.HttpStream.close(move s)
-            let text = std.text.from_utf8_lossy(s.read_all_bytes()?)
-            RawReply { status: s.status().to_i64(), text, expiration: s.header("github-authentication-token-expiration") ?? "", retry_after: s.header("retry-after") ?? "" }
-        } catch { _ => fail ServiceDown {} }
-    }
+    try {
+        let q = match body {
+            .Some((kind, text)) => http.ClientRequest.post(at).with_text_body(text).with_header("content-type", kind)?,
+            .None => http.ClientRequest.get(at),
+        }
+        q = q.with_header("accept", "application/json")?.with_header("user-agent", "Nako")?
+        for (name, value) in headers { q = q.with_header(name, value)? }
+        q = q.with_timeout(http.ClientTimeout { connect_ms: WORK_MS, headers_ms: WORK_MS, total_ms: WORK_MS, idle_ms: WORK_MS })
+        let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) })?
+        defer http.HttpStream.close(move s)
+        let text = std.text.from_utf8_lossy(s.read_all_bytes()?)
+        RawReply { status: s.status().to_i64(), text, expiration: s.header("github-authentication-token-expiration") ?? "", retry_after: s.header("retry-after") ?? "" }
+    } catch { _ => fail ServiceDown {} }
 }
 
 priv fn ask_work(reach: nako_agent.model.Reach, url: str, headers: Vec<(str, str)>, body: Option<(str, str)>) -> WorkReply
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     read_work_reply(send_work(reach, url, headers, body, 1_000_000)?)?
 }
 
 /// The same for the ERP at `h`.
 priv fn ask_erp_login(reach: nako_agent.model.Reach, h: ErpHome, url: str, headers: Vec<(str, str)>, body: Option<(str, str)>) -> WorkReply
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     read_work_reply(send_to(reach, erp_address(reach, h.origin, url)?, headers, body, 1_000_000)?)?
 }
@@ -163,7 +161,7 @@ priv fn github_expiry(raw: str) -> i64 fails { LoginRefused } {
 }
 
 priv fn github_login(reach: nako_agent.model.Reach, access: str) -> WorkLogin
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     if access.len() > 255 || !nako_gateway.text_matches("(?:github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)", access) { fail LoginRefused {} }
     let said = ask_work(reach, "https://api.github.com/user", [("authorization", "Bearer $access")], .None)?
@@ -172,7 +170,7 @@ priv fn github_login(reach: nako_agent.model.Reach, access: str) -> WorkLogin
 }
 
 priv fn register_erp(reach: nako_agent.model.Reach, h: ErpHome, back: str) -> str
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     let body = "{\"client_name\":\"Nako\",\"redirect_uris\":[${std.json.encode(back)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
     let id = nako_agent.text.trim(work_text(ask_erp_login(reach, h, "${erp_mcp(h)}/oauth/register", [], .Some(("application/json", body)))?.body, "client_id")?)
@@ -182,7 +180,7 @@ priv fn register_erp(reach: nako_agent.model.Reach, h: ErpHome, back: str) -> st
 
 /// Who an ERP token belongs to. With `personal`, also the ERP's exact rotation time when it gives one.
 priv fn erp_identity(reach: nako_agent.model.Reach, h: ErpHome, access: str, expires: i64, personal: bool) -> (str, str, i64)
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     let said = ask_erp_login(reach, h, "${h.origin}/auth/session", [("cookie", "${h.cookie}=$access")], .None)?.body
     let user = nako_gateway.json_get(nako_gateway.json_get(said, "application"), "user")
@@ -197,7 +195,7 @@ priv fn erp_identity(reach: nako_agent.model.Reach, h: ErpHome, access: str, exp
 }
 
 priv fn application_login(reach: nako_agent.model.Reach, h: ErpHome, given: WorkApplication) -> WorkLogin
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     let app = WorkApplication { client_id: nako_agent.text.trim(given.client_id), client_secret: nako_agent.text.trim(given.client_secret) }
     for part in [app.client_id.clone(), app.client_secret.clone()] { if part == "" || nako_agent.text.units(part) > 4096 { fail LoginRefused {} } }
@@ -210,7 +208,7 @@ priv fn application_login(reach: nako_agent.model.Reach, h: ErpHome, given: Work
 }
 
 priv fn erp_login(reach: nako_agent.model.Reach, h: ErpHome, client: str, exchange: Exchange) -> WorkLogin
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     let fields = exchange_fields(exchange)
     fields.push(("client_id", client.clone()))
@@ -240,7 +238,7 @@ priv fn google_scope(product: str, write: bool) -> str {
 priv fn is_google_product(s: str) -> bool { google_scope(s, false) != "" }
 
 priv fn google_login(reach: nako_agent.model.Reach, client: GoogleClient, products: Vec<str>, write: Option<bool>, disclosure: Option<i64>, exchange: Exchange) -> WorkLogin
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     let fields = exchange_fields(exchange)
     fields.push(("client_id", client.id.clone()))

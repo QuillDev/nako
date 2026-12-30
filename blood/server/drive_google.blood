@@ -22,7 +22,7 @@ priv struct GoogleFile { status: i64, body: Vec<u8>, why: str = "", retry_after:
 priv struct GoogleFault { status: i64 = 0, why: str, body: str = "" }
 
 /// One signed request. Tests answer it themselves.
-pub shareable service GoogleWeb {
+pub service GoogleWeb {
     fn is_signed_in() -> bool fails { Refused };
     /// Whether this other login is saved.
     fn has_login(login: str) -> bool fails { Refused };
@@ -32,7 +32,7 @@ pub shareable service GoogleWeb {
 }
 
 pub layer GoogleWeb.Https(site: Site): GoogleWeb
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     fn is_signed_in() -> bool fails { Refused } { is_there(drive_login(site)?.0) }
     fn has_login(login: str) -> bool fails { Refused } { is_there(login_files(site, login)?.0) }
@@ -45,7 +45,7 @@ pub layer GoogleWeb.Https(site: Site): GoogleWeb
 
 /// One try. An access token Google refuses is renewed once.
 priv fn ask_google(site: Site, login: str, method: http.Method, url: str, body: str, ms: u64, most: u64) -> GoogleFile
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let files = if login == "" { drive_login(site)? } else { login_files(site, login)? }
     if !is_there(files.0) { fail refuse("Google OAuth token file not found at ${files.0}") }
@@ -56,7 +56,7 @@ priv fn ask_google(site: Site, login: str, method: http.Method, url: str, body: 
 }
 
 priv fn signed_google(files: (str, str), method: http.Method, url: str, body: str, ms: u64, most: u64, site: Site) -> GoogleFile
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused, ServiceDown }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused, ServiceDown }
 {
     let access = drive_token(files.0)
     for renewed in [access == "", true] {
@@ -81,7 +81,7 @@ priv fn path_of(url: str) -> str {
 
 /// Google hands some exports out at another address of its own. The login only goes to the first one.
 priv fn follow_google(reach: nako_agent.model.Reach, method: http.Method, url: str, access: str, body: str, ms: u64, most: u64) -> GoogleFile
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ServiceDown }
 {
     let said = send_google(reach, method, url, access, body, ms, most)?
     for _ in 0..5 {
@@ -96,26 +96,24 @@ priv fn follow_google(reach: nako_agent.model.Reach, method: http.Method, url: s
 
 /// Ends early when the server stops.
 priv fn send_google(reach: nako_agent.model.Reach, method: http.Method, url: str, access: str, body: str, ms: u64, most: u64) -> GoogleFile
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ServiceDown }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ServiceDown }
 {
     let at = work_address(reach, url)?
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch_until(HELPERS_OVER, call, std.sys.Clock.now() + ms * 1_000_000)
     defer nako_agent.tools.ToolState.unwatch(watched)
-    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
-        try {
-            let q = http.ClientRequest.new(method, at)
-            if body != "" { q = q.with_text_body(body).with_header("content-type", "application/json")? }
-            q = q.with_header("accept", "application/json")?.with_header("user-agent", "Nako")?
-            if access != "" { q = q.with_header("authorization", "Bearer $access")? }
-            q = q.with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: ms, total_ms: ms, idle_ms: ms })
-            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) }, call.token())?
-            defer http.HttpStream.close(move s)
-            let got = s.read_all_bytes_with_cancel(call.token())?
-            GoogleFile { status: s.status().to_i64(), body: got, retry_after: s.header("retry-after") ?? "", moved: if s.is_redirect() { s.header("location") ?? "" } else { "" } }
-        } catch { _ => fail ServiceDown {} }
-    }
+    try {
+        let q = http.ClientRequest.new(method, at)
+        if body != "" { q = q.with_text_body(body).with_header("content-type", "application/json")? }
+        q = q.with_header("accept", "application/json")?.with_header("user-agent", "Nako")?
+        if access != "" { q = q.with_header("authorization", "Bearer $access")? }
+        q = q.with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: ms, total_ms: ms, idle_ms: ms })
+        let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) }, call.token())?
+        defer http.HttpStream.close(move s)
+        let got = s.read_all_bytes_with_cancel(call.token())?
+        GoogleFile { status: s.status().to_i64(), body: got, retry_after: s.header("retry-after") ?? "", moved: if s.is_redirect() { s.header("location") ?? "" } else { "" } }
+    } catch { _ => fail ServiceDown {} }
 }
 
 priv fn is_gone(f: GoogleFault) -> bool { f.status == 404 || (f.status == 403 && !is_passing(f.status, f.body)) }

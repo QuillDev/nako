@@ -46,14 +46,14 @@ priv fn login_problem(reach: Reach, login: Login) -> str needs { std.sys.Clock }
 
 /// The home's ChatGPT login, renewed first when it is about to expire. Blocks for as long as that takes.
 priv fn ready_codex(reach: Reach, home: str) -> Login
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
 {
     ready_login(reach, codex_login(home) ?? fail renew_error("Sign in with your ChatGPT account"))?
 }
 
 /// This login, renewed first when it is about to expire.
 priv fn ready_login(reach: Reach, login: Login) -> Login
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
 {
     if is_stale(login) && can_renew(reach, login) { return renew_codex(reach, login)? }
     let problem = login_problem(reach, login)
@@ -63,7 +63,7 @@ priv fn ready_login(reach: Reach, login: Login) -> Login
 
 /// Replaces `spent`, or answers with the login someone else already replaced it with. A stopped turn doesn't stop this: the answer holds the only new login.
 priv fn renew_codex(reach: Reach, spent: Login) -> Login
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
 {
     if !can_renew(reach, spent) { fail renew_error("The ChatGPT login was refused. Sign in again") }
     let home = spent.home.clone()
@@ -99,28 +99,26 @@ priv struct Renewed { key: str, refresh: str }
 
 /// Never puts a good answer in an error, since it holds the new login.
 priv fn ask_renewal(reach: Reach, refresh: str) -> Renewed
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ModelError }
 {
     let base = if reach.proxy != "" { "${reach.proxy}/openai-auth" } else { "https://auth.openai.com" }
     if (reach.proxy != "" && !is_local_proxy(reach.proxy)) || !may_dial(reach.secure, base) { fail renew_error("This server needs the provider proxy to renew the ChatGPT login") }
     let form = "grant_type=refresh_token&refresh_token=${url_part(refresh)}&client_id=$CODEX_CLIENT"
-    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
-        try {
-            let q = http.ClientRequest.post("$base/oauth/token").with_text_body(form).with_header("content-type", "application/x-www-form-urlencoded")?.with_header("accept", "application/json")?.with_header("user-agent", "nako-bun")?
-            q = q.with_timeout(http.ClientTimeout { connect_ms: RENEW_MS, headers_ms: RENEW_MS, total_ms: RENEW_MS, idle_ms: RENEW_MS })
-            let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) })?
-            defer http.HttpStream.close(move s)
-            let raw = std.text.from_utf8_lossy(s.read_all_bytes()?)
-            if !s.is_ok() { fail http_error("openai-codex token refresh", s.status().to_i64(), if s.status() >= 500 { "" } else { raw }, .None) }
-            let said = std.json.Value.parse(raw) ?? std.json.Value.Null
-            let key = nako_agent.text.trim(text_at(said, "access_token"))
-            if key == "" { fail renew_error("openai-codex token refresh returned no access_token") }
-            let next = nako_agent.text.trim(text_at(said, "refresh_token"))
-            Renewed { key, refresh: if next == "" { refresh.clone() } else { next } }
-        } catch {
-            ModelError { kind, message, status, body, retry_after, limit_bytes } => fail ModelError { kind, message, status, body, retry_after, limit_bytes },
-            _ => fail ModelError { kind: .Connection, message: "The ChatGPT login couldn't be renewed: the connection failed" },
-        }
+    try {
+        let q = http.ClientRequest.post("$base/oauth/token").with_text_body(form).with_header("content-type", "application/x-www-form-urlencoded")?.with_header("accept", "application/json")?.with_header("user-agent", "nako-bun")?
+        q = q.with_timeout(http.ClientTimeout { connect_ms: RENEW_MS, headers_ms: RENEW_MS, total_ms: RENEW_MS, idle_ms: RENEW_MS })
+        let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) })?
+        defer http.HttpStream.close(move s)
+        let raw = std.text.from_utf8_lossy(s.read_all_bytes()?)
+        if !s.is_ok() { fail http_error("openai-codex token refresh", s.status().to_i64(), if s.status() >= 500 { "" } else { raw }, .None) }
+        let said = std.json.Value.parse(raw) ?? std.json.Value.Null
+        let key = nako_agent.text.trim(text_at(said, "access_token"))
+        if key == "" { fail renew_error("openai-codex token refresh returned no access_token") }
+        let next = nako_agent.text.trim(text_at(said, "refresh_token"))
+        Renewed { key, refresh: if next == "" { refresh.clone() } else { next } }
+    } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => fail ModelError { kind, message, status, body, retry_after, limit_bytes },
+        _ => fail ModelError { kind: .Connection, message: "The ChatGPT login couldn't be renewed: the connection failed" },
     }
 }
 

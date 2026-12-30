@@ -1,0 +1,9 @@
+Package {
+    name: "nako_rs256"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["OPENSSL_init_crypto", "ERR_clear_error", "BIO_new_mem_buf", "BIO_free", "EVP_*", "d2i_PKCS8_PRIV_KEY_INFO_bio", "PKCS8_PRIV_KEY_INFO_free"]
+        linux: Link { libs: ["crypto"] }
+        macos: Link { libs: ["crypto"], ld_flags: ["-L/opt/homebrew/lib"] }
+    }
+}

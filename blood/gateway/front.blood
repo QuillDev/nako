@@ -73,7 +73,7 @@ priv fn is_wanted(line: std.sync.Shared<std.sync.Mutex<FrontLine>>) -> bool { li
 
 /// Holds Slack's connection for as long as Nako wants it. The tokens are read again for each connection.
 pub fn hold_slack(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<SlackNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while !over.wait_timeout(100_000_000) {
         nako_agent.tools.ToolState.go_on(SLACK_LINK)
@@ -84,13 +84,13 @@ pub fn hold_slack(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sy
         defer nako_agent.tools.ToolState.unwatch(ends)
         let keys = slack_keys(home, at)
         if keys.bot == "" || keys.app == "" { let _ = news.send(SlackNews.Down { why: NO_SLACK_TOKENS.clone() }); link.token().wait(); continue }
-        provide { ChatWire.Live(keys.secure.test_ca) } { provide { SlackWeb.Http(keys), nako_tls.OpenSsl(keys.secure.test_ca) } { run_slack_socket(keys.secure, news, link.token()) } }
+        provide { ChatWire.Live } { provide { SlackWeb.Http(keys) } { run_slack_socket(keys.secure, news, link.token()) } }
     }
 }
 
 /// The same for Discord. A bot that Discord refuses waits until it is turned off and on.
 pub fn hold_discord(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<DiscordNews>, at: ConnectorProxies, home: str, over: std.tasks.CancelToken)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while !over.wait_timeout(100_000_000) {
         nako_agent.tools.ToolState.go_on(DISCORD_LINK)
@@ -101,7 +101,7 @@ pub fn hold_discord(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.
         defer nako_agent.tools.ToolState.unwatch(ends)
         let keys = discord_keys(home, at)
         if keys.token == "" { let _ = news.send(DiscordNews.Down { why: NO_DISCORD_TOKEN.clone() }) } else {
-            provide { nako_tls.OpenSsl(keys.secure.test_ca) } { let _ = run_discord_socket(keys.secure, keys.gateway, keys.token, news, link.token()) }
+            let _ = run_discord_socket(keys.secure, keys.gateway, keys.token, news, link.token())
         }
         link.token().wait()
     }

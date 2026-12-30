@@ -230,7 +230,7 @@ priv fn greet_line(line: std.sync.Sink<Ask>, c: ServerConfig, mut tools: Vec<Too
 
 /// The same over HTTP. Answers the refusal's status too.
 priv fn greet_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, mut r: Remote, c: ServerConfig, mut tools: Vec<ToolInfo>) -> (str, u16)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let hi = send_as(hub, home, c, r, .Some(0), "initialize", hello(), CLOSING, c.connect_ms)
     if hi.answer.error != "" { return (hi.answer.error.clone(), hi.status) }
@@ -257,7 +257,7 @@ priv fn greet_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, mut r
 priv struct Opened { state: State = .Failed, error: str = "", tools: Vec<ToolInfo> = [], remote: Option<Remote> = .None, sent: Vec<(str, str)> = [] }
 
 priv fn open_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, c: ServerConfig, renews: bool) -> Opened
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let env = now_env(home)
     let out = Opened { sent: filled(c, env) }
@@ -314,7 +314,7 @@ priv fn offer(name: str, c: ServerConfig, tools: Vec<ToolInfo>) needs { nako_age
 
 /// Connects a server, or waits for whoever is doing so.
 priv fn connect(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, name: str, seen: Option<u64>)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while true {
         match hub.with_mutex({ mut h => claim(mut h, name, seen) }) {
@@ -388,7 +388,7 @@ priv fn connect_process(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std
 
 /// Connects to a server on the side, lists its tools and leaves. The live connection isn't touched.
 priv fn test_server(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, name: str) -> Tested
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { BadServer }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { BadServer }
 {
     let c = hub.with_mutex({ mut h => config_of(h, name) }) ?? fail BadServer { why: "No MCP server named \"$name\"" }
     let got = Opened {}
@@ -489,7 +489,7 @@ priv fn end_renewal(mut h: Hub, name: str, round: u64, failed: bool) {
 /// Renews a login while nothing else touches it. `refused` is the token a server just turned down, or "" for a planned renewal.
 /// Where another process renews logins, this only looks whether it has. Every renewal but a new connection's goes through here.
 priv fn renew_alone(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: str, refused: str) -> str
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
 {
     if !hub.with_mutex({ mut h => h.renews }) { return if refused == "" || saved_token(home, name) != refused { "" } else { RENEWED_ELSEWHERE.clone() } }
     while true {
@@ -533,7 +533,7 @@ priv fn drop_login(hub: std.sync.Shared<std.sync.Mutex<Hub>>, name: str) { hub.w
 /// Renews the saved login `name`, whose server may be off or not set up. `refused` is the token a server just turned down, or "" for a planned renewal.
 /// Answers "" or why it failed. It takes turns with everything else that changes the login. It blocks, so never call it from the database thread.
 pub fn renew_named(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: str, refused: str) -> str
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
 {
     if !hub.with_mutex({ mut h => h.renews }) { return if refused == "" || saved_token(home, name) != refused { "" } else { RENEWED_ELSEWHERE.clone() } }
     if !hold_login(hub, name) { return "Nako is stopping" }
@@ -567,14 +567,14 @@ priv fn chores(mut h: Hub) -> (Vec<str>, Vec<str>, bool) {
 }
 
 priv fn connect_next(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, names: std.sync.Channel<str>)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while (try names.recv()).ok() is .Some(name) { connect(hub, launches, home, name, .None) }
 }
 
 /// Connects what is waiting, then gives its thread back.
 priv fn connect_extra(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, names: std.sync.Channel<str>)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while names.try_recv() is .Ok(name) { connect(hub, launches, home, name, .None) }
     nako_agent.tools.ToolState.give_thread()
@@ -594,7 +594,7 @@ pub const CONNECTORS: u64 = 4
 /// Connects servers as the settings ask, and renews logins before they end even while nothing calls them:
 /// some servers only renew a session that is still alive.
 pub fn keep_servers(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let names: std.sync.Channel<str> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move names)
@@ -623,7 +623,7 @@ priv enum Tried { Said { result: std.json.Value }, Gone { round: u64 }, Refused 
 
 /// One try. `Gone` and `Refused` mean the tool didn't run, so it may be asked again.
 priv fn try_tool(hub: std.sync.Shared<std.sync.Mutex<Hub>>, move w: Way, home: str, tool: str, args: std.json.Value, turn: str) -> Tried
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let Way { config, round, line, remote, sent, id, state, error: _ } = move w
     defer drop_line(move line, false)
@@ -647,7 +647,7 @@ priv fn try_tool(hub: std.sync.Shared<std.sync.Mutex<Hub>>, move w: Way, home: s
 }
 
 priv fn call_server(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, name: str, args: std.json.Value, turn: str) -> std.json.Value
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let (server, tool) = hub.with_mutex({ mut h => find_tool(h, name) }) ?? return nako_agent.tools.error("MCP connection changed")
     let reconnected = false
@@ -678,7 +678,7 @@ priv fn call_server(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.syn
 }
 
 pub layer nako_agent.tools.Servers.Mcp(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, move home: str): nako_agent.tools.Servers
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     fn call(name: str, args: std.json.Value, turn: str) -> std.json.Value { call_server(hub, launches, home, name, args, turn) }
     fn take_changed() -> bool { hub.with_mutex { mut h => std.mem.replace(mut h.changed, false) } }

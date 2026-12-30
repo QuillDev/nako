@@ -5,7 +5,7 @@ namespace nako_gateway
 pub struct DiscordReply { pub status: u16, pub retry_after: u64, pub body: std.json.Value }
 
 /// One request to Discord's REST API. An empty `body` sends none.
-pub shareable service DiscordWeb {
+pub service DiscordWeb {
     fn send(method: str, path: str, body: str) -> DiscordReply fails { Refused };
     /// Reads the files a text names.
     fn attached(text: str) -> Attached;

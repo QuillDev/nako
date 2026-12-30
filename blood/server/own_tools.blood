@@ -7,8 +7,8 @@ pub fn browser_settings(config: std.json.Value, home: str, secure: nako_agent.mo
 }
 
 /// Answers those and passes the rest on.
-pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, wires: std.sync.Shared<std.sync.Mutex<nako_tls.Table>>, settings: nako_agent.tools.BrowserSettings, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>): nako_agent.tools.HostTools
-    needs { nako_agent.tools.HostTools, nako_tls.C, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, settings: nako_agent.tools.BrowserSettings, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>): nako_agent.tools.HostTools
+    needs { nako_agent.tools.HostTools, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     fn specs() -> Vec<nako_agent.tools.ToolSpec> {
         let all = nako_agent.tools.HostTools.specs()
@@ -51,16 +51,16 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
     }
     fn open(links: Vec<nako_agent.tools.LinkAsk>, turn: str) -> Vec<nako_agent.tools.LinkReply> { nako_agent.tools.HostTools.open(links, turn) }
     fn browse(ask: nako_agent.tools.BrowserAsk) -> nako_agent.tools.BrowserSaid {
-        let said = provide { nako_tls.OpenSsl.Over(wires, settings.secure.test_ca) } { nako_agent.tools.browse(room, settings, ask) }
+        let said = nako_agent.tools.browse(room, settings, ask)
         if said.hand is .Some(at) { show_hand(realm, ask.page.key, at) }
         said
     }
     fn desktop(name: str, ctx: nako_agent.tools.ToolContext) -> nako_agent.tools.DesktopClaim {
         let claim = claim_desktop(site, name, ctx, realm)
-        provide { nako_tls.OpenSsl.Over(wires, settings.secure.test_ca) } { nako_agent.tools.note_desktop(room, name, move claim) }
+        nako_agent.tools.note_desktop(room, name, move claim)
     }
     fn let_go(move hold: nako_agent.tools.DesktopHold) {
-        if hold.leaves { provide { nako_tls.OpenSsl.Over(wires, settings.secure.test_ca) } { nako_agent.tools.close_browser(room, "desktop:${hold.session}") } }
+        if hold.leaves { nako_agent.tools.close_browser(room, "desktop:${hold.session}") }
         nako_agent.tools.drop_hold(move hold)
     }
     fn login(service: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin> { lend_login(site, calls, service, ctx) }

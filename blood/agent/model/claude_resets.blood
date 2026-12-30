@@ -91,7 +91,7 @@ pub fn claude_version(cancel: std.tasks.CancelToken) -> str needs { std.sys.Fs, 
 
 /// `anthropic` on the proxy is https://api.anthropic.com.
 priv fn ask_resets(reach: Reach, login: ResetLogin, version: str, path: str, body: Option<str>, cancel: std.tasks.CancelToken) -> std.json.Value
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     let headers: Vec<(str, str)> = [("authorization", "Bearer ${login.token}"), ("anthropic-beta", "oauth-2025-04-20"), ("content-type", "application/json"), ("user-agent", "claude-cli/$version (external, cli)")]
     let r = ask_service(reach, "anthropic", path, headers, body, 8_000, cancel)?
@@ -102,7 +102,7 @@ priv fn ask_resets(reach: Reach, login: ResetLogin, version: str, path: str, bod
 }
 
 pub fn claude_grants(reach: Reach, login: ResetLogin, version: str, cancel: std.tasks.CancelToken) -> Vec<ResetGrant>
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     let said = ask_resets(reach, login, version, "api/oauth/usage?cedar_ember=1&skip_spend=1", .None, cancel)?
     read_grants(at(said, "cedar_ember"), now_ms())
@@ -110,7 +110,7 @@ pub fn claude_grants(reach: Reach, login: ResetLogin, version: str, cancel: std.
 
 /// Spends one reset, after asking again that it is still open.
 pub fn redeem_claude(reach: Reach, login: ResetLogin, version: str, grant: str, cancel: std.tasks.CancelToken) -> str
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     if !claude_grants(reach, login, version, cancel)?.any({ g => g.id == grant && g.usable }) { fail UsageFailed { why: "This Claude reset is no longer available. Refresh usage and select an available grant." } }
     let ask = obj([("program", t("cedar_ember")), ("grant_id", t(grant)), ("request_id", t(request_uuid()?))]).encode()

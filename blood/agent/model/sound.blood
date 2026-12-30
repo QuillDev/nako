@@ -21,7 +21,7 @@ priv fn save_track(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.s
 }
 
 priv fn make_sound(reach: Reach, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoSound, std.sys.IoError }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoSound, std.sys.IoError }
 {
     if !reach.secure.on || reach.secure.test_ca != "" { fail NoSound { why: "Sound requires direct HTTPS on this server." } }
     let seconds = at(args, "seconds")
@@ -49,7 +49,7 @@ priv fn make_sound(reach: Reach, order: Vec<str>, args: std.json.Value, ctx: nak
 }
 
 pub fn sound_generate(reach: Reach, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     try { make_sound(reach, order, args, ctx)? } catch {
         NoSound { why } => nako_agent.tools.error(why),

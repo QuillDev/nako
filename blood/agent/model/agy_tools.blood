@@ -147,19 +147,29 @@ pub fn serve_agy(listener: std.os.Fd, over: str)
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
-        for _ in 0..AGY_CALLS { crew.push_linear(fork { serve_calls(calls, over) }) }
-        while !nako_agent.tools.ToolState.stopped(over) {
-            match move (try std.sys.Net.accept(listener)) {
-                .Ok(fd) => {
-                    let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
-                    match move calls.send(move fd) { .Ok(_) => {}, .Err(.Full { item }) => { let _ = (try std.sys.Net.close(move item)).ok() }, .Err(.Closed { item }) => { let _ = (try std.sys.Net.close(move item)).ok() } }
-                    if nako_agent.tools.ToolState.take_thread() { crew.push_linear(fork { serve_extra(calls) }) }
-                }
-                .Err(_) => {
-                    std.sys.Clock.sleep(std.time.millis(10))
-                    if move AgyDesk.take_idle(std.sys.Clock.now()) is .Some(w) { close_warm(move w) }
-                }
-            }
+        // Keep one fork site: Blood 0.0.24 refuses the second capture of the TLS-backed tools.
+        let fixed = AGY_CALLS
+        while fixed > 0 || !nako_agent.tools.ToolState.stopped(over) {
+            let extra = fixed == 0
+            if extra {
+                if !accept_call(listener, calls) || !nako_agent.tools.ToolState.take_thread() { continue }
+            } else { fixed -= 1 }
+            crew.push_linear(fork { if extra { serve_extra(calls) } else { serve_calls(calls, over) } })
+        }
+    }
+}
+
+priv fn accept_call(listener: std.os.Fd, calls: std.sync.Channel<std.os.Fd>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, AgyDesk } {
+    match move (try std.sys.Net.accept(listener)) {
+        .Ok(fd) => {
+            let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
+            match move calls.send(move fd) { .Ok(_) => {}, .Err(.Full { item }) => { let _ = (try std.sys.Net.close(move item)).ok() }, .Err(.Closed { item }) => { let _ = (try std.sys.Net.close(move item)).ok() } }
+            true
+        }
+        .Err(_) => {
+            std.sys.Clock.sleep(std.time.millis(10))
+            if move AgyDesk.take_idle(std.sys.Clock.now()) is .Some(w) { close_warm(move w) }
+            false
         }
     }
 }

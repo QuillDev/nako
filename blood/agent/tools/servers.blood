@@ -1,7 +1,7 @@
 /// How a tool call reaches a connected server.
 namespace nako_agent.tools
 
-pub shareable service Servers {
+pub service Servers {
     /// Runs a server's tool. `turn` names the turn that may stop it.
     fn call(name: str, args: std.json.Value, turn: str) -> std.json.Value;
     /// Takes the owner's settings as they are now, connecting what changed. `managed` are the servers modules look after.

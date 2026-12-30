@@ -14,7 +14,7 @@ tools=$(ls -1d "$sdk"/build-tools/* | sort -V | tail -n 1)
 jar=$(ls -1d "$sdk"/platforms/android-* | sort -V | tail -n 1)/android.jar
 bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
 cc=("$bin/clang" "--target=aarch64-linux-android$api" -O2 -fPIC -fvisibility=hidden -Wall -Wextra)
-[[ -f $deps/lib/libcrypto.a ]] || NAKO_ANDROID_DEPS=$deps bash deps.sh
+[[ -f $deps/lib/libharfbuzz.a && -f $deps/lib/libfreetype.a && -f $deps/include/harfbuzz/hb.h && -f $deps/include/freetype2/ft2build.h ]] || NAKO_ANDROID_DEPS=$deps bash deps.sh
 
 cache=$deps/build-cache
 mkdir -p "$cache" dist/lib
@@ -55,7 +55,6 @@ if [[ ! -f $native_cached ]]; then
   ls -1t "$cache"/native-*.so 2>/dev/null | tail -n +3 | xargs -r rm -f
 fi
 cp "$native_cached" dist/lib/libnako_native.so
-cp "$deps"/lib/lib{ssl,crypto}.a dist/lib/
 
 # Cache Java/Kotlin DEX and compiled resources, building misses alongside Blood.
 fields=../nako-native/android-view/src/moe/quill/nativeui

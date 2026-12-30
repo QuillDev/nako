@@ -291,9 +291,9 @@ priv fn is_private_key(der: [u8]) -> bool {
     } catch { _ => false }
 }
 
-priv fn sign_bytes(private_key: str, message: [u8]) -> Vec<u8> needs { nako_tls.C } fails { Refused } {
+priv fn sign_bytes(private_key: str, message: [u8]) -> Vec<u8> needs { nako_rs256.Native } fails { Refused } {
     let der = decode_std(private_key)
-    let .Some(secret) = signing_secret(der) else { return nako_tls.rsa_sha256_sign(der, message) ?? fail refuse("Could not sign passkey assertion") }
+    let .Some(secret) = signing_secret(der) else { return nako_rs256.rsa_sha256_sign(der, message) ?? fail refuse("Could not sign passkey assertion") }
     match secret {
         .P256(d) => tls.ecdsa_p256_sign(d, std.crypto.sha256(message)),
         .P384(d) => tls.ecdsa_p384_sign(d, std.crypto.sha256(message)),
@@ -303,7 +303,7 @@ priv fn sign_bytes(private_key: str, message: [u8]) -> Vec<u8> needs { nako_tls.
 
 /// Answers a site's sign-in challenge. `verified` says the owner was checked just now.
 priv fn sign_challenge(home: str, ask: PasskeyAsk, verified: bool) -> SignedAssertion
-    needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+    needs { nako_rs256.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
 {
     let allowed = ask.allow_credentials ?? []
     if nako_agent.text.units(ask.name) > 64 || nako_agent.text.units(ask.origin) > 512 || longer(ask.rp_id, 255) || nako_agent.text.units(ask.challenge) > 65_536

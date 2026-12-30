@@ -137,7 +137,7 @@ priv const UNSURE_RUN: str = "Stopped waiting for the job. It may still be runni
 priv const UNSURE: str = "Couldn't confirm the message was sent. Check before sending it again."
 
 pub layer nako_agent.tools.HostTools.Gateway(calls: std.sync.Channel<HostCall>, db: str, docs: str, reach: nako_agent.model.Reach, door: PortalDoor): nako_agent.tools.HostTools
-    needs { nako_tls.C, nako_sqlite.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { nako_rs256.Native, http.Tls, nako_sqlite.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     fn open(links: Vec<nako_agent.tools.LinkAsk>, turn: str) -> Vec<nako_agent.tools.LinkReply> { nako_agent.tools.open_links(reach.secure, links, turn) }
     // The server puts its browser in front of these.
@@ -181,7 +181,7 @@ pub layer nako_agent.tools.HostTools.Gateway(calls: std.sync.Channel<HostCall>, 
             return json_object(["session_id"], [json_str(session)])
         }
         if next is .Some(.Draft { job }) {
-            let result = provide { ChatWire.Live(reach.secure.test_ca), ReplyModel.Live, DraftGate.Desk(calls, ctx, job.key) } { provide { DraftHub.Live(reach) } { write_draft(reach.home, job, ctx.turn) } }
+            let result = provide { ChatWire.Live, ReplyModel.Live, DraftGate.Desk(calls, ctx, job.key) } { provide { DraftHub.Live(reach) } { write_draft(reach.home, job, ctx.turn) } }
             let _ = ask_host(calls, .EndDraft { ctx: ctx.clone(), result: result.clone() })
             return result.value
         }

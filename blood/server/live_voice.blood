@@ -404,13 +404,13 @@ pub fn stop_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>) {
 }
 
 pub fn run_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { nako_tls.C, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
+    needs { http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
 {
     defer {
         realm.with_mutex { mut r => r.live_voice.worker_on = false }
         nako_agent.tools.ToolState.give_thread()
     }
-    provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } { carry_live_voice(realm, site) }
+    carry_live_voice(realm, site)
 }
 
 priv fn hear_live_voice_tts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool

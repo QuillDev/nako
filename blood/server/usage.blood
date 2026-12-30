@@ -61,7 +61,7 @@ priv fn usage_sections(t: UsageTicket) -> Vec<UsageSection> {
 }
 
 priv fn read_usage_of(t: UsageTicket, provider: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> Vec<nako_agent.model.UsageAccount>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
     fails { nako_agent.model.UsageFailed, nako_agent.model.BadSignIns }
 {
     let owner = t.account == "default"
@@ -92,7 +92,7 @@ priv fn read_usage_of(t: UsageTicket, provider: str, realm: std.sync.Shared<std.
 }
 
 priv fn open_grants(who: nako_agent.model.ResetLogin, reach: nako_agent.model.Reach, realm: std.sync.Shared<std.sync.Mutex<Realm>>, cancel: std.tasks.CancelToken) -> Vec<nako_agent.model.ResetGrant>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let now = std.sys.Clock.now()
     let known: Option<KnownGrants> = realm.with_mutex { mut r => r.usage.grants.lookup(who.key) }
@@ -112,14 +112,14 @@ priv fn claude_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>, cancel: st
 }
 
 priv fn read_section(t: UsageTicket, section: UsageSection, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> UsageSection
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     let accounts = read_usage_of(t, section.provider, realm, site, cancel) ?? [nako_agent.model.UsageAccount { label: "", windows: [], note: .Some("Usage could not be read from ${section.label}") }]
     UsageSection { accounts, ..section.clone() }
 }
 
 priv fn read_section_aside(t: UsageTicket, all: Vec<UsageSection>, at: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> UsageSection
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     let done = read_section(t, all[at], realm, site, cancel)
     nako_agent.tools.ToolState.give_thread()
@@ -128,7 +128,7 @@ priv fn read_section_aside(t: UsageTicket, all: Vec<UsageSection>, at: u64, real
 
 /// Reads the sections side by side while threads are free, and the rest in turn.
 priv fn read_sections(t: UsageTicket, wanted: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> Vec<UsageSection>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     let all = usage_sections(t)
     if wanted == "list" { return all }
@@ -186,7 +186,7 @@ priv fn read_reset(req: http.Request) -> ResetAsk fails { Refused } {
 
 /// Uses one of the owner's resets. Only what the page showed for this exact login can be spent.
 priv fn use_reset(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> str
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
     fails { nako_agent.model.UsageFailed, nako_agent.model.BadSignIns }
 {
     if ask.provider == "openai-codex" {
@@ -204,7 +204,7 @@ priv fn use_reset(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.sync
 }
 
 priv fn reset_once(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> str
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
     fails { Refused }
 {
     let pair: Vec<str> = [ask.provider.clone(), ask.account.clone()]
@@ -219,7 +219,7 @@ priv fn reset_once(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.syn
 
 /// Runs on a worker, since it waits for providers and their programs.
 pub fn answer_usage(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
 {
     let ticket = realm.with_mutex({ mut r => r.usage.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let call = std.tasks.CancelSource.new()

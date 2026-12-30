@@ -20,26 +20,24 @@ priv fn fetch_request(url: str, body: Option<str>) -> http.ClientRequest fails {
 }
 
 /// Reads JSON from a sign-in server, following redirects only on that server.
-priv fn fetch_json(secure: nako_agent.model.Secure, first: str, body: Option<str>) -> Fetched needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
+priv fn fetch_json(secure: nako_agent.model.Secure, first: str, body: Option<str>) -> Fetched needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
     let url = first.clone()
-    provide { nako_tls.OpenSsl(secure.test_ca) } {
-        let cancel = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cancel)
-        for _ in 0..6 {
-            let refused = dial_refusal(secure, url, "Sign-in servers")
-            if refused != "" { fail SignInFailed { why: refused } }
-            let q = fetch_request(url, body) ?? fail SignInFailed { why: "The sign-in server's address can't be used" }
-            try {
-                let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) }, cancel.token())?
-                defer http.HttpStream.close(move s)
-                let status = s.status()
-                if status == 307 || status == 308 || (body.is_none() && (status == 301 || status == 302 || status == 303)) {
-                    if same_server(url, s.header("location") ?? "") is .Some(next) { url = next.clone(); continue }
-                }
-                let raw = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel.token())?)
-                return Fetched { status, body: std.json.Value.parse(raw) ?? std.json.Value.Null }
-            } catch { e => fail SignInFailed { why: send_error(e) } }
-        }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    for _ in 0..6 {
+        let refused = dial_refusal(secure, url, "Sign-in servers")
+        if refused != "" { fail SignInFailed { why: refused } }
+        let q = fetch_request(url, body) ?? fail SignInFailed { why: "The sign-in server's address can't be used" }
+        try {
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) }, cancel.token())?
+            defer http.HttpStream.close(move s)
+            let status = s.status()
+            if status == 307 || status == 308 || (body.is_none() && (status == 301 || status == 302 || status == 303)) {
+                if same_server(url, s.header("location") ?? "") is .Some(next) { url = next.clone(); continue }
+            }
+            let raw = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel.token())?)
+            return Fetched { status, body: std.json.Value.parse(raw) ?? std.json.Value.Null }
+        } catch { e => fail SignInFailed { why: send_error(e) } }
     }
     fail SignInFailed { why: "The sign-in server redirects too often" }
 }
@@ -51,12 +49,12 @@ priv fn path_of(url: str) -> str {
     if path.ends_with("/") { path[..path.len() - 1].clone() } else { path }
 }
 
-priv fn try_fetch(secure: nako_agent.model.Secure, url: str) -> Fetched needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+priv fn try_fetch(secure: nako_agent.model.Secure, url: str) -> Fetched needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     fetch_json(secure, url, .None) ?? Fetched { status: 0, body: .Null }
 }
 
 /// What the MCP server says about who signs people in. Null when it says nothing.
-priv fn find_resource(secure: nako_agent.model.Secure, server: str) -> std.json.Value needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+priv fn find_resource(secure: nako_agent.model.Secure, server: str) -> std.json.Value needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let origin = origin_of(server)
     let path = path_of(server)
     let got = try_fetch(secure, "$origin/.well-known/oauth-protected-resource$path")
@@ -65,7 +63,7 @@ priv fn find_resource(secure: nako_agent.model.Secure, server: str) -> std.json.
 }
 
 /// The sign-in server's own description. Null when it has none, and the usual addresses are used.
-priv fn find_meta(secure: nako_agent.model.Secure, issuer: str) -> std.json.Value needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
+priv fn find_meta(secure: nako_agent.model.Secure, issuer: str) -> std.json.Value needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
     let origin = origin_of(issuer)
     let path = path_of(issuer)
     let places: Vec<str> = ["$origin/.well-known/oauth-authorization-server$path", "$origin/.well-known/openid-configuration$path"]
@@ -82,7 +80,7 @@ priv fn find_meta(secure: nako_agent.model.Secure, issuer: str) -> std.json.Valu
 
 priv fn redirects(client: std.json.Value) -> Vec<str> { strings(part(client, "redirect_uris")) }
 
-priv fn register_client(secure: nako_agent.model.Secure, issuer: str, meta: std.json.Value, redirect: str) -> std.json.Value needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
+priv fn register_client(secure: nako_agent.model.Secure, issuer: str, meta: std.json.Value, redirect: str) -> std.json.Value needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
     let url = if meta.is_null() { "${origin_of(issuer)}/register" } else { nako_agent.tools.arg_text(meta, "registration_endpoint") }
     if url == "" { fail SignInFailed { why: "Incompatible auth server: does not support dynamic client registration" } }
     let o = std.json.object()
@@ -129,7 +127,7 @@ priv fn random_word(bytes: u64) -> str needs { std.sys.Random } fails { SignInFa
 
 /// Finds the sign-in server and makes the page address the owner opens.
 priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, server: str, portal: str) -> Flow
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
 {
     let far = dial_refusal(secure, server, "MCP servers")
     if far != "" { fail SignInFailed { why: far } }
@@ -200,7 +198,7 @@ priv fn add_flow(mut h: Hub, f: Flow, now: f64) -> bool {
 }
 
 pub fn start_sign_in(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: str, portal: str) -> SignInView
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { SignInFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { SignInFailed }
 {
     if hub.with_mutex({ mut h => h.managed.contains(name) }) { fail SignInFailed { why: IN_MODULES.clone() } }
     let c = hub.with_mutex({ mut h => config_of(h, name) }) ?? fail SignInFailed { why: "No MCP server named \"$name\"" }
@@ -237,7 +235,7 @@ priv fn take_flow(mut h: Hub, name: str, state: str, now: f64) -> Taken {
 priv fn close_flow(mut h: Hub, id: str, why: str) { for f in mut h.flows { if f.id == id { f.status = if why == "" { "approved" } else { "error" }; f.error = why.clone() } } }
 
 /// Trades the code for tokens.
-priv fn trade_code(secure: nako_agent.model.Secure, f: Flow, code: str, error: str, iss: str) -> std.json.Value needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
+priv fn trade_code(secure: nako_agent.model.Secure, f: Flow, code: str, error: str, iss: str) -> std.json.Value needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
     if error != "" { fail SignInFailed { why: "The server said no: ${nako_agent.text.head(error, 200)}" } }
     if code == "" { fail SignInFailed { why: "The server sent no sign-in code" } }
     let issuer = nako_agent.tools.arg_text(f.meta, "issuer")
@@ -273,7 +271,7 @@ priv fn keep_login(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, f: Flow
 
 /// The browser came back. Answers ok, failed, rejected or expired.
 pub fn finish_sign_in(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, name: str, code: str, state: str, error: str, iss: str) -> str
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let now = wall_seconds()
     let flow = match hub.with_mutex({ mut h => take_flow(mut h, name, state, now) }) { .Expired => return "expired", .Rejected => return "rejected", .Yours { flow: f } => f.clone() }

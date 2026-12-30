@@ -34,12 +34,12 @@ pub fn discord_account(id: str) -> str needs { DiscordWeb } fails { Refused } {
 }
 
 /// Asks the platform. It blocks, so never from the database thread.
-pub fn account_name(keys: AccountKeys, id: str) -> str needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+pub fn account_name(keys: AccountKeys, id: str) -> str needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
     let slack = keys.platform == "slack"
     let platform = if slack { "Slack" } else { "Discord" }
     if keys.token == "" { fail Refused { why: "Set the $platform bot token first" } }
     if !may_carry(keys.secure, keys.api, if slack { SLACK_API } else { DISCORD_API }) { fail Refused { why: "This server can't look up $platform accounts yet" } }
-    provide { ChatWire.Live(keys.secure.test_ca) } {
+    provide { ChatWire.Live } {
         if slack {
             provide { SlackWeb.Http(SlackKeys { api: keys.api.clone(), bot: keys.token.clone(), app: "", secure: keys.secure.clone() }) } { slack_account(id)? }
         } else {
@@ -105,10 +105,10 @@ priv fn lookup_name(channel: str, over: () -> bool from { over }) -> Option<Chan
 }
 
 /// Asks the platform. It blocks, so never from the database thread. None when the platform gives no name.
-pub fn channel_name_on(keys: AccountKeys, channel: str, people: Map<str, str>, over: () -> bool from { over }) -> Option<ChannelName> needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+pub fn channel_name_on(keys: AccountKeys, channel: str, people: Map<str, str>, over: () -> bool from { over }) -> Option<ChannelName> needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
     let slack = keys.platform == "slack"
     if keys.token == "" || !may_carry(keys.secure, keys.api, if slack { SLACK_API } else { DISCORD_API }) { fail Refused { why: "This server can't reach it" } }
-    provide { ChatWire.Live(keys.secure.test_ca) } {
+    provide { ChatWire.Live } {
         if slack {
             provide { SlackWeb.Http(SlackKeys { api: keys.api.clone(), bot: keys.token.clone(), app: "", secure: keys.secure.clone() }) } { slack_channel_name(channel, people)? }
         } else {

@@ -402,23 +402,23 @@ priv const FIXED_LOOKERS: u64 = 2
 /// The threads `look_at_logins` always holds, its own included.
 pub const LOOKERS: u64 = FIXED_LOOKERS + 1
 
-priv fn look_once(login: ClaudeLogin, cancel: std.tasks.CancelToken) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+priv fn look_once(login: ClaudeLogin, cancel: std.tasks.CancelToken) needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
     if login.chatgpt is .Some(ask) { learn_codex(login.source, ask, cancel) } else { learn_usage(login, cancel) }
 }
 
-priv fn keep_looking(cancel: std.tasks.CancelToken) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+priv fn keep_looking(cancel: std.tasks.CancelToken) needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
     while !cancel.is_cancelled() {
         if ClaudePool.next_look() is .Some(login) { look_once(login, cancel) } else { let _ = cancel.wait_timeout(20_000_000) }
     }
 }
 
-priv fn look_extra(cancel: std.tasks.CancelToken) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+priv fn look_extra(cancel: std.tasks.CancelToken) needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
     while !cancel.is_cancelled() && ClaudePool.next_look() is .Some(login) { look_once(login, cancel) }
     nako_agent.tools.ToolState.give_thread()
 }
 
 /// Asks for the limits that turns are missing or that got old, until `over` is stopped. A reply starts no task for this, since that task might never get a thread.
-pub fn look_at_logins(over: str) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+pub fn look_at_logins(over: str) needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch(over, call)

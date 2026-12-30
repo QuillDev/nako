@@ -225,27 +225,25 @@ priv fn catalog_rows(provider: str, found: Vec<Found>) -> Vec<CatalogModel> {
 
 /// One GET before `until`. A redirect isn't followed, and an error could hold the key, so it isn't repeated.
 priv fn get_list(url: str, headers: Vec<(str, str)>, until: u64, secure: Secure, cancel: std.tasks.CancelToken) -> std.json.Value
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
 {
     let now = std.sys.Clock.now()
     if now + 1_000_000 > until || !may_dial(secure, url) { fail BadList {} }
     let left = (until - now) / 1_000_000
-    provide { nako_tls.OpenSsl(secure.test_ca) } {
-        try {
-            let q = http.ClientRequest.get(url).with_header("accept", "application/json")?
-            for h in headers { q = q.with_header(h.0, h.1)? }
-            q = q.with_timeout(http.ClientTimeout { connect_ms: left, headers_ms: left, total_ms: left, idle_ms: left })
-            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(16_777_216) }, cancel)?
-            defer http.HttpStream.close(move s)
-            if s.status() < 200 || s.status() > 299 { fail BadList {} }
-            std.json.Value.parse(std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?))?
-        } catch { _ => fail BadList {} }
-    }
+    try {
+        let q = http.ClientRequest.get(url).with_header("accept", "application/json")?
+        for h in headers { q = q.with_header(h.0, h.1)? }
+        q = q.with_timeout(http.ClientTimeout { connect_ms: left, headers_ms: left, total_ms: left, idle_ms: left })
+        let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(16_777_216) }, cancel)?
+        defer http.HttpStream.close(move s)
+        if s.status() < 200 || s.status() > 299 { fail BadList {} }
+        std.json.Value.parse(std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?))?
+    } catch { _ => fail BadList {} }
 }
 
 /// Reads every page. Only the marker is taken from an answer, never an address, so a key can't be sent elsewhere.
 priv fn get_pages(url: str, marker: str, headers: Vec<(str, str)>, until: u64, secure: Secure, cancel: std.tasks.CancelToken, kind: str) -> Vec<Found>
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
 {
     let out: Vec<Found> = []
     let seen: Set<str> = Set.new()
@@ -266,7 +264,7 @@ priv fn list_deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + L
 
 /// Asks `<address>/models`, for at most eight seconds. https:// only when the owner turned it on. Empty on any trouble.
 pub fn ask_models(provider: str, address: str, api_key: str, secure: Secure, cancel: std.tasks.CancelToken) -> Vec<CatalogModel>
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     let headers: Vec<(str, str)> = if api_key == "" { [] } else { [("authorization", "Bearer $api_key")] }
     try { catalog_rows(provider, compatible_models(provider, get_list("$address/models", headers, list_deadline(), secure, cancel)?)?) } catch { _ => [] }
@@ -274,7 +272,7 @@ pub fn ask_models(provider: str, address: str, api_key: str, secure: Secure, can
 
 /// The same for an address a member gave. Only a public one is dialed.
 pub fn ask_member_models(provider: str, address: str, api_key: str, secure: Secure, cancel: std.tasks.CancelToken) -> Vec<CatalogModel>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     if !is_member_address(address) { return [] }
     provide { PublicHosts } { ask_models(provider, address, api_key, secure, cancel) }
@@ -343,7 +341,7 @@ pub fn member_asks(home: str) -> Vec<ListAsk> needs { std.sys.Fs, std.sys.Clock,
 }
 
 priv fn web_models(reach: Reach, provider: str, login: Login, cancel: std.tasks.CancelToken) -> Vec<Found>
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
 {
     let until = list_deadline()
     let base = if reach.proxy != "" { "${reach.proxy}/$provider" } else { provider_home(provider) }
@@ -369,7 +367,7 @@ priv fn web_models(reach: Reach, provider: str, login: Login, cancel: std.tasks.
 
 /// What the provider offers now. Empty on any trouble, and then the saved list stays.
 pub fn ask_list(ask: ListAsk, reach: Reach, cancel: std.tasks.CancelToken) -> Vec<CatalogModel>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool }
 {
     match ask.source {
         .Nobody => [],

@@ -152,13 +152,14 @@ pub fn open_module(mut s: State, name: str, turn_on: bool) {
 pub fn close_module(mut s: State) {
     s.set.unfolded = ""
     let back = s.modal is .ModuleSetup { .. } || s.modal is .ModuleSecret { .. }
+    let connecting = s.modal is .ModuleSecret { field } && field == ERP_SECRET
     if s.modal is .ModuleSecret { .. } {
         if s.modal is .ModuleSecret { field } && field.len() == 0 { close_secret(mut s); return }
         if s.set.busy { return }
         clear_secret(mut s)
         s.set.error = ""
     }
-    s.modal = if back { .Module } else { .None }
+    s.modal = if connecting { .Service(.Application) } else if back { .Module } else { .None }
 }
 
 priv fn clear_secret(mut s: State) {
@@ -289,7 +290,7 @@ pub fn secret_made(mut s: State, turn: u64, field: str, name: str) needs { std.s
     if turn != s.set.module.turn || !(s.modal is .ModuleSecret { .. } || s.modal is .Secret { .. }) { return }
     s.set.busy = false
     if field.len() == 0 { secret_saved(mut s, name); return }
-    s.set.module.values.insert(field.clone(), text_value(name))
+    if field == ERP_SECRET { s.set.typed.insert(ERP_SECRET.clone(), name.clone()) } else { s.set.module.values.insert(field.clone(), text_value(name)) }
     close_module(mut s)
 }
 

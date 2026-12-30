@@ -295,7 +295,7 @@ priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
         ] },
         "errors" => [.Read { part: "errors", path: errors_path(s) }],
         "performance" => [.Read { part: "turns", path: turns_path(s) }],
-        "connections" => [.Services, .Links],
+        "connections" => [.Services, .Links, .Read { part: "secrets", path: "/api/secrets" }],
         "users" => [.Read { part: "users", path: "/api/users" }],
         "usage" => [.Read { part: "usage", path: "/api/usage?provider=list" }],
         "secrets" => [.Read { part: "secrets", path: "/api/secrets" }],

@@ -17,7 +17,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     if has_connections(s) {
         // The rest is the owner's.
         app.retain { t => t.id != "notifications" }
-        nako.retain { t => t.id == "models" || t.id == "usage" || (t.id == "secrets" && s.me.attachments == .Some(true)) }
+        nako.retain { t => t.id == "models" || t.id == "usage" || t.id == "secrets" }
     }
     out.push(("App", app))
     out.push(("Nako", nako))

@@ -21,6 +21,8 @@ priv struct WorkLogin {
     label: str, id: str, @std.Json(rename: "clientId", omit_empty: true) client_id: Option<str> = .None,
     access: str, expires: Option<i64>, @std.Json(omit_empty: true) refresh: Option<str> = .None,
     @std.Json(omit_empty: true) application: Option<WorkApplication> = .None, @std.Json(omit_empty: true) google: Option<GoogleGrant> = .None,
+    /// The member's own secret that holds the application's. Its value is read at each sign-in and never copied here.
+    @std.Json(omit_empty: true) secret: Option<str> = .None,
 }
 
 priv struct GoogleClient { id: str, secret: str, redirects: Vec<str>, domains: Vec<str> }

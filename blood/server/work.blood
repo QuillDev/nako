@@ -66,8 +66,8 @@ priv struct GithubToken { token: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-/// `secret` names one of the member's own secrets. Older clients send the value itself as `client_secret`.
-priv struct ServiceApplication { service: Option<str>, client_id: str, client_secret: Option<str>, secret: Option<str> }
+/// `secrets` names two of the member's own secrets. Older clients send the values themselves.
+priv struct ServiceApplication { service: Option<str>, client_id: Option<str>, client_secret: Option<str>, secrets: Option<OwnSecrets> }
 
 @derive(std.Json)
 priv struct WorkLink { url: str }
@@ -303,13 +303,14 @@ priv fn google_client(site: Site, config: std.json.Value, back: str) -> GoogleCl
 /// A member's ERP login works only while the module and its tools are on. Asked at every use, since each one reads the login again.
 priv fn check_erp(config: std.json.Value) fails { LoginRefused } { if !nako_gateway.erp_on(config) { fail LoginRefused {} } }
 
-/// Signs an application in with a secret from the member's own Secrets page.
-priv fn own_secret_login(site: Site, h: ErpHome, home: str, client_id: str, name: str) -> WorkLogin
+/// Signs an application in with the ID and secret from the member's own Secrets page.
+priv fn own_secret_login(site: Site, h: ErpHome, home: str, names: OwnSecrets) -> WorkLogin
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
-    let value = (nako_agent.vault.read_secret(own_vault(home), name) ?? fail ServiceDown {}) ?? fail LoginRefused {}
-    let login = application_login(site.reach, h, WorkApplication { client_id: client_id.clone(), client_secret: value })?
-    WorkLogin { application: .Some(WorkApplication { client_id: login.client_id.clone() ?? "", client_secret: "" }), secret: .Some(name.clone()), ..login }
+    let id = (nako_agent.vault.read_secret(own_vault(home), names.id) ?? fail ServiceDown {}) ?? fail LoginRefused {}
+    let value = (nako_agent.vault.read_secret(own_vault(home), names.secret) ?? fail ServiceDown {}) ?? fail LoginRefused {}
+    let login = application_login(site.reach, h, WorkApplication { client_id: id, client_secret: value })?
+    WorkLogin { client_id: .None, application: .Some(WorkApplication { client_id: "", client_secret: "" }), secrets: .Some(names.clone()), ..login }
 }
 
 priv fn renew_work(site: Site, home: str, service: str, login: WorkLogin, client: Option<GoogleClient>, config: std.json.Value) -> WorkLogin
@@ -318,7 +319,7 @@ priv fn renew_work(site: Site, home: str, service: str, login: WorkLogin, client
     if client is .Some(c) && login.google is .Some(g) { return google_login(site.reach, c, g.products, g.write, g.disclosure, .Renewal { token: login.refresh.clone() ?? fail LoginRefused {} })? }
     if service != "erp" { fail LoginRefused {} }
     let h = erp_home(config)?
-    if login.application is .Some(app) { return if login.secret is .Some(name) { own_secret_login(site, h, home, app.client_id, name)? } else { application_login(site.reach, h, app)? } }
+    if login.application is .Some(app) { return if login.secrets is .Some(names) { own_secret_login(site, h, home, names)? } else { application_login(site.reach, h, app)? } }
     erp_login(site.reach, h, login.client_id.clone() ?? fail LoginRefused {}, .Renewal { token: login.refresh.clone() ?? fail LoginRefused {} })?
 }
 
@@ -354,8 +355,8 @@ priv fn held_login(site: Site, account: str, service: str, revision: str) -> Wor
     if site.read_only { if service == "github" { fail LoginRefused {} }; return login }
     let next = try { renew_work(site, home, service, login, client, state.config)? } catch {
         LoginRefused {} => {
-            // One with a named secret stays, so correcting that secret is enough to sign in again.
-            if login.secret is .None && work_state(site, account, service)?.is(home, mine) { write_work(home, service, revision, .None)? }
+            // One with named secrets stays, so correcting those is enough to sign in again.
+            if login.secrets is .None && work_state(site, account, service)?.is(home, mine) { write_work(home, service, revision, .None)? }
             fail LoginRefused {}
         }
         ServiceDown {} => fail ServiceDown {},
@@ -363,7 +364,8 @@ priv fn held_login(site: Site, account: str, service: str, revision: str) -> Wor
     let still = work_state(site, account, service)?
     if !still.is(home, mine) { fail LoginRefused {} }
     let dead = match next.expires { .Some(at) => at <= work_now(), .None => false }
-    if next.id != login.id || dead { write_work(home, service, revision, .None)?; fail LoginRefused {} }
+    // Named secrets may hold another application by now.
+    if (next.id != login.id && login.secrets is .None) || dead { write_work(home, service, revision, .None)?; fail LoginRefused {} }
     write_work(home, service, revision, .Some(next.clone()))?
     if service == "erp" { check_erp(still.config)? }
     next
@@ -468,8 +470,8 @@ priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm:
     let given = read_body<ServiceApplication>(req, "")?
     let flow = begin_work(realm, ticket, "erp", [], false)?
     let h = erp_home(work_state(site, flow.account, "erp")?.config)?
-    let login = if given.secret is .Some(name) { own_secret_login(site, h, flow.home, given.client_id, name)? } else {
-        application_login(site.reach, h, WorkApplication { client_id: given.client_id.clone(), client_secret: given.client_secret.clone() ?? fail LoginRefused {} })?
+    let login = if given.secrets is .Some(names) { own_secret_login(site, h, flow.home, names)? } else {
+        application_login(site.reach, h, WorkApplication { client_id: given.client_id.clone() ?? fail LoginRefused {}, client_secret: given.client_secret.clone() ?? fail LoginRefused {} })?
     }
     switch_work(realm, site, flow, .Some(login))?
 }

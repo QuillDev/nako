@@ -44,8 +44,8 @@ priv fn reject_login(site: Site, account: str, service: str, revision: str, toke
         let state = work_state(site, account, service)?
         if !state.member || state.revision != Option<str>.Some(revision.clone()) { return }
         if read_work(state.home, service, revision)? is .Some(login) && login.access == token {
-            // With a named secret, the next use signs in again.
-            write_work(state.home, service, revision, if login.secret is .Some(_) { .Some(WorkLogin { expires: .Some(0), ..login }) } else { .None })?
+            // With named secrets, the next use signs in again.
+            write_work(state.home, service, revision, if login.secrets is .Some(_) { .Some(WorkLogin { expires: .Some(0), ..login }) } else { .None })?
         }
     }?
 }

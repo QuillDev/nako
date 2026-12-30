@@ -40,7 +40,7 @@ pub enum ServiceOp {
     NewGoogleChat,
     Product(str),
     Explain,
-    PickSecret(str),
+    PickSecret { key: str, name: str },
     Submit,
 }
 
@@ -64,8 +64,11 @@ priv const POLL_EVERY_NS: u64 = 2_000_000_000
 priv const LOGIN_LASTS_NS: u64 = 600_000_000_000
 priv const DONE_FOR_NS: u64 = 1_000_000_000
 priv const SERVICE_W: f32 = 390.0
-/// The ERP application's secret, picked from the member's own.
-pub const ERP_SECRET: str = "own-erp-secret"
+/// The ERP application's ID and secret, each picked from the member's own secrets.
+priv const ERP_ID: str = "own-erp-id"
+priv const ERP_SECRET: str = "own-erp-secret"
+
+pub fn is_erp_secret(key: str) -> bool { key == ERP_ID || key == ERP_SECRET }
 
 pub fn has_connections(s: State) -> bool { s.me.role == "user" || s.me.role == "admin" }
 
@@ -90,7 +93,7 @@ priv fn can_submit(s: State, d: ServiceDialog) -> bool {
     match d {
         .Slack | .Github => s.secret.trim().len() > 0,
         .Google { products, .. } => products.len() > 0,
-        .Application => typed_in(s, ERP_SECRET).len() > 0 && typed_in(s, "client-id").trim().len() > 0,
+        .Application => typed_in(s, ERP_ID).len() > 0 && typed_in(s, ERP_SECRET).len() > 0,
         _ => true,
     }
 }
@@ -112,8 +115,8 @@ priv fn submit_service(mut s: State) needs { std.sys.Clock } {
         .Google { products, .. } => send(mut s, "google", "/api/me/services/google/start", "{\"products\":${std.json.encode(products)}}", "open", "Couldn’t start sign-in. Try again."),
         .Application => {
             let secret = std.json.encode<str>(typed_in(s, ERP_SECRET))
-            let id = std.json.encode<str>(typed_in(s, "client-id").trim())
-            send(mut s, "erp", "/api/me/services/application", "{\"client_id\":$id,\"secret\":$secret}", "changed", "Couldn’t connect the application. Check the credentials and try again.")
+            let id = std.json.encode<str>(typed_in(s, ERP_ID))
+            send(mut s, "erp", "/api/me/services/application", "{\"secrets\":{\"id\":$id,\"secret\":$secret}}", "changed", "Couldn’t connect the application. Check the credentials and try again.")
         },
         .Disconnect(service) => send(mut s, service, "/api/me/services/disconnect", "{\"service\":${std.json.encode<str>(service)}}", "changed", "Couldn’t disconnect this account. Try again."),
         .Unlink(id) => send(mut s, "slack", "/api/me/disconnect", std.json.encode(ChatAccount { platform: "slack", user_id: id.clone() }), "links", ""),
@@ -124,7 +127,7 @@ pub fn act_service(mut s: State, move op: ServiceOp) needs { std.sys.Clock } {
     match move op {
         .Open(d) => {
             clear_secret(mut s)
-            s.set.typed.insert("client-id", "")
+            s.set.typed.insert(ERP_ID.clone(), "")
             s.set.typed.insert(ERP_SECRET.clone(), "")
             s.set.error = ""
             s.set.unfolded = ""
@@ -137,7 +140,7 @@ pub fn act_service(mut s: State, move op: ServiceOp) needs { std.sys.Clock } {
             s.modal = .Service(.Google { products: next, expanded })
         },
         .Explain => if s.modal is .Service(.Google { products, expanded }) { s.modal = .Service(.Google { products: products.clone(), expanded: !expanded }) },
-        .PickSecret(name) => { s.set.unfolded = ""; s.set.typed.insert(ERP_SECRET.clone(), name) },
+        .PickSecret { key, name } => { s.set.unfolded = ""; s.set.typed.insert(key, name) },
         .Submit => submit_service(mut s),
     }
 }
@@ -292,15 +295,16 @@ priv fn hidden_field(s: State, mut v: ui.View<Msg>, hint: str) needs { Theme } {
     v.on_key(.Enter, ui.Mods {}, .Service(.Submit))
 }
 
-/// The member's own secrets, for the ERP application's.
+/// The member's own secrets, for the ERP application's ID or secret.
 priv fn draw_erp_secrets(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    if s.set.unfolded != ERP_SECRET { return }
+    let key = s.set.unfolded.clone()
+    if !is_erp_secret(key) { return }
     let query = lower(typed_in(s, "menu-filter").trim())
     let rows = [x.name.clone() for x in s.set.secrets ?? [] if lower(x.name).contains(query)]
-    let picked = typed_in(s, ERP_SECRET)
+    let picked = typed_in(s, key)
     pick_menu(s, mut v, "Search", 260.0, std.num.min(rows.len().to_f32() * 28.0 + 8.0, 260.0), 37.0, .Module(.CloseMenu), { mut v =>
-        for name in rows { pick_row(s, mut v, "row-$name", "", name, name == picked, .Service(.PickSecret(name.clone()))) }
-    }) { mut v => plain_button(mut v, "create", "Create secret", true, .Module(.NewSecret(ERP_SECRET.clone()))) }
+        for name in rows { pick_row(s, mut v, "row-$name", "", name, name == picked, .Service(.PickSecret { key: key.clone(), name: name.clone() })) }
+    }) { mut v => plain_button(mut v, "create", "Create secret", true, .Module(.NewSecret(key.clone()))) }
 }
 
 /// A small page link with an arrow out of its corner.
@@ -391,18 +395,17 @@ priv fn draw_service_body(s: State, mut v: ui.View<Msg>, d: ServiceDialog) needs
         },
         .Google { products, expanded } => draw_google_form(s, mut v, products, expanded),
         .Application => {
-            let id = typed_in(s, "client-id")
             para(mut v, "how", "Create a personal application for the ERP, grant only the permissions it needs, then create a credential. The secret is shown once.")
             for r in s.set.accounts.services ?? [] {
                 if r.service == "erp" && r.site.len() > 0 { v.row("links", ui.Box {}) { mut v => link_button(s, mut v, "guide", "Setup guide", true, "${r.site}/preferences#mcp") } }
             }
-            v.col("client", ui.Box { gap: 6.0 }) { mut v =>
-                words_in(mut v, "label", "Client ID", 13.0, SANS, TEXT)
-                field_in(mut v, "id", "From your personal application", id, { move text => Msg.TypeIn { key: "client-id", text } }, 36.0)
-            }
-            let picked = typed_in(s, ERP_SECRET)
-            setting_row(mut v, "secret", "Client secret") { mut v =>
-                menu_pill(s, mut v, "Client secret", "", if picked.len() > 0 { picked } else { "Choose" }, !s.set.busy) { r => Msg.Module(.Menu { key: ERP_SECRET.clone(), x: r.x + r.w, y: r.y + r.h + 5.0 }) }
+            v.col("own", ui.Box {}) { mut v =>
+                for (key, label) in [(ERP_ID, "Client ID"), (ERP_SECRET, "Client secret")] {
+                    let picked = typed_in(s, key)
+                    setting_row(mut v, key, label) { mut v =>
+                        menu_pill(s, mut v, label, "", if picked.len() > 0 { picked } else { "Choose" }, !s.set.busy) { r => Msg.Module(.Menu { key: key.clone(), x: r.x + r.w, y: r.y + r.h + 5.0 }) }
+                    }
+                }
             }
             para(mut v, "note", "Nako will use this application’s ERP permissions, not your personal ones.")
         },

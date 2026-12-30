@@ -124,7 +124,7 @@ priv fn cron_command(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     say_line("${nako_gateway.job_id(job)} (${nako_gateway.json_text(job, "name") ?? ""}) -> ${nako_gateway.json_text(job, "state") ?? ""}")?
 }
 
-priv fn slack_cli(args: Vec<str>) needs { nako_sqlite.C, nako_tls.C, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
+priv fn slack_cli(args: Vec<str>) needs { nako_sqlite.C, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
     fails { UsageError, nako_gateway.Refused, sql.Error, std.sys.IoError }
 {
     let a = nako_gateway.SlackErrand { action: args[1].clone(), target: "", dir: "." }
@@ -170,7 +170,7 @@ priv fn slack_cli(args: Vec<str>) needs { nako_sqlite.C, nako_tls.C, http.HostLo
 }
 
 /// Runs one command and returns the exit code. `secret run` only returns when it couldn't start.
-pub fn run_cli(args: Vec<str>) -> u8 needs { nako_sqlite.C, nako_tls.C, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.ProcSys, nako_agent.tools.ToolState } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { nako_sqlite.C, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.ProcSys, nako_agent.tools.ToolState } {
     let why: str = try { if args[0] == "cron" { cron_command(args)? } else if args[0] == "slack" { slack_cli(args)? } else { secret_command(args)? }; return 0 } catch {
         nako_gateway.Refused { why } => why
         UsageError { why } => why

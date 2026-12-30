@@ -4,7 +4,7 @@ namespace nako_gateway
 pub struct HubReply { pub status: u16, pub body: std.json.Value }
 
 /// One request to GitHub's API. A redirect is an answer like any other, and never followed.
-pub shareable service DraftHub { fn send(token: str, path: str, body: Option<std.json.Value>) -> HubReply fails { Refused }; }
+pub service DraftHub { fn send(token: str, path: str, body: Option<std.json.Value>) -> HubReply fails { Refused }; }
 
 /// What the database thread and Slack say about the request behind a draft. Each is asked again every time.
 pub shareable service DraftGate {
@@ -77,14 +77,14 @@ priv fn der_part(tag: u8, body: Vec<u8>) -> Vec<u8> {
 
 priv fn url_part(v: std.json.Value) -> str { std.enc.base64_str(std.bytes.of_str(v.encode()), .UrlNoPad) }
 
-priv fn app_login(app: i64, key: str, now: i64) -> str needs { nako_tls.C } fails { Refused } {
+priv fn app_login(app: i64, key: str, now: i64) -> str needs { nako_rs256.Native } fails { Refused } {
     let said = "${url_part(json_object(["alg", "typ"], [json_str("RS256"), json_str("JWT")]))}.${url_part(json_object(["iss", "iat", "exp"], [json_str("$app"), std.json.Value.from_i64(now - 60), std.json.Value.from_i64(now + 300)]))}"
-    let sig = nako_tls.rsa_sha256_sign(app_key(key)?, std.bytes.of_str(said)) ?? fail no_draft()
+    let sig = nako_rs256.rsa_sha256_sign(app_key(key)?, std.bytes.of_str(said)) ?? fail no_draft()
     "$said.${std.enc.base64_str(sig, .UrlNoPad)}"
 }
 
 /// A token for exactly this repo with exactly `access`, "read" or "write", to its contents and pull requests. Anything more or less is refused.
-priv fn repo_token(home: str, target: std.json.Value, access: str) -> str needs { DraftHub, DraftGate, nako_tls.C, std.sys.Fs, std.sys.Clock } fails { Refused } {
+priv fn repo_token(home: str, target: std.json.Value, access: str) -> str needs { DraftHub, DraftGate, nako_rs256.Native, std.sys.Fs, std.sys.Clock } fails { Refused } {
     let id = json_get(target, "id").as_i64() ?? fail no_draft()
     let app = json_get(target, "app_id").as_i64() ?? fail no_draft()
     let at = json_get(target, "installation").as_i64() ?? fail no_draft()
@@ -113,7 +113,7 @@ pub struct Repo { token: str, name: str, id: i64, base: str }
 pub fn Repo.ask_hub(r: Repo, path: str, body: Option<std.json.Value>) -> std.json.Value needs { DraftHub, DraftGate } fails { Refused } { hub(r.token, "/repos/${r.name}$path", body)? }
 
 /// Opens the configured repo. It must still be that very repo, private, with the configured base as its default branch.
-priv fn open_repo(home: str, target: std.json.Value, access: str) -> Repo needs { DraftHub, DraftGate, nako_tls.C, std.sys.Fs, std.sys.Clock } fails { Refused } {
+priv fn open_repo(home: str, target: std.json.Value, access: str) -> Repo needs { DraftHub, DraftGate, nako_rs256.Native, std.sys.Fs, std.sys.Clock } fails { Refused } {
     let name = json_text(target, "repo") ?? fail no_draft()
     let r = Repo { token: repo_token(home, target, access)?, name, id: json_get(target, "id").as_i64() ?? fail no_draft(), base: json_text(target, "base") ?? fail no_draft() }
     let now = r.ask_hub("", .None)?

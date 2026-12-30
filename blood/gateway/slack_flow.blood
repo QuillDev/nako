@@ -7,7 +7,7 @@ pub shareable service SlackDesk {
 }
 
 /// Decides whether an untagged message is for Nako. None means it couldn't decide.
-pub shareable service SlackJudge {
+pub service SlackJudge {
     fn judge(brief: JudgeBrief) -> Option<SlackVerdict>;
 }
 

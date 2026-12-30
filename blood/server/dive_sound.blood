@@ -179,9 +179,9 @@ pub fn drop_builtin(mut child: Vec<std.sys.IoChild>) needs { std.sys.Process } {
 
 /// Looks after a call's sound until the call ends or `over`. Transcribing holds up her voice, but she is quiet while the owner talks.
 pub fn keep_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)
-    needs { nako_tls.C, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } { carry_sound(realm, lease, site, over) }
+    carry_sound(realm, lease, site, over)
 }
 
 priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)

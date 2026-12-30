@@ -32,7 +32,7 @@ priv fn tell(news: std.sync.Channel<News>, job: Job, what: What) {
 /// last one, since no other route can answer then.
 /// Once output has started, an error ends the reply.
 priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent.model.Request, preset: str, news: std.sync.Channel<News>, cancel: std.tasks.CancelToken) -> Option<nako_agent.model.ModelError>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     for i in 0..routes.len() {
         let asked = request.clone()
@@ -77,7 +77,7 @@ priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent
 }
 
 pub fn run_job(job: Job, news: std.sync.Channel<News>)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     match job.work {
         .Stop => nako_agent.tools.ToolState.stop(job.turn),
@@ -108,7 +108,7 @@ pub fn run_job(job: Job, news: std.sync.Channel<News>)
 
 /// Takes jobs until the channel closes.
 pub fn work(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     while (try jobs.recv()).ok() is .Some(job) { run_job(job, news) }
 }

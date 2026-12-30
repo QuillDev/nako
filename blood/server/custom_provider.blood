@@ -41,7 +41,7 @@ priv fn saved_custom(rows: std.json.Value, slug: str) -> Option<nako_agent.model
 
 /// Runs on a worker, since the address may take eight seconds to answer.
 pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let t = realm.with_mutex({ mut r => r.custom.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let owner = t.account == "default"
@@ -72,7 +72,7 @@ pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std
     fail offline()
 }
 
-priv fn ask_custom(slug: str, address: str, key: str, secure: nako_agent.model.Secure, guarded: bool) -> Vec<nako_agent.model.CatalogModel> needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } {
+priv fn ask_custom(slug: str, address: str, key: str, secure: nako_agent.model.Secure, guarded: bool) -> Vec<nako_agent.model.CatalogModel> needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } {
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch(HELPERS_OVER, call)

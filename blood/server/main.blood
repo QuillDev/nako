@@ -69,7 +69,7 @@ priv fn read_proxies(secure: nako_agent.model.Secure) -> nako_gateway.ConnectorP
 }
 
 /// Reads the front's settings, which are the server's own, and runs it.
-priv fn start_front() needs { nako_sqlite.C, nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict, regex.Refused } {
+priv fn start_front() needs { nako_sqlite.C, http.Tls, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict, regex.Refused } {
     let home = std.path.parent(setting("NAKO_BLOOD_DB")?) ?? "."
     let port = std.num.parse_u64(setting("NAKO_BLOOD_PORT")?) ?? fail Missing { name: "NAKO_BLOOD_PORT" }
     // Only what reading the Drive settings and Google's queue needs.
@@ -120,27 +120,35 @@ priv const STARTERS: u64 = 3
 priv const HELPERS_OVER: str = "helpers-over"
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), http.DnsLookup, std.tasks.PoolTasks, nako_sqlite.C } {
+    provide { std.os.Libc, std.sys.Host, nako_tls.Native, nako_rs256.Native, http.DnsLookup, std.tasks.PoolTasks, nako_sqlite.C } {
         let args = std.os.args()
         let asked = command_args(args)
-        if is_command(asked) { provide { std.sys.ProcSys, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()) } { return run_cli(asked) } }
+        if is_command(asked) { provide { http.tls.Live, std.sys.ProcSys, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()) } { return run_cli(asked) } }
         if args.len() == 2 && args[0] == nako_agent.model.CLAUDE_TOOLS { return try { nako_agent.model.serve_claude_tools(args[1])?; 0 } catch { _ => 1 } }
         if args.len() == 1 && args[0] == nako_agent.model.AGY_TOOLS {
             return try { nako_agent.model.serve_agy_tools(std.sys.Env.var("NAKO_TOOL_ENDPOINT") ?? "", std.sys.Env.var("NAKO_TOOL_TOKEN") ?? "")?; 0 } catch { _ => 1 }
         }
-        if args.len() == 1 && args[0] == "front" {
-            return try { provide { nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()) } { start_front()? }; 0 } catch {
-                Missing { name } => { std.sys.Stdio.eprintln("Set $name"); 2 }
-                _ => { std.sys.Stdio.eprintln("nako front stopped: its port can't be used"); 1 }
-            }
+        let test_ca = std.sys.Env.var("NAKO_BLOOD_TEST_CA") ?? ""
+        if test_ca != "" {
+            return provide { nako_tls.ExtraTestRoot(test_ca), http.tls.Live, nako_tls.Loopback } { start(args) }
         }
-        run_server()
+        provide { http.tls.Live } { start(args) }
     }
+}
+
+priv fn start(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Host, nako_tls.Native, nako_rs256.Native, http.Tls, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
+    if args.len() == 1 && args[0] == "front" {
+        return try { provide { nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()) } { start_front()? }; 0 } catch {
+            Missing { name } => { std.sys.Stdio.eprintln("Set $name"); 2 }
+            _ => { std.sys.Stdio.eprintln("nako front stopped: its port can't be used"); 1 }
+        }
+    }
+    run_server()
 }
 
 /// Everything a server holds from its start to its end. Kept out of `main`, which Blood 0.0.20 refuses to build once it grows too large:
 /// it says only "the request is invalid".
-priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
+priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, http.Tls, std.sys.Host, http.HostLookup, std.tasks.Tasks, nako_sqlite.C } {
     try {
         let setup = read_setup()?
         let read_only = setup.site.read_only
@@ -221,12 +229,10 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
                     defer ReaderCrew.release(move readers)
                     if setup.background && !waits { nako_gateway.load_place(slack.seat, discord.seat)? }
                     let run_jobs = setup.background && nako_gateway.open_cron(setup.site.home, wants_jobs, read_only, host.news)
-                    let wires = std.sync.Shared.new_mutex(nako_tls.new_table())
-                    defer std.sync.Shared.release_mutex(move wires)
                     let room = std.sync.Shared.new_mutex(nako_agent.tools.BrowserRoom.new())
-                    defer release_room(move room, wires, setup.site.reach.secure.test_ca)
+                    defer release_room(move room)
                     let browser = browser_settings(nako_gateway.get_config()?.root, setup.site.home, setup.site.reach.secure)
-                    provide { nako_agent.tools.HostTools.Local(room, wires, browser, setup.site, realm, host_calls) } {
+                    provide { nako_agent.tools.HostTools.Local(room, browser, setup.site, realm, host_calls) } {
                         serve_all(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, drive, chats, cron, run_jobs, crews, line)?
                     }
                     if realm.with_mutex({ mut r => r.local_failed }) { return 1 }
@@ -251,17 +257,10 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
     }
 }
 
-priv fn release_room(move room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, wires: std.sync.Shared<std.sync.Mutex<nako_tls.Table>>, test_ca: str)
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+priv fn release_room(move room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
 {
-    std.sync.Shared.release_with(move room, { move m => drop_room(move m, wires, test_ca) })
-}
-
-/// Closes every browser. In its own function because a closure can't be given a layer.
-priv fn drop_room(move m: std.sync.Mutex<nako_agent.tools.BrowserRoom>, wires: std.sync.Shared<std.sync.Mutex<nako_tls.Table>>, test_ca: str)
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
-{
-    provide { nako_tls.OpenSsl.Over(wires, test_ca) } { nako_agent.tools.drop_browsers(std.sync.Mutex.into_inner(move m)) }
+    std.sync.Shared.release_with(move room, { move m => nako_agent.tools.drop_browsers(std.sync.Mutex.into_inner(move m)) })
 }
 
 /// The MCP servers this process will run itself. Each holds a thread for as long as it runs.
@@ -288,7 +287,7 @@ priv fn plan_crews(background: bool, chats: nako_gateway.ConnectorKeys, jobs: bo
 
 /// Runs Slack and Discord beside the server. They start in their own function because Blood 0.0.20 refuses to build this many tasks in one.
 priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
-    needs { std.os.Libc, nako_tls.C, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
     let slack_news = slack.news
@@ -332,14 +331,14 @@ priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.C
         defer nako_gateway.close_cron(cron.calls, cron.jobs, cron.turns, host.news, cron.stop)
         // `serve` closes these too, but it can fail before it gets that far.
         defer readers.close()
-        provide { SlowWorker(setup.site, realm, line) } { chat_crew.push_linear(fork { readers.run() }) }
+        provide { SlowWorker(setup.site, realm, line, hub, launches) } { chat_crew.push_linear(fork { readers.run() }) }
         serve(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, drive, chats, cron, run_jobs, crews, line)?
     }
 }
 
 /// Answers Antigravity's tool calls and looks at Claude logins. In its own function for the same reason as `serve_all`.
 priv fn help_models(agy_calls: std.os.Fd)
-    needs { nako_tls.C, std.sys.Poll, http.HostLookup, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Poll, http.HostLookup, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -353,7 +352,7 @@ priv fn help_models(agy_calls: std.os.Fd)
 /// The three speech tasks, and the one that loads Nakopass into desktops, and the one that starts provider sign-ins, Dive calls and passes over idle desktops and on a shared home asks other servers for approvals, and the private API if it has a port. All end once the realm is closing.
 /// In their own function for the same reason as `serve_all`.
 priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
-    needs { std.os.Libc, nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { std.os.Libc, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     scope {
         let hearing = fork { keep_hex(realm, setup.site.hex) }
@@ -374,7 +373,7 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
 
 /// The turns' workers, the model helpers, the speech tasks and the one that writes answers to help requests. In their own function for the same reason as `serve_all`.
 priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, workers: u64, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
-    needs { nako_sqlite.C, std.os.Libc, nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { nako_sqlite.C, std.os.Libc, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -388,7 +387,7 @@ priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<
 
 /// Starts every task, then serves until a stop signal.
 priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
-    needs { std.os.Libc, nako_tls.C, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { std.os.Libc, nako_tls.Native, nako_rs256.Native, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
     let host_calls = host.calls

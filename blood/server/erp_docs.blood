@@ -7,7 +7,7 @@ priv const ERP_DIRTY: str = "dirty_docs:erp_context"
 priv const ERP_PAGE: u64 = 100
 
 /// One signed read of the ERP, by path. Tests answer it themselves.
-pub shareable service ErpWeb {
+pub service ErpWeb {
     fn read(path: str) -> std.json.Value fails { StoreFault };
 }
 

@@ -34,31 +34,29 @@ priv fn service_home(name: str) -> str {
 /// One request to `<proxy>/<name>`, or to the service itself over https when the owner turned that on, sent once. Keys go to the proxy in clear
 /// text, so it must be on this machine. Redirects aren't followed.
 priv fn ask_service(reach: Reach, name: str, path: str, headers: Vec<(str, str)>, body: Option<str>, limit_ms: u64, cancel: std.tasks.CancelToken) -> Answered
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     ask_service_up_to(1_000_000, reach, name, path, headers, body, limit_ms, cancel)?
 }
 
 /// `ask_service` for an answer of up to `most` bytes.
 priv fn ask_service_up_to(most: u64, reach: Reach, name: str, path: str, headers: Vec<(str, str)>, body: Option<str>, limit_ms: u64, cancel: std.tasks.CancelToken) -> Answered
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     let base = if reach.proxy != "" { "${reach.proxy}/$name" } else { service_home(name) }
     if (reach.proxy != "" && !is_local_proxy(reach.proxy)) || !may_dial(reach.secure, base) { fail UsageFailed { why: "This server needs the provider proxy to reach $name" } }
     let url = "$base/$path"
     let q = match body { .Some(raw) => http.ClientRequest.post(url).with_json_body(raw), .None => http.ClientRequest.get(url) }
-    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
-        // An error can hold the request, so it isn't repeated.
-        try {
-            for h in headers { q = q.with_header(h.0, h.1)? }
-            q = q.with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
-            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) }, cancel)?
-            defer http.HttpStream.close(move s)
-            let status = s.status()
-            let raw = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?)
-            Answered { status, body: (try std.json.Value.parse(raw)).ok() }
-        } catch { _ => fail UsageFailed { why: if body.is_some() { "The provider didn't confirm this. Refresh usage before trying again." } else { "The provider couldn't be reached" } } }
-    }
+    // An error can hold the request, so it isn't repeated.
+    try {
+        for h in headers { q = q.with_header(h.0, h.1)? }
+        q = q.with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) }, cancel)?
+        defer http.HttpStream.close(move s)
+        let status = s.status()
+        let raw = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?)
+        Answered { status, body: (try std.json.Value.parse(raw)).ok() }
+    } catch { _ => fail UsageFailed { why: if body.is_some() { "The provider didn't confirm this. Refresh usage before trying again." } else { "The provider couldn't be reached" } } }
 }
 
 /// `Date.toISOString()`, or none for a missing time, 1970 or one out of range.
@@ -108,7 +106,7 @@ priv fn codex_headers(login: Login) -> Vec<(str, str)> {
 
 /// Each ChatGPT login's limits. One that can't be read doesn't hide the others.
 pub fn codex_usages(reach: Reach, home: str, cancel: std.tasks.CancelToken) -> Vec<UsageAccount>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { BadSignIns }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { BadSignIns }
 {
     let out: Vec<UsageAccount> = []
     for login in all_codex_in(read_own("$home/auth.json")?, home)? {
@@ -121,7 +119,7 @@ pub fn codex_usages(reach: Reach, home: str, cancel: std.tasks.CancelToken) -> V
 
 /// A ChatGPT plan's limits. `chatgpt` on the proxy is https://chatgpt.com/backend-api.
 priv fn codex_usage(reach: Reach, login: Login, cancel: std.tasks.CancelToken) -> UsageAccount
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     let r = ask_service(reach, "chatgpt", "wham/usage", codex_headers(login), .None, 15_000, cancel)?
     if !is_good(r) { fail UsageFailed { why: "ChatGPT usage request failed (HTTP ${r.status})" } }
@@ -136,14 +134,14 @@ priv fn codex_usage(reach: Reach, login: Login, cancel: std.tasks.CancelToken) -
 }
 
 priv fn live_codex(reach: Reach, login: Login) -> Login
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     try { ready_login(reach, login)? } catch { ModelError { message: why, .. } => fail UsageFailed { why } }
 }
 
 /// Spends one of the ChatGPT account's resets and says so. Without `force` only a used-up window is reset.
 pub fn redeem_codex(reach: Reach, home: str, account: str, force: bool, cancel: std.tasks.CancelToken) -> str
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool } fails { UsageFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool } fails { UsageFailed }
 {
     let missing = UsageFailed { why: "Refresh usage and select a linked ChatGPT account" }
     let all = (try all_codex_in(read_own("$home/auth.json") ?? fail UsageFailed { why: "Could not read the provider credential file" }, home)).ok() ?? fail missing
@@ -188,7 +186,7 @@ priv fn two_places(x: f64) -> str {
 }
 
 /// OpenRouter reports dollars rather than limits that reset.
-pub fn openrouter_usage(reach: Reach, key: str, cancel: std.tasks.CancelToken) -> UsageAccount needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+pub fn openrouter_usage(reach: Reach, key: str, cancel: std.tasks.CancelToken) -> UsageAccount needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let read = [std.json.Value.Null, std.json.Value.Null]
     let paths = ["credits", "key"]
     for i in 0..2 {
@@ -216,7 +214,7 @@ priv fn grouped(x: f64) -> str {
 }
 
 /// ElevenLabs counts characters per billing month.
-pub fn elevenlabs_usage(reach: Reach, key: str, cancel: std.tasks.CancelToken) -> UsageAccount needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+pub fn elevenlabs_usage(reach: Reach, key: str, cancel: std.tasks.CancelToken) -> UsageAccount needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let body = std.json.Value.Null
     if (try ask_service(reach, "elevenlabs", "v1/user/subscription", [("xi-api-key", key.clone()), ("accept", "application/json")], .None, 10_000, cancel)).ok() is .Some(r) && is_good(r) { body = r.body.clone() ?? .Null }
     let unread = UsageAccount { label: "", windows: [], note: .Some("ElevenLabs usage could not be read") }

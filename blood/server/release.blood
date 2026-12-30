@@ -62,7 +62,7 @@ priv fn release_ref(version: str) -> str {
 
 /// What changed, newest first. None when GitHub can't be asked.
 priv fn release_changes(root: str, installed: str, latest: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> Option<Vec<str>>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     let key = (installed.clone(), latest.clone())
     if realm.with_mutex({ mut r => r.release.notes.lookup(key) }) is .Some(known) { return .Some(known.clone()) }
@@ -114,7 +114,7 @@ priv fn claim_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std
 priv fn free_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>) { realm.with_mutex { mut r => r.release.busy = false } }
 
 priv fn release_state(root: str, updating: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> ReleaseState
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     // The proxy switches a little before the installer moves current. Report the build answering this request.
     let installed = if is_own_release(root) { own_build().version } else { installed_release(root) }
@@ -129,7 +129,7 @@ priv fn release_state(root: str, updating: bool, realm: std.sync.Shared<std.sync
 
 /// What is installed, newest and under way. The caller has claimed the board.
 priv fn look_at_release(root: str, fresh: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> ReleaseState
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let (target, started, checked) = realm.with_mutex { mut r => (r.release.target.clone(), r.release.started, r.release.checked) }
     // The unit takes a moment to show that it runs.
@@ -148,7 +148,7 @@ priv fn look_at_release(root: str, fresh: bool, realm: std.sync.Shared<std.sync.
 
 /// Runs on a worker, since the script asks GitHub.
 pub fn answer_release(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let root = release_root(site)
     if installed_release(root) == "" { fail Refused { status: 404, message: NO_RELEASE } }
@@ -159,7 +159,7 @@ pub fn answer_release(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<R
 
 /// Starts the update of the releases this server runs from, or else of the installed TypeScript Nako. Nothing in the request matters.
 pub fn start_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let root = release_root(site)
     if installed_release(root) == "" { fail Refused { status: 409, message: "This portal doesn't run from an installed release" } }

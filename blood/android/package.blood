@@ -18,6 +18,6 @@ Package {
         symbols: ["nako_android_*", "nako_phone_*", "ui_android_*", "ui_text_android_vm", "JNI_OnLoad", "Java_bot_nako_blood_Phone_*", "@indirect",
             "pthread_*", "ANativeWindow_fromSurface", "ANativeWindow_release", "setenv", "pipe", "dup2", "read", "_exit", "__android_log_*",
             "uname", "syscall", "getaddrinfo", "freeaddrinfo", "dlopen", "dlsym", "dlclose", "posix_spawn_file_actions_addchdir_np"]
-        common: Link { libs: ["nako_native", "ssl", "crypto", "android", "log", "dl"], lib_dirs: ["dist/lib"] }
+        common: Link { libs: ["nako_native", "android", "log", "dl"], lib_dirs: ["dist/lib"] }
     }
 }

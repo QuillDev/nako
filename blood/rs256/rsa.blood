@@ -1,0 +1,58 @@
+/// Signs with an RSA key through the system OpenSSL.
+namespace nako_rs256
+
+/// The largest key it signs with is 8,192 bits, as in Bun.
+priv const MAX_SIGNATURE: u64 = 1024
+
+priv const OPENSSL_INIT_NO_LOAD_CONFIG: u64 = 0x80
+priv const EVP_PKEY_RSA: i32 = 6
+
+pub shareable extern service Native {
+    priv fn init(flags: u64, settings: u64) -> i32 = "OPENSSL_init_crypto";
+    priv fn clear() = "ERR_clear_error";
+    priv fn new_digest() -> u64 = "EVP_MD_CTX_new";
+    priv fn free_digest(ctx: u64) = "EVP_MD_CTX_free";
+    priv fn free_key(key: u64) = "EVP_PKEY_free";
+    priv fn buffer(@ptr bytes: [u8], n: i32) -> u64 = "BIO_new_mem_buf";
+    priv fn free_buffer(bio: u64) -> i32 = "BIO_free";
+    priv fn pkcs8(bio: u64, out: u64) -> u64 = "d2i_PKCS8_PRIV_KEY_INFO_bio";
+    priv fn free_info(info: u64) = "PKCS8_PRIV_KEY_INFO_free";
+    priv fn private_key(info: u64) -> u64 = "EVP_PKCS82PKEY";
+    priv fn key_context(key: u64, engine: u64) -> u64 = "EVP_PKEY_CTX_new";
+    priv fn free_key_context(ctx: u64) = "EVP_PKEY_CTX_free";
+    priv fn key_type(key: u64) -> i32 = "EVP_PKEY_get_base_id";
+    priv fn key_size(key: u64) -> i32 = "EVP_PKEY_get_size";
+    priv fn check_key(ctx: u64) -> i32 = "EVP_PKEY_check";
+    priv fn sha256() -> u64 = "EVP_sha256";
+    priv fn sign_init(ctx: u64, pctx: u64, md: u64, engine: u64, key: u64) -> i32 = "EVP_DigestSignInit";
+    priv fn sign(ctx: u64, @ptr mut sig: [u8], @ptr mut n: [u64], data: [u8]) -> i32 = "EVP_DigestSign";
+}
+
+/// RS256 for passkey assertions and app tokens. Reject incomplete or inconsistent PKCS#8 keys.
+pub fn rsa_sha256_sign(der: [u8], data: [u8]) -> Option<Vec<u8>> needs { Native } {
+    if der.len() == 0 || der.len() > std.i32.MAX.to_u64() || Native.init(OPENSSL_INIT_NO_LOAD_CONFIG, 0) != 1 { return .None }
+    defer Native.clear()
+    let bio = Native.buffer(der, der.len().to_i32())
+    if bio == 0 { return .None }
+    let info = Native.pkcs8(bio, 0)
+    let _ = Native.free_buffer(bio)
+    if info == 0 { return .None }
+    let key = Native.private_key(info)
+    Native.free_info(info)
+    if key == 0 { return .None }
+    defer Native.free_key(key)
+    if Native.key_type(key) != EVP_PKEY_RSA { return .None }
+    let size = Native.key_size(key)
+    if size <= 0 || size.to_u64() > MAX_SIGNATURE { return .None }
+    // A damaged key can still sign. Check the whole key first.
+    let whole = Native.key_context(key, 0)
+    if whole == 0 { return .None }
+    defer Native.free_key_context(whole)
+    if Native.check_key(whole) != 1 { return .None }
+    let ctx = Native.new_digest()
+    if ctx == 0 { return .None }
+    defer Native.free_digest(ctx)
+    let sig: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let n: [u64; 1] = [sig.len()]
+    if Native.sign_init(ctx, 0, Native.sha256(), 0, key) == 1 && Native.sign(ctx, mut sig, mut n, data) == 1 && n[0] == sig.len() { .Some(sig) } else { .None }
+}

@@ -252,7 +252,7 @@ priv fn discord_handled_all(held: Option<DiscordState>) -> bool { match held { .
 
 /// Listens to Slack whenever this server is the one that should.
 priv fn hear_slack(news: std.sync.Channel<SlackNews>, over: std.tasks.CancelSource, secure: nako_agent.model.Secure, front: FrontDoor)
-    needs { nako_tls.C, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, SlackWeb }
+    needs { http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, SlackWeb }
 {
     while may_listen(over) {
         let ears = std.tasks.CancelSource.new()
@@ -261,14 +261,14 @@ priv fn hear_slack(news: std.sync.Channel<SlackNews>, over: std.tasks.CancelSour
         defer nako_agent.tools.ToolState.unwatch(ends)
         let gives = nako_agent.tools.ToolState.watch(nako_agent.turn.HANDED_OVER, ears)
         defer nako_agent.tools.ToolState.unwatch(gives)
-        if front.url != "" { provide { ChatWire.Live("") } { follow_slack(front, news, ears.token()) } } else { provide { nako_tls.OpenSsl(secure.test_ca) } { run_slack_socket(secure, news, ears.token()) } }
+        if front.url != "" { provide { ChatWire.Live } { follow_slack(front, news, ears.token()) } } else { run_slack_socket(secure, news, ears.token()) }
         let _ = news.send(SlackNews.Ended)
     }
 }
 
 /// The same for Discord.
 priv fn keep_hearing_discord(keys: DiscordKeys, front: FrontDoor, seat: std.sync.Shared<std.sync.Mutex<Seat>>, news: std.sync.Channel<DiscordNews>, over: std.tasks.CancelSource)
-    needs { nako_tls.C, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while may_listen(over) {
         let ears = std.tasks.CancelSource.new()
@@ -283,7 +283,7 @@ priv fn keep_hearing_discord(keys: DiscordKeys, front: FrontDoor, seat: std.sync
 
 /// The tasks take each channel by itself, because a task can't borrow the whole line.
 priv fn slack_crew(me: SlackSelf, bot: str, news: std.sync.Channel<SlackNews>, work: std.sync.Channel<SlackWork>, over: std.tasks.CancelSource, size: ChatCrew, secure: nako_agent.model.Secure, front: FrontDoor)
-    needs { nako_tls.C, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ReplyModel, SlackWeb, SlackDesk, SlackJudge, ChatImages }
+    needs { http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ReplyModel, SlackWeb, SlackDesk, SlackJudge, ChatImages }
 {
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -297,21 +297,21 @@ priv fn slack_crew(me: SlackSelf, bot: str, news: std.sync.Channel<SlackNews>, w
 
 /// Listens from where the last server left off, and leaves the place again when this one stops.
 priv fn hear_discord(keys: DiscordKeys, front: FrontDoor, seat: std.sync.Shared<std.sync.Mutex<Seat>>, news: std.sync.Channel<DiscordNews>, stop: std.tasks.CancelToken)
-    needs { nako_tls.C, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     if front.url != "" {
-        provide { ChatWire.Live("") } { follow_discord(front, news, stop) }
+        provide { ChatWire.Live } { follow_discord(front, news, stop) }
         let _ = news.send(DiscordNews.Ended)
         return
     }
     let from = seat.with_mutex({ mut k => std.mem.take(mut k.session) }) ?? DiscordSession {}
-    let left = provide { nako_tls.OpenSsl(keys.secure.test_ca) } { run_discord_socket(keys.secure, keys.gateway, keys.token, news, stop, from) }
+    let left = run_discord_socket(keys.secure, keys.gateway, keys.token, news, stop, from)
     if nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) && left.id != "" { seat.with_mutex { mut k => k.session = .Some(left.clone()) } }
     let _ = news.send(DiscordNews.Ended)
 }
 
 priv fn discord_crew(keys: DiscordKeys, front: FrontDoor, seat: std.sync.Shared<std.sync.Mutex<Seat>>, news: std.sync.Channel<DiscordNews>, work: std.sync.Channel<DiscordWork>, over: std.tasks.CancelSource, size: ChatCrew)
-    needs { nako_tls.C, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ReplyModel, DiscordWeb, DiscordDesk, ChatImages }
+    needs { http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ReplyModel, DiscordWeb, DiscordDesk, ChatImages }
 {
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -323,7 +323,7 @@ priv fn discord_crew(keys: DiscordKeys, front: FrontDoor, seat: std.sync.Shared<
 
 /// One Slack connection, from signing in until its settings change or the server stops.
 priv fn keep_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<SlackCall>, work: std.sync.Channel<SlackWork>, state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, seat: std.sync.Shared<std.sync.Mutex<Seat>>, at: ConnectorProxies, account: str, home: str, size: ChatCrew)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     let over = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move over)
@@ -332,7 +332,7 @@ priv fn keep_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<Sl
     let keys = slack_keys(home, at)
     if keys.bot == "" || keys.app == "" { wait_unsettled(over, NO_SLACK_TOKENS); return }
     seat.with_mutex { mut k => k.begun = true }
-    provide { ChatWire.Live(keys.secure.test_ca) } {
+    provide { ChatWire.Live } {
         provide { SlackWeb.Http(keys) } {
             let s = log_in(over, account) ?? return
             s.recent_keys = seat.with_mutex { mut k => k.keys.clone() }
@@ -370,9 +370,9 @@ priv fn keep_discord_news(mut left: Vec<DiscordNews>, enabled: bool) {
 }
 
 /// Ends the front's connection too when the module was turned off. After any other end it keeps listening.
-priv fn tell_front(front: FrontDoor, platform: str, seat: std.sync.Shared<std.sync.Mutex<Seat>>) needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+priv fn tell_front(front: FrontDoor, platform: str, seat: std.sync.Shared<std.sync.Mutex<Seat>>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     if front.url == "" || seat.with_mutex({ mut k => k.want.is_some() }) { return }
-    provide { ChatWire.Live("") } { leave_front(front, platform) }
+    provide { ChatWire.Live } { leave_front(front, platform) }
 }
 
 /// Puts the messages no worker has begun back in front of the news, for the next connection.
@@ -417,7 +417,7 @@ priv fn return_discord_work(move left: Vec<DiscordWork>, move later: Vec<Discord
 
 /// Runs Slack until `close_slack`, with a new connection after each change of its settings. It blocks, so give it its own task.
 pub fn run_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<SlackCall>, work: std.sync.Channel<SlackWork>, jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>, state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, stop: std.tasks.CancelSource, seat: std.sync.Shared<std.sync.Mutex<Seat>>, reached: bool, at: ConnectorProxies, home: str, size: ChatCrew)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     if !reached { return }
     scope {
@@ -437,7 +437,7 @@ pub fn run_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<Slac
 
 /// One Discord connection, until its settings change or the server stops.
 priv fn keep_discord(news: std.sync.Channel<DiscordNews>, calls: std.sync.Channel<DiscordCall>, work: std.sync.Channel<DiscordWork>, seat: std.sync.Shared<std.sync.Mutex<Seat>>, at: ConnectorProxies, home: str, size: ChatCrew)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     let over = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move over)
@@ -446,14 +446,14 @@ priv fn keep_discord(news: std.sync.Channel<DiscordNews>, calls: std.sync.Channe
     let keys = discord_keys(home, at)
     if keys.token == "" { wait_unsettled(over, NO_DISCORD_TOKEN); return }
     seat.with_mutex { mut k => k.begun = true }
-    provide { ChatWire.Live(keys.secure.test_ca) } {
+    provide { ChatWire.Live } {
         provide { DiscordWeb.Http(keys.api, keys.token, keys.files, keys.secure), DiscordDesk.Remote(calls), ReplyModel.Live, ChatImages.Magick(home) } { discord_crew(keys, at.front, seat, news, work, over, size) }
     }
 }
 
 /// Runs Discord until `close_discord`, as `run_slack` does Slack.
 pub fn run_discord(news: std.sync.Channel<DiscordNews>, calls: std.sync.Channel<DiscordCall>, work: std.sync.Channel<DiscordWork>, jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>, state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, stop: std.tasks.CancelSource, seat: std.sync.Shared<std.sync.Mutex<Seat>>, reached: bool, at: ConnectorProxies, home: str, size: ChatCrew)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     if !reached { return }
     scope {

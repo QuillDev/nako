@@ -7,7 +7,8 @@ Package {
         Dep { name: "regex", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "nako_sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock], allow_ffi: true }
-        Dep { name: "nako_tls", source: .Path { path: "../tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "nako_rs256", allow_ffi: true }
+        Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
     // Only to open databases with nako_sqlite. No C symbols of its own.

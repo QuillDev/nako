@@ -15,7 +15,7 @@ priv struct ErpFailed { why: str }
 pub struct ErpCatalog { turn: str, tools: Vec<nako_agent.mcp.ToolInfo> }
 
 priv fn lend_login(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, service: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin>
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let .Some(w) = ctx.work else { return .None }
     let revision = if service == "github" { w.github.clone() } else if service == "google" { w.google.clone() } else { "" }
@@ -45,7 +45,7 @@ priv fn inner_status(result: std.json.Value) -> i64 {
 
 /// One request. The login is read and the sender checked again for each. `change` also has Slack confirm the sender.
 priv fn ask_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext, mut r: nako_agent.mcp.Remote, id: Option<i64>, method: str, params: std.json.Value, until: u64, change: bool) -> std.json.Value
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
 {
     let w = ctx.work.clone() ?? fail ErpDenied {}
     let gone = ErpFailed { why: "Action unavailable. Check access before trying again." }
@@ -54,7 +54,7 @@ priv fn ask_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx:
     if !(if change { nako_gateway.turn_may_write(calls, ctx) } else { nako_gateway.turn_may_work(calls, ctx) }) { fail gone }
     let now = std.sys.Clock.now()
     if now >= until { fail ErpFailed { why: "MCP error -32001: Request timed out" } }
-    let got = provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } { nako_agent.mcp.send_over(r, id, method, params, ctx.turn, (until - now) / 1_000_000 + 1) }
+    let got = nako_agent.mcp.send_over(r, id, method, params, ctx.turn, (until - now) / 1_000_000 + 1)
     let inner = inner_status(got.answer.result)
     if got.status == 401 || inner == 401 { let _ = (try reject_login(site, w.account, "erp", w.erp, r.token)).ok() }
     if got.status == 401 || got.status == 403 || inner == 401 || inner == 403 { fail ErpDenied {} }
@@ -67,7 +67,7 @@ priv fn ask_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx:
 
 /// Greets the ERP. Each use has a connection of its own, so nothing of one person's is left for another.
 priv fn greet_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext, until: u64) -> nako_agent.mcp.Remote
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
 {
     let h = erp_home(module_config(site, "erp") ?? std.json.Value.Null) ?? fail ErpFailed { why: "The ERP module needs its API URL and session cookie name" }
     let r = nako_agent.mcp.Remote { url: erp_address(site.reach, h.origin, erp_mcp(h)) ?? fail ErpFailed { why: "The ERP can't be reached from this server" }, stays: true }
@@ -80,7 +80,7 @@ priv fn greet_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ct
 }
 
 priv fn use_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext, tool: str, args: std.json.Value, change: bool) -> std.json.Value
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
 {
     let r = greet_erp(site, calls, ctx, std.sys.Clock.now() + 30_000_000_000)?
     let params = nako_gateway.json_object(["name", "arguments"], [nako_agent.tools.text(tool), args.clone()])
@@ -88,7 +88,7 @@ priv fn use_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx:
 }
 
 priv fn list_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.mcp.ToolInfo>
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
 {
     let until = std.sys.Clock.now() + ERP_LIST_NS
     let r = greet_erp(site, calls, ctx, until)?
@@ -108,7 +108,7 @@ priv fn list_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx
 
 /// The ERP's tools with what each takes, asked for once a turn. They stay listed when the ERP can't say, so the reason is heard on use.
 priv fn erp_specs(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec>
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let .Some(w) = ctx.work else { return [] }
     if w.erp == "" || w.erp == "blocked" || w.erp_prefix == "" { return [] }
@@ -136,7 +136,7 @@ priv fn erp_specs(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, re
 }
 
 priv fn run_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, tool: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let change = nako_gateway.is_erp_write(tool, args)
     let kind = if change { nako_gateway.erp_write_kind(tool, args) } else { "read" }
@@ -163,7 +163,7 @@ priv fn run_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, tool
 
 /// Before a message goes into a private Google chat: the login it was opened with must still work, renewed first when due.
 priv fn check_google_chat(site: Site, account: str, session: str)
-    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
 {
     let closed = Refused { status: 400, message: GOOGLE_READ_ONLY.clone() }
     let chat = try { provide { nako_sqlite.OpenAs(site.db, true) } { (member_chat(session, account)? ?? return).chat_id ?? "" } } catch { _ => fail Refused { status: 500, message: "The database failed" } }

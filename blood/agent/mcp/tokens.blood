@@ -107,7 +107,7 @@ priv fn token_request(url: str, form: str, basic: str) -> http.ClientRequest fai
 
 /// Asks the sign-in server for tokens. Redirects aren't followed, since the form carries the login.
 priv fn ask_tokens(secure: nako_agent.model.Secure, meta: std.json.Value, client: std.json.Value, given: Vec<(str, str)>) -> std.json.Value
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
 {
     let url = nako_agent.tools.arg_text(meta, "token_endpoint")
     let refused = dial_refusal(secure, url, "Sign-in servers")
@@ -118,26 +118,24 @@ priv fn ask_tokens(secure: nako_agent.model.Secure, meta: std.json.Value, client
     let method = client_method(client, meta)
     if method != "client_secret_basic" { fields.push(("client_id", id.clone())) }
     if method == "client_secret_post" && secret != "" { fields.push(("client_secret", secret.clone())) }
-    provide { nako_tls.OpenSsl(secure.test_ca) } {
-        let cancel = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cancel)
-        try {
-            let q = token_request(url, form_body(fields), if method == "client_secret_basic" { "$id:$secret" } else { "" }) ?? fail SignInFailed { why: "The client login can't be sent" }
-            let s = http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout {}), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel.token())?
-            defer http.HttpStream.close(move s)
-            let body = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel.token())?)
-            let said = std.json.Value.parse(body) ?? std.json.Value.Null
-            if !s.is_ok() {
-                let code = nako_agent.tools.arg_text(said, "error")
-                let detail = nako_agent.tools.arg_text(said, "error_description")
-                fail SignInFailed { why: if detail != "" { detail } else if code != "" { code } else { "The sign-in server answered HTTP ${s.status()}" } }
-            }
-            if nako_agent.tools.arg_text(said, "access_token") == "" { fail SignInFailed { why: "The sign-in server sent no access token" } }
-            said
-        } catch {
-            SignInFailed { why } => fail SignInFailed { why },
-            e => fail SignInFailed { why: send_error(e) },
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    try {
+        let q = token_request(url, form_body(fields), if method == "client_secret_basic" { "$id:$secret" } else { "" }) ?? fail SignInFailed { why: "The client login can't be sent" }
+        let s = http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout {}), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel.token())?
+        defer http.HttpStream.close(move s)
+        let body = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel.token())?)
+        let said = std.json.Value.parse(body) ?? std.json.Value.Null
+        if !s.is_ok() {
+            let code = nako_agent.tools.arg_text(said, "error")
+            let detail = nako_agent.tools.arg_text(said, "error_description")
+            fail SignInFailed { why: if detail != "" { detail } else if code != "" { code } else { "The sign-in server answered HTTP ${s.status()}" } }
         }
+        if nako_agent.tools.arg_text(said, "access_token") == "" { fail SignInFailed { why: "The sign-in server sent no access token" } }
+        said
+    } catch {
+        SignInFailed { why } => fail SignInFailed { why },
+        e => fail SignInFailed { why: send_error(e) },
     }
 }
 
@@ -149,7 +147,7 @@ priv fn needs_renewal(t: std.json.Value, refused: bool, at: f64) -> bool {
 /// Renews a login that is over or nearly so, or any renewable one when `refused` says the server turned it down.
 /// Callers must take turns: a refresh token often works only once.
 pub fn renew_login(secure: nako_agent.model.Secure, home: str, name: str, refused: bool)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
 {
     if !needs_renewal(read_saved(token_file(home, name, "")), refused, wall_seconds()) { return }
     let meta = read_saved(token_file(home, name, ".meta"))

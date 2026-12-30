@@ -32,7 +32,7 @@ pub service ReviewWeb {
 }
 
 pub layer ReviewWeb.Live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site): ReviewWeb
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     fn github(url: str, body: str) -> GitHubSaid fails { nako_gateway.Refused } { ask_github(realm, site, url, body)? }
     fn forget_login() { realm.with_mutex { mut r => r.review.login = "" } }
@@ -79,7 +79,7 @@ priv fn github_moved(status: i64, posted: bool, target: str, proxy: str) -> Opti
 
 /// The login is only ever sent to GitHub's own address, or to the proxy that stands for it.
 priv fn ask_github(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, url: str, body: str) -> GitHubSaid
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { nako_gateway.Refused }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { nako_gateway.Refused }
 {
     let lost = nako_gateway.Refused { why: "GitHub couldn't be reached" }
     let token = gh_login(realm)?
@@ -88,25 +88,23 @@ priv fn ask_github(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, ur
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch_until(HELPERS_OVER, call, std.sys.Clock.now() + GITHUB_MS * 1_000_000)
     defer nako_agent.tools.ToolState.unwatch(watched)
-    let (said, etag) = provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } {
-        let to = url.clone()
-        let hops: u64 = 0
-        loop {
-            // A dot segment could reach another service of the proxy, with the login.
-            if !to.starts_with("$GITHUB_API/") || !nako_gateway.is_plain_path(to[GITHUB_API.len()..]) { fail nako_gateway.Refused { why: "That isn't GitHub's address" } }
-            let at = work_address(site.reach, to) ?? fail lost
-            try {
-                let q = if body == "" { http.ClientRequest.get(at) } else { http.ClientRequest.post(at).with_text_body(body).with_header("content-type", "application/json")? }
-                q = q.with_header("accept", "application/vnd.github+json")?.with_header("user-agent", "nako")?.with_header("authorization", "Bearer $token")?
-                if saved is .Some(p) { q = q.with_header("if-none-match", p.etag)? }
-                q = q.with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: GITHUB_MS, total_ms: GITHUB_MS, idle_ms: GITHUB_MS })
-                let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(GITHUB_BYTES) }, call.token())?
-                defer http.HttpStream.close(move s)
-                let text = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(call.token())?)
-                if github_moved(s.status().to_i64(), body != "", s.header("location") ?? "", site.reach.proxy) is .Some(next) && hops < GITHUB_HOPS { hops += 1; to = next.clone(); continue }
-                break (GitHubSaid { status: s.status().to_i64(), text, next: next_link(s.header("link") ?? "") }, s.header("etag") ?? "")
-            } catch { _ => fail nako_gateway.Refused { why: "GitHub couldn't be reached" } }
-        }
+    let to = url.clone()
+    let hops: u64 = 0
+    let (said, etag) = loop {
+        // A dot segment could reach another service of the proxy, with the login.
+        if !to.starts_with("$GITHUB_API/") || !nako_gateway.is_plain_path(to[GITHUB_API.len()..]) { fail nako_gateway.Refused { why: "That isn't GitHub's address" } }
+        let at = work_address(site.reach, to) ?? fail lost
+        try {
+            let q = if body == "" { http.ClientRequest.get(at) } else { http.ClientRequest.post(at).with_text_body(body).with_header("content-type", "application/json")? }
+            q = q.with_header("accept", "application/vnd.github+json")?.with_header("user-agent", "nako")?.with_header("authorization", "Bearer $token")?
+            if saved is .Some(p) { q = q.with_header("if-none-match", p.etag)? }
+            q = q.with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: GITHUB_MS, total_ms: GITHUB_MS, idle_ms: GITHUB_MS })
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(GITHUB_BYTES) }, call.token())?
+            defer http.HttpStream.close(move s)
+            let text = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(call.token())?)
+            if github_moved(s.status().to_i64(), body != "", s.header("location") ?? "", site.reach.proxy) is .Some(next) && hops < GITHUB_HOPS { hops += 1; to = next.clone(); continue }
+            break (GitHubSaid { status: s.status().to_i64(), text, next: next_link(s.header("link") ?? "") }, s.header("etag") ?? "")
+        } catch { _ => fail nako_gateway.Refused { why: "GitHub couldn't be reached" } }
     }
     if saved is .Some(p) && said.status == 304 { return p.said.clone() }
     if body == "" && said.status == 200 && etag != "" {

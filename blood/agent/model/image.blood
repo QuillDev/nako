@@ -23,7 +23,7 @@ priv fn pick_image_provider(home: str, config: std.json.Value, order: Vec<str>, 
 
 /// `order` is the image module's setting.
 pub fn image_generate(reach: Reach, config: std.json.Value, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     try { make_image(reach, config, order, args, ctx)? } catch {
         NoImage { why } => nako_agent.tools.error(why),
@@ -32,7 +32,7 @@ pub fn image_generate(reach: Reach, config: std.json.Value, order: Vec<str>, arg
 }
 
 priv fn make_image(reach: Reach, config: std.json.Value, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
-    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoImage, std.sys.IoError }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoImage, std.sys.IoError }
 {
     let wanted = text_at(args, "provider")
     let provider = pick_image_provider(reach.home, config, order, wanted)
@@ -82,7 +82,7 @@ pub fn image_slug(prompt: str) -> str {
 priv struct LoginRefused { why: str }
 
 priv fn codex_image(reach: Reach, ask: ImageAsk, cancel: std.tasks.CancelToken) -> Vec<u8>
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { NoImage }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { NoImage }
 {
     try {
         let login = ready_codex(reach, reach.home)?
@@ -95,7 +95,7 @@ priv fn codex_image(reach: Reach, ask: ImageAsk, cancel: std.tasks.CancelToken) 
 }
 
 priv fn codex_picture(reach: Reach, login: Login, ask: ImageAsk, cancel: std.tasks.CancelToken) -> Vec<u8>
-    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { NoImage, LoginRefused }
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { NoImage, LoginRefused }
 {
     let base = if reach.proxy != "" { "${reach.proxy}/openai-codex" } else { provider_home("openai-codex") }
     if (reach.proxy != "" && !is_local_proxy(reach.proxy)) || !may_dial(reach.secure, base) { fail NoImage { why: "This server needs the provider proxy to reach ChatGPT" } }
@@ -105,41 +105,39 @@ priv fn codex_picture(reach: Reach, login: Login, ask: ImageAsk, cancel: std.tas
         ("model", t(ask.model)), ("stream", .Bool { value: true }), ("store", .Bool { value: false }), ("instructions", t("")), ("input", list([obj([("role", t("user")), ("content", list(parts))])])),
         ("tools", list([obj([("type", t("image_generation")), ("size", t(ask.size)), ("output_format", t("png"))])])), ("tool_choice", obj([("type", t("image_generation"))])),
     ])
-    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
-        try {
-            let q = http.ClientRequest.post("$base/responses").with_json_body(body.encode()).with_header("authorization", "Bearer ${login.key}")?.with_header("originator", "nako-agent")?.with_header("user-agent", "nako-bun")?.with_header("accept", "text/event-stream")?
-            if login.account != "" { q = q.with_header("ChatGPT-Account-ID", login.account)? }
-            let s = http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, total_ms: 0, idle_ms: 300_000 }), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
-            defer http.HttpStream.close(move s)
-            if !s.is_ok() {
-                let why = http_error("ChatGPT image generation", s.status().to_i64(), std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel) ?? []), .None).message
-                if s.status() == 401 { fail LoginRefused { why } }
-                fail NoImage { why }
-            }
-            // The picture is one line of several megabytes.
-            let raw = std.bytes.Bytes.new()
-            let looked: u64 = 0
-            while s.next_chunk_with_cancel(cancel)? is .Some(piece) {
-                raw.push_bytes(piece)
-                if raw.len() > MOST_IMAGE { fail NoImage { why: "ChatGPT's answer is too large" } }
-                while true {
-                    let size = raw.len()
-                    let end = std.bytes.find_byte(raw.view_of(), looked, size, '\n')
-                    if end == size { looked = size; break }
-                    let found = image_event(std.text.from_utf8_lossy(raw.view_of()[..end]))?
-                    raw.consume(end + 1)
-                    looked = 0
-                    if found.len() > 0 { return found }
-                }
-            }
-            let last = image_event(std.text.from_utf8_lossy(raw.view_of()))?
-            if last.len() > 0 { return last }
-        } catch {
-            NoImage { why } => fail NoImage { why },
-            LoginRefused { why } => fail LoginRefused { why },
-            http.ClientError.Request { kind, .. } => fail NoImage { why: if kind is .Cancelled { "Interrupted, or it took longer than 5 minutes" } else { "Couldn't reach ChatGPT: ${std.text.show(kind)}" } },
-            _ => fail NoImage { why: "The connection to ChatGPT was lost" },
+    try {
+        let q = http.ClientRequest.post("$base/responses").with_json_body(body.encode()).with_header("authorization", "Bearer ${login.key}")?.with_header("originator", "nako-agent")?.with_header("user-agent", "nako-bun")?.with_header("accept", "text/event-stream")?
+        if login.account != "" { q = q.with_header("ChatGPT-Account-ID", login.account)? }
+        let s = http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, total_ms: 0, idle_ms: 300_000 }), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
+        defer http.HttpStream.close(move s)
+        if !s.is_ok() {
+            let why = http_error("ChatGPT image generation", s.status().to_i64(), std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel) ?? []), .None).message
+            if s.status() == 401 { fail LoginRefused { why } }
+            fail NoImage { why }
         }
+        // The picture is one line of several megabytes.
+        let raw = std.bytes.Bytes.new()
+        let looked: u64 = 0
+        while s.next_chunk_with_cancel(cancel)? is .Some(piece) {
+            raw.push_bytes(piece)
+            if raw.len() > MOST_IMAGE { fail NoImage { why: "ChatGPT's answer is too large" } }
+            while true {
+                let size = raw.len()
+                let end = std.bytes.find_byte(raw.view_of(), looked, size, '\n')
+                if end == size { looked = size; break }
+                let found = image_event(std.text.from_utf8_lossy(raw.view_of()[..end]))?
+                raw.consume(end + 1)
+                looked = 0
+                if found.len() > 0 { return found }
+            }
+        }
+        let last = image_event(std.text.from_utf8_lossy(raw.view_of()))?
+        if last.len() > 0 { return last }
+    } catch {
+        NoImage { why } => fail NoImage { why },
+        LoginRefused { why } => fail LoginRefused { why },
+        http.ClientError.Request { kind, .. } => fail NoImage { why: if kind is .Cancelled { "Interrupted, or it took longer than 5 minutes" } else { "Couldn't reach ChatGPT: ${std.text.show(kind)}" } },
+        _ => fail NoImage { why: "The connection to ChatGPT was lost" },
     }
     fail NoImage { why: "ChatGPT returned no image" }
 }

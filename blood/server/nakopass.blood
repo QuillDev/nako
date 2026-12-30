@@ -419,7 +419,7 @@ priv fn body_part(req: http.Request, key: str) -> std.json.Value { json_at(std.j
 
 /// The part of a route that uses the vault's files. It can run again when another process has them.
 priv fn vault_reply(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response
-    needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken }
+    needs { nako_rs256.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken }
 {
     match route {
         .VaultLogins => json_reply(list_logins(home)?),
@@ -465,7 +465,7 @@ priv fn check_assert_site(req: http.Request, site: Site) fails { Refused } {
 
 /// Signs when no other passkey is. Otherwise the caller tries again.
 priv fn sign_alone(home: str, ask: PasskeyAsk, verified: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> SignedAssertion
-    needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+    needs { nako_rs256.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
 {
     let free = realm.with_mutex { mut r => let was = r.nakopass.signing; r.nakopass.signing = true; !was }
     if !free { fail bsqlite.Error.Busy }
@@ -507,7 +507,7 @@ priv fn check_vault_request(route: Route, req: http.Request, by: Option<Caller>,
 
 /// `by` is who is signed in to Portal, which a vault session doesn't need.
 pub fn answer_vault(route: Route, req: http.Request, by: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_tls.C, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused, sql.Error, std.os.Errno }
+    needs { nako_rs256.Native, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused, sql.Error, std.os.Errno }
 {
     if route is .VaultLock {
         let _ = vault_session(req, realm, site)?
@@ -527,7 +527,7 @@ pub fn answer_vault(route: Route, req: http.Request, by: Option<Caller>, realm: 
 }
 
 /// Does what the route asks, once everything about the request has been checked.
-priv fn use_vault(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { nako_tls.C, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused } {
+priv fn use_vault(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { nako_rs256.Native, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused } {
     // This can hold up the server's main thread, so it gives up after 2 seconds.
     let deadline = std.sys.Clock.now() + 2_000_000_000
     while std.sys.Clock.now() < deadline {

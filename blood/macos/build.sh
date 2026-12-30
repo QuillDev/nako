@@ -11,20 +11,6 @@ export MAC_SDK=${MAC_SDK:-$HOME/.local/share/mac-cross/MacOSX26.1.sdk}
 [[ -d $MAC_SDK ]] || { echo "no macOS SDK at $MAC_SDK" >&2; exit 1; }
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
-# Homebrew's OpenSSL 4.1.1 for macOS 15. Only the static libraries are kept, so the app carries no others.
-sha=5113ce59c9aa7434c1bc3fd30e0c6d8d37454e345d1dba5fbe2d0492a88fc8b9
-export MAC_OPENSSL=${XDG_CACHE_HOME:-$HOME/.cache}/nako-mac-deps/$sha
-if [[ ! -d $MAC_OPENSSL ]]; then
-  curl -fsSL --retry 3 --max-time 300 -H 'Authorization: Bearer QQ==' -o "$work/openssl.tgz" "https://ghcr.io/v2/homebrew/core/openssl/4/blobs/sha256:$sha"
-  echo "$sha  $work/openssl.tgz" | sha256sum -c --quiet
-  mkdir "$work/bottle" "$work/openssl" "$work/openssl/lib"
-  tar xzf "$work/openssl.tgz" -C "$work/bottle" --strip-components 2
-  cp -r "$work/bottle/include" "$work/bottle/LICENSE.txt" "$work/openssl/"
-  cp "$work"/bottle/lib/lib{ssl,crypto}.a "$work/openssl/lib/"
-  mkdir -p "$(dirname "$MAC_OPENSSL")"
-  mv -T "$work/openssl" "$MAC_OPENSSL"
-fi
-
 install -m755 macos/cc.sh "$work/cc"
 contents=$work/Nako.app/Contents
 mkdir -p "$contents/MacOS" "$contents/Resources/fonts"
@@ -32,7 +18,6 @@ SDKROOT=$MAC_SDK BLOOD_CC=$work/cc BLOOD_RELEASE_CC=${BLOOD_RELEASE_CC:-libllvm}
 if llvm-otool -L "$contents/MacOS/Nako" | tail -n +2 | grep -vE '^\s+(/System/|/usr/lib/)'; then echo "unbundled library" >&2; exit 1; fi
 cp desktop/fonts/{*.ttf,*LICENSE.txt} "$contents/Resources/fonts/"
 cp desktop/{nako,antigravity}.png "$contents/Resources/"
-cp "$MAC_OPENSSL/LICENSE.txt" "$contents/Resources/OpenSSL-LICENSE.txt"
 cp macos/Nako.icns "$contents/Resources/"
 # Three numeric components, ordered to the nearest ten seconds.
 ticks=$(( ($(date -u +%s) - 1577836800) / 10 ))

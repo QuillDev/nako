@@ -34,6 +34,7 @@ cat >"$contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$((ticks / 10000)).$((ticks / 100 % 100)).$((ticks % 100))</string>
 <key>NakoVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSMicrophoneUsageDescription</key><string>Nako listens while you talk to it.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

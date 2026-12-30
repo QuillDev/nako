@@ -44,9 +44,9 @@ def run(shared):
         out["create"] = call("/sessions", {"text": "hi"}); out["answer"] = call("/requests/x", {"result": {"choice": "once"}}); out["signed out"] = call("/sessions/ann-chat/stop", {}, None)
         make("ann-chat"); d.execute("update kv set value='admin' where key='portal:role:ann'"); out["role changed"] = call("/sessions/ann-chat/delete", {}); d.execute("update kv set value='user' where key='portal:role:ann'")
         files = lambda who="ann": json.loads(call("/me", None, who)[1])["attachments"]
-        team = {"coworker_access": True, "team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}}; may = [files()]
+        team = {"team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}}; may = [files()]
         for on in (True, False):
-            d.execute("insert or replace into kv values('config:default', ?)", (json.dumps({"slack": {**team, "coworker_access": on}}),)); may += [files(), files("owner")]
+            d.execute("insert or replace into kv values('config:default', ?)", (json.dumps({"slack": team if on else {}}),)); may += [files(), files("owner")]
         d.execute("delete from kv where key='config:default'"); out["files"] = may
         held = {}
         if shared:

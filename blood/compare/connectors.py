@@ -200,7 +200,7 @@ def say(user, channel, text, kind="channel"):
     global count
     count += 1; ts = f"{100 + count}.1"
     socks["slack"].tell({"type": "events_api", "envelope_id": f"e{count}", "payload": {"team_id": "TEAM", "event": {"type": "message", "channel_type": kind, "ts": ts, "user": user, "channel": channel, "text": text}}}); return ts
-config = {"model": {"provider": "openai", "default": "owner-model"}, "slack": {"coworker_access": True, "team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}},
+config = {"model": {"provider": "openai", "default": "owner-model"}, "slack": {"team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}},
   "modules": {"slack": {"enabled": True, "settings": {"my_account": "UOWNER"}}, "discord": {"enabled": True, "settings": {"my_account": OWNER}}}}
 srv = None; finished = False
 try:
@@ -644,7 +644,7 @@ try:
         ("work in a chat of one's own goes on with a new team model", lambda c: c["slack"].update(team_preset="other"), "Steady answer.", ["team-model", "other-model"], False),
         ("new work tools end work in a chat of one's own, and its person is told", lambda c: c["slack"].update(work_tools={"stock": ["search"]}), STOPPED, ["team-model"], False),
         ("so do their own new permissions", lambda c: c["slack"]["people"][0].update(permissions="MIRA-REDUCED"), STOPPED, ["team-model"], False),
-        ("shared work ends once coworker access is off, and the thread is told", lambda c: c["slack"].update(coworker_access=False), STOPPED, ["team-model"], True),
+        ("shared work ends once the team has no default permissions, and the thread is told", lambda c: c["slack"].pop("default_profile"), STOPPED, ["team-model"], True),
     ]):
         tuned(None, shared); asked.clear(); n = len(posts()); count += 1; at = f"{400 + i}.1"
         event(type="message", channel_type="channel", ts=f"{950 + count}.1", user="UMATE", channel="CROOM", text="<@UBOT> zsteady november", thread_ts=at); until("the steady turn", lambda: asked); tuned(change, shared)

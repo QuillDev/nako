@@ -409,7 +409,7 @@ try:
     write("delete from sessions where id='annthread'"); write("delete from kv where key='portal:model_presets'"); [call(f"/api/sessions/{x}/delete", {}) for x in (lead, helper, kid, *kids)]
 
     # Findings handed back for a member's request become a reply in their chat, written by the team's model.
-    team = {"slack": {"coworker_access": True, "team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}}, "modules": {"slack": {"enabled": True, "settings": {"my_account": "UOWNER"}}}, "model": {"provider": "openrouter", "default": "made/up"}}
+    team = {"slack": {"team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}}, "modules": {"slack": {"enabled": True, "settings": {"my_account": "UOWNER"}}}, "model": {"provider": "openrouter", "default": "made/up"}}
     scope = "default:p1e32bf91993e13cc2947093a1c81a0d4"  # Saved scope for this team in the legacy Portal.
     for k, v in {"config:default": json.dumps(team), "portal:model_presets": json.dumps([{"id": "tp", "name": "Team", "pick": {"provider": "openai", "model": "team-model", "effort": "low"}}]), "portal:role:ann": "user", "portal:work-scope:member1": scope}.items(): write("insert or replace into kv values(?, ?)", k, v)
     write("insert into sessions(id, source, user_id, chat_id, started_at, last_activity_at, account_id, profile_name) values('member1', 'portal', 'member', 'thread', 1, 1, 'ann', 'ann')")

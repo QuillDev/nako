@@ -1,6 +1,6 @@
 namespace nako_gateway
 
-priv fn config_with_people(people: str) -> Config fails { Refused } { read_config(TEST_CONFIG.replace("\"slack\":{\"coworker", "\"slack\":{\"people\":$people,\"coworker"))? }
+priv fn config_with_people(people: str) -> Config fails { Refused } { read_config(TEST_CONFIG.replace("{\"slack\":{", "{\"slack\":{\"people\":$people,"))? }
 
 test "a commenter is the person with their email, and a link to the account itself wins" {
     let ann = DriveUser { id: "11", name: "Ann", emails: ["ann@work.test", "Ann@Example.test"] }

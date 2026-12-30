@@ -58,7 +58,7 @@ offline.put_secrets(home, {"ERP_ID": "made-up-id", "ERP_SECRET": "made-up-secret
 # An older connection with a login and a header of its own. Neither may go along with the application's token.
 json.dump({"access_token": "made-up-old-login", "token_type": "Bearer"}, open(home + "/mcp-tokens/erp.json", "w")); json.dump({"issuer": ERP}, open(home + "/mcp-tokens/erp.meta.json", "w"))
 SET = {"api_url": ERP, "session_cookie": "erp-session", "client_id": "ERP_ID", "client_secret": "ERP_SECRET", "sync_enabled": False, "interval_seconds": 15}
-config = {"model": {"provider": "openai", "default": "owner-model"}, "slack": {"coworker_access": True, "team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}},
+config = {"model": {"provider": "openai", "default": "owner-model"}, "slack": {"team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "read"}},
   "mcp_servers": {"erp": {"url": base + "/old-place", "headers": {"Authorization": "Bearer made-up-old-header", "X-Old": "yes"}, "disabled_tools": ["delete"], "deferred": False}, "other": {"url": base + "/other", "deferred": False}},
   "modules": {"slack": {"enabled": True, "settings": {"my_account": "UOWNER"}}, "erp": {"enabled": True, "settings": SET}}}
 def db(q, *a, path=home + "/nako.db"):

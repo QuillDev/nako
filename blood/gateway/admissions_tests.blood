@@ -98,14 +98,14 @@ test "a decision replaces a waiting note, a decline stays quiet, and an approval
         assert left.len() == 1 && left[0].user == "123" && left[0].text.contains("declined")
         assert shown.len() == 0 && portal.messages.len() == 0 && pending_in(data)?.len() == 0
 
-        // Nobody can ask while sharing is off or once blocked, and a waiting note stops too.
+        // Nobody can ask without default team permissions or once blocked, and a waiting note stops too.
         assert request_admission_from(mut data, "slack", "UGAMMA", "g")?
         let note = due_admissions_from(mut data, mut portal, "slack", mut shown, 0)?[0].clone()
         data.values.insert("access:default:slack-blocked", r#"["UGAMMA","UDELTA"]"#)
         assert !admission_current_from(data, note, "TEAM")? && !request_admission_from(mut data, "slack", "UDELTA", "d")?
         data.values.insert("access:default:slack-blocked", r#"["UDELTA"]"#)
         assert admission_current_from(data, note, "TEAM")?
-        data.values.insert("config:default", TEST_CONFIG.replace("\"coworker_access\":true,", ""))
+        data.values.insert("config:default", TEST_CONFIG.replace("\"default_profile\":{\"team\":\"TEAM\",\"permissions\":\"read\"},", ""))
         assert !admission_current_from(data, note, "TEAM")? && !request_admission_from(mut data, "slack", "UEPSILON", "e")?
         assert due_admissions_from(mut data, mut portal, "slack", mut shown, 120_000)?.len() == 0
     }

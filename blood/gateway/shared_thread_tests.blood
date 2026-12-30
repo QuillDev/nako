@@ -18,7 +18,8 @@ priv fn in_order(text: str, parts: Vec<str>) -> bool {
 priv fn sample_shared(mate: str = "ALEX-GRANT", enabled: bool = true) -> Config fails { Refused } {
     let c = read_config(TEST_CONFIG)?
     let people = json_list([json_object(["slack_id", "permissions"], [json_str("UMATE"), json_str(mate)]), json_object(["slack_id", "permissions"], [json_str("UTWO"), json_str("SAM-GRANT")])])
-    let slack = json_with(json_with(json_with(c.slack(), "people", people), "shared_threads", json_strings(["C1"])), "coworker_access", .Bool { value: enabled })
+    let slack = json_with(json_with(c.slack(), "people", people), "shared_threads", json_strings(["C1"]))
+    if !enabled { slack = json_without(slack, ["default_profile"]) }
     Config { root: json_with(c.root, "slack", slack) }
 }
 
@@ -184,7 +185,7 @@ test "a teammate's running work ignores unrelated settings, goes on under change
         for (slack, key, value, shared, model) in [
             (false, "terminal", "{\"timeout\":9}", true, "team-model"), (true, "work_tools", "{\"stock\":[\"search\"]}", true, "team-model"),
             (true, "team_preset", "\"other\"", true, "other-model"), (true, "team_preset", "\"other\"", false, "other-model"),
-            (true, "work_tools", "{\"stock\":[\"search\"]}", false, ""), (true, "coworker_access", "false", true, ""), (true, "coworker_access", "false", false, ""),
+            (true, "work_tools", "{\"stock\":[\"search\"]}", false, ""), (true, "default_profile", "null", true, ""), (true, "default_profile", "null", false, ""),
         ] {
             let live = sample_run(c, "UMATE", "pull november", shared)?
             let changed = Config { root: if slack { json_with(c.root, "slack", json_with(c.slack(), key, parse_json(value)?)) } else { json_with(c.root, key, parse_json(value)?) } }

@@ -95,7 +95,7 @@ priv fn slack_rule() -> Rule {
         opt("draft_channels", record_of("[CG][A-Z0-9]+", draft_rule())),
         opt("instructions_version", .Positive), opt("default_permissions_version", .Positive),
         opt("profile_instructions", .Trimmed { min: 1, max: 8000 }), opt("default_profile", move profile),
-        opt("coworker_access", .Flag), opt("team_invoice_submissions", .Flag),
+        opt("team_invoice_submissions", .Flag),
         opt("work_tools", record_of(WORK_NAME, list_of(pattern(WORK_NAME, WORK_NAME_MOST), 0, NO_LIMIT), WORK_NAME_MOST)),
         opt("work_channels", list_of(pattern("[CG][A-Z0-9]+"), 0, NO_LIMIT)), opt("shared_threads", all_or_list_of(pattern("[CG][A-Z0-9]+"))),
         opt("team_preset", .Trimmed { min: 1, max: NO_LIMIT }), opt("chat_preset", .Trimmed { min: 1, max: NO_LIMIT }),

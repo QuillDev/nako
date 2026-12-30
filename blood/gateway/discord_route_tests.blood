@@ -39,11 +39,11 @@ test "a request for a link code gets no turn and is never logged" {
     }
 }
 
-test "without the owner's opt-in Discord ignores listed and unlisted teammates, and keeps none of their words" {
+test "without default team permissions Discord ignores listed and unlisted teammates, and keeps none of their words" {
     provide { AccessRows.Memory } {
         let data = discord_rows()
         let log = DiscordLog {}
-        data.values.insert("config:default", TEST_CONFIG.replace("\"99999999999999999\"", "\"$D_OWNER\"").replace("\"coworker_access\":true,", ""))
+        data.values.insert("config:default", TEST_CONFIG.replace("\"99999999999999999\"", "\"$D_OWNER\"").replace("\"default_profile\":{\"team\":\"TEAM\",\"permissions\":\"read\"},", ""))
         for user in ["202", "203"] {
             let .AskPlace { m, token, team } = begin_discord_from(data, mut log, "900", D_OWNER, discord_dm(user, "private question"), false)? else { fail Refused { why: "not checked" } }
             assert token == "" && turn_of(place_discord_from(data, mut log, "900", D_OWNER, m, token, team, .Private)?) is .None
@@ -51,7 +51,7 @@ test "without the owner's opt-in Discord ignores listed and unlisted teammates, 
         }
         assert log.events.len() == 2
         for e in log.events { assert e.kind == "decision" && e.text is .None && e.raw is .None }
-        // Once the owner opts in, the listed person gets a turn and the unlisted one still doesn't.
+        // With them, the listed person gets a turn and the unlisted one still doesn't.
         data = discord_rows()
         for c in [("202", true), ("203", false)] {
             let .AskPlace { m, token, team } = begin_discord_from(data, mut log, "900", D_OWNER, discord_dm(c.0, "private question"), false)? else { fail Refused { why: "not checked" } }

@@ -1,6 +1,6 @@
 # Team access
 
-A Portal membership lets someone sign in. A connected chat account identifies them. Neither grants an exception to a permission rule. The [shared workspace](#enable-the-shared-workspace) lets people ask the owner's agent to work on their behalf. It's off by default.
+A Portal membership lets someone sign in. A connected chat account identifies them. Neither grants an exception to a permission rule. The [shared workspace](#set-up-the-shared-workspace) lets people ask the owner's agent to work on their behalf. It's on once the team has default permissions.
 
 ## Invite and connect people
 
@@ -14,16 +14,15 @@ To connect an admitted identity, DM `!link` to Nako on that platform. Enter the 
 
 Owner access needs **My account** to match the verified platform ID, which must also be in `slack-admins` or `discord-owners` and, if the platform user list is nonempty, there too. Choosing the account or turning the module on adds it. Owner tools can be available in channels. In Slack, the owner can also run commands in channels, using `!model` in threads because the registered `/model` slash command only works in a DM; in Discord, commands are one-on-one only. Everyone in a channel can read a thread reply.
 
-## Enable the shared workspace
+## Set up the shared workspace
 
-**Only enable this for people you trust. Permission prompts are not isolation.** This affects current and future admitted members across Portal, Slack and Discord, including Portal admins. The model can use the owner's tools, logins, files, networked terminal, browser, skills, background jobs and private history. A mistake or prompt injection could expose data or act as the owner. Host administrators can read stored data. Review the accounts, providers, prompts and audiences first.
+**Only let in people you trust. Permission prompts are not isolation.** This affects current and future admitted members across Portal, Slack and Discord, including Portal admins. The model can use the owner's tools, logins, files, networked terminal, browser, skills, background jobs and private history. A mistake or prompt injection could expose data or act as the owner. Host administrators can read stored data. Review the accounts, providers, prompts and audiences first.
 
 Configure a default profile and a shared model preset for Portal. Choose a specific built-in OpenAI, OpenAI Codex, Anthropic or Gemini model, not a proxy or automatic router. The preset selects the model, not its instructions. Replace the example team and preset IDs with your own. The settings live under `slack` even when you use Portal.
 
 ```sh
 nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Help with ordinary work across our shared resources."}' --profile default
 nako config set slack.team_preset 'shared-model-id' --profile default
-nako config set slack.coworker_access true --profile default
 ```
 
 Set `slack.chat_preset` to a preset ID to use a different model in Slack chats only. Portal and Discord keep `slack.team_preset`.
@@ -38,7 +37,7 @@ Put what applies only to the owner's own requests in `OWNER.md` next to `SOUL.md
 
 Teammates in the shared workspace can save secrets of their own in Portal → Settings → Secrets. They are encrypted in that member's own vault, apart from the owner's. Nako lends them only to that member's own turns, in Portal or from their connected Slack account, as `MY_<NAME>` in commands and code, and hides the values in output. Other teammates can't list or use them, and the owner's Secrets page doesn't show them. A host administrator can still read them. Saving the first one starts that member's chats fresh. Revoking the member deletes them.
 
-Set `slack.coworker_access` back to `false` to stop new shared requests. That doesn't undo actions, jobs or disclosures.
+There is no separate switch. To stop someone, revoke their access. That doesn't undo actions, jobs or disclosures.
 
 ## Set permissions
 

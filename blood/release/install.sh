@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Installs the newest Blood release and restarts Nako on it. If it doesn't come up, the release before it comes back.
+# On a machine without Nako it also writes the settings, starts Nako and prints the link to sign in with.
 # --check prints the newest version and changes nothing.
 # Once $root/slots exists, an update starts the new server beside the old one, which hands over and stops by itself.
 set -euo pipefail
@@ -8,6 +9,8 @@ repo=https://github.com/QuillDev/nako/releases/download/blood-nightly
 from=${NAKO_RELEASE_URL:-$repo}
 root=${XDG_DATA_HOME:-$HOME/.local/share}/nako/blood
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+settings=${XDG_CONFIG_HOME:-$HOME/.config}/nako/server.env
+home=$HOME/.nako-bun
 health=${NAKO_HEALTH_URL:-http://127.0.0.1:8797/api/health}
 say() { printf 'nako: %s\n' "$*"; }
 die() { printf 'nako: %s\n' "$*" >&2; exit 1; }
@@ -24,10 +27,12 @@ if [[ ${1:-} == --check ]]; then echo "$version"; exit 0; fi
 mkdir -p "$root/releases" "$units"
 exec 9>"$root/install.lock"; flock -n 9 || die "another update is running"
 old=; [[ -L $root/current ]] && old=$(readlink -f "$root/current")
+# An older Nako's data is left for its owner to switch over.
+first=; [[ -e $settings || -e $home || -e $HOME/.nako/nako-portal || -e $root/slots ]] || first=1
 stage=
 download() {
   dest=$root/releases/$version
-  [[ $old == "$dest" ]] && { say "already on $version"; exit 0; }
+  [[ $old == "$dest" && -z $first ]] && { say "already on $version"; exit 0; }
   [[ -d $dest ]] && return 0
   if [[ -z ${stage:-} ]]; then stage=$(mktemp -d "$root/releases/.install.XXXXXX"); trap 'rm -rf "$stage"' EXIT; fi
   file=nako-blood-$version.tar.gz
@@ -125,6 +130,33 @@ prune() {
     rm -rf -- "$dir"
   done
 }
+set_up() {
+  mkdir -p "$(dirname "$settings")" "$home"
+  cat >"$settings" <<END
+NAKO_BLOOD_DB=$home/state.db
+NAKO_BLOOD_PORT=8797
+NAKO_BLOOD_LOCAL_PORT=8798
+NAKO_BLOOD_TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+NAKO_BLOOD_ORIGIN=http://localhost:8797
+NAKO_BLOOD_HTTPS=1
+NAKO_BLOOD_BACKGROUND=1
+NAKO_BLOOD_CRON=1
+END
+  use "$dest"
+  systemctl --user reset-failed nako-front.service nako-server.service 2>/dev/null || true
+  systemctl --user enable -q --now nako-server.socket nako-server.service && healthy ||
+    die "$version didn't start. See why with: journalctl --user -u nako-server"
+  say "installed $version and started it"
+  # Without this, Nako stops when its user logs out and waits for a login after a reboot.
+  loginctl --no-ask-password enable-linger 2>/dev/null ||
+    say "to keep Nako running after you log out, run: sudo loginctl enable-linger $(id -un)"
+  if [[ -n ${SSH_CONNECTION:-} ]]; then
+    say "to open it from your own computer, run this there first: ssh -L 8797:localhost:8797 $(id -un)@<this machine>"
+  fi
+  say "open this link to make your passkey and sign in (it works once, for an hour):"
+  cat "$home/setup-link-blood"
+}
+if [[ -n $first ]]; then set_up; exit 0; fi
 if [[ -d $root/slots ]]; then update_rolling; prune; exit 0; fi
 running=; systemctl --user -q is-active nako-server.service && running=1
 use "$dest"

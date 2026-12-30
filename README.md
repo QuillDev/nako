@@ -26,11 +26,20 @@ irm https://nako.bot/install.ps1 | iex
 
 Installs Nako, adds a Start menu shortcut, and opens it. Future updates happen automatically inside the app.
 
-### macOS, Android, and Linux
+### Linux server and web app (x64)
+
+Run this as the user Nako should run as. It needs systemd:
+
+```bash
+curl -fsSL https://nako.bot/install.sh | bash
+```
+
+Installs Nako, starts it, and prints a link to make your passkey and sign in. Then connect an AI provider under Settings > Models.
+
+### macOS and Android
 
 - **macOS (Apple Silicon):** Download `Nako-Mac.zip` from the [macOS nightly release](https://github.com/QuillDev/nako/releases/tag/blood-macos-nightly). The app checks for updates on its own.
 - **Android:** Grab the APK from the [Android nightly release](https://github.com/QuillDev/nako/releases/tag/blood-android-nightly). Updates automatically.
-- **Web & Linux server:** Open the web app hosted by your Nako server, or download the [Linux server release](https://github.com/QuillDev/nako/releases/tag/blood-nightly). For building and running locally, see [Development](docs/development.md).
 
 ## Guides
 

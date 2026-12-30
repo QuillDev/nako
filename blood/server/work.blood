@@ -23,15 +23,14 @@ priv struct WorkTicket { account: str, proof: Proof }
 priv enum WorkStep {
     Begin { ticket: WorkTicket, service: str, products: Vec<str>, launch: bool },
     Leave { service: str, launch: str, cookie: Option<str> },
-    Page { flow: WorkFlow, browser: WorkBrowser, registered: bool },
+    Page { flow: WorkFlow, browser: WorkBrowser },
     Return { service: str, state: str, nonce: str, cookie: Option<str> },
     /// `next` is "" when only the checks matter.
     Commit { flow: WorkFlow, next: str },
     Chat { ticket: WorkTicket, home: str, revision: str },
 }
 
-/// `client` is the ERP client this Portal registered before, or "".
-priv enum WorkTold { Flow { flow: WorkFlow, client: str }, Go { place: str }, Done, Chat { session: str }, No { status: u16, message: str } }
+priv enum WorkTold { Flow { flow: WorkFlow }, Go { place: str }, Done, Chat { session: str }, No { status: u16, message: str } }
 
 pub struct WorkDesk { catalogs: Vec<ErpCatalog>, priv tickets: Map<u64, WorkTicket>, priv flows: Map<str, WorkFlow>, priv steps: Vec<(u64, WorkStep)>, priv told: Map<u64, WorkTold>, priv last: u64 }
 
@@ -75,7 +74,7 @@ priv struct WorkLink { url: str }
 @derive(std.Json)
 priv struct WorkChat { session: str }
 
-pub fn is_work_route(route: Route) -> bool { route is .Services | .StartService | .StartGoogle | .GoogleChat | .ConnectGithub | .ConnectApplication | .DisconnectService | .ErpCallback | .GoogleCallback }
+pub fn is_work_route(route: Route) -> bool { route is .Services | .StartService | .StartGoogle | .GoogleChat | .ConnectGithub | .ConnectApplication | .DisconnectService | .GoogleCallback }
 
 priv fn work_broke() -> Refused { Refused { status: 500, message: "The connected account couldn't be read or changed" } }
 
@@ -145,7 +144,7 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
             }
             // A newer attempt cancels even one whose code is being exchanged.
             realm.with_mutex { mut r => r.work.flows.retain { _, f => f.expires > now }; r.work.flows.insert("${flow.account}:${flow.service}", flow.clone()) }
-            .Flow { flow, client: "" }
+            .Flow { flow }
         }
         .Leave { service, launch, cookie } => {
             let flow = find_flow(realm, service, { f => f.launch == launch }) ?? return failed
@@ -156,11 +155,9 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
             if !logged_in(login, flow.account)? { return failed }
             flow.launch = ""
             realm.with_mutex { mut r => r.work.flows.insert("${flow.account}:${flow.service}", flow.clone()) }
-            let known = if service == "erp" { std.json.decode<str>(PortalStore.meta("erp-client:${work_callback(site, service)}")? ?? "\"\"") ?? "" } else { "" }
-            .Flow { flow, client: known }
+            .Flow { flow }
         }
-        .Page { flow, browser, registered } => {
-            if registered { PortalStore.set_meta("erp-client:${work_callback(site, flow.service)}", std.json.encode(browser.client_id))? }
+        .Page { flow, browser } => {
             if !flow_holds(realm, flow)? || !logged_in(browser.login, flow.account)? { return failed }
             let next = flow.clone()
             next.browser = .Some(browser.clone())
@@ -177,7 +174,7 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
             let used = flow.clone()
             used.browser = .Some(WorkBrowser { state: "", ..browser })
             realm.with_mutex { mut r => r.work.flows.insert("${flow.account}:${flow.service}", used.clone()) }
-            .Flow { flow, client: "" }
+            .Flow { flow }
         }
         .Commit { flow, next } => {
             let held = flow_holds(realm, flow)?
@@ -414,41 +411,27 @@ priv fn answer_return(service: str, req: http.Request, realm: std.sync.Shared<st
     let back = work_callback(site, service)
     let launch = query_value(req, "launch") ?? ""
     if launch != "" {
-        let (flow, client) = match ask_step(realm, .Leave { service: service.clone(), launch, cookie: cookie.clone() })? { .Flow { flow, client } => (flow.clone(), client.clone()), .Go { place } => return go_to(place), _ => return go_to(WORK_FAILED) }
+        let flow = match ask_step(realm, .Leave { service: service.clone(), launch, cookie: cookie.clone() })? { .Flow { flow } => flow.clone(), .Go { place } => return go_to(place), _ => return go_to(WORK_FAILED) }
         let state = new_uuid()?
-        let registered = service == "erp" && client == ""
-        let (page, verifier) = if service == "google" {
-            let google = google_client(site, work_state(site, flow.account, service)?.config, back)?
-            client = google.id.clone()
-            google_page(google, back, state, flow.products)?
-        } else {
-            let h = erp_home(work_state(site, flow.account, service)?.config)?
-            if registered { client = register_erp(site.reach, h, back)? }
-            erp_page(h, client, back, state)?
-        }
+        let google = google_client(site, work_state(site, flow.account, service)?.config, back)?
+        let (page, verifier) = google_page(google, back, state, flow.products)?
         let nonce = new_uuid()?
-        let browser = WorkBrowser { login: cookie ?? "", nonce: nonce.clone(), state, client_id: client, verifier }
-        if !(ask_step(realm, .Page { flow, browser, registered })? is .Done) { return go_to(WORK_FAILED) }
+        let browser = WorkBrowser { login: cookie ?? "", nonce: nonce.clone(), state, client_id: google.id.clone(), verifier }
+        if !(ask_step(realm, .Page { flow, browser })? is .Done) { return go_to(WORK_FAILED) }
         // The Portal's own cookie isn't sent on the way back, so this one ties the return to this browser.
         return work_cookie(go_to(page), service, nonce, 600)
     }
     let nonce = http.Cookie.get(req.header("Cookie") ?? "", "__Host-work-$service") ?? ""
-    let .Flow { flow, .. } = ask_step(realm, .Return { service: service.clone(), state: query_value(req, "state") ?? "", nonce, cookie })? else { return go_to(WORK_FAILED) }
+    let .Flow { flow } = ask_step(realm, .Return { service: service.clone(), state: query_value(req, "state") ?? "", nonce, cookie })? else { return go_to(WORK_FAILED) }
     let browser = flow.browser.clone() ?? fail LoginRefused {}
     let code = query_value(req, "code") ?? ""
     let issuer = query_value(req, "iss")
     if code == "" || query_value(req, "error").is_some() { return go_to(WORK_FAILED) }
     let exchange = Exchange.Code { code, back: back.clone(), verifier: browser.verifier.clone() }
-    let login = if service == "google" {
-        if issuer is .Some(from) && from != "https://accounts.google.com" { return go_to(WORK_FAILED) }
-        let google = google_client(site, work_state(site, flow.account, service)?.config, back)?
-        if google.id != browser.client_id { return go_to(WORK_FAILED) }
-        google_login(site.reach, google, flow.products, .Some(true), .Some(2), exchange)?
-    } else {
-        let h = erp_home(work_state(site, flow.account, service)?.config)?
-        if issuer != Option<str>.Some(h.origin.clone()) { return go_to(WORK_FAILED) }
-        erp_login(site.reach, h, browser.client_id, exchange)?
-    }
+    if issuer is .Some(from) && from != "https://accounts.google.com" { return go_to(WORK_FAILED) }
+    let google = google_client(site, work_state(site, flow.account, service)?.config, back)?
+    if google.id != browser.client_id { return go_to(WORK_FAILED) }
+    let login = google_login(site.reach, google, flow.products, .Some(true), .Some(2), exchange)?
     switch_work(realm, site, flow, .Some(login))?
     work_cookie(go_to("/?services=connected"), service, "", 0)
 }
@@ -460,7 +443,7 @@ priv fn read_service(req: http.Request) -> str fails { Refused } {
 }
 
 priv fn begin_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: WorkTicket, service: str, products: Vec<str>, launch: bool) -> WorkFlow needs { std.sys.Clock } fails { Refused, ServiceDown } {
-    match ask_step(realm, .Begin { ticket: ticket.clone(), service: service.clone(), products: products.clone(), launch })? { .Flow { flow, .. } => flow.clone(), _ => fail ServiceDown {} }
+    match ask_step(realm, .Begin { ticket: ticket.clone(), service: service.clone(), products: products.clone(), launch })? { .Flow { flow } => flow.clone(), _ => fail ServiceDown {} }
 }
 
 priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
@@ -480,7 +463,7 @@ priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm:
 pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
     needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
 {
-    if route is .ErpCallback | .GoogleCallback { return (try answer_return(if route is .ErpCallback { "erp" } else { "google" }, req, realm, site)).ok() ?? go_to(WORK_FAILED) }
+    if route is .GoogleCallback { return (try answer_return("google", req, realm, site)).ok() ?? go_to(WORK_FAILED) }
     let ticket = realm.with_mutex({ mut r => r.work.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     // Neither message says what was wrong, since the reason could hold what was typed.
     if route is .ConnectGithub | .ConnectApplication {
@@ -501,8 +484,7 @@ pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.syn
             .StartService => {
                 let service = read_service(req)?
                 if service == "google" { fail refuse("Update your Portal client before connecting Google.") }
-                if service != "erp" { fail refuse("GitHub requires a personal access token.") }
-                json_reply(WorkLink { url: "${work_callback(site, service)}?launch=${begin_work(realm, ticket, service, [], true)?.launch}" })
+                fail refuse(if service == "erp" { "Update your Portal client before connecting the ERP." } else { "GitHub requires a personal access token." })
             }
             .StartGoogle => {
                 let products = read_body<GoogleAccess>(req, "Invalid request body")?.products

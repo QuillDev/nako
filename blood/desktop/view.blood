@@ -608,7 +608,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Theme } {
         draw_hints(s, mut v)
         draw_picker(s, mut v)
         draw_model_menu(s, mut v)
-        draw_service_menu(s, mut v)
         draw_context_menu(s, mut v)
         draw_jobs(s, mut v)
         draw_load(s, mut v)

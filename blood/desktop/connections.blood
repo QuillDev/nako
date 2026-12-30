@@ -37,13 +37,9 @@ pub enum ServiceDialog {
 
 pub enum ServiceOp {
     Open(ServiceDialog),
-    /// Starts a browser sign-in for a service that needs nothing else first.
-    Start(str),
     NewGoogleChat,
     Product(str),
     Explain,
-    Menu { x: f32, y: f32 },
-    CloseMenu,
     Submit,
 }
 
@@ -130,7 +126,6 @@ pub fn act_service(mut s: State, move op: ServiceOp) needs { std.sys.Clock } {
             s.set.unfolded = ""
             s.modal = .Service(d)
         },
-        .Start(service) => send(mut s, service, "/api/me/services/start", "{\"service\":${std.json.encode<str>(service)}}", "open", "Couldn’t start sign-in. Try again."),
         .NewGoogleChat => send(mut s, "google", "/api/me/services/google/chat", "{}", "chat", "Couldn’t start a private Google chat. Try again."),
         .Product(product) => if s.modal is .Service(.Google { products, expanded }) {
             let next = products.clone()
@@ -138,8 +133,6 @@ pub fn act_service(mut s: State, move op: ServiceOp) needs { std.sys.Clock } {
             s.modal = .Service(.Google { products: next, expanded })
         },
         .Explain => if s.modal is .Service(.Google { products, expanded }) { s.modal = .Service(.Google { products: products.clone(), expanded: !expanded }) },
-        .Menu { x, y } => { s.set.menu_x = x; s.set.menu_y = y; s.set.unfolded = "erp" },
-        .CloseMenu => s.set.unfolded = "",
         .Submit => submit_service(mut s),
     }
 }
@@ -248,16 +241,7 @@ priv fn service_action(s: State, mut v: ui.View<Msg>, a: WorkAccount) needs { Th
     let label: str = if a.status == "reconnect" { "Reconnect" } else { "Connect" }
     if a.service == "github" { small_button(mut v, "action", label, free, .Service(.Open(.Github))); return }
     if a.service == "google" { small_button(mut v, "action", label, free, .Service(.Open(.Google { products: a.products.clone(), expanded: false }))); return }
-    // One pill with two halves: sign in, and the other ways to.
-    v.row("split", ui.Box { w: .Hug, h: .Fixed(24.0), style: v.style(ui.Style { bg: button_ink(BUTTON, BG, free), radius: 12.0, clip_children: true }) }) { mut v =>
-        let half = v.style(ui.Style { pad: ui.Insets.xy(11.0, 0.0), hover_bg: if free { lit_button(BUTTON) } else { .None }, pressed_bg: if free { held_button(BUTTON) } else { .None } })
-        v.row("connect", ui.Box { w: .Hug, h: .Fill, align: .Center, style: half }) { mut v =>
-            if free { v.on_click(.Service(.Start(a.service.clone()))) }
-            v.text("text", label, v.style(ui.Style { color: button_ink(TEXT, BG, free), font: ui.Font.sized(11.0, SANS_MEDIUM) }))
-        }
-        let look = ui.Style { focus_look: .Button, hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON) }
-        nako.ui.press_at(mut v, "more", "Other ERP sign-in options", ui.Box { w: .Fixed(32.0), h: .Fixed(24.0), align: .Center, justify: .Center }, look, free, { r => Msg.Service(.Menu { x: r.x + r.w, y: r.y + r.h + 5.0 }) }) { mut v => icon_in(s, mut v, "icon", "chevron_down", 14.0, 1.0) }
-    }
+    small_button(mut v, "action", label, free, .Service(.Open(.Application)))
 }
 
 pub fn draw_connections(s: State, mut v: ui.View<Msg>) needs { Theme } {
@@ -296,15 +280,6 @@ pub fn draw_connections(s: State, mut v: ui.View<Msg>) needs { Theme } {
         if s.set.error.len() > 0 && s.modal is .None { v.col("failed", ui.Box {}) { mut v => problem(s, mut v, s.set.error) } }
     }
 }
-
-/// The menu beside the ERP button.
-pub fn draw_service_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    if s.tab != "connections" || s.set.unfolded != "erp" { return }
-    overlay(mut v, "service-menu", FLOAT, 0.0, s.set.menu_x - 190.0, s.set.menu_y, 190.0, .Service(.CloseMenu)) { mut v =>
-        v.col("rows", ui.Box { pad: ui.Insets.all(4.0) }) { mut v => menu_item(s, mut v, "app", "key_round", "Use app credentials", TEXT, .Service(.Open(.Application))) }
-    }
-}
-
 
 /// The box for a token, code or secret, shown as dots.
 priv fn hidden_field(s: State, mut v: ui.View<Msg>, hint: str) needs { Theme } {

@@ -23,12 +23,12 @@ pub enum Route {
     VaultLogins, SaveLogin, LoginSecret, LoginCode, RemoveLogin, ImportLogins, AgentPasskeys, SaveAgentPasskey, AssertPasskey, ProofOptions, ProvenSave, ProvenAssert, RemoveAgentPasskey,
     MasterStatus, SetMaster, VaultUnlock, VaultLock, VaultSave, VaultAssert, VaultSuggestions, VaultFill,
     Users, UserPrompt, InviteUser, ChangeRole, RevokeUser, ConnectUser, DisconnectUser, MyConnections, ClaimConnection, DisconnectMe,
-    Services, StartService, StartGoogle, GoogleChat, ConnectGithub, ConnectApplication, DisconnectService, ErpCallback, GoogleCallback,
+    Services, StartService, StartGoogle, GoogleChat, ConnectGithub, ConnectApplication, DisconnectService, GoogleCallback,
     WakeStream, WakeTest, ReportWake, CommentWatches, AddCommentWatch, RemoveCommentWatch, PushKey, Release, StartRelease, RestartState, Restart,
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 222] = [
+priv const ROUTES: [(http.Method, str, Route); 221] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -225,7 +225,6 @@ priv const ROUTES: [(http.Method, str, Route); 222] = [
     (.Post, "/api/me/services/github", .ConnectGithub),
     (.Post, "/api/me/services/application", .ConnectApplication),
     (.Post, "/api/me/services/disconnect", .DisconnectService),
-    (.Get, "/api/me/services/callback/erp", .ErpCallback),
     (.Get, "/api/me/services/callback/google", .GoogleCallback),
     (.Get, "/api/wake/stream", .WakeStream),
     (.Post, "/api/wake/test", .WakeTest),
@@ -569,7 +568,7 @@ pub fn answer_waiting(f: FileWait, realm: std.sync.Shared<std.sync.Mutex<Realm>>
 }
 
 /// Whether a route may change something, here or in another program. These GETs do too.
-priv fn changes(at: u64) -> bool { !(ROUTES[at].0 is .Get) || ROUTES[at].2 is .SiteLink | .SiteCheck | .DesktopSession | .McpCallback | .ErpCallback | .GoogleCallback }
+priv fn changes(at: u64) -> bool { !(ROUTES[at].0 is .Get) || ROUTES[at].2 is .SiteLink | .SiteCheck | .DesktopSession | .McpCallback | .GoogleCallback }
 
 pub fn route_of(meta: http.RequestMeta) -> Route { ROUTES[meta.route_id.to_u64()].2 }
 
@@ -579,7 +578,7 @@ priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_s
 /// What a worker route needs settled before it leaves the main thread.
 priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     // Another site sends the browser here, so the sign-in's one-time state is the check.
-    if route is .McpCallback | .ErpCallback | .GoogleCallback { return }
+    if route is .McpCallback | .GoogleCallback { return }
     // GitHub signs what it sends, which the worker checks.
     if route is .ReviewEvent { return }
     // Without a desktop's token these are checked and answered on the main thread, see `answer_waiting`.

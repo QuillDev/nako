@@ -169,15 +169,6 @@ priv fn github_login(reach: nako_agent.model.Reach, access: str) -> WorkLogin
     WorkLogin { id: "${work_count(said.body, "id")?}", label: "@${work_text(said.body, "login")?}", access: access.clone(), expires }
 }
 
-priv fn register_erp(reach: nako_agent.model.Reach, h: ErpHome, back: str) -> str
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
-{
-    let body = "{\"client_name\":\"Nako\",\"redirect_uris\":[${std.json.encode(back)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
-    let id = nako_agent.text.trim(work_text(ask_erp_login(reach, h, "${erp_mcp(h)}/oauth/register", [], .Some(("application/json", body)))?.body, "client_id")?)
-    if id == "" || id.len() > 4096 { fail ServiceDown {} }
-    id
-}
-
 /// Who an ERP token belongs to. With `personal`, also the ERP's exact rotation time when it gives one.
 priv fn erp_identity(reach: nako_agent.model.Reach, h: ErpHome, access: str, expires: i64, personal: bool) -> (str, str, i64)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
@@ -277,10 +268,6 @@ priv fn sign_in_page(base: str, fields: Vec<(str, str)>) -> (str, str) needs { s
     all.push(("code_challenge_method", "S256"))
     all.push(("code_challenge", b64url(std.crypto.sha256(std.bytes.of_str(verifier)))))
     ("$base?${work_form(all).1}", verifier)
-}
-
-priv fn erp_page(h: ErpHome, client: str, back: str, state: str) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
-    sign_in_page("${erp_mcp(h)}/oauth/authorize", [("client_id", client.clone()), ("redirect_uri", back.clone()), ("state", state.clone()), ("resource", erp_mcp(h))])?
 }
 
 priv fn google_page(client: GoogleClient, back: str, state: str, products: Vec<str>) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {

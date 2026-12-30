@@ -15,14 +15,17 @@ priv struct WorkApplication { @std.Json(rename: "clientId") client_id: str, @std
 @derive(std.Json)
 priv struct GoogleGrant { products: Vec<str>, @std.Json(omit_empty: true) write: Option<bool>, @std.Json(omit_empty: true) disclosure: Option<i64>, domain: str }
 
+@derive(std.Json)
+priv struct OwnSecrets { id: str, secret: str }
+
 /// Saved in the member's vault in the TypeScript's own shape, since both servers read it. `expires` is in milliseconds.
 @derive(std.Json)
 priv struct WorkLogin {
     label: str, id: str, @std.Json(rename: "clientId", omit_empty: true) client_id: Option<str> = .None,
     access: str, expires: Option<i64>, @std.Json(omit_empty: true) refresh: Option<str> = .None,
     @std.Json(omit_empty: true) application: Option<WorkApplication> = .None, @std.Json(omit_empty: true) google: Option<GoogleGrant> = .None,
-    /// The member's own secret that holds the application's. Its value is read at each sign-in and never copied here.
-    @std.Json(omit_empty: true) secret: Option<str> = .None,
+    /// Which of the member's own secrets hold the application's ID and secret. Both are read at each sign-in and never copied here.
+    @std.Json(omit_empty: true) secrets: Option<OwnSecrets> = .None,
 }
 
 priv struct GoogleClient { id: str, secret: str, redirects: Vec<str>, domains: Vec<str> }

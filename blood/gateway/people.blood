@@ -14,13 +14,16 @@ pub struct Profile {
     pub json: std.json.Value,
 }
 
-pub struct WorkAccounts { pub github: Option<str>, pub erp: Option<str>, pub google: Option<str> }
+pub struct WorkAccounts { pub github: Option<str>, pub erp: Option<str>, pub google: Option<str>, pub secrets: Option<str> = .None }
 
 pub fn WorkAccounts.none() -> WorkAccounts { WorkAccounts { github: .None, erp: .None, google: .None } }
 
 pub fn WorkAccounts.scope(a: WorkAccounts) -> str {
-    if a.github is .None && a.erp is .None && a.google is .None { return "" }
-    sha256_hex(json_list([json_opt(a.github), json_opt(a.erp), json_opt(a.google)]).encode())
+    if a.github is .None && a.erp is .None && a.google is .None && a.secrets is .None { return "" }
+    let all: Vec<std.json.Value> = [json_opt(a.github), json_opt(a.erp), json_opt(a.google)]
+    // Left out without any, so chats from before secrets existed keep their scope.
+    if a.secrets is .Some(_) { all.push(json_opt(a.secrets)) }
+    sha256_hex(json_list(all).encode())
 }
 
 priv fn default_profile(c: Config) -> Option<Profile> {

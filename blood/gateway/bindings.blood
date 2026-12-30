@@ -92,7 +92,7 @@ pub fn work_accounts(account: str) -> WorkAccounts needs { sql.Db } fails { sql.
 }
 
 priv fn accounts_from(data: AccessData, account: str) -> WorkAccounts needs { AccessRows } fails { sql.Error, Refused } {
-    WorkAccounts { github: revision_from(data, account, "github")?, erp: revision_from(data, account, "erp")?, google: revision_from(data, account, "google")? }
+    WorkAccounts { github: revision_from(data, account, "github")?, erp: revision_from(data, account, "erp")?, google: revision_from(data, account, "google")?, secrets: revision_from(data, account, "secrets")? }
 }
 
 /// Self-service links must agree with the owner's own assignments in both directions.

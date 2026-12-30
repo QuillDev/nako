@@ -36,6 +36,8 @@ Workspace requests use the owner's configured model. Review the shared voice abo
 
 Put what applies only to the owner's own requests in `OWNER.md` next to `SOUL.md`. It joins a chat when the owner talks, including shared threads, where it stays in the history for everyone's later turns. Keep anything teammates shouldn't learn out of it. Owner slash commands, vault secret requests and reveals, and dedicated browser sign-in tools aren't available to teammates.
 
+Teammates in the shared workspace can save secrets of their own in Portal → Settings → Secrets. They are encrypted in that member's own vault, apart from the owner's. Nako lends them only to that member's own turns, in Portal or from their connected Slack account, as `MY_<NAME>` in commands and code, and hides the values in output. Other teammates can't list or use them, and the owner's Secrets page doesn't show them. A host administrator can still read them. Saving the first one starts that member's chats fresh. Revoking the member deletes them.
+
 Set `slack.coworker_access` back to `false` to stop new shared requests. That doesn't undo actions, jobs or disclosures.
 
 ## Set permissions

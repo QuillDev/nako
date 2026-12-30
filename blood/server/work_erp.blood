@@ -26,6 +26,17 @@ priv fn lend_login(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, s
     .Some(nako_agent.tools.HeldLogin { access: login.access.clone(), id: login.id.clone(), label: login.label.clone(), expires: login.expires, scopes })
 }
 
+/// The secrets the sender saved for themselves. None once their turn may not go on.
+priv fn lend_secrets(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.vault.Secret>
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState }
+{
+    let .Some(w) = ctx.work else { return [] }
+    if w.account == "" || !w.secrets || !nako_gateway.turn_may_work(calls, ctx) { return [] }
+    let state = work_state(site, w.account, "secrets") ?? return []
+    if !state.member { return [] }
+    nako_agent.vault.read_values(own_vault(state.home)) ?? []
+}
+
 /// Forgets a login its service turned down. A late refusal never touches a newer login or a renewed token.
 priv fn reject_login(site: Site, account: str, service: str, revision: str, token: str) needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ServiceDown } {
     if site.read_only { return }

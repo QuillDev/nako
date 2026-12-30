@@ -9,10 +9,11 @@ priv const MIC_NS: u64 = 20_000_000
 /// Sounds that may wait behind the one playing. More are dropped, so the call never lags behind.
 priv const MOST_WAITING: u64 = 3
 
-priv fn run_call(id: u64, asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process, nako.native.Mobile } fails { Refused } {
+priv fn run_call(id: u64, asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process, nako.native.Mobile, nako.native.Talk } fails { Refused } {
     let stream = try { nako.native.Duplex.open()? } catch {
         why => fail Refused { message: match why {
             .Unavailable => "Calls aren't available on this device yet.",
+            .Denied => "Allow the microphone for Nako in System Settings, under Privacy & Security.",
             .Input => "Could not start microphone input.",
             .Output => "Could not start speaker output.",
         } },
@@ -33,7 +34,7 @@ priv fn run_call(id: u64, asks: std.sync.Channel<CallAsk>, heard: std.sync.Chann
     }
 }
 
-pub fn answer_calls(asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process, nako.native.Mobile } {
+pub fn answer_calls(asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process, nako.native.Mobile, nako.native.Talk } {
     while (try asks.recv()).ok() is .Some(ask) {
         let .Start { id } = ask else { continue }
         let _ = try { run_call(id, asks, heard)? } catch { Refused { message } => { let _ = heard.send(Heard.Lost { id, error: message }) } }

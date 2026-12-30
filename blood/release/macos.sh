@@ -15,7 +15,7 @@ case $2 in
     keys=$(mktemp -d); trap 'rm -rf "$keys"' EXIT
     printf '%s\n' "$NAKO_MACOS_DEVELOPER_ID_KEY" >"$keys/key.pem"
     printf '%s\n' "$NAKO_MACOS_DEVELOPER_ID_CERT" >"$keys/cert.pem"
-    rcodesign sign --pem-file "$keys/key.pem" --pem-file "$keys/cert.pem" --code-signature-flags runtime "$work/Nako.app" ;;
+    rcodesign sign --pem-file "$keys/key.pem" --pem-file "$keys/cert.pem" --code-signature-flags runtime --entitlements-xml-file macos/entitlements.plist "$work/Nako.app" ;;
   --stage)
     bash macos/build.sh "$version" "$work"
     nako secret run NAKO_MACOS_DEVELOPER_ID_CERT -- nako secret run NAKO_MACOS_DEVELOPER_ID_KEY -- bash release/macos.sh "$version" --sign "$work"

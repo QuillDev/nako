@@ -114,9 +114,8 @@ priv fn ranked(at: nako_sqlite.Scratch, s: Search, wanted: str, channels: Vec<st
     let logs: Vec<str> = []
     for c in ["slack", "discord", "github"] { if channels.contains(c) && s.sources.contains(quoted(c)) { logs.push(quoted(c)) } }
     if logs.len() > 0 {
-        do_all(at, "CREATE VIRTUAL TABLE temp.event_fts USING fts5(text, tokenize='porter unicode61')")?
-        do_all(at, "INSERT INTO event_fts(rowid, text) SELECT rid, text FROM context_event WHERE channel IN (${std.text.join(logs, ", ")})")?
-        queries.push(RANKED.replace("@from", "event_fts").replace("@view", "context_event").replace("@weights", "event_fts").replace("@fts", "event_fts").replace("@column", "0"))
+        let view = "(SELECT * FROM context_event WHERE channel IN (${std.text.join(logs, ", ")}))"
+        queries.push(RANKED.replace("@from", "${s.db}.platform_events_fts").replace("@view", view).replace("@weights", "platform_events_fts").replace("@fts", "platform_events_fts").replace("@column", "0"))
     }
     if channels.contains("doc") && s.docs.len() > 0 { queries.push(RANKED.replace("@from", "${s.docs}.chunks_fts").replace("@view", "context_doc").replace("@weights", "chunks_fts, 4.0, 2.0, 3.0, 1.0").replace("@fts", "chunks_fts").replace("@column", "3")) }
     for q in queries {

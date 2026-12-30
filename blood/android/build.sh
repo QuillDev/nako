@@ -23,21 +23,20 @@ mkdir -p "$cache" dist/lib
 native_key=$({
   printf '%s\n' "$ANDROID_NDK_HOME" "$api"
   {
-    printf '%s\n' build.sh ../nako-native/ui/kit/ui/linux/text_linux.c ../nako-native/ui/kit/ui/linux/measure_linux.h "$deps"/lib/lib{harfbuzz,freetype}.a
-    find inc ../nako-native/ui/kit/ui/linux ../nako-native/ui/kit/ui/mac -type f -name '*.h'
-    find ../nako-native/ui/kit/ui -maxdepth 1 -type f -name '*.h'
+    printf '%s\n' build.sh ../nako-native/window/host/shell/linux/text_linux.c ../nako-native/window/host/shell/linux/measure_linux.h "$deps"/lib/lib{harfbuzz,freetype}.a
+    find inc ../nako-native/window/host/shell -type f -name '*.h'
   } | LC_ALL=C sort | xargs -d '\n' sha256sum
 } | sha256sum | cut -d' ' -f1)
 native_cached=$cache/native-$native_key.so
 if [[ ! -f $native_cached ]]; then
   rm -rf dist/obj && mkdir -p dist/obj
-  kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-native/ui/kit/ui -I../nako-native/ui/kit/ui/linux -I../nako-native/ui/kit/ui/mac -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
-  "${cc[@]}" "${kit[@]}" -c ../nako-native/ui/kit/ui/linux/text_linux.c -o dist/obj/text.o
+  kit=(-std=gnu23 -Wno-sign-compare -Wno-unused-function -Iinc -I../nako-native/window/host/shell -I"$deps/include" -I"$deps/include/freetype2" -I"$deps/include/harfbuzz")
+  "${cc[@]}" "${kit[@]}" -c ../nako-native/window/host/shell/linux/text_linux.c -o dist/obj/text.o
   # Build the shared font cache on its own, keeping its two file-local hooks for Blood.
   "${cc[@]}" "${kit[@]}" -x c -Wno-pragma-once-outside-header \
     '-Dui_measure_note_face=__attribute__((used)) ui_measure_note_face' \
     '-Dui_measure_forget_text=__attribute__((used)) ui_measure_forget_text' \
-    -c ../nako-native/ui/kit/ui/linux/measure_linux.h -o dist/obj/measure.o
+    -c ../nako-native/window/host/shell/linux/measure_linux.h -o dist/obj/measure.o
   "$bin/llvm-objcopy" --globalize-symbol ui_measure_note_face --globalize-symbol ui_measure_forget_text dist/obj/measure.o
   # Zero-initialized storage for the activity and the window, shared by all native threads.
   printf '.comm nako_android_phone,128,8\n.comm ui_android_state,256,8\n' | "$bin/clang" "--target=aarch64-linux-android$api" -x assembler -c - -o dist/obj/state.o

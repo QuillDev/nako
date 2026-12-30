@@ -158,3 +158,18 @@ test "a natural follow-up can only confirm the unchanged proposal shown to this 
     assert (try confirmed_args(yes, saved, SaidRow { id: 5, ..prior.clone() }, ask, reply, 10.0)) is .Err(_)
     assert (try confirmed_args(yes, saved, SaidRow { sender_id: .Some("UOTHER"), ..prior.clone() }, ask, reply, 10.0)) is .Err(_)
 }
+
+test "a plain yes adds the people the last reply showed and nobody else" {
+    let reply = "add alex (`UNEW`) and sam (<@UTWO>, sam@example.com)?"
+    let said = agreed_text("yes please", .Some(reply))
+    for (change, fine) in [
+        (r#"{"action":"create","slack_id":"UNEW"}"#, true),
+        (r#"{"action":"create","slack_id":"UTWO","google_email":"sam@example.com"}"#, true),
+        (r#"{"action":"create","slack_id":"UOTHER"}"#, false),
+        (r#"{"action":"create","slack_id":"UNEW","google_email":"other@example.com"}"#, false),
+    ] {
+        let a = read_team_ask(parse_json(change)?)?
+        assert names_people(a, said) == fine
+        assert !names_people(a, agreed_text("yes please", .None))
+    }
+}

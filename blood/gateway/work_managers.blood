@@ -137,12 +137,22 @@ priv fn confirmed_args(args: std.json.Value, pending: std.json.Value, prior: Sai
     proposal
 }
 
+/// The person's message before this one.
+priv fn prior_ask(ask: TurnAsk) -> Option<SaidRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, timestamp, content, sender_id FROM messages WHERE session_id = ${ask.session.id} AND id < ${ask.row} AND active = 1 AND role = 'user' AND sender_type = 'user' AND (display_kind IS NULL OR display_kind <> 'turn_context') ORDER BY id DESC LIMIT 1".query_opt<SaidRow>()?
+}
+
+/// The last reply they saw between the two.
+priv fn shown_reply(ask: TurnAsk, after: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT content FROM messages WHERE session_id = ${ask.session.id} AND id > $after AND id < ${ask.row} AND active = 1 AND role = 'assistant' AND tool_calls IS NULL AND content IS NOT NULL AND (display_kind IS NULL OR display_kind = '') ORDER BY id DESC LIMIT 1".scalar_opt<str>()?
+}
+
 /// Confirmation is interpreted by the agent. Only the stored proposal can be applied, after a visible reply.
 priv fn previous_proposal(args: std.json.Value, pending: std.json.Value, ask: TurnAsk, sent: SentMessage) -> std.json.Value needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let denied = Refused { why: WORK_DENIED.clone() }
     let session = ask.session.id.clone()
-    let prior = sql"SELECT id, timestamp, content, sender_id FROM messages WHERE session_id = $session AND id < ${ask.row} AND active = 1 AND role = 'user' AND sender_type = 'user' AND (display_kind IS NULL OR display_kind <> 'turn_context') ORDER BY id DESC LIMIT 1".query_opt<SaidRow>()? ?? fail denied
-    let reply = sql"SELECT content FROM messages WHERE session_id = $session AND id > ${prior.id} AND id < ${ask.row} AND active = 1 AND role = 'assistant' AND tool_calls IS NULL AND content IS NOT NULL AND (display_kind IS NULL OR display_kind = '') ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? fail denied
+    let prior = prior_ask(ask)? ?? fail denied
+    let reply = shown_reply(ask, prior.id)? ?? fail denied
     if ask.session.source == "slack" {
         let source = json_text(pending, "source") ?? fail denied
         let posted = sql"SELECT message_id FROM platform_events WHERE platform = 'slack' AND channel = ${chat_channel(ask.session.chat_id ?? "")} AND session_id = $session AND kind = 'decision' AND detail = 'replied' AND target_id = $source LIMIT 1".scalar_opt<str>()? ?? fail denied

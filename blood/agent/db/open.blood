@@ -23,6 +23,7 @@ pub fn migrate() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Err
     // One transaction, so two servers starting together don't both add the same column.
     sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { add_schema()? } }?
     index_missing_messages()?
+    index_missing_events()?
     migrate_accounts()?
     backfill_senders()?
 }
@@ -66,6 +67,11 @@ priv fn index_missing_messages() needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         for id in missing { let _ = tx.exec(sql"INSERT INTO messages_fts(rowid, content) SELECT id, coalesce(content, '') FROM messages WHERE id = $id AND id NOT IN (SELECT id FROM messages_fts_docsize)")? }
     }?
+}
+
+/// Adds events logged before they had an index.
+priv fn index_missing_events() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO platform_events_fts(rowid, text) SELECT id, text FROM platform_events WHERE profile = 'default' AND kind IN ('message', 'sent', 'edited', 'context_item') AND coalesce(text, '') <> '' AND id NOT IN (SELECT id FROM platform_events_fts_docsize)".exec()?
 }
 
 @derive(sql.Row)

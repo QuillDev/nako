@@ -19,9 +19,11 @@ pub fn delete_kv(key: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM kv WHERE key = $key".exec()?
 }
 
+/// Picks keys by their start. LIKE would read the whole table, because its index is case-sensitive.
+pub fn key_starts(prefix: str) -> sql.Query { sql"key >= $prefix AND key < $prefix || char(1114111)" }
+
 pub fn kv_with_prefix(prefix: str) -> Vec<Kv> needs { sql.Db } fails { sql.Error } {
-    let like = "$prefix%"
-    sql"SELECT key, value FROM kv WHERE key LIKE $like".query_as<Kv>()?
+    sql"SELECT key, value FROM kv WHERE ${key_starts(prefix)}".query_as<Kv>()?
 }
 
 /// Claims `first` for a chat unless another process already claimed an account that is still eligible.

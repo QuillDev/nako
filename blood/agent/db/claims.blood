@@ -53,10 +53,12 @@ pub fn claim_holder(s: Session, server: str) -> Option<str> needs { sql.Db, std.
     other_holder(get_kv(claim_key(s))?, server, wall_ms())
 }
 
+priv const OWNER_CLAIMS: str = r#"turn-claim:["default","portal","#
+
 /// The owner's Portal chats that other servers hold: each claim's key, with the server as its value.
 pub fn owner_claims(server: str) -> Vec<Kv> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = wall_ms()
-    sql"SELECT key, json_extract(value, '$$.server') AS value FROM kv WHERE key LIKE 'turn-claim:[\"default\",\"portal\",%' AND json_extract(value, '$$.expires') > $at AND json_extract(value, '$$.server') <> $server".query_as<Kv>()?
+    sql"SELECT key, json_extract(value, '$$.server') AS value FROM kv WHERE ${key_starts(OWNER_CLAIMS)} AND json_extract(value, '$$.expires') > $at AND json_extract(value, '$$.server') <> $server".query_as<Kv>()?
 }
 
 /// Whether any server is working in this chat now.

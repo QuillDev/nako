@@ -114,7 +114,7 @@ made = lambda: [b for m, p, _, b in hub if p.endswith("/pulls") and b]
 wrote = lambda at: [(m, p) for m, p, _, b in hub[at:] if b and "access_tokens" not in p]
 grants = lambda at: [b["permissions"] for _, p, _, b in hub[at:] if "access_tokens" in p]
 target = {"team": "TEAM", "feedback_bot": "BREPORT", "requesters": ["UMATE"], "draft_only": ["UGUEST", "UOUT"], "repo": "example/shop", "id": 1, "base": "develop", "roots": ["src/"], "app_id": 123, "installation": 2, "key": "SHOP_KEY", "preset": "author", "allow_same_repo": True}
-def configure(more={}, **t): put("config:default", {"model": {"provider": "openai", "default": "owner-model"}, "slack": {"coworker_access": True, "team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "TEAM PERMISSIONS"}, "profile_instructions": "TEAM NOTES", "channel_prompts": {"C1": "CHANNEL NOTES"}, "draft_channels": {"C1": {**target, **t}}, **more}, "modules": {"slack": {"enabled": True, "settings": {"my_account": "UOWNER"}}}})
+def configure(more={}, **t): put("config:default", {"model": {"provider": "openai", "default": "owner-model"}, "slack": {"team_preset": "tp", "default_profile": {"team": "TEAM", "permissions": "TEAM PERMISSIONS"}, "profile_instructions": "TEAM NOTES", "channel_prompts": {"C1": "CHANNEL NOTES"}, "draft_channels": {"C1": {**target, **t}}, **more}, "modules": {"slack": {"enabled": True, "settings": {"my_account": "UOWNER"}}}})
 srv = None
 try:
     open(home + "/.env", "w").write("OPENAI_API_KEY=fake-openai\nSLACK_BOT_TOKEN=fake-bot\nSLACK_APP_TOKEN=fake-app\n"); open(home + "/SOUL.md", "w").write("Shared voice\n<!-- owner only below -->\nOWNER SECRETS")

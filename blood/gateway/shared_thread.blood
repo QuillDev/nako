@@ -46,7 +46,7 @@ priv fn fingerprint(data: AccessData, c: Config, user: str) -> str needs { Acces
         let who = work_identity_from(data, c, "slack", user)?
         let profile: std.json.Value = match person_profile(c, "slack", user) { .Some(p) => p.json.clone(), .None => .Null }
         let accounts = json_object(["github", "google", "services"], [json_opt(who.accounts.github), json_opt(who.accounts.google), match who.accounts.erp { .Some(r) => json_object(["erp"], [json_str(r)]), .None => json_object([], []) }])
-        rest = json_list([profile, json_opt(who.token), accounts, json_get(c.slack(), "coworker_access"), json_get(c.slack(), "profile_instructions")])
+        rest = json_list([profile, json_opt(who.token), accounts, .Bool { value: true }, json_get(c.slack(), "profile_instructions")])
     }
     sha256_hex(json_list([json_list(lists), .Bool { value: owner }, rest]).encode())
 }

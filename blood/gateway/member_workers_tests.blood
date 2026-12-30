@@ -32,7 +32,7 @@ test "a member's worker acts only for the chat that opened it, and only while th
             let invalid = parse_json(bad)?
             assert (try worker_brief(invalid)) is .Err(Refused { why }) && why.starts_with("Use a text brief")
         }
-        for (key, value) in [("portal:role:ann", "former"), ("portal:credential-generation:ann", "new"), ("portal:work-scope:one", "another"), ("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6"), ("config:default", json_with(c.root, "slack", json_with(c.slack(), "coworker_access", .Bool { value: false })).encode())] {
+        for (key, value) in [("portal:role:ann", "former"), ("portal:credential-generation:ann", "new"), ("portal:work-scope:one", "another"), ("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6"), ("config:default", json_with(c.root, "slack", json_without(c.slack(), ["default_profile"])).encode())] {
             let changed = data.clone()
             changed.values.insert(key.clone(), value.clone())
             assert (try { check_worker(changed, mine, o)?.id } catch { Refused { why } => why, e => fail e }) == "Chat unavailable"

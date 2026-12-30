@@ -233,7 +233,7 @@ test "help accepted from a DM lands in that DM, and a result still waiting when 
 
 test "a request saved under an old Slack link scope still gets the owner's answer, and only with that link" {
     let turn = "62b2876c-99b7-4014-8323-c5b8382a2162"
-    let old = read_config(r#"{"slack":{"coworker_access":true,"team_preset":"shared","default_profile":{"team":"TTEST","permissions":"Review posters."}}}"#)?
+    let old = read_config(r#"{"slack":{"team_preset":"shared","default_profile":{"team":"TTEST","permissions":"Review posters."}}}"#)?
     assert profile_scope(old, slack_profile(old, "U456", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .Some(turn.clone()) }), .Some("U456")) == ":p4fbe4d3f7b8e6ce6b740806a332b7fa8"
     let c = read_config(TEST_CONFIG)?
     let chat = "C1:7.0:guest${profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("C1"), linked_turn: .Some(turn.clone()) }), .Some("UMATE"))}:team:UMATE"

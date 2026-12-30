@@ -1,6 +1,6 @@
 namespace nako_gateway
 
-priv const TEST_CONFIG: str = r#"{"slack":{"coworker_access":true,"team_preset":"tp","default_profile":{"team":"TEAM","permissions":"read"},"draft_channels":{"C1":{"team":"TEAM","draft_only":["UDRAFT"],"repo":"a/b","id":4,"base":"main","roots":["src/"],"app_id":1,"installation":2,"key":"k","preset":"p","allow_same_repo":true}}},"modules":{"slack":{"enabled":true,"settings":{"my_account":"UOWNER"}},"discord":{"enabled":true,"settings":{"my_account":"99999999999999999"}}}}"#
+priv const TEST_CONFIG: str = r#"{"slack":{"team_preset":"tp","default_profile":{"team":"TEAM","permissions":"read"},"draft_channels":{"C1":{"team":"TEAM","draft_only":["UDRAFT"],"repo":"a/b","id":4,"base":"main","roots":["src/"],"app_id":1,"installation":2,"key":"k","preset":"p","allow_same_repo":true}}},"modules":{"slack":{"enabled":true,"settings":{"my_account":"UOWNER"}},"discord":{"enabled":true,"settings":{"my_account":"99999999999999999"}}}}"#
 
 layer AccessRows.Memory: AccessRows {
     fn get(data: AccessData, key: str) -> Option<str> fails { sql.Error } { data.values.lookup(key) }

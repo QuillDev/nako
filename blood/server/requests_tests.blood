@@ -1,6 +1,6 @@
 namespace nako_server
 
-priv const TEAM: str = r#"{"model":{"provider":"openai","default":"own"},"slack":{"coworker_access":true,"team_preset":"tp","default_profile":{"team":"TEAM","permissions":"read"}},"modules":{"slack":{"enabled":true,"settings":{"my_account":"UOWNER"}}}}"#
+priv const TEAM: str = r#"{"model":{"provider":"openai","default":"own"},"slack":{"team_preset":"tp","default_profile":{"team":"TEAM","permissions":"read"}},"modules":{"slack":{"enabled":true,"settings":{"my_account":"UOWNER"}}}}"#
 priv const MERGE: str = r#"{"kind":"merge","repo":"example/app","pr":17,"base":"main","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
 priv const SPEND: str = r#"{"kind":"spend","payee":"supplier-123","amount":"12.34","currency":"USD","reference":"order-42"}"#
 

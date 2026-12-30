@@ -84,3 +84,25 @@ test "nako's own echo isn't the owner, and the owner is heard over it" {
     }
     assert caught
 }
+
+test "free conversation waits through a pause for thought, and hears what follows it as one message" {
+    let h = DiveHearing { patient: true }
+    // 900 ms of quiet isn't the end, and neither are 1.5 seconds after a sentence that trails off.
+    assert hear_levels(mut h, [3000, 0, 0, 0], ["Walk through the things that need"]).len() == 0
+    assert hear_levels(mut h, [3000, 0, 0, 0, 0, 0], ["Walk through the things that need my go"]) == ["Walk through the things that need my go"]
+    let t = DiveHearing { patient: true }
+    assert hear_levels(mut t, [3000, 0, 0, 0, 0, 0], ["Show me the things that need"]).len() == 0
+    assert hear_levels(mut t, [0, 0, 0, 0, 0, 0], []) == ["Show me the things that need"]
+}
+
+test "in free conversation, what was said during a slow transcription joins the message before it" {
+    let h = DiveHearing { patient: true }
+    let ids: Vec<u64> = []
+    for _ in 0..2 { for n in [3000u64, 0, 0, 0, 0, 0] { h.listen(loud(n)) }; for c in std.mem.replace(mut h.clips, []) { ids.push(c.id) } }
+    assert ids.len() >= 1
+    h.transcribed(ids[0], .Some("That one failed."))
+    assert sent_by(mut h).len() == 0
+    for c in std.mem.replace(mut h.clips, []) { ids.push(c.id) }
+    h.transcribed(ids[1], .Some("The disc was full."))
+    assert sent_by(mut h) == ["That one failed. The disc was full."]
+}

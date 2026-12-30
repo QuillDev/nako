@@ -89,6 +89,9 @@ pub struct ActiveLiveTurn {
     pub cued: bool = false,
     /// What was already said before a tool ran.
     pub said: str = "",
+    /// Whether a tool ran, and whether the owner went on talking, so that its answer isn't wanted.
+    pub acted: bool = false,
+    pub retracted: bool = false,
 }
 
 pub struct LiveTurnRequest {
@@ -118,6 +121,8 @@ pub struct LiveOrchestrator {
     /// Set when an owner interruption requires cancelling an in-flight background turn.
     pub cancel_turn: bool = false,
     priv owner_queue: Vec<str> = [],
+    /// The entry of the last message that was spoken, while the owner may still go on with it.
+    priv spoken: u64 = 0,
     priv speaking_lane: Option<LiveLane> = .None,
     priv speaking_round: u64 = 0,
     priv speaking_seqs: Vec<u64> = [],
@@ -148,11 +153,12 @@ pub fn LiveOrchestrator.start(mut o: LiveOrchestrator, session: str, chat: str, 
     o.hearing_text = ""
     o.reply_text = ""
     o.reply_kind = ""
-    o.hearing = DiveHearing {}
+    o.hearing = DiveHearing { patient: true }
     o.voice = DiveVoice.new(live_tts, now)
     o.turn = .None
     o.cancel_turn = false
     o.owner_queue = []
+    o.spoken = 0
     o.speaking_lane = .None
     o.speaking_round = 0
     o.speaking_seqs = []
@@ -380,17 +386,35 @@ pub fn LiveOrchestrator.transcribed(mut o: LiveOrchestrator, clip_id: u64, text:
     o.drain_hearing(now_ms)
 }
 
+/// Takes back a message that nothing was said or done about yet, because the owner goes on with it.
+priv fn LiveOrchestrator.take_back(mut o: LiveOrchestrator) {
+    if o.spoken == 0 { return }
+    let waiting = o.owner_queue.len() > 0
+    let thinking = o.turn is .Some(t) && t.lane == .Owner && t.said == "" && !t.acted && !t.retracted && o.reply_text == ""
+    if !waiting && !thinking { return }
+    let .Some(text) = o.hearing.rejoin() else { return }
+    if waiting { let _ = (try o.owner_queue.pop()).ok() } else if o.turn.clone() is .Some(t) {
+        o.turn = .Some(ActiveLiveTurn { retracted: true, ..t })
+        o.cancel_turn = true
+    }
+    let entry = o.spoken
+    o.entries.retain { e => e.id != entry }
+    o.spoken = 0
+    o.hearing_text = text
+}
+
 priv fn LiveOrchestrator.drain_hearing(mut o: LiveOrchestrator, now_ms: u64) {
     o.notice = o.hearing.notice.clone()
     for news in std.mem.replace(mut o.hearing.news, []) {
         match news {
-            .Speaking => if o.speaking_lane == .Some(.Background) { o.interrupt() },
+            .Speaking => { if o.speaking_lane == .Some(.Background) { o.interrupt() }; o.take_back() },
             .Said { text } => {
                 o.hearing_text = ""
                 let clean = nako_agent.text.trim(text)
                 if clean == "" { continue }
                 if o.speaking_lane == .Some(.Background) || (o.turn is .Some(t) && t.lane == .Background) { o.interrupt() }
                 o.owner_queue.push(clean.clone())
+                o.spoken = o.next_entry
                 o.push_entry(EntryNote { kind: "owner", text: clean }, now_ms)
             }
             .Idle => { o.hearing_text = "" }
@@ -406,6 +430,7 @@ pub fn LiveOrchestrator.say_typed(mut o: LiveOrchestrator, text: str, now_ns: u6
     if clean == "" { return }
     o.hearing_text = ""
     o.hearing.reset()
+    o.spoken = 0
     o.interrupt()
     o.owner_queue.push(clean.clone())
     o.push_entry(EntryNote { kind: "owner", text: clean }, now_ms)
@@ -415,6 +440,7 @@ pub fn LiveOrchestrator.say_typed(mut o: LiveOrchestrator, text: str, now_ns: u6
 pub fn LiveOrchestrator.take_next_turn(mut o: LiveOrchestrator, now_ns: u64) -> Option<LiveTurnRequest> {
     if !o.active || o.turn.is_some() { return .None }
     if o.owner_queue.len() > 0 {
+        if o.owner_queue.len() > 1 { o.spoken = 0 }
         let said = std.text.join(std.mem.replace(mut o.owner_queue, []), " ")
         let source = o.next_source
         o.next_source += 1
@@ -439,7 +465,8 @@ priv fn is_silent_reply(text: str) -> bool {
 
 /// The orchestrator runs a tool, so what it said until then is a whole line. Handing work off is never silent.
 pub fn LiveOrchestrator.tool_started(mut o: LiveOrchestrator, name: str, now_ns: u64, now_ms: u64) {
-    if !o.active || o.turn is .None { return }
+    if !o.active { return }
+    if o.turn.clone() is .Some(t) { o.turn = .Some(ActiveLiveTurn { acted: true, ..t }) } else { return }
     if o.reply_text == "" && o.turn is .Some(t) && t.lane == .Owner && t.said == "" && name.ends_with("spawn_thread") { o.on_draft("on it.", now_ns) }
     if o.reply_text == "" { return }
     let .Some(now) = o.turn.clone() else { return }
@@ -455,6 +482,7 @@ pub fn LiveOrchestrator.tool_started(mut o: LiveOrchestrator, name: str, now_ns:
 pub fn LiveOrchestrator.on_draft(mut o: LiveOrchestrator, text: str, now_ns: u64) {
     if !o.active { return }
     let .Some(t) = o.turn.clone() else { return }
+    if t.retracted { return }
     // A silent answer isn't shown while it is being written either.
     if is_silent_reply(text) || "NO_REPLY".starts_with(nako_agent.text.trim(text)) { return }
     o.reply_text = nako_agent.text.trim(text)
@@ -478,7 +506,7 @@ pub fn LiveOrchestrator.on_turn_finished(mut o: LiveOrchestrator, outcome: str, 
     o.reply_text = ""
     o.reply_kind = ""
     if !o.active { return }
-    if outcome == "cancelled" {
+    if outcome == "cancelled" || t.retracted {
         for u in mut o.updates { if t.seqs.contains(u.seq) && u.status == .Speaking { u.status = .Unread } }
         return
     }

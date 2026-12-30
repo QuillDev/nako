@@ -16,6 +16,13 @@ priv const PEEK_VOICED: u64 = 20
 priv const MOST_HELD: u64 = 3000
 priv const MOST_FRAMES: u64 = 1000
 priv const MOST_WORKING: u64 = 4
+/// Someone who thinks out loud gets longer pauses and clips.
+priv const PATIENT_PAUSE: u64 = 55
+priv const PATIENT_UNFINISHED: u64 = 150
+priv const PATIENT_PIECE: u64 = 600
+priv const PATIENT_FRAMES: u64 = 3000
+/// A longer message isn't transcribed again when the owner goes on.
+priv const MOST_REJOINED: u64 = 1000
 priv const FLOOR_STEP: u64 = 50
 priv const TOO_LONG: str = "Speech was too long. Try again."
 priv const LISTENING: str = "Listening…"
@@ -43,10 +50,31 @@ pub struct DiveHearing {
     priv held: str = "", priv silence: u64 = 0, priv muted: bool = false,
     /// How much of the voice `peek` has given out.
     priv peeked: u64 = 0,
+    /// Waits longer for the end of a thought, for free conversation.
+    pub patient: bool = false,
+    /// The last message, the part of it before its last clip, and that clip. `rejoined` while the owner goes on with it.
+    priv whole: str = "", priv prior: str = "", priv last: Vec<Vec<u8>> = [], priv rejoined: bool = false,
 }
 
 /// Speech that stops here is probably a pause for thought.
 priv fn is_unfinished(text: str) -> bool { dive_has(r"(?:\.\.\.|[…,:;–—-])\z", text) || dive_has(r"\b(?:and|but|or|because|if|then|the|a|an|my|your|um|uh)[.?!]*\z", text) }
+
+priv fn DiveHearing.trails_off(h: DiveHearing) -> bool { is_unfinished(h.held) || (h.patient && dive_has(r"\b(?:to|of|with|for|from|that|which|is|are|was|we|need|like|so)[.?!]*\z", h.held)) }
+
+priv fn DiveHearing.end_pause(h: DiveHearing) -> u64 { if h.patient { PATIENT_PAUSE } else if h.held != "" || h.voiced >= LONG_VOICED { LONG_PAUSE } else { PAUSE } }
+
+/// The owner goes on with a message that nothing was done about yet. It is heard again as one with what follows. Answers its text, or none when it's too late.
+pub fn DiveHearing.rejoin(mut h: DiveHearing) -> Option<str> {
+    if h.whole == "" || h.voiced < 4 || h.pieces.len() > 0 || h.held != "" { return .None }
+    if h.last.len() > MOST_REJOINED { h.held = h.whole.clone(); return .Some(h.whole.clone()) }
+    let frames = std.mem.replace(mut h.last, [])
+    frames.append_cloned(h.frames)
+    h.frames = frames
+    h.held = h.prior.clone()
+    h.draft = 0
+    h.rejoined = true
+    .Some(h.whole.clone())
+}
 
 /// 16 kHz mono, each sample the average of three.
 priv fn frames_wav(frames: Vec<Vec<u8>>) -> Vec<u8> {
@@ -105,6 +133,9 @@ pub fn DiveHearing.reset(mut h: DiveHearing) {
     h.notice = ""
     h.discarding = false
     h.send_all = false
+    h.whole = ""
+    h.last = []
+    h.rejoined = false
 }
 
 /// The microphone went off. What was said until then is still sent.
@@ -161,6 +192,7 @@ priv fn DiveHearing.track_noise(mut h: DiveHearing, rms: f64, quiet: bool) {
 }
 
 priv fn DiveHearing.drop_capture(mut h: DiveHearing) {
+    if h.rejoined { h.held = h.whole.clone(); h.rejoined = false }
     keep_frames(mut h.frames, 10)
     h.draft = 0
     h.voiced = 0
@@ -196,17 +228,17 @@ priv fn DiveHearing.capture(mut h: DiveHearing, chunk: Vec<u8>) {
     h.hear_frame(chunk, rms)
     if h.voiced == 0 { keep_frames(mut h.frames, 10) }
     // Never act on half an instruction, nor on its end.
-    if h.frames.len() >= MOST_FRAMES { if h.voiced < 4 { h.drop_capture() } else { h.reset(); h.discarding = true; h.notice = TOO_LONG.clone() } }
+    if h.frames.len() >= (if h.patient { PATIENT_FRAMES } else { MOST_FRAMES }) { if h.voiced < 4 { h.drop_capture() } else { h.reset(); h.discarding = true; h.notice = TOO_LONG.clone() } }
     if h.voiced >= 4 && h.still >= DRAFT_PAUSE && h.draft == 0 && !h.drafting && h.pieces.len() == 0 { h.draft = h.transcribe() }
     h.flush(false)
-    if h.held != "" && h.pieces.len() == 0 && h.voiced < 4 && h.silence >= (if is_unfinished(h.held) { UNFINISHED_PAUSE } else { LONG_PAUSE }) { h.send(); h.tell_idle() }
+    if h.held != "" && h.pieces.len() == 0 && h.voiced < 4 && h.silence >= (if h.trails_off() { if h.patient && !h.held.ends_with(",") { PATIENT_UNFINISHED } else { UNFINISHED_PAUSE } } else if h.patient { PATIENT_PAUSE } else { LONG_PAUSE }) { h.send(); h.tell_idle() }
 }
 
 priv fn DiveHearing.hear_frame(mut h: DiveHearing, chunk: Vec<u8>, rms: f64) {
     let speaking = h.is_speaking(rms)
     if speaking && h.voiced >= 4 {
         // The owner went on. A long clip keeps its text, and a short one is done again whole.
-        if h.quiet >= PIECE_PAUSE && h.frames.len() >= PIECE_FRAMES && h.pieces.len() < MOST_WORKING { h.finish(true) }
+        if h.quiet >= PIECE_PAUSE && h.frames.len() >= (if h.patient { PATIENT_PIECE } else { PIECE_FRAMES }) && h.pieces.len() < MOST_WORKING { h.finish(true) }
         h.draft = 0
     }
     h.frames.push(chunk.clone())
@@ -244,12 +276,13 @@ priv fn DiveHearing.transcribe(mut h: DiveHearing) -> u64 {
 
 priv fn DiveHearing.flush(mut h: DiveHearing, force: bool) {
     if h.voiced < 4 || h.pieces.len() >= MOST_WORKING { return }
-    if force || h.quiet >= (if h.held != "" || h.voiced >= LONG_VOICED { LONG_PAUSE } else { PAUSE }) { h.finish(false) }
+    if force || h.quiet >= h.end_pause() { h.finish(false) }
 }
 
 priv fn DiveHearing.finish(mut h: DiveHearing, more: bool) {
     let clip = if h.draft != 0 { h.draft } else { h.transcribe() }
     h.draft = 0
+    if h.patient && !more { h.last = h.frames.clone() }
     if more { keep_frames(mut h.frames, 10) } else { h.frames = [] }
     h.voiced = 0
     h.quiet = 0
@@ -286,7 +319,7 @@ priv fn DiveHearing.settle(mut h: DiveHearing) {
         let at = h.texts.find_index({ t => t.0 == p.clip }) ?? break
         let text = h.texts[at].1.clone()
         h.texts.retain { t => t.0 != p.clip && (t.0 == h.draft || h.pieces.any({ q => q.clip == t.0 })) }
-        if p.round == h.round { match text { .Some(line) => h.decide(nako_agent.text.trim(line), p.more), .None => { h.reset(); h.notice = UNHEARD.clone() } } }
+        if p.round == h.round { match text { .Some(line) => h.decide(nako_agent.text.trim(line), p.more), .None => if h.rejoined { h.held = ""; h.decide(h.whole.clone(), p.more) } else { h.reset(); h.notice = UNHEARD.clone() } } }
         let _ = (try h.pieces.remove(0)).ok()
         h.flush(h.send_all)
         h.tell_idle()
@@ -295,14 +328,16 @@ priv fn DiveHearing.settle(mut h: DiveHearing) {
 
 priv fn DiveHearing.decide(mut h: DiveHearing, line: str, more: bool) {
     h.notice = if h.voiced >= 4 { LISTENING.clone() } else if line != "" || h.held != "" { "" } else { "Didn’t catch that." }
+    h.rejoined = false
+    h.prior = h.held.clone()
     if line != "" { h.held = if h.held == "" { line.clone() } else { "${h.held} $line" } }
     if h.held == "" { return }
     // No more sound comes while muted, so the rest isn't waited for.
-    if (h.muted && h.voiced < 4 && h.pieces.len() == 1) || (line != "" && !more && !is_unfinished(h.held)) || nako_agent.text.units(h.held) > MOST_HELD { h.send() }
+    if (h.muted && h.voiced < 4 && h.pieces.len() == 1) || (line != "" && !more && !h.trails_off() && !(h.patient && (h.voiced >= 4 || h.pieces.len() > 1))) || nako_agent.text.units(h.held) > MOST_HELD { h.send() }
 }
 
 priv fn DiveHearing.send(mut h: DiveHearing) {
     let text = std.mem.replace(mut h.held, "")
     let said: Option<str> = try dive_message(text)
-    match said { .Some(good) => h.news.push(HeardNews.Said { text: good.clone() }), .None => h.notice = "Give a plain message." }
+    match said { .Some(good) => { h.whole = good.clone(); h.news.push(HeardNews.Said { text: good.clone() }) }, .None => h.notice = "Give a plain message." }
 }

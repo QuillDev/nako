@@ -261,3 +261,43 @@ test "new threads are offered the usual preset first" {
     o.say_typed("fix it", 2 * SEC, 2000)
     assert o.take_next_turn(2 * SEC) is .Some(req) && req.prompt.contains("use BIG unless the owner names another")
 }
+
+/// Hears 300 ms stretches and gives each finished clip the next of `texts`.
+priv fn talk(mut o: LiveOrchestrator, levels: Vec<u64>, texts: Vec<str>) {
+    let lines = texts.clone()
+    for n in levels {
+        o.feed_mic(loud(n), 2 * SEC, 2000)
+        for c in std.mem.replace(mut o.hearing.clips, []) { o.transcribed(c.id, .Some(if lines.len() > 0 { lines.remove(0) ?? "" } else { "" }), 2000) }
+    }
+}
+
+priv fn owner_lines(o: LiveOrchestrator) -> Vec<str> { [e.text.clone() for e in o.entries if e.kind == "owner"] }
+
+test "going on talking before anything was done makes one message out of both parts" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    talk(mut o, [3000, 0, 0, 0, 0], ["Let's run them"])
+    let .Some(first) = o.take_next_turn(3 * SEC) else { assert false; return }
+    assert first.owner_text == "Let's run them"
+    talk(mut o, [3000], [])
+    assert o.cancel_turn && owner_lines(o).len() == 0
+    // An answer that was finished anyway is neither said nor shown.
+    o.on_turn_finished("success", "Running them.", 4 * SEC, 4000)
+    assert o.take_next_turn(4 * SEC).is_none() && !o.entries.any({ e => e.kind == "nako" })
+    talk(mut o, [0, 0, 0, 0], ["Let's run them tomorrow"])
+    let .Some(whole) = o.take_next_turn(5 * SEC) else { assert false; return }
+    assert whole.owner_text == "Let's run them tomorrow" && owner_lines(o) == ["Let's run them tomorrow"]
+}
+
+test "what was already acted on stays, and what follows is a message of its own" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    talk(mut o, [3000, 0, 0, 0, 0], ["Let's run them"])
+    let _ = o.take_next_turn(3 * SEC)
+    o.tool_started("search_context", 3 * SEC, 3000)
+    talk(mut o, [3000, 0, 0, 0, 0], ["Actually wait"])
+    assert !o.cancel_turn && owner_lines(o) == ["Let's run them", "Actually wait"]
+    o.on_turn_finished("success", "Done.", 4 * SEC, 4000)
+    let .Some(next) = o.take_next_turn(5 * SEC) else { assert false; return }
+    assert next.owner_text == "Actually wait"
+}

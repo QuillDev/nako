@@ -211,6 +211,29 @@ function connect() {
   s.onclose = () => { if (leaving) return; guard(() => wasm.nako_web_linked(app, 0)); wake(); setTimeout(connect, was ? 1000 : 2000) }
 }
 
+/** Pastes through the browser's own prompt, for a phone with no paste key. */
+async function pasteHeld(field) {
+  const data = new DataTransfer()
+  for (const item of await navigator.clipboard.read()) for (const type of item.types) {
+    const blob = await item.getType(type)
+    if (type === 'text/plain') data.setData(type, await blob.text())
+    else if (type.startsWith('image/')) data.items.add(new File([blob], `pasted.${type.slice(6)}`, { type }))
+  }
+  field.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+}
+
+/** A phone opens its keyboard only for a focus made during a tap, even when the box has the cursor already. */
+function watchTouch() {
+  let from = null
+  canvas.addEventListener('touchstart', e => { const t = e.touches[0]; from = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, at: e.timeStamp } : null }, { passive: true })
+  canvas.addEventListener('touchend', e => {
+    const t = e.changedTouches[0], field = document.activeElement
+    if (!from || Math.hypot(t.clientX - from.x, t.clientY - from.y) >= 8 || !field.matches('textarea, input')) return
+    field.focus({ preventScroll: true })
+    if (e.timeStamp - from.at >= 500) pasteHeld(field).catch(() => {})
+  })
+}
+
 function wake() { host?.wake() }
 
 async function start() {
@@ -225,6 +248,7 @@ async function start() {
   wasm = host.wasm
   app = guard(() => pass(encoder.encode(location.origin), (p, n) => wasm.nako_web_open(p, n))) ?? 0n
   if (!app) { host.stop(); return }
+  watchTouch()
   const light = matchMedia('(prefers-color-scheme: light)'), tell = () => { guard(() => wasm.nako_web_light(app, light.matches ? 1 : 0)); wake() }
   light.addEventListener('change', tell); tell()
   // Someone may have signed in on the Portal's own page, in this tab or another.

@@ -16,6 +16,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.view.Surface
 import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.TimeUnit
 import moe.quill.nativeui.Fields
@@ -105,6 +106,26 @@ object Phone {
     }
 
     fun chosen(uris: List<Uri>) { Thread { picked.offer(uris, 5, TimeUnit.SECONDS) }.start() }
+
+    private val taps = ConcurrentLinkedQueue<String>()
+
+    fun tap(key: String) { taps.add(key) }
+
+    /** The chat of an alert that was tapped, or nothing. */
+    @JvmStatic fun tapped(@Suppress("UNUSED_PARAMETER") on: Boolean): ByteArray = taps.poll()?.toByteArray() ?: ByteArray(0)
+
+    /** Shows one alert, once the owner allows notifications. */
+    @JvmStatic fun alert(words: ByteArray): Boolean {
+        val at = activity ?: return false
+        if (!Alerts.allowed(at)) {
+            while (answered.poll() != null) { /* An answer nobody waited for. */ }
+            at.runOnUiThread { at.askAlerts() }
+            if (answered.poll(2, TimeUnit.MINUTES) != true) return false
+        }
+        val (key, title, body) = String(words).split('\u0000', limit = 3)
+        Alerts(at).show(key, title, body)
+        return true
+    }
 
     private const val RATE = 16_000
     private const val PIECE = RATE * 2 * 80 / 1000

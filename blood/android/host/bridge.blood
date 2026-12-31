@@ -214,6 +214,12 @@ pub fn event(_env: u64, _class: u64, kind: i32, mods: i32, a: i32, b: i32) {
 @export("nako_phone_install") pub fn install(path: [u8]) -> i32 {
     provide { std.Unsafe } { provide { Activity, Jni } { send(c"install", path, [], false) } }
 }
+@export("nako_phone_alert") pub fn alert(words: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { send(c"alert", words, [], false) } }
+}
+@export("nako_phone_tapped") pub fn tapped(mut key: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { receive(c"tapped", true, mut key, false) } }
+}
 @export("nako_phone_direct_touch") pub fn direct_touch(on: i32) {
     provide { std.Unsafe } { provide { Activity, Jni } { let _ = notify(c"onDirectTouch", on != 0) } }
 }

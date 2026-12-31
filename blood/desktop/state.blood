@@ -1232,7 +1232,8 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
         "alert" => {
             hear_news(mut s, f.session, f.title, f.body)
-            if s.prefs.alerts && !s.focused && !speaks_for(s, f.session) && !in_panel(s, f.session) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
+            // A phone hears its alerts in the background, also while the app is closed.
+            if s.prefs.alerts && !s.on_phone && !s.focused && !speaks_for(s, f.session) && !in_panel(s, f.session) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
         },
         "session.moved" => return moved_chat(mut s, f.from, f.to),
         "hub.connected" => {
@@ -1526,10 +1527,10 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .SignInFailed { error } => if s.signing_in { s.signing_in = false; s.auth_error = move error },
         .SignedOut => signed_out(mut s),
         .TrayPressed { what, token } => return tray_pressed(mut s, what, move token),
-        .AlertClicked { session, token } => { s.raise = .Some(token); if s.screen == .Main { return open_target(mut s, .Chat(session)) } },
+        .AlertClicked { session, token } => { s.raise = .Some(token); if s.screen == .Main { return open_target(mut s, .Chat(session)) }; s.prefs.last_chat = session.clone() },
         .Followed { url } => if s.screen == .Main && target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) },
         // Only the test button waits for an answer.
-        .AlertFailed => if s.tab == "notifications" { settle(mut s, "alert", if !s.in_tab && !nako.native.supports_alerts(s.on_phone) { "Desktop alerts aren't available on this device." } else { "Desktop notification was not delivered" }) },
+        .AlertFailed => if s.tab == "notifications" { settle(mut s, "alert", "The notification wasn’t shown. Check that this device allows notifications from Nako.") },
         .AlertShown => if s.tab == "notifications" { settle(mut s, "alert", "") },
         .ResetDone { key, usage, error } => { reset_done(mut s, key, usage, error); return missing_usage(s) },
         .UsageRead { turn, provider, usage, error } => usage_read(mut s, turn, provider, usage, error),

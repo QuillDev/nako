@@ -201,9 +201,6 @@ pub enum News {
     /// The browser was sent to an address of this portal.
     Followed { url: str },
     TrayPressed { what: u64, token: str },
-    AlertFailed,
-    /// The test alert is up.
-    AlertShown,
     ResetDone { key: str, usage: Option<Usage>, error: str },
     UsageRead { turn: u64, provider: str, usage: Option<Usage>, error: str },
     Failed { error: str },

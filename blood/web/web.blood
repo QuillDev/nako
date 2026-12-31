@@ -39,8 +39,10 @@ pub shareable extern service Js {
     fn page(url: [u8], top: f64) = "nako_web_page";
     /// Ends the live connection. The page starts over once someone is signed in again.
     fn signed_out() = "nako_web_signed_out";
-    /// Shows a notification. `nako_web_alerted` says what became of it.
+    /// Shows a notification. `nako_web_alerted` hears a click.
     fn alert(session: [u8], title: [u8], body: [u8]) = "nako_web_alert";
+    /// Asks the browser to allow notifications, if it hasn't been asked.
+    fn ask_alerts() = "nako_web_ask_alerts";
     /// Plays one file at a time. `nako_web_playing` and `nako_web_film` report on it.
     fn play_open(id: f64, url: [u8], video: i32) = "nako_web_play_open";
     fn play_close() = "nako_web_play_close";
@@ -173,7 +175,7 @@ priv struct View {
     asks: Vec<nako_desktop.ViewAsk> = [], sounds: Vec<nako_desktop.Heard> = [], taken: Vec<nako_desktop.ViewAsk> = [], heard: Vec<nako_desktop.Heard> = []
 }
 
-priv struct Main { r: ui.app.Runner<nako_desktop.Win, nako_desktop.Msg>, a: nako_desktop.Apps, k: nako_desktop.Kept, jobs: Vec<Job> = [], next: u32 = 1, rec: Recording = Recording {}, view: View, out: bool = false, typing: bool = false, page: str = "" }
+priv struct Main { r: ui.app.Runner<nako_desktop.Win, nako_desktop.Msg>, a: nako_desktop.Apps, k: nako_desktop.Kept, jobs: Vec<Job> = [], next: u32 = 1, rec: Recording = Recording {}, view: View, out: bool = false, typing: bool = false, alerts: bool = true, page: str = "" }
 
 priv linear struct App { ch: Channels, main: Main }
 
@@ -312,6 +314,8 @@ priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, nako.native.Window, n
     place_tool_dots(mut m.r)
     let typing = nako_desktop.editing_text(m.a.main)
     if typing != m.typing { m.typing = typing; Js.typing(if typing { 1 } else { 0 }) }
+    let alerts = m.a.main.prefs.alerts
+    if alerts != m.alerts { m.alerts = alerts; if alerts { Js.ask_alerts() } }
     while ch.asks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
     while ch.pages.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
     while ch.files.try_recv() is .Ok(ask) { take_job(ch, mut m, .File(ask.clone())) }
@@ -423,11 +427,11 @@ pub fn light(app: u64, on: u32) { std.hot.with_box_mut<App, ()>(app) { mut a => 
 @export("nako_web_follow")
 pub fn follow(app: u64, url: [u8]) { std.hot.with_box_mut<App, ()>(app) { mut a => let _ = a.ch.news.send(nako_desktop.News.Followed { url: std.text.from_utf8_lossy(url) }) } }
 
-/// What became of a notification: 1 when it was clicked, 2 when the test one is up, 0 when it couldn't be shown.
+/// A notification for this chat was clicked.
 @export("nako_web_alerted")
-pub fn alerted(app: u64, clicked: u32, session: [u8]) {
+pub fn alerted(app: u64, session: [u8]) {
     std.hot.with_box_mut<App, ()>(app) { mut a =>
-        let _ = a.ch.news.send(if clicked == 1 { nako_desktop.News.AlertClicked { session: std.text.from_utf8_lossy(session), token: "" } } else if clicked == 2 { nako_desktop.News.AlertShown } else { nako_desktop.News.AlertFailed })
+        let _ = a.ch.news.send(nako_desktop.News.AlertClicked { session: std.text.from_utf8_lossy(session), token: "" })
     }
 }
 

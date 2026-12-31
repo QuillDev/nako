@@ -12,7 +12,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     ]
     let out: Vec<(str, Vec<TabInfo>)> = []
     let app: Vec<TabInfo> = [TabInfo { id: "general", icon: "sliders_horizontal", label: "General" }, TabInfo { id: "appearance", icon: "palette", label: "Appearance" }, TabInfo { id: "notifications", icon: "bell", label: "Notifications" }, TabInfo { id: "account", icon: "user", label: "Account" }]
-    if has_connections(s) { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
+    if s.me.role.len() > 0 { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
     if s.me.role == "owner" { app.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
     if has_connections(s) {
         // The rest is the owner's.

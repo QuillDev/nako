@@ -108,7 +108,8 @@ Run this after changing claims, `server/peers.blood`, `server/peer_asks.blood` o
 - Renewal tokens work once, so both servers take the same SQLite lock beside the member's folder before using a login. A read-only server never renews.
 - Attempts live in memory, so one started here can only be finished here.
 - A turn never holds a login. `agent/tools/work_env.blood` asks for it at each command, and `lend_login` in `server/work_erp.blood` checks the sender again before reading it. ERP tools use it only inside `ask_erp`.
-- GitHub and ERP logins replace the shared ones, also when they can't be read. Google sits beside the shared accounts.
+- A member's GitHub and ERP logins replace the shared ones, also when they can't be read. Google sits beside the shared accounts.
+- The owner has an account id of their own (`portal:owner-account`), which holds only their connected logins. Their chats, settings and secrets are still under `default`. Their logins sit beside the shared ones (`WorkContext.beside`), and the shared login stands in for one that can't be read.
 - `gateway/erp_write.blood` builds the same keys as the TypeScript, so neither server repeats an ERP change the other sent. Change both together.
 - A private Google chat opens as active while its login is saved. Whether Google still takes it is only asked when a message is sent. The TypeScript asks on opening.
 

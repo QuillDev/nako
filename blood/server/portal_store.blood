@@ -5,7 +5,8 @@ pub const LOGIN_SECONDS: u64 = 2_592_000
 priv const RENEW_SECONDS: f64 = 300.0
 priv const SETUP_SECONDS: f64 = 3600.0
 
-pub struct Account { pub account_id: str, pub role: str, pub name: str }
+/// `person` is whose connected accounts and secrets these are. The owner's chats are still under Nako's own account, so only theirs differs.
+pub struct Account { pub account_id: str, pub role: str, pub name: str, pub person: str }
 
 /// A member as the owner named them, whatever they call themselves.
 @derive(sql.Row)
@@ -123,6 +124,22 @@ pub fn missing_portal_tables() -> Vec<str> needs { sql.Db } fails { sql.Error } 
 
 priv fn json_text(raw: Option<str>) -> str { std.json.decode<str>(raw ?? "\"\"") ?? "" }
 
+priv const OWNER_PERSON: str = "owner_account"
+
+/// The owner's own account, or "" on a server that hasn't made it yet.
+priv fn owner_person() -> str needs { sql.Db } fails { sql.Error } { json_text(sql"SELECT value FROM meta WHERE key = $OWNER_PERSON".scalar_opt<str>()?) }
+
+/// Gives the owner an account of their own, apart from Nako's. Its role is written again each start, so a lost one comes back.
+pub fn name_owner() needs { sql.Db, PortalStore, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let id = json_text(PortalStore.meta(OWNER_PERSON)?)
+    if id == "" {
+        id = new_uuid()?
+        PortalStore.set_meta(OWNER_PERSON, std.json.encode(id))?
+    }
+    if nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? != .Some(id.clone()) { nako_agent.db.set_kv(nako_gateway.OWNER_ACCOUNT, id)? }
+    if nako_agent.db.get_kv("portal:role:$id")? != .Some("owner") { nako_agent.db.set_kv("portal:role:$id", "owner")? }
+}
+
 priv fn insert_login(tx: sql.Tx, id: Vec<u8>, login: str, now: f64) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"DELETE FROM logins WHERE expires_at < $now")?
     let until = now + LOGIN_SECONDS.to_f64()
@@ -184,10 +201,10 @@ pub layer PortalStore.Sqlite(read_only: bool): PortalStore needs { sql.Db } {
     fn account_of(credential: Vec<u8>) -> Option<Account> fails { sql.Error } {
         if sql"SELECT 1 FROM credentials WHERE id = $credential".scalar_opt<i64>()?.is_some() {
             let name = json_text(sql"SELECT value FROM meta WHERE key = 'name'".scalar_opt<str>()?)
-            return .Some(Account { account_id: "default", role: "owner", name })
+            return .Some(Account { account_id: "default", role: "owner", name, person: owner_person()? })
         }
         let found = sql"SELECT profile, name, role FROM members JOIN member_credentials USING(profile) WHERE id = $credential AND status = 'active'".query_opt<AccountRow>()?
-        match found { .Some(m) => .Some(Account { account_id: m.profile.clone(), role: m.role.clone(), name: m.name.clone() }), .None => .None }
+        match found { .Some(m) => .Some(Account { account_id: m.profile.clone(), role: m.role.clone(), name: m.name.clone(), person: m.profile.clone() }), .None => .None }
     }
 
     fn account_label(account: str) -> str fails { sql.Error } {

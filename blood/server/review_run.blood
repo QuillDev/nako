@@ -361,7 +361,7 @@ priv fn review_tool(s: ReviewSettings, name: str, args: std.json.Value, ctx: nak
 
 priv fn watch_review(s: ReviewSettings, repo: str, pr: i64, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { ReviewWeb, ReviewDesk, std.sys.Clock } fails { ReviewFault } {
     // A watch reads with the shared login, which may see more than this person's own.
-    if ctx.work is .Some(w) && w.github != "" { return nako_agent.tools.error("This watch uses the shared GitHub login. Use gh in a background terminal instead.") }
+    if ctx.work is .Some(w) && w.github != "" && !w.beside { return nako_agent.tools.error("This watch uses the shared GitHub login. Use gh in a background terminal instead.") }
     let given = nako_agent.tools.arg_text(args, "session")
     let session = if given == "" { ctx.session.clone() } else { given }
     if !(ReviewDesk.ask(.IsThread { session: session.clone() })? is .Yes { yes: true }) { return nako_agent.tools.error("$session isn't a portal thread, so it can't take messages. Pass `session` with the portal thread that owns the review.") }

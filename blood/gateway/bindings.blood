@@ -67,6 +67,7 @@ priv fn links_from(data: AccessData) -> std.json.Value needs { AccessRows } fail
     state
 }
 
+/// Whether this is a person's own account, the owner's included. Nako's never is.
 pub fn is_member(account: str) -> bool needs { sql.Db } fails { sql.Error } {
     provide { AccessRows.Db } { member_from(AccessData {}, account)? }
 }
@@ -74,7 +75,7 @@ pub fn is_member(account: str) -> bool needs { sql.Db } fails { sql.Error } {
 priv fn member_from(data: AccessData, account: str) -> bool needs { AccessRows } fails { sql.Error } {
     if account.len() == 0 || account == "default" { return false }
     let role = AccessRows.get(data, "portal:role:$account")? ?? ""
-    role == "user" || role == "admin"
+    role == "user" || role == "admin" || role == "owner"
 }
 
 pub fn work_revision(account: str, service: str) -> Option<str> needs { sql.Db } fails { sql.Error, Refused } {

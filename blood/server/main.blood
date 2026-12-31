@@ -231,7 +231,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Nati
                     if read_only { let parts = nako_agent.db.missing_schema()?; if parts.len() > 0 { fail OldSchema { file: setup.db, parts } } } else { nako_agent.db.migrate()? }
                     // bsqlite answers Busy to a connection's first write when another process has used the file since it
                     // was opened. Writing now spends that on startup instead of on someone's request.
-                    if !read_only { nako_agent.db.set_kv("blood:started", "${nako_agent.db.now()}")? }
+                    if !read_only { nako_agent.db.set_kv("blood:started", "${nako_agent.db.now()}")?; name_owner()? }
                     std.sys.Stdio.eprintln(if setup.background { "background work: on. No other Nako may run on this home" } else { "background work: off. Slack, Discord, scheduled jobs, answers, snoozes and login renewals are left to the main Nako" })
                     // Beside another Nako, that one opens it. Two servers opening it at once could make two.
                     warn_no_extension(setup.site)

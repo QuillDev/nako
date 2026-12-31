@@ -134,7 +134,7 @@ pub fn open_module(mut s: State, name: str, turn_on: bool) {
     let f = ModuleForm { turn: s.set.module.turn + 1, name: m.name.clone(), title: m.title.clone(), fields: m.fields.clone(), values: m.settings.clone(), turn_on, guide: m.guide.clone(), guide_open: false, reconnects: m.reconnects }
     f.guide_open = m.fields.any({ x => x.in_env == .Some(false) && saved_text(f, x.key).len() == 0 })
     for field in m.fields {
-        if field.kind == "secret" { s.tab_asks.push(.Read { part: "secrets", path: "/api/secrets" }) }
+        if field.kind == "secret" { s.tab_asks.push(.Read { part: "secrets", path: secrets_path(false) }) }
         if field.kind == "preset" { s.tab_asks.push(.Read { part: "picks", path: "/api/model-picks" }) }
         let saved = saved_text(f, field.key)
         if field.kind == "longtext" { let end = saved.len(); f.boxes.insert(field.key.clone(), TextBox { text: saved, edit: Editor { anchor: end, caret: end, plain: true, least: 3, most: 12 } }) } else if field.kind == "text" { f.typed.insert(field.key.clone(), saved) } else if field.kind == "number" {
@@ -286,7 +286,7 @@ pub fn account_found(mut s: State, turn: u64, field: str, account: Option<Module
 }
 
 pub fn secret_made(mut s: State, turn: u64, field: str, name: str) needs { std.sys.Clock } {
-    s.tab_asks.push(.Read { part: "secrets", path: "/api/secrets" })
+    s.tab_asks.push(.Read { part: "secrets", path: secrets_path(own_secrets(s)) })
     if turn != s.set.module.turn || !(s.modal is .ModuleSecret { .. } || s.modal is .Secret { .. }) { return }
     s.set.busy = false
     if field.len() == 0 { secret_saved(mut s, name); return }

@@ -185,5 +185,7 @@ test "only the owner's own open chats and running jobs count as the owner" {
     let connected = nako_agent.tools.ToolContext { work: .Some(work), ..ctx.clone() }
     assert unrestricted(connected) && nako_agent.tools.work_scope(connected) == nako_agent.tools.work_scope(ctx)
     assert owner_context(read_config(TEST_CONFIG)?, "me", WorkAccounts.none(), "7") is .None
+    let kept = owner_context(read_config(TEST_CONFIG)?, "me", WorkAccounts { secrets: .Some("s1"), ..WorkAccounts.none() }, "7") ?? fail bad_origin()
+    assert kept.secrets && connected.work is .Some(w) && !w.secrets
     assert !portal_call(ctx, .Some(nako_agent.db.Session { ended_at: .Some(5.0), ..mine }), false)
 }

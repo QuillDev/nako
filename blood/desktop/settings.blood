@@ -202,7 +202,7 @@ pub enum TabAsk {
     /// `settings` are the form's, saved or not, as JSON.
     FindAccount { turn: u64, name: str, field: str, id: str, settings: str },
     /// With `fresh`, a name already in use is refused instead of replaced.
-    MakeSecret { turn: u64, field: str, name: str, body: str, fresh: bool },
+    MakeSecret { turn: u64, own: bool, field: str, name: str, body: str, fresh: bool },
     ChangePresets { turn: u64, path: str, body: str },
     /// Asks for a link that lets one person in.
     Invite { body: str },
@@ -295,10 +295,10 @@ priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
         ] },
         "errors" => [.Read { part: "errors", path: errors_path(s) }],
         "performance" => [.Read { part: "turns", path: turns_path(s) }],
-        "connections" => [.Services, .Links, .Read { part: "secrets", path: "/api/secrets" }],
+        "connections" => [.Services, .Links, .Read { part: "secrets", path: secrets_path(true) }],
         "users" => [.Read { part: "users", path: "/api/users" }],
         "usage" => [.Read { part: "usage", path: "/api/usage?provider=list" }],
-        "secrets" => [.Read { part: "secrets", path: "/api/secrets" }],
+        "secrets" | "system-secrets" => [.Read { part: "secrets", path: secrets_path(own_secrets(s)) }],
         "mcp" => [.Read { part: "mcp", path: "/api/mcp" }, .Read { part: "catalog", path: "/api/mcp/catalog" }],
         "modules" => [.Read { part: "modules", path: "/api/modules" }, .Read { part: "voice", path: "/api/voice" }, .Read { part: "dictation", path: "/api/dictation" }],
         "requests" => [.Read { part: "inbox", path: "/api/owner-requests" }],
@@ -598,8 +598,8 @@ pub fn answer_tabs(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync
                         std.json.Bad { .. } => News.PresetsChanged { turn, picks: .None, error: "The server sent a bad reply" },
                     }
                 },
-                .MakeSecret { turn, field, name, body, fresh } => {
-                    let _ = try { call(server, http.ClientRequest.post("${server.url}/api/secrets/${segment(name)}${if fresh { "/create" } else { "" }}").with_json_body(body))? } catch {
+                .MakeSecret { turn, own, field, name, body, fresh } => {
+                    let _ = try { call(server, http.ClientRequest.post("${server.url}${secrets_path(own)}/${segment(name)}${if fresh { "/create" } else { "" }}").with_json_body(body))? } catch {
                         Refused { message, status } => fail Refused { message: if fresh && status == 409 { "That name already exists. Use a different name." } else { message }, status },
                     }
                     News.SecretMade { turn, field: field.clone(), name: name.clone() }

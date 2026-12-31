@@ -58,7 +58,7 @@ pub enum Ask {
     Run { session: str, text: str },
     Jobs { session: str },
     JobLog { session: str, id: str },
-    Reveal { name: str, copy: bool },
+    Reveal { name: str, own: bool, copy: bool },
     Change { session: str, change: Change },
     Overview { group: str },
     /// `quiet` drops a refusal. Members have no groups, and the role may not be known yet.
@@ -107,7 +107,7 @@ pub enum News {
     Printed { session: str, text: str },
     Jobs { session: str, jobs: Vec<Job> },
     JobLog { id: str, text: str },
-    Revealed { name: str, value: str, copy: bool },
+    Revealed { name: str, own: bool, value: str, copy: bool },
     NotRevealed { name: str, error: str },
     /// `art` is missing when the file couldn't be fetched or decoded.
     Picture { path: str, art: Option<nako.native.DecodedImage> },
@@ -514,10 +514,10 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                 if jobs is .Some(all) { .Some(News.Jobs { session: session.clone(), jobs: all.clone() }) } else { .None }
             },
             .JobLog { session, id } => .Some(News.JobLog { id: id.clone(), text: read<JobLog>(server, "/api/sessions/${segment(session)}/processes/${segment(id)}/log")?.lines.clone() }),
-            .Reveal { name, copy } => {
-                let got = try read<SecretValue>(server, "/api/secrets/${segment(name)}")
+            .Reveal { name, own, copy } => {
+                let got = try read<SecretValue>(server, "${secrets_path(own)}/${segment(name)}")
                 match move got {
-                    .Ok(secret) => .Some(News.Revealed { name: name.clone(), value: secret.value.clone(), copy }),
+                    .Ok(secret) => .Some(News.Revealed { name: name.clone(), own, value: secret.value.clone(), copy }),
                     .Err(e) => .Some(News.NotRevealed { name: name.clone(), error: e.message }),
                 }
             },

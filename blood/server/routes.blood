@@ -28,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 222] = [
+priv const ROUTES: [(http.Method, str, Route); 227] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -116,6 +116,11 @@ priv const ROUTES: [(http.Method, str, Route); 222] = [
     (.Post, "/api/secrets/{name}", .PutSecret),
     (.Post, "/api/secrets/{name}/create", .CreateSecret),
     (.Post, "/api/secrets/{name}/remove", .RemoveSecret),
+    (.Get, "/api/me/secrets", .Secrets),
+    (.Get, "/api/me/secrets/{name}", .ReadSecret),
+    (.Post, "/api/me/secrets/{name}", .PutSecret),
+    (.Post, "/api/me/secrets/{name}/create", .CreateSecret),
+    (.Post, "/api/me/secrets/{name}/remove", .RemoveSecret),
     (.Get, "/api/sessions/{session}/processes", .Processes),
     (.Get, "/api/sessions/{session}/processes/{process}/log", .ProcessLog),
     (.Get, "/api/environments", .Environments),
@@ -530,7 +535,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Commands => .Reply(commands_reply(site.home)?),
         .Processes | .ProcessLog => .Reply(answer_processes(route, req)?),
         .VaultLogins | .SaveLogin | .EditLogin | .LoginSecret | .LoginCode | .RemoveLogin | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .ProofOptions | .ProvenSave | .ProvenAssert | .RemoveAgentPasskey | .MasterStatus | .VaultSuggestions | .VaultFill => .Reply(answer_vault(route, req, .Some(by), realm, site)?),
-        .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(if by.account.role == "owner" { answer_secrets(route, req, realm, site.home)? } else { answer_own_secrets(route, req, realm, site.home, by.account.account_id)? }),
+        .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(if by.account.role == "owner" && !asks_own_secrets(req) { answer_secrets(route, req, realm, site.home)? } else { answer_own_secrets(route, req, realm, site.home, by.account.person)? }),
         .MachineLoad => .Reply(machine_load_reply(realm)?),
         .Voice | .PutVoice | .RemoveVoice | .VoiceActive | .VoiceSpeed => .Reply(answer_voice(route, req, site.home)?),
         .LiveStart | .LivePoll | .LiveStop => .Reply(answer_live_voice(route, req, realm, site)?),

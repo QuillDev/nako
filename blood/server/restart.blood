@@ -50,7 +50,7 @@ priv fn restart_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<Resta
     for b in Gateway.busy() {
         let title = b.name.clone()
         if title == "" {
-            title = match nako_agent.db.get_session(b.session)? { .Some(row) => if row.account_id == "default" { nako_agent.db.display_title(row)? } else { "A teammate's chat" }, .None => "A chat" }
+            title = match nako_agent.db.get_session(b.session)? { .Some(row) => if nako_agent.db.is_owners(row.account_id) { nako_agent.db.display_title(row)? } else { "A teammate's chat" }, .None => "A chat" }
         }
         let tools: Vec<str> = realm.with_mutex { mut r => match r.hub.progress.lookup(b.session) { .Some(p) => [t.name.clone() for t in p.tools if t.state == "running"], .None => [] } }
         out.push(RestartRow { title, tool: if b.turn == "" { "" } else { std.text.join(tools, ", ") }, status: b.status.clone(), turn: some_text(.Some(b.turn.clone())) })

@@ -269,7 +269,7 @@ priv fn may_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.s
     }
     if ctx.platform != "portal" { return call_allowed(ctx, live, .None, false) }
     let row = nako_agent.db.get_session(ctx.session)?
-    let member = row is .Some(s) && s.account_id != "default" && member_may_call(s)
+    let member = row is .Some(s) && !nako_agent.db.is_owners(s.account_id) && member_may_call(s)
     call_allowed(ctx, live, row, member)
 }
 
@@ -285,7 +285,7 @@ priv fn running_job(room: CronRoom, key: str) -> bool { room.turns.contains(key)
 priv fn portal_call(ctx: nako_agent.tools.ToolContext, row: Option<nako_agent.db.Session>, member: bool) -> bool {
     let s = row ?? return false
     if ctx.platform != "portal" { return false }
-    if s.account_id != "default" { return member }
+    if !nako_agent.db.is_owners(s.account_id) { return member }
     s.source == "portal" && is_owner_session(s) && s.hidden == 0 && s.ended_at is .None
 }
 
@@ -395,7 +395,7 @@ priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolCo
     if ctx.added.any({ s => s.name == name }) { return .Wait { platform: "own", id: ask_own(name, args, ctx, slack, discord, drive, news) } }
     if name == "search_context" { return .Search { reader: context_reader(ctx, slack, discord, drive) } }
     if name == "spawn_thread" {
-        if (nako_agent.db.get_session(ctx.session)? ?? fail Refused { why: "Chat unavailable" }).account_id != "default" {
+        if !nako_agent.db.is_owners((nako_agent.db.get_session(ctx.session)? ?? fail Refused { why: "Chat unavailable" }).account_id) {
             let id = random_hex(16) ?? fail Refused { why: "No random numbers are available" }
             news.with_mutex { mut n => n.workers.push(WorkerAsk { id: id.clone(), turn: ctx.turn.clone(), session: ctx.session.clone(), args: args.clone() }) }
             return .Wait { platform: "worker", id }

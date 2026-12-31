@@ -10,7 +10,7 @@ pub fn member_chat(id: str, account: str) -> Option<nako_agent.db.Session> needs
 
 priv fn is_member_chat(row: nako_agent.db.Session, account: str) -> bool {
     let chat = row.chat_id ?? ""
-    account != "" && account != "default" && row.account_id == account && row.source == "portal" && (row.user_id ?? "") == "member"
+    account != "" && !nako_agent.db.is_owners(account) && row.account_id == account && row.source == "portal" && (row.user_id ?? "") == "member"
         && chat != "" && chat != INBOX && row.hidden == 0
 }
 

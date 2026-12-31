@@ -47,7 +47,7 @@ priv fn old_request_from(data: AccessData, s: nako_agent.db.Session, actor: str,
     let place: str = "Portal"
     if s.source == "portal" {
         let account = s.account_id.clone()
-        if actor != "portal:$account" || account == "default" || user != "member" || chat == "inbox" || chat.starts_with("legacy-inbox-") { return .None }
+        if actor != "portal:$account" || nako_agent.db.is_owners(account) || user != "member" || chat == "inbox" || chat.starts_with("legacy-inbox-") { return .None }
         // A receipt names no sign-in, so one from before a new sign-in can't be trusted.
         if (AccessRows.get(data, "portal:credential-generation:$account")? ?? "") != "" { return .None }
         let role = AccessRows.get(data, "portal:role:$account")? ?? ""

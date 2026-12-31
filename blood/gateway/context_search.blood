@@ -17,7 +17,7 @@ priv const OWN_VIEWS: str = "sessions messages platform_events context context_c
 // Private desktop chats can quote the screen, so they are never found.
 priv const SEARCHABLE: str = r#"(s.source <> 'portal' OR coalesce(s.chat_id, '') NOT GLOB 'machine-*')"#
 /// `@chat` is the searching chat, the only one that can find itself while temporary.
-priv const OWNER_CHAT: str = r#"s.account_id = 'default' AND (s.source <> 'portal' OR s.user_id IS NOT 'member') AND @searchable AND (s.temporary = 0 OR s.chat_id = @chat)"#
+priv const OWNER_CHAT: str = r#"s.account_id IN ('default', 'owner') AND (s.source <> 'portal' OR s.user_id IS NOT 'member') AND @searchable AND (s.temporary = 0 OR s.chat_id = @chat)"#
 /// What members and Nako said in members' own Portal chats, without private desktop or Google chats, tool calls or injected text.
 priv const MEMBER_CHAT: str = r#"(@searchable AND s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
     AND s.chat_id NOT LIKE 'google-private-%' AND NOT EXISTS (SELECT 1 FROM @db.kv WHERE key = 'portal:google-history:' || s.account_id || ':' || s.chat_id)
@@ -25,7 +25,7 @@ priv const MEMBER_CHAT: str = r#"(@searchable AND s.source = 'portal' AND s.hidd
     AND (m.role = 'assistant' OR COALESCE(m.sender_type, 'user') = 'user') AND m.tool_calls IS NULL
     AND COALESCE(m.finish_reason, '') NOT IN ('failure', 'error', 'tool_calls')
     AND m.content NOT LIKE '%SECRET:%' AND m.content NOT LIKE '%MEDIA:%' AND m.content NOT LIKE '%[attached:%' AND m.content NOT LIKE '%[Image attached at:%'
-    AND s.account_id NOT IN ('', 'default') AND s.user_id = 'member' AND EXISTS (SELECT 1 FROM @db.kv WHERE key = 'portal:role:' || s.account_id))"#
+    AND s.account_id NOT IN ('', 'default', 'owner') AND s.user_id = 'member' AND EXISTS (SELECT 1 FROM @db.kv WHERE key = 'portal:role:' || s.account_id))"#
 /// When each platform's log began. Its own chats are found through the log from then on. Imported ones never are.
 priv const LOGGED: str = r#"CREATE TEMP TABLE logged AS SELECT platform, MIN(at) AS since FROM @db.platform_events WHERE profile = 'default' AND platform IN (@sources) GROUP BY platform"#
 priv const CHAT_VIEW: str = r#"CREATE TEMP VIEW context_chat AS

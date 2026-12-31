@@ -848,11 +848,11 @@ priv fn tell_job_ends(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
             let row = nako_agent.db.live_session(note.session)? ?? continue
             // Told once the other server is done in this chat.
             if setup.server != "" && nako_agent.db.claim_holder(row, setup.server)?.is_some() { desk.with_mutex { mut d => d.held_notes.push(note.clone()) }; continue }
-            if row.account_id != "default" {
+            if !nako_agent.db.is_owners(row.account_id) {
                 tell_member(desk, row, note)?
                 continue
             }
-            let owned = row.account_id == "default" && (row.user_id ?? "") != "member" && row.ended_at.is_none()
+            let owned = nako_agent.db.is_owners(row.account_id) && (row.user_id ?? "") != "member" && row.ended_at.is_none()
             if !owned || row.source != "portal" || row.source != note.platform || (row.chat_id ?? "") != note.chat_id { continue }
             let _ = deliver(desk, jobs, setup, row, note.chat_id, Prompt { text: note.text.clone(), images: .None }, "", nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) })?
         } catch { _ => std.sys.Stdio.eprintln("agent: couldn't tell a chat that ${note.job} ended") }
@@ -950,7 +950,7 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
 
     fn inbound(message: Inbound) -> Ack fails { Refused, sql.Error } {
         if setup.read_only { fail Refused { status: 403, message: "This server is read-only" } }
-        if nako_agent.db.get_session(message.session)? is .Some(row) && row.account_id != "default" { return member_inbound(desk, jobs, setup, row, message)? }
+        if nako_agent.db.get_session(message.session)? is .Some(row) && !nako_agent.db.is_owners(row.account_id) { return member_inbound(desk, jobs, setup, row, message)? }
         check_origin(message)?
         need_seat(message.session, message.desktop)?
         let literal = match message.dive { .Some(d) => d.literal, .None => false }

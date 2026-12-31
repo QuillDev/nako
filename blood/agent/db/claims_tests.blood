@@ -3,6 +3,8 @@ namespace nako_agent.db
 test "a chat shows its other server until expiry, and an old claim no longer matches after takeover" {
     let s = Session { account_id: "default", ..made_session("s", "portal", "c") }
     assert claim_key(s) == "turn-claim:[\"default\",\"portal\",\"c\"]"
+    // Moving a chat between Nako and the owner must not let a second server take it. A teammate's stays apart.
+    assert claim_key(Session { account_id: OWN_ACCOUNT.clone(), ..s.clone() }) == claim_key(s) && claim_key(Session { account_id: "ann", ..s.clone() }) != claim_key(s)
     let a = Claim { key: claim_key(s), server: "a", token: "t1" }
     let b = Claim { server: "b", token: "t2", ..a.clone() }
     let held: Option<str> = .Some(claim_row(a, 100))

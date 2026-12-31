@@ -13,7 +13,7 @@ pub struct ClaimLost { pub key: str }
 priv fn wall_ms() -> i64 needs { std.sys.Clock } { (now() * 1000.0).to_i64() }
 
 pub fn claim_key(s: Session) -> str {
-    let parts: Vec<str> = [s.account_id.clone(), s.source.clone(), s.chat_id.clone() ?? s.id.clone()]
+    let parts: Vec<str> = [key_account(s.account_id), s.source.clone(), s.chat_id.clone() ?? s.id.clone()]
     "turn-claim:${std.json.encode(parts)}"
 }
 

@@ -49,7 +49,7 @@ priv fn identity_key(source: str) -> Option<str> {
 }
 
 pub fn person_for(c: Config, source: str, id: str) -> Option<std.json.Value> {
-    if default_profile(c) is .None || id.len() == 0 || id == "default" { return .None }
+    if default_profile(c) is .None || id.len() == 0 || nako_agent.db.is_owners(id) { return .None }
     let .Some(key) = identity_key(source) else { return .None }
     if c.my_account(source) == Option<str>.Some(id.clone()) { return .None }
     let people = json_get(c.slack(), "people")
@@ -186,7 +186,7 @@ pub fn team_preset(c: Config, source: str) -> Option<str> {
 }
 
 pub fn portal_team_workspace(c: Config, account: str) -> bool {
-    if account.len() == 0 || account == "default" || !workspace_enabled(c) { return false }
+    if account.len() == 0 || nako_agent.db.is_owners(account) || !workspace_enabled(c) { return false }
     match person_profile(c, "portal", account) { .Some(p) => Option<str>.Some(p.team.clone()) == default_team(c), .None => false }
 }
 

@@ -60,7 +60,7 @@ pub struct SessionModel {
 
 priv fn owner_chat(session: str) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, NoChoice } {
     let row = nako_agent.db.live_session(session)? ?? fail NoChoice { why: "No chat with that id" }
-    if row.account_id != "default" || (row.user_id ?? "") == "member" { fail NoChoice { why: "No chat with that id" } }
+    if !nako_agent.db.is_owners(row.account_id) || (row.user_id ?? "") == "member" { fail NoChoice { why: "No chat with that id" } }
     row
 }
 

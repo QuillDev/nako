@@ -148,7 +148,7 @@ pub fn run_spawn(door: PortalDoor, plan: SpawnPlan) -> str needs { std.sys.Net, 
 priv fn plan_spawn(args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> HostAnswer needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let brief = json_text(args, "brief") ?? ""
     let from = nako_agent.db.get_session(ctx.session)?
-    if !(from is .Some(f) && f.account_id == "default") || nako_agent.text.trim(brief).starts_with("/") { fail Refused { why: "Owner thread and text brief required" } }
+    if !(from is .Some(f) && nako_agent.db.is_owners(f.account_id)) || nako_agent.text.trim(brief).starts_with("/") { fail Refused { why: "Owner thread and text brief required" } }
     let preset = nako_agent.text.trim(json_text(args, "preset") ?? "")
     if json_has(args, "preset") && preset.len() == 0 { fail Refused { why: "Invalid arguments for spawn_thread: ✖ Too small: expected string to have >=1 characters\n  → at preset" } }
     mark_owner_work(ctx)?

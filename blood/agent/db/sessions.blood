@@ -69,11 +69,26 @@ pub fn generate_session_id() -> str needs { std.sys.Clock, std.sys.Random } fail
     "${stamp}_${std.text.to_hex(random)}"
 }
 
-/// A Portal chat needs both the account and its durable member marker.
+/// The account of the owner's own chats. "default" is Nako's.
+pub const OWN_ACCOUNT: str = "owner"
+
+/// Set once the owner's older chats are under their own account.
+pub const OWNER_CHATS_MOVED: str = "migration:owner-chats:v1"
+
+/// The account a chat the owner starts gets. Nako's until the older ones have moved, since an earlier release may still be running beside this one.
+pub fn own_account() -> str needs { sql.Db } fails { sql.Error } { if get_kv(OWNER_CHATS_MOVED)?.is_some() { OWN_ACCOUNT.clone() } else { "default" } }
+
+/// Whether an account is one the owner reaches: Nako's or their own. Every other account is a teammate's.
+pub fn is_owners(account: str) -> bool { account == "default" || account == OWN_ACCOUNT }
+
+/// The account a chat's saved settings and claims are named after. The owner's chats use Nako's, so one that moves keeps them.
+pub fn key_account(account: str) -> str { if is_owners(account) { "default" } else { account.clone() } }
+
+/// A Portal chat needs both the account and its durable member marker. The owner sees Nako's chats and their own together.
 pub fn in_account(account: str) -> sql.Query {
     if account == "" { return sql.frag("0") }
-    if account == "default" {
-        return sql.frag("account_id = 'default' AND (source <> 'portal' OR coalesce(user_id, '') <> 'member')")
+    if is_owners(account) {
+        return sql.frag("((account_id = 'default' AND (source <> 'portal' OR coalesce(user_id, '') <> 'member')) OR (account_id = 'owner' AND source = 'portal' AND user_id = 'owner'))")
     }
     sql"account_id = $account AND source = 'portal' AND user_id = 'member'"
 }
@@ -160,7 +175,7 @@ priv fn is_member(user: Option<str>) -> bool { user is .Some(name) && name == "m
 
 /// Whether another session goes on with this one's chat. A Portal row whose account and member mark disagree is never followed.
 priv fn was_continued(row: Session) -> bool {
-    row.ended_at.is_some() && (row.end_reason ?? "") == "handoff" && (row.chat_id ?? "") != "" && !(row.source == "portal" && is_member(row.user_id) != (row.account_id != "default"))
+    row.ended_at.is_some() && (row.end_reason ?? "") == "handoff" && (row.chat_id ?? "") != "" && !(row.source == "portal" && is_member(row.user_id) != !is_owners(row.account_id))
 }
 
 /// Follows a handed-off session to the live one continuing its chat.

@@ -94,7 +94,7 @@ priv fn reviewed(key: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
 /// The owner's Portal thread this one goes on in now, or "".
 priv fn current_thread(session: str) -> str needs { sql.Db } fails { sql.Error } {
     let row = nako_agent.db.live_session(session)? ?? return ""
-    if row.source == "portal" && row.account_id == "default" && row.user_id != .Some("member") { row.id.clone() } else { "" }
+    if row.source == "portal" && nako_agent.db.is_owners(row.account_id) && row.user_id != .Some("member") { row.id.clone() } else { "" }
 }
 
 priv fn take_review_ask(ask: ReviewAsk, mut posted: Vec<nako_gateway.PortalPost>) -> ReviewAnswer needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, ReviewFault, nako_gateway.Refused } {
@@ -240,5 +240,5 @@ priv fn find_started(id: str) -> str needs { sql.Db, std.sys.Clock } fails { sql
     let since = (nako_gateway.json_get(saved, "at").as_f64() ?? 0.0) / 1000.0 - 60.0
     let mark = "%($REVIEW_MARK:$id)%"
     let old = "%($REVIEW_MODULE:$id)%"
-    sql"SELECT s.id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id = 'default' AND (s.user_id IS NULL OR s.user_id != 'member') AND s.source = 'portal' AND s.started_at >= $since AND (m.content LIKE $mark OR m.content LIKE $old) ORDER BY s.started_at LIMIT 1".scalar_opt<str>()? ?? ""
+    sql"SELECT s.id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id IN ('default', 'owner') AND (s.user_id IS NULL OR s.user_id != 'member') AND s.source = 'portal' AND s.started_at >= $since AND (m.content LIKE $mark OR m.content LIKE $old) ORDER BY s.started_at LIMIT 1".scalar_opt<str>()? ?? ""
 }

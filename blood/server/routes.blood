@@ -824,7 +824,7 @@ pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Chann
         save_names(realm)
         tick_viewers(realm)
         tick_machines(realm)
-        if background { flush_dives(realm) }
+        if background { flush_dives(realm); settle_owner_chats(realm, now_ms, site) }
         tick_live_voice(realm)
         tick_restart(realm, site)
         if background { if (try delete_idle_chats(realm, now_ms, site.home, site.server)) is .Err(err) { std.sys.Stdio.eprintln("portal: deleting idle temporary chats failed: ${std.text.show(err)}") } }

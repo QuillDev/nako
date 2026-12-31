@@ -5,7 +5,7 @@ pub struct TaskOrigin { pub reply_to: str, pub rules: Option<str> }
 
 pub fn active_member(account: str, role: Option<str>) -> bool {
     let named = role ?? ""
-    text_matches("[A-Za-z0-9_-]+", account) && account != "default" && (named == "user" || named == "admin")
+    text_matches("[A-Za-z0-9_-]+", account) && !nako_agent.db.is_owners(account) && (named == "user" || named == "admin")
 }
 
 /// True for a member's own Portal chat, false for an owner or platform chat. The stored role and the chat's member marker must agree.
@@ -15,7 +15,7 @@ pub fn member_chat(account: str, source: str, user: Option<str>, chat: Option<st
 
 pub fn member_chat_from(data: AccessData, account: str, source: str, user: Option<str>, chat: Option<str>) -> bool needs { AccessRows } fails { sql.Error, Refused } {
     let role = AccessRows.get(data, "portal:role:$account")?
-    if account == "default" && role is .None {
+    if nako_agent.db.is_owners(account) && role is .None {
         if source == "slack" || source == "discord" { return false }
         if (source == "portal" || source == "cli" || source == "cron") && (user ?? "owner") == "owner" { return false }
         fail Refused { why: "Unverified requester" }
@@ -73,7 +73,7 @@ pub fn private_reply_from(data: AccessData, row: nako_agent.db.Session, requeste
 {
     let .Some(who) = sender else { return false }
     if (requester ?? "") != "owner" || who.kind != "user" || (who.id ?? "") != "owner" { return false }
-    if row.source != "portal" || row.account_id != "default" || (row.user_id ?? "owner") != "owner" || row.ended_at is .Some(_) || row.hidden != 0 { return false }
+    if row.source != "portal" || !nako_agent.db.is_owners(row.account_id) || (row.user_id ?? "owner") != "owner" || row.ended_at is .Some(_) || row.hidden != 0 { return false }
     match AccessRows.get(data, "task_origin:${row.id}")? { .Some(raw) => is_old_slack_origin(raw)?, .None => false }
 }
 
@@ -150,7 +150,7 @@ pub fn trusted_from(data: AccessData, session: str, purpose: Purpose) needs { Ac
         let id = pending[at].clone()
         at += 1
         let row = OriginRows.session(data, id)? ?? fail Refused { why: "Unknown thread" }
-        if row.account_id != "default" { fail Refused { why: "Unknown thread" } }
+        if !nako_agent.db.is_owners(row.account_id) { fail Refused { why: "Unknown thread" } }
         if is_shared_key(row.source, row.chat_id ?? "") {
             if AccessRows.get(data, owner_work_key(id))? is .None { fail Refused { why: "Not an owner chat" } }
             continue

@@ -30,7 +30,7 @@ priv fn read_session(id: str, args: std.json.Value, account: str, chat: str) -> 
     let missing = error("No session $id")
     let s = nako_agent.db.get_session(id)? ?? return missing
     let place = s.chat_id ?? ""
-    if s.account_id != account || (s.user_id ?? "") == "member" || (s.source == "portal" && place.starts_with("machine-")) || (s.temporary != 0 && place != chat) { return missing }
+    if nako_agent.db.key_account(s.account_id) != nako_agent.db.key_account(account) || (s.user_id ?? "") == "member" || (s.source == "portal" && place.starts_with("machine-")) || (s.temporary != 0 && place != chat) { return missing }
     let limit = arg_int(args, "limit")
     let offset = arg_int(args, "offset")
     let total = sql"SELECT count(*) FROM messages WHERE session_id = $id".scalar_opt<i64>()? ?? 0

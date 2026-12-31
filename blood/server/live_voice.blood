@@ -249,7 +249,7 @@ pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared
             let chat = "${LIVE_VOICE_CHAT_PREFIX}main"
             let session = match session_of(chat)? {
                 .Some(id) => id,
-                .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("owner"), title: .Some("Live Voice") })?.id,
+                .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("owner"), account_id: nako_agent.db.own_account()?, title: .Some("Live Voice") })?.id,
             }
             let tts = resolve_live_tts(site)
             let fleet = seed_fleet_items(realm, session)?

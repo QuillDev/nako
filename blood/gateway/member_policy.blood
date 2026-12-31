@@ -129,7 +129,7 @@ pub fn member_shared_routes(reach: nako_agent.model.Reach) -> Vec<nako_agent.mod
 /// Who asked and where, for a request from a member's Portal chat. None when any of it disagrees.
 priv fn member_snapshot(s: nako_agent.db.Session, actor: str, row: i64, proposal: Option<str>) -> Option<Snapshot> needs { sql.Db } fails { sql.Error, Refused } {
     let chat: str = (s.chat_id ?? "").clone()
-    if actor != "portal:${s.account_id}" || s.account_id == "default" || (s.user_id ?? "") != "member" || !is_plain_chat(chat) || chat.starts_with("legacy-inbox-") { return .None }
+    if actor != "portal:${s.account_id}" || nako_agent.db.is_owners(s.account_id) || (s.user_id ?? "") != "member" || !is_plain_chat(chat) || chat.starts_with("legacy-inbox-") { return .None }
     if s.hidden != 0 || (s.ended_at is .Some(_) && (s.end_reason ?? "") != "handoff") { return .None }
     let last = sql"SELECT id FROM messages WHERE session_id = ${s.id} AND id <= $row AND tool_calls IS NULL AND (display_kind IS NULL OR display_kind IN ('', 'steer')) AND (finish_reason IS NULL OR finish_reason NOT IN ('error', 'failure', 'tool_calls')) AND role = 'user' AND sender_type = 'user' AND sender_id = 'member' ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
     if last != Option<i64>.Some(row) { return .None }

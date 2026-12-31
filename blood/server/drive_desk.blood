@@ -414,7 +414,7 @@ priv fn end_message(id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error }
 priv fn chat_has(s: nako_agent.db.Session, marker: str) -> bool needs { sql.Db } fails { sql.Error } {
     let like = "%($marker)%"
     let chat = s.chat_id ?? s.id
-    sql"SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id = 'default' AND (s.user_id IS NULL OR s.user_id != 'member') AND (s.id = ${s.id} OR (s.source = ${s.source} AND s.chat_id = $chat)) AND m.content LIKE $like LIMIT 1".scalar_opt<i64>()?.is_some()
+    sql"SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id IN ('default', 'owner') AND (s.user_id IS NULL OR s.user_id != 'member') AND (s.id = ${s.id} OR (s.source = ${s.source} AND s.chat_id = $chat)) AND m.content LIKE $like LIMIT 1".scalar_opt<i64>()?.is_some()
 }
 
 /// Only the owner's own Portal chats ever get one. It follows a chat to the thread that continues it.
@@ -464,7 +464,7 @@ priv fn unverified_review(entry: std.json.Value, id: str) -> bool {
 }
 
 priv fn owner_destination(live: nako_agent.db.Session) -> bool {
-    live.account_id == "default" && live.user_id != .Some("member") && live.source == "portal"
+    nako_agent.db.is_owners(live.account_id) && live.user_id != .Some("member") && live.source == "portal"
 }
 
 priv enum WaitingDelivery { Turn { session: str, text: str }, Notice { text: str }, Received }

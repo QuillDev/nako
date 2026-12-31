@@ -28,6 +28,9 @@ test "a member reaches only their own chats, and only while their role stands" {
     let owner = SocketLogin { login: "o", credential: [2], account: "default", role: "owner" }
     assert window_access(owner, .None, others[0]) && !window_access(owner, .None, mine)
     assert !window_access(ann_window(), .Some("revoked"), mine)
+    // The owner reaches their own chats as well as Nako's, and no teammate reaches either.
+    let own = portal_row("own", nako_agent.db.OWN_ACCOUNT, "owner", "own-topic")
+    assert window_access(owner, .None, own) && !window_access(ann_window(), .Some("user"), own) && !is_member_chat(own, nako_agent.db.OWN_ACCOUNT)
 
     others.push(mine)
     others.push(portal_row("second", "ann", "member", "other-topic"))
@@ -77,4 +80,14 @@ test "a member's open window hears only their own chats, and nothing once they a
     assert heard.contains("\"message.start\"") && heard.contains("\"status\"")
     assert heard_from(mut hub, client, mine, "revoked") == ""
     assert watched(mut hub, client, mine, "revoked").is_none()
+}
+
+test "a chat the owner starts is theirs, and one a thread starts belongs to that thread's side" {
+    let own = portal_row("own", nako_agent.db.OWN_ACCOUNT, "owner", "a")
+    let nakos = portal_row("nakos", "default", "owner", "b")
+    let mine = nako_agent.db.OWN_ACCOUNT.clone()
+    assert chat_account(.None, .None, mine) == mine && chat_account(.Some("own"), .Some(own), mine) == mine
+    assert chat_account(.Some("nakos"), .Some(nakos), mine) == "default" && chat_account(.Some("gone"), .None, mine) == "default"
+    // Until the older chats have moved, new ones stay where earlier releases find them.
+    assert chat_account(.None, .None, "default") == "default"
 }

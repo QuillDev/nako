@@ -117,8 +117,8 @@ priv fn join_turn(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, m
     if !Gateway.is_running(session) { return .Null }
     let row = nako_agent.db.get_session(session)? ?? return .Null
     let account = if nako_agent.tools.arg_text(m, "accountId") == "" { "default" } else { nako_agent.tools.arg_text(m, "accountId") }
-    if row.source != nako_agent.tools.arg_text(m, "platform") || (row.chat_id ?? "") != nako_agent.tools.arg_text(m, "chatId") || row.account_id != account || row.source != "portal" { return .Null }
-    let member = account != "default"
+    if row.source != nako_agent.tools.arg_text(m, "platform") || (row.chat_id ?? "") != nako_agent.tools.arg_text(m, "chatId") || nako_agent.db.key_account(row.account_id) != nako_agent.db.key_account(account) || row.source != "portal" { return .Null }
+    let member = !nako_agent.db.is_owners(account)
     if member && nako_agent.tools.arg_text(m, "userId") != "member" { return .Null }
     // Kept for the server that sent it, which starts a turn with it once this one ends.
     if nako_agent.tools.arg_text(m, "displayKind") != "" || (m.get("literal") ?? std.json.Value.Null).as_bool() == .Some(true) { return .Null }
@@ -341,7 +341,7 @@ priv fn wire_message(session: str, said: Said, files: Vec<Upload>, id: Option<st
     o.push("platform", nako_agent.tools.text(row.source))
     o.push("chatId", nako_agent.tools.text(row.chat_id ?? ""))
     o.push("accountId", nako_agent.tools.text(row.account_id))
-    let member = row.account_id != "default"
+    let member = !nako_agent.db.is_owners(row.account_id)
     o.push("userId", nako_agent.tools.text(if member { "member" } else { "owner" }))
     o.push("displayName", nako_agent.tools.text("you"))
     o.push("text", nako_agent.tools.text(said.text))

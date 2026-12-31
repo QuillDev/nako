@@ -118,7 +118,7 @@ priv fn request_recipient(s: nako_agent.db.Session, o: RequestOrigin, member: bo
     let s = for_person(s, o.user)
     if s.hidden != 0 || s.ended_at is .Some(_) || s.source != o.source || s.account_id != o.account || s.user_id != Option<str>.Some(o.user.clone()) || s.chat_id != Option<str>.Some(o.chat.clone()) { return .None }
     if o.source == "portal" {
-        if o.account == "default" || o.user != "member" || o.chat.len() == 0 || o.chat == "inbox" || !member { return .None }
+        if nako_agent.db.is_owners(o.account) || o.user != "member" || o.chat.len() == 0 || o.chat == "inbox" || !member { return .None }
         if generation != o.generation { return .None }
     }
     .Some(s)

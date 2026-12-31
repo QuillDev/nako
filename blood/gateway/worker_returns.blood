@@ -7,7 +7,7 @@ priv const WORKER_RETURN: str = "worker_return:"
 priv fn slack_parent(data: AccessData, worker: str) -> Option<str> needs { AccessRows, OriginRows } fails { sql.Error, Refused } {
     let row = OriginRows.session(data, worker)? ?? return .None
     // A worker that was given a chat to answer in posts there itself.
-    if row.source != "portal" || row.account_id != "default" || origin_from(data, row.id)? is .Some(_) { return .None }
+    if row.source != "portal" || !nako_agent.db.is_owners(row.account_id) || origin_from(data, row.id)? is .Some(_) { return .None }
     let chain = handoff_chain(data, row)?
     let first = OriginRows.first(data, chain[chain.len() - 1])? ?? return .None
     if (first.sender_type ?? "") != "thread" { return .None }

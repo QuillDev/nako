@@ -10,7 +10,7 @@ priv const MEMBER_NO_MODEL: str = "Connect a provider in Settings to start chatt
 priv const CHECK_MEMBERS_NS: u64 = 500_000_000
 
 /// Live events are keyed by chat. A member's key can't be mistaken for an owner's chat with the same id.
-pub fn stream_key(account: str, chat: str) -> str { if account == "default" { chat.clone() } else { "\0$account:$chat" } }
+pub fn stream_key(account: str, chat: str) -> str { if nako_agent.db.is_owners(account) { chat.clone() } else { "\0$account:$chat" } }
 
 /// The session a live event belongs to.
 pub fn stream_session(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {

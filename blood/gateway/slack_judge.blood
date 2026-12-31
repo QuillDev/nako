@@ -14,7 +14,7 @@ priv fn judge_pick(c: Config, key: str, source: str, chat: str, session: str, pi
 
 priv fn judge_pick_from(data: AccessData, c: Config, key: str, source: str, chat: str, session: str, row: Option<nako_agent.db.Session>, pin: nako_agent.model.Pin) -> nako_agent.model.Pin needs { AccessRows } fails { sql.Error, Refused } {
     if session != "" {
-        let ours = row is .Some(r) && r.account_id == "default" && (r.user_id ?? "") != "member" && r.source == source && (source == "portal" || (r.chat_id ?? "") == chat)
+        let ours = row is .Some(r) && nako_agent.db.is_owners(r.account_id) && (r.user_id ?? "") != "member" && r.source == source && (source == "portal" || (r.chat_id ?? "") == chat)
         if !ours { fail Refused { why: "Chat unavailable" } }
     }
     let preset = AccessRows.get(data, key)? ?? ""

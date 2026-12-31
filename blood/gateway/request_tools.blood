@@ -92,7 +92,7 @@ priv fn save_submission(home: str, id: str, returning: bool, args: std.json.Valu
 priv fn request_tool(name: str) -> bool { name == "return_result" || name == "send_to_requester" }
 
 priv fn tool_request_id(row: nako_agent.db.Session, origin: Option<TaskOrigin>, name: str) -> Option<str> {
-    if row.account_id != "default" || row.source != "portal" || row.user_id == Option<str>.Some("member") || row.ended_at is .Some(_) { return .None }
+    if !nako_agent.db.is_owners(row.account_id) || row.source != "portal" || row.user_id == Option<str>.Some("member") || row.ended_at is .Some(_) { return .None }
     let id = request_target(origin ?? return .None, name == "return_result")
     if id.len() == 0 { .None } else { .Some(id) }
 }

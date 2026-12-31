@@ -70,7 +70,7 @@ pub fn delete_chat(session: Session, root_home: str) -> DeletedChat needs { sql.
 
 /// Every setting saved for a chat's threads and for the chat itself.
 priv fn saved_keys(session: Session, ids: Vec<str>, root_home: str) -> Vec<str> {
-    let account = session.account_id.clone()
+    let account = key_account(session.account_id)
     let keys: Vec<str> = []
     for id in ids {
         for key in THREAD_KEYS { keys.push("$key:$id") }

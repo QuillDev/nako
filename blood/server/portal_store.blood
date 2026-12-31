@@ -5,7 +5,7 @@ pub const LOGIN_SECONDS: u64 = 2_592_000
 priv const RENEW_SECONDS: f64 = 300.0
 priv const SETUP_SECONDS: f64 = 3600.0
 
-/// `person` is whose connected accounts and secrets these are. The owner's chats are still under Nako's own account, so only theirs differs.
+/// `person` is whose connected accounts and secrets these are. The owner signs in to Nako's account, which reaches both their chats and Nako's, so only theirs differs.
 pub struct Account { pub account_id: str, pub role: str, pub name: str, pub person: str }
 
 /// A member as the owner named them, whatever they call themselves.

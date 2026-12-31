@@ -236,7 +236,7 @@ priv fn delegate_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str,
         return dive_status("Sent to the thread already working on it.")
     }
     let chat = "dive-work-${request.id}"
-    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), title: .Some("Dive: background task") })?
+    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("owner"), account_id: nako_agent.db.OWN_ACCOUNT.clone(), title: .Some("Dive: background task") })?
     let words = nako_gateway.prompt_settings()
     let parts: Vec<str> = ["${words.prompt("dive.background")} ${words.prompt("dive.worker")}"]
     if earlier != "" { parts.push("Recent Dive conversation:\n$earlier") }
@@ -480,7 +480,7 @@ priv fn send_to_guide(realm: std.sync.Shared<std.sync.Mutex<Realm>>, due: DiveDu
     if !dive_allowed(due.chat, "") { fail DiveTrouble { why: "Dive stopped." } }
     // A turn of its own gets the owner's tools only to go on with what they said last.
     if handed && !running && (old.is_none() || due.takeover.is_none() || last_owner_words(old ?? "")? != (due.takeover ?? fail DiveTrouble { why: "Dive stopped." }).goal) { fail DiveTrouble { why: "Dive stopped." } }
-    let session = match old { .Some(id) => id.clone(), .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(due.chat.clone()), user_id: .Some("owner"), title: .Some(due.title.clone()) })?.id }
+    let session = match old { .Some(id) => id.clone(), .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(due.chat.clone()), user_id: .Some("owner"), account_id: nako_agent.db.OWN_ACCOUNT.clone(), title: .Some(due.title.clone()) })?.id }
     let by_dive = nako_agent.db.Sender { kind: "agent", id: .Some("dive") }
     if due.send.kind == .Record {
         let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session, role: "user", content: .Some(due.send.text.clone()), sender: .Some(typed_by("default")) })?

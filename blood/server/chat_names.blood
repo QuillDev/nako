@@ -23,7 +23,7 @@ priv fn clean_name(raw: str) -> str {
 
 /// Whether the first message of this chat should name it. `row` is the chat before that message.
 priv fn wants_name(row: nako_agent.db.Session, said: str) -> bool {
-    row.source == "portal" && row.account_id == "default" && (row.user_id ?? "owner") == "owner" && (row.title ?? "") == "" && row.message_count == 0
+    row.source == "portal" && nako_agent.db.is_owners(row.account_id) && (row.user_id ?? "owner") == "owner" && (row.title ?? "") == "" && row.message_count == 0
         && (!said.starts_with("/") || said.starts_with("/skill:"))
 }
 
@@ -80,7 +80,7 @@ priv fn take_name(mut names: Vec<Naming>, wanted: |Naming| -> bool) -> Option<Na
 }
 
 /// Two accounts can have a chat with the same id.
-priv fn names_chat(n: Naming, account: str, chat: str) -> bool { chat != "" && n.session.account_id == account && (n.session.chat_id ?? "") == chat }
+priv fn names_chat(n: Naming, account: str, chat: str) -> bool { chat != "" && nako_agent.db.key_account(n.session.account_id) == nako_agent.db.key_account(account) && (n.session.chat_id ?? "") == chat }
 
 /// The chat's first turn ended with this text, or with "" when it gave no answer. Every way a turn can end must come here,
 /// or a later reply would be taken for the first.

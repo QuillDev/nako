@@ -32,7 +32,7 @@ pub struct ChatPrompt { pub text: str, pub stale: bool }
 
 /// A chat's prompt. It is saved on the first turn and stays the same after that, so providers can cache it.
 pub fn session_prompt(config: std.json.Value, session: str, account: str, root_home: str, extra: str, voice: Option<str> = .None) -> ChatPrompt needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
-    let key = nako_agent.db.pair_key("nako_prompt", account, session)
+    let key = nako_agent.db.pair_key("nako_prompt", nako_agent.db.key_account(account), session)
     if nako_agent.db.get_kv(key)?.is_none() {
         let made = "nako-prompt:$PROMPT_VERSION\n${build_prompt(config, root_home, extra, voice)?}"
         let _ = sql"INSERT INTO kv(key, value) VALUES($key, $made) ON CONFLICT(key) DO NOTHING".exec()?

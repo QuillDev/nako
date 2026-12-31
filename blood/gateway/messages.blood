@@ -28,7 +28,7 @@ pub fn message_target(raw: str, platform: str, chat: str) -> MessageTarget fails
 
 pub struct PortalPost { pub session: str, pub chat: str, pub text: str }
 
-priv fn is_owner_session(s: nako_agent.db.Session) -> bool { s.account_id == "default" && s.user_id != Option<str>.Some("member") }
+priv fn is_owner_session(s: nako_agent.db.Session) -> bool { nako_agent.db.is_owners(s.account_id) && s.user_id != Option<str>.Some("member") }
 
 /// Supplied rows for a posting decision. Empty when the database holds them.
 priv struct PortalData { sessions: Vec<nako_agent.db.Session> = [], messages: Vec<nako_agent.db.NewMessage> = [] }

@@ -103,7 +103,7 @@ priv fn is_shared_chat(s: nako_agent.db.Session) -> bool { s.source != "portal" 
 /// Chats that can hold the owner's own instruction. The inbox is not one.
 priv fn takes_instruction(ask: TurnAsk) -> bool {
     let s = ask.session.clone()
-    if s.account_id != "default" { return false }
+    if !nako_agent.db.is_owners(s.account_id) { return false }
     if s.source == "portal" { return ask.requester == "owner" && (s.chat_id ?? "").len() > 0 && (s.chat_id ?? "") != "inbox" }
     (s.source == "slack" || s.source == "discord") && s.user_id == Option<str>.Some(ask.requester.clone())
 }

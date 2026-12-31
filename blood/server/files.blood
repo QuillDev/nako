@@ -85,7 +85,7 @@ priv fn is_upload(session: str, path: str, home: str) -> bool needs { sql.Db, st
     let dir = path[..cut].clone()
     if dir != std.path.join(home, "attachments") {
         // Chats from before accounts keep their files under the home they came from.
-        let old = sql"SELECT coalesce(profile_name, '') FROM sessions WHERE id = $session AND account_id = 'default' AND source = 'portal' AND coalesce(user_id, '') <> 'member'".scalar_opt<str>()? ?? ""
+        let old = sql"SELECT coalesce(profile_name, '') FROM sessions WHERE id = $session AND account_id IN ('default', 'owner') AND source = 'portal' AND coalesce(user_id, '') <> 'member'".scalar_opt<str>()? ?? ""
         if old == "" || old == "default" || old.len() > 64 || old.byte(0) == '-' || old.byte(0) == '_' { return false }
         for i in 0..old.len() { let c = old.byte(i); if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false } }
         if dir != "$home/profiles/$old/attachments" { return false }

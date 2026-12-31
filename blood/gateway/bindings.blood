@@ -73,7 +73,7 @@ pub fn is_member(account: str) -> bool needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn member_from(data: AccessData, account: str) -> bool needs { AccessRows } fails { sql.Error } {
-    if account.len() == 0 || account == "default" { return false }
+    if account.len() == 0 || nako_agent.db.is_owners(account) { return false }
     let role = AccessRows.get(data, "portal:role:$account")? ?? ""
     role == "user" || role == "admin" || role == "owner"
 }

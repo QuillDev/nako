@@ -151,7 +151,7 @@ priv fn visible_window(k: Kept, session: nako_agent.db.Session, rows: Vec<nako_a
     let first = rows[0].id
     let last = rows[rows.len() - 1].id
     // Members see tool names, not arguments, the text before a call, or private reasoning.
-    let member = session.account_id != "default"
+    let member = !nako_agent.db.is_owners(session.account_id)
     let source: Vec<nako_agent.db.ShownRow> = []
     for row in rows { if !member || truthy(row.tool_calls) is .None { source.push(row.clone()) } }
     let projected = project(source, false)
@@ -179,7 +179,7 @@ priv fn handed_from(k: Kept, session: nako_agent.db.Session) -> Option<nako_agen
     if parent_id == "" || (session.chat_id ?? "") == "" || session.account_id == "" { return .None }
     let .Some(parent) = ChatRows.session(k, parent_id)? else { return .None }
     if (parent.end_reason ?? "") != "handoff" || parent.chat_id != session.chat_id || parent.source != session.source || parent.account_id != session.account_id { return .None }
-    let member = session.account_id != "default"
+    let member = !nako_agent.db.is_owners(session.account_id)
     if member && session.source != "portal" { return .None }
     if session.source == "portal" && (((parent.user_id ?? "") == "member") != member || ((session.user_id ?? "") == "member") != member) { return .None }
     .Some(parent.clone())
@@ -231,7 +231,7 @@ priv fn own_page(k: Kept, session: nako_agent.db.Session, batch: nako_agent.db.W
     let start = if forward { 0 } else { page_start(eligible) }
     let messages = eligible.slice(start, eligible.len())
     if session.source == "slack" { readable_slack(k, mut messages)? }
-    if session.account_id == "default" { fill_tools(k, session.id, mut messages)? }
+    if nako_agent.db.is_owners(session.account_id) { fill_tools(k, session.id, mut messages)? }
     Page {
         title: ChatRows.title(k, session)?, source: session.source.clone(),
         cursor: if start > 0 { messages[0].row_id } else if more_before || continues { first } else { 0 },

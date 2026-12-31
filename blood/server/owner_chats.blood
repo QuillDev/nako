@@ -1,0 +1,75 @@
+/// Gives the owner's older Portal chats to their own account, once. It waits until no other server runs on this home, because
+/// releases before this one can't open those chats. Everything moves in one transaction or nothing does.
+namespace nako_server
+
+priv const MOVE_LOOK_MS: u64 = 10_000
+
+@derive(sql.Row)
+priv struct OldThread { id: str, source: str, account_id: str, user_id: Option<str>, chat_id: Option<str>, parent_session_id: Option<str>, sender_type: Option<str>, sender_id: Option<str> }
+
+@derive(Copy, std.Eq)
+priv enum ChatSide { Owner, Nako, Unknown }
+
+/// Who began a thread, found by following handoffs and the threads that started it. `replies` holds where each thread's work is sent.
+priv fn side_of(id: str, rows: Map<str, OldThread>, replies: Map<str, str>) -> ChatSide {
+    let seen: Set<str> = Set.new()
+    let at = id.clone()
+    while at != "" && seen.insert(at.clone()) {
+        let row = rows.lookup(at) ?? return .Unknown
+        let chat = row.chat_id ?? ""
+        if row.source != "portal" || !nako_agent.db.is_owners(row.account_id) || chat == INBOX || chat.starts_with("legacy-inbox-") || chat.starts_with("machine-") { return .Nako }
+        if chat.starts_with("skydive-") || chat.starts_with("live-voice-") { return .Owner }
+        if replies.lookup(at) is .Some(to) && !to.starts_with("portal:") { return .Nako }
+        let parent = row.parent_session_id ?? ""
+        if parent != "" { at = parent; continue }
+        let kind = row.sender_type ?? ""
+        if kind == "user" && (row.sender_id ?? "") == "owner" { return .Owner }
+        if kind != "thread" { return .Unknown }
+        at = row.sender_id ?? ""
+    }
+    .Unknown
+}
+
+/// The threads to move. A chat stays whole, and is the owner's when any part of it is.
+priv fn owners_threads(all: Vec<OldThread>, replies: Map<str, str>) -> Vec<str> {
+    let rows: Map<str, OldThread> = Map.new()
+    for r in all { rows.insert(r.id.clone(), r.clone()) }
+    let old = [r.clone() for r in all if r.source == "portal" && r.account_id == "default" && (r.user_id ?? "") != "member"]
+    let theirs: Set<str> = Set.new()
+    for r in old { if side_of(r.id, rows, replies) == .Owner { let _ = theirs.insert((r.chat_id ?? r.id).clone()) } }
+    [r.id.clone() for r in old if theirs.contains(r.chat_id ?? r.id)]
+}
+
+/// How many threads moved, or none when that was done before.
+priv fn move_owner_chats() -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            if nako_agent.db.get_kv(nako_agent.db.OWNER_CHATS_MOVED)?.is_some() { Option<u64>.None } else {
+                let all = sql"SELECT s.id, s.source, s.account_id, s.user_id, s.chat_id, s.parent_session_id, m.sender_type, m.sender_id FROM sessions s LEFT JOIN messages m ON s.source = 'portal' AND m.id = (SELECT id FROM messages WHERE session_id = s.id AND role = 'user' ORDER BY id LIMIT 1)".query_as<OldThread>()?
+                let replies: Map<str, str> = Map.new()
+                for row in nako_agent.db.kv_with_prefix("task_origin:")? {
+                    replies.insert(row.key["task_origin:".len()..].clone(), nako_gateway.json_text(std.json.Value.parse(row.value) ?? std.json.Value.Null, "replyTo") ?? "")
+                }
+                let ids = owners_threads(all, replies)
+                for id in ids { let _ = sql"UPDATE sessions SET account_id = 'owner', user_id = 'owner' WHERE id = $id AND account_id = 'default'".exec()? }
+                nako_agent.db.set_kv(nako_agent.db.OWNER_CHATS_MOVED, "${ids.len()}")?
+                Option<u64>.Some(ids.len())
+            }
+        }
+    }?
+}
+
+/// Looks every few seconds until the move is done. A failed one changes nothing and is tried again.
+pub fn settle_owner_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if site.read_only || realm.with_mutex({ mut r => r.move_at_ms > now_ms }) { return }
+    realm.with_mutex { mut r => r.move_at_ms = now_ms + MOVE_LOOK_MS }
+    let me = std.sys.Process.pid().to_u64()
+    if announced(site.home).any({ p => p.pid != me }) { return }
+    try {
+        if move_owner_chats()? is .Some(n) {
+            std.sys.Stdio.eprintln("chats: $n of the owner's threads are under their own account now")
+            changed(realm)
+        }
+        realm.with_mutex { mut r => r.move_at_ms = std.u64.MAX }
+    } catch { err => std.sys.Stdio.eprintln("chats: the owner's chats couldn't be moved, so nothing changed: ${std.text.show(err)}") }
+}

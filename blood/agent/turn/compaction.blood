@@ -1,0 +1,123 @@
+/// Summarizing older rows when a chat nears its model's limit.
+namespace nako_agent.turn
+
+priv const THRESHOLD: f64 = 0.8
+
+pub struct CompactionOptions { pub off: bool = false, pub context_window: Option<i64> = .None, pub threshold: f64 = 0.8, pub keep: f64 = 0.3 }
+
+priv fn message_chars(m: nako_agent.model.ChatMessage) -> u64 {
+    let n = nako_agent.text.units(m.content.plain()) + 16 + nako_agent.text.units(m.reasoning)
+    for c in m.tool_calls { n += nako_agent.text.units(c.name) + nako_agent.text.units(c.arguments.encode()) }
+    n
+}
+
+/// About four characters a token.
+priv fn estimate(messages: Vec<nako_agent.model.ChatMessage>, system: str) -> f64 {
+    let chars = nako_agent.text.units(system)
+    for m in messages { chars += message_chars(m) }
+    ((chars + 3) / 4).to_f64()
+}
+
+/// Input approved for a coworker's request, which has to survive word for word.
+priv fn request_input(rows: Vec<nako_agent.db.Message>, i: u64) -> bool {
+    let row = rows[i].clone()
+    if (row.sender_type ?? "") == "agent" { return from_agent(row, "accepted-help") || from_agent(row, "request-context") }
+    i > 0 && from_agent(rows[i - 1], "request-context") && (row.sender_type ?? "") == "user" && (row.sender_id ?? "") == "owner"
+}
+
+priv fn cut_middle(body: str, limit: u64) -> str {
+    let all = nako_agent.text.units(body)
+    if all <= limit { return body.clone() }
+    let marker = "\n[… excerpt …]\n"
+    let wide = nako_agent.text.units(marker)
+    if limit <= wide { return nako_agent.text.head(body, limit) }
+    let half = (limit - wide) / 2
+    "${nako_agent.text.head(body, half)}$marker${nako_agent.text.tail(body, limit - wide - half)}"
+}
+
+priv fn transcript(summaries: Vec<nako_agent.db.Message>, rows: [nako_agent.db.Message], budget: u64) -> str {
+    let parts: Vec<str> = []
+    for s in summaries { parts.push("[Earlier summary]\n${(s.content ?? "").replace("[Compacted conversation summary]\n", "")}") }
+    for row in rows {
+        let m = to_message(row)
+        let label = m.role.clone()
+        if m.role == "tool" { label = "tool result (${if m.tool_name != "" { m.tool_name.clone() } else { m.tool_call_id.clone() }})" }
+        let part = "[$label]\n${m.content.plain()}"
+        for c in m.tool_calls { part.push("\n[tool call ${c.name} ${c.arguments.encode()}]") }
+        parts.push(part)
+    }
+    // Entries share the space, so one minified file can't crowd out later decisions.
+    let each = budget / parts.len()
+    let share = std.num.max(64, if each > 2 { each - 2 } else { 0 })
+    let cut: Vec<str> = []
+    for p in parts { cut.push(cut_middle(p, share)) }
+    cut_middle(std.text.join(cut, "\n\n"), budget)
+}
+
+/// The rows a summary would replace, and the request that writes it.
+priv struct Plan { through: i64, keep: Vec<i64>, folded: Vec<i64>, request: nako_agent.model.Request, before: i64 }
+
+/// None when there is still room, or nothing that may be summarized. `measured` is the prompt size the
+/// provider last reported, which corrects an estimate that runs low.
+priv fn plan_compaction(prompts: std.json.Value, session: str, rows: Vec<nako_agent.db.Message>, system: str, window: i64, options: CompactionOptions, measured: i64, force: bool) -> Option<Plan> {
+    let split = split_rows(rows)
+    let all: Vec<nako_agent.model.ChatMessage> = []
+    for s in split.summaries { all.push(summary_message(s, false)) }
+    let messages: Vec<nako_agent.model.ChatMessage> = []
+    for row in split.talk { messages.push(to_message(row)) }
+    all.append_cloned(messages)
+    let estimated = std.num.max(estimate(all, system), 1.0)
+    let scale = std.num.max(1.0, measured.to_f64() / estimated)
+    let before = (estimated * scale).ceil()
+    let wide = window.to_f64()
+    if !force && before <= wide * options.threshold { return .None }
+    let count = split.talk.len()
+    let budget = std.num.min(wide * options.keep, before / 2.0)
+    let cut = count
+    let kept = 0.0
+    // Backwards in whole rounds: a kept result needs its call.
+    let i = count
+    while i > 0 {
+        i -= 1
+        kept += estimate([messages[i].clone()], "") * scale
+        if kept > budget { break }
+        if split.talk[i].role != "tool" { cut = i }
+    }
+    if cut == 0 && force {
+        cut = count
+        for k in 1..std.num.max(count, 1) { if split.talk[k].role != "tool" { cut = k; break } }
+    }
+    let keep: Vec<i64> = []
+    for k in 0..count { if request_input(split.talk, k) { keep.push(split.talk[k].id) } }
+    // The latest findings a helper returned, and the answer given from them.
+    let r = count
+    while r > 0 {
+        r -= 1
+        if !from_agent(split.talk[r], "help-result") { continue }
+        keep.push(split.talk[r].id)
+        if r + 1 < count && split.talk[r + 1].role == "assistant" && (split.talk[r + 1].tool_calls ?? "") == "" { keep.push(split.talk[r + 1].id) }
+        break
+    }
+    let u = count
+    while u > 0 {
+        u -= 1
+        if split.talk[u].role != "user" || (split.talk[u].display_kind ?? "") == CONTEXT_KIND { continue }
+        if u < cut { keep.push(split.talk[u].id) }
+        break
+    }
+    let useful = false
+    for k in 0..cut { if !keep.contains(split.talk[k].id) { useful = true; break } }
+    if !useful { return .None }
+    let folded: Vec<i64> = []
+    for s in split.summaries { folded.push(s.id) }
+    let space = std.num.max(128.0, std.num.min(64_000.0, (wide * 0.6).floor())).to_u64()
+    let body = transcript(split.summaries, split.talk.view_of()[..cut], space)
+    let most = std.num.max(64.0, std.num.min(4_000.0, (wide * 0.15).floor())).to_i64()
+    .Some(Plan {
+        through: split.talk[cut - 1].id, keep: move keep, folded: move folded, before: before.to_i64(),
+        request: nako_agent.model.Request {
+            session: session.clone(), system: nako_agent.prompts.prompt(prompts, "agent.summarize"), max_tokens: .Some(most),
+            messages: [nako_agent.model.ChatMessage { role: "user", content: .Text { text: body } }],
+        },
+    })
+}

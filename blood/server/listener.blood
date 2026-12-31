@@ -1,0 +1,133 @@
+/// Hears a live call as it goes, through `nako-listen` beside this program. The call's worker passes sound on and takes the words back.
+/// When it falls behind or dies, the call goes on with whole clips and tries it again later.
+namespace nako_server
+
+priv const LISTEN_MODEL: str = "parakeet_unified_en"
+priv const LISTEN_LOAD_NS: u64 = 30_000_000_000
+priv const LISTEN_LATE_NS: u64 = 3_000_000_000
+priv const LISTEN_RETRY_NS: u64 = 60_000_000_000
+/// The most sound on its way, in bytes. More would fill the pipe and hold up the call.
+priv const LISTEN_AHEAD: u64 = 32_000
+
+/// A message the listener hasn't answered yet.
+pub struct Unanswered { at: u64, bytes: u64 = 0, clip: u64 = 0, dropped: bool = false }
+
+pub struct Listener { priv ready: bool = false, priv started: u64 = 0, priv retry_at: u64 = 0, priv tail: Vec<u8> = [], priv sent: Vec<Unanswered> = [] }
+
+pub enum ListenerSaid { Ready, Words(str), Done { clip: u64, text: str }, Nothing, Broken }
+
+/// What one line from the listener means. Its answers come in the order of the messages.
+pub fn Listener.take_line(mut l: Listener, line: str) -> ListenerSaid {
+    if line == "ready" { l.ready = true; return .Ready }
+    if l.sent.len() == 0 { return .Broken }
+    let one = l.sent[0].clone()
+    let parts = line.split(" ")
+    let text = if parts.len() > 2 { std.text.join(parts[2..].to_vec(), " ") } else { "" }
+    let kind = parts[0].clone()
+    if kind != (if one.dropped { "dropped" } else if one.clip != 0 { "done" } else { "words" }) { return .Broken }
+    let _ = (try l.sent.remove(0)).ok()
+    if one.dropped { return .Nothing }
+    if one.clip != 0 { return .Done { clip: one.clip, text } }
+    // These belong to something that was dropped since.
+    if l.sent.any({ s => s.dropped }) { return .Nothing }
+    .Words(text)
+}
+
+priv fn Listener.is_late(l: Listener, now: u64) -> bool { if l.ready { l.sent.len() > 0 && now > l.sent[0].at + LISTEN_LATE_NS } else { now > l.started + LISTEN_LOAD_NS } }
+
+priv fn listen_message(kind: u8, sound: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(sound.len() + 5)
+    out.push_bytes([kind])
+    out.push_u32_le(sound.len().to_u32())
+    out.push_bytes(sound.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The next message for the listener, with neighboring sound in one.
+pub fn next_sound(mut waiting: Vec<HeardSound>, now: u64) -> Option<(Vec<u8>, Unanswered)> {
+    if waiting.len() == 0 { return .None }
+    let pcm: Vec<u8> = []
+    let taken: u64 = 0
+    while taken < waiting.len() && pcm.len() < LISTEN_AHEAD {
+        if waiting[taken].clone() is .Sound(more) { pcm.append_cloned(more) } else { break }
+        taken += 1
+    }
+    if taken > 0 { waiting = waiting[taken..].to_vec(); return .Some((listen_message('A', pcm), Unanswered { at: now, bytes: pcm.len() })) }
+    let first = waiting[0].clone()
+    waiting = waiting[1..].to_vec()
+    match first {
+        .End { clip } => .Some((listen_message('F', []), Unanswered { at: now, clip })),
+        _ => .Some((listen_message('R', []), Unanswered { at: now, dropped: true })),
+    }
+}
+
+/// The listener's command, when it is there and the owner's model is the one it runs.
+priv fn listen_command(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let set = command.clone()?
+    if set.models == "" || !realm.with_mutex({ mut r => r.speech.settings.enabled && r.speech.settings.model == LISTEN_MODEL }) { return .None }
+    let folder = (try std.path.parent((try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "")).ok() ?? ""
+    let file = model_files().find({ m => m.id == LISTEN_MODEL })?.file.clone()
+    let model = "${set.models}/$file"
+    if folder == "" || !is_there("$folder/nako-listen") || !is_there(model) { return .None }
+    .Some(["--pdeathsig", "KILL", "$folder/nako-listen", model])
+}
+
+priv fn start_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(words) = listen_command(realm, command) else { return false }
+    let cmd = std.sys.command("/usr/bin/setpriv")
+    for w in words { std.sys.arg(mut cmd, w) }
+    cmd.env = .Some([])
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, options)
+    if move child is .Some(c) { ear.push_linear(move c); true } else { false }
+}
+
+priv fn lose_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut ear: Vec<std.sys.IoChild>, mut l: Listener, now: u64) needs { std.sys.Process } {
+    let old = std.mem.replace(mut ear, Vec.new_linear())
+    Vec.drain_with(move old, { move c => std.sys.IoChild.abort(move c) })
+    l = Listener { retry_at: now + LISTEN_RETRY_NS }
+    realm.with_mutex { mut r => r.live_voice.state.hearing.lose_stream() }
+}
+
+/// One round of the call's worker: takes the words that are there and passes new sound on. Whether that took long enough to matter.
+pub fn run_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>, mut l: Listener) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if ear.len() == 0 {
+        if now < l.retry_at || realm.with_mutex({ mut r => r.speech.unread }) { return false }
+        l = Listener { started: now, retry_at: now + LISTEN_RETRY_NS }
+        if !start_listener(realm, command, mut ear) { return false }
+    }
+    let got = std.bytes.Bytes.new()
+    let open = try { ear[0].read_stdout_within(mut got, 1_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+    l.tail.append_cloned(got.view_of().to_vec())
+    let slow = false
+    let broken = !open
+    while !broken && l.tail.find_index({ b => b == '\n' }) is .Some(end) {
+        let line = std.text.from_utf8_lossy(l.tail[..end])
+        l.tail = l.tail[end + 1..].to_vec()
+        match l.take_line(line) {
+            .Ready => realm.with_mutex { mut r => r.live_voice.state.hearing.streams = true },
+            .Words(text) => realm.with_mutex { mut r => r.live_voice.state.heard_live(text) },
+            .Done { clip, text } => {
+                // A trailing "um" says that more is coming, so it stays in.
+                let words = if is_unfinished(text) { text } else { clean_words(realm, command, text) }
+                let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+                realm.with_mutex { mut r => r.live_voice.state.transcribed(clip, .Some(words), now_ms) }
+                slow = true
+            }
+            .Nothing => {}
+            .Broken => broken = true,
+        }
+    }
+    while !broken && l.ready {
+        let ahead: u64 = 0
+        for s in l.sent { ahead += s.bytes }
+        if ahead >= LISTEN_AHEAD { break }
+        let next = realm.with_mutex { mut r => next_sound(mut r.live_voice.state.hearing.sound, now) }
+        let .Some((message, one)) = next else { break }
+        if (try ear[0].write_all(message.view_of())).is_err() { broken = true } else { l.sent.push(one) }
+    }
+    if broken || l.is_late(std.sys.Clock.now()) { lose_listener(realm, mut ear, mut l, now) }
+    slow
+}

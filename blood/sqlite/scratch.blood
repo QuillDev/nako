@@ -1,0 +1,77 @@
+/// An empty database in memory that reads other files, for searches that end by a deadline and say in SQLite's words what went wrong.
+namespace nako_sqlite
+
+pub linear struct Scratch { db: i64 }
+
+pub struct SqlFailed { pub why: str, pub late: bool = false }
+
+pub struct Found { pub rows: sql.Rows, pub more: bool }
+
+/// Everything run on it stops `ms` from now.
+pub fn Scratch.open(ms: i64) -> Scratch needs { C } fails { SqlFailed } {
+    let db: i64 = 0
+    let code = C.open_v2(c":memory:", mut db, READ_WRITE_CREATE | URI | FULL_MUTEX, 0)
+    if code == 0 { code = C.busy_timeout(db, 5_000) }
+    if code != 0 { let _ = C.close(db); fail SqlFailed { why: "out of memory" } }
+    C.progress(db, 1000, C.past(), now_ms() + ms)
+    Scratch { db }
+}
+
+pub fn Scratch.close(move s: Scratch) needs { C } {
+    let Scratch { db } = move s
+    let _ = C.close(db)
+}
+
+priv fn failed(db: i64) -> SqlFailed needs { C } {
+    let b = copy_string(C.message(db))
+    query_failure(C.code(db), b)
+}
+
+priv fn query_failure(code: i32, message: [u8]) -> SqlFailed {
+    SqlFailed { why: std.text.from_utf8_lossy(message), late: code % 256 == 9 }
+}
+
+priv fn read_uri(path: str) -> str {
+    "file:${path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")}?mode=ro"
+}
+
+/// Opens a file for reading only, under a name.
+pub fn Scratch.attach(s: Scratch, path: str, name: str) needs { C } fails { SqlFailed } {
+    let _ = s.ask("ATTACH DATABASE ? AS $name", [sql.text(read_uri(path))], 0)?
+}
+
+/// From here on nothing can be changed, opened or looked up with PRAGMA.
+pub fn Scratch.lock(s: Scratch) needs { C } fails { SqlFailed } {
+    let _ = s.ask("PRAGMA query_only = ON", [], 0)?
+    if C.authorizer(s.db, C.guard(), 0) != 0 { fail failed(s.db) }
+}
+
+/// The first statement's rows, up to `most`. Too few values are refused, but none at all leaves every parameter null, as Bun does.
+pub fn Scratch.ask(s: Scratch, query: str, params: [sql.Val], most: u64) -> Found needs { C } fails { SqlFailed } {
+    let st = prepare(s.db, query, true)
+    if st == 0 { if C.code(s.db) == 0 { fail SqlFailed { why: "Invalid SQL statement" } }; fail failed(s.db) }
+    defer { let _ = C.finalize(st) }
+    let wanted = C.params(st).to_i64().to_u64()
+    if wanted > 0 && params.len() > 0 {
+        if params.len() != wanted { fail SqlFailed { why: "SQLite query expected $wanted values, received ${params.len()}" } }
+        for i in 0..wanted {
+            let code = bind(st, (i + 1).to_i32(), params[i]) ?? fail SqlFailed { why: "That value can't be used in SQL" }
+            if code != 0 { fail failed(s.db) }
+        }
+    }
+    let count = C.columns(st)
+    let out = Found { rows: sql.Rows { columns: [], items: [] }, more: false }
+    for c in 0..count {
+        out.rows.columns.push(column_name(st, c))
+    }
+    while true {
+        let code = C.step(st)
+        if code == 101 { break }
+        if code != 100 { fail failed(s.db) }
+        if out.rows.items.len() >= most { out.more = true; break }
+        let vals: Vec<sql.Val> = []
+        for c in 0..count { vals.push(cell(st, c)) }
+        out.rows.items.push(sql.Record { vals })
+    }
+    out
+}

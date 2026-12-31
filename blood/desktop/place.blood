@@ -1,0 +1,107 @@
+/// What the app asks of the machine it runs on: files, the picker, the clipboard, and what it keeps between runs.
+namespace nako_desktop
+
+@derive(Copy)
+pub enum Picking { Files, Picture }
+
+pub service Place {
+    /// The folder the fonts are in.
+    fn fonts() -> str;
+    /// A picture that comes with the app.
+    fn asset(name: str) -> Option<Vec<u8>>;
+    fn kept(name: str) -> Option<str>;
+    fn keep(name: str, body: str) -> bool;
+    fn read(path: str, most: u64) -> Option<Vec<u8>>;
+    fn size(path: str) -> Option<u64>;
+    fn upload(server: Server, path: str, size: u64) -> str fails { Refused };
+    /// Asks which files to use. `.None` when there is nothing to ask with.
+    fn pick(what: Picking) -> Option<Vec<str>>;
+    /// Draws the page at `at` of a PDF, its longer side `side` pixels.
+    fn paper(pdf: Vec<u8>, at: u64, side: u64) -> PaperDrawn;
+    /// The files on the clipboard.
+    fn pasted() -> Vec<str>;
+}
+
+/// Where this machine keeps the app's things.
+pub struct Folders { pub fonts: str, pub config: str, pub downloads: str, pub pasted: str }
+
+pub fn this_machine() -> Folders needs { std.sys.Env, std.sys.Fs, nako.native.Files, nako_macos.C } {
+    let config = config_folder()
+    let pasted = nako.native.runtime_folder(std.path.join(config, "pasted"), "nako-blood-paste")
+    Folders { fonts: font_folder(), config, downloads: nako.native.downloads(), pasted }
+}
+
+pub layer Place.Machine(move at: Folders): Place needs { Wire, nako.native.Mobile, std.sys.Fs, std.sys.Process, std.sys.Clock, nako.native.Files, nako.native.Dialogs } {
+    fn fonts() -> str { at.fonts.clone() }
+    fn asset(name: str) -> Option<Vec<u8>> { (try std.sys.Fs.read(std.path.join(std.path.parent(at.fonts) ?? ".", name))).ok() }
+    fn kept(name: str) -> Option<str> { (try std.sys.Fs.read_text(std.path.join(at.config, name))).ok() }
+    fn keep(name: str, body: str) -> bool { nako.native.write_private(at.config, name, body) }
+    fn read(path: str, most: u64) -> Option<Vec<u8>> { if (try std.sys.Fs.read_regular_bounded(path, most)).ok() is .Some(bytes) { .Some(bytes.view_of().to_vec()) } else { .None } }
+    fn size(path: str) -> Option<u64> {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+        if st.kind == .File { .Some(st.len) } else { .None }
+    }
+    fn upload(server: Server, path: str, size: u64) -> str fails { Refused } { upload_file(server, path, size)? }
+    fn pick(what: Picking) -> Option<Vec<str>> {
+        nako.native.pick(what is .Picture)
+    }
+    fn paper(pdf: Vec<u8>, at: u64, side: u64) -> PaperDrawn {
+        match move nako.native.draw_paper(pdf, at, side) {
+            .Page { png, pages } => .Page { png, pages },
+            .Bad => .Bad,
+            .NoTool => .NoTool,
+        }
+    }
+    fn pasted() -> Vec<str> { (try clipboard_files(at.pasted)).ok() ?? [] }
+}
+
+/// Copy resources embedded in the executable to the asset folder.
+pub fn unpack(at: Folders) needs { std.sys.Env, std.sys.Fs, nako.native.Files, nako_linux.C } {
+    // A folder given by the environment already has them.
+    if !has_built_in() || (std.sys.Env.var("NAKO_BLOOD_FONTS") ?? "").len() > 0 { return }
+    let _ = try std.sys.Fs.make_dir_all(at.fonts)
+    let app = std.path.parent(at.fonts) ?? return
+    for name in ["nako.png", "antigravity.png"] { unpack_one(name, std.path.join(app, name)) }
+    for name in ["InstrumentSerif-normal.ttf", "InstrumentSerif-italic.ttf", "Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Oblique.ttf", "Inter-SemiBoldOblique.ttf", "Inter-LICENSE.txt"] { unpack_one(name, std.path.join(at.fonts, name)) }
+}
+
+priv fn has_built_in() -> bool { nako.native.embedded_assets() || std.os.target() is .Linux }
+
+priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako.native.Files, nako_linux.C } {
+    let .Some(bytes) = (if std.os.target() is .Linux { nako_linux.built_in(name) } else { nako.native.built_in(name) }) else { return }
+    if (try std.sys.Fs.read(to)).ok() is .Some(had) && had == bytes { return }
+    let _ = try std.sys.Fs.write_atomic(to, bytes)
+}
+
+/// The fonts sit with the app's things in Windows and Linux, and in the bundle on a Mac.
+priv fn font_folder() -> str needs { std.sys.Env, std.sys.Fs, nako_macos.C } {
+    let given = std.sys.Env.var("NAKO_BLOOD_FONTS") ?? ""
+    if given.len() > 0 { return given }
+    if nako_macos.info(true) is .Some(resources) { return std.path.join(resources, "fonts") }
+    let own = std.path.join(config_folder(), "app")
+    std.path.join(if has_built_in() { own } else { nako.native.asset_folder(own) }, "fonts")
+}
+
+priv fn config_folder() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var_non_empty("NAKO_CONFIG_DIR") ?? nako.native.config_root(), "nako-desktop-blood")
+}
+
+/// A copied picture becomes a file before the app attaches it.
+priv fn clipboard_files(folder: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, nako.native.Mobile, nako.native.Dialogs } fails { std.sys.IoError } {
+    let .Some(what) = nako.native.copied() else { return [] }
+    match move what {
+        .Files(paths) => paths,
+        .Png(bytes) => [keep_picture(folder, bytes)?],
+        .Picture { w, h, rgba } => {
+            let made = try image.png_encode(image.Image { w, h, pixels: rgba })
+            if made is .Ok(bytes) { [keep_picture(folder, bytes)?] } else { [] }
+        },
+    }
+}
+
+priv fn keep_picture(folder: str, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let to = std.path.join(folder, "pasted-image-${std.time.wall_ns() / 1_000_000}.png")
+    std.sys.Fs.write_atomic(to, bytes)?
+    to
+}

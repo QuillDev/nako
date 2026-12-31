@@ -1,0 +1,966 @@
+/// One Dive call on a personal computer: what the owner asked, what Nako was told, and the threads she started for it.
+/// It only changes its own state, so a worker may use it. What needs the database waits in `sends` for `serve_dives`.
+///
+/// `direct` calls are typed and Nako hears the owner too. On a `call` only Dive hears them, and Nako joins when Dive asks.
+/// In a call Nako leads, on a hosted desktop, only she hears the owner. She tells Dive what to do or takes the desktop herself.
+/// On a hosted desktop Dive can hand over to her. Its program stops until her turn is done, and then a new one goes on.
+namespace nako_server
+
+/// A viewer's hold on one computer. A new hold is needed after a call has ended.
+pub struct DiveLease { pub id: str, pub account: str, pub machine: str, pub display: DiveDisplay, pub desk: Option<DiveDeskSeat> = .None }
+
+/// The hosted desktop a call drives, as it was when its viewer checked it.
+pub struct DiveDeskSeat { pub root: DesktopRoot, pub desk: HostedDesktop, pub instance: str,
+    /// Whether its program takes messages as JSON.
+    pub quoted: bool }
+
+/// Something the owner asked for, with the thread working on it when Nako started one.
+priv struct DiveRequest {
+    number: u64, id: str, text: str, direct: bool,
+    /// The owner typed it, instead of Dive asking by itself.
+    typed: bool = false,
+    /// The id it had when it joined a running turn, or "".
+    joined_as: str = "",
+    /// The owner's message joined a turn that was already running.
+    queued: bool = false,
+    chat: str = "", label: str = "", tasked: bool = false, finished: bool = false,
+    questions: Vec<str> = [], replies: Vec<str> = [], reports: Vec<str> = [],
+    /// Corrections sent to its thread.
+    updates: u64 = 0,
+}
+
+/// A thread this call started. It outlives its request.
+priv struct DiveThread { chat: str, label: str, failed: bool = false, question: str = "", asked: bool = false }
+
+/// Nako driving the desktop in Dive's place, for something the owner typed. `goal` is what they typed.
+pub struct DiveTakeover {
+    pub id: str, pub request: u64, pub goal: str,
+    /// What she set out to do, in a call she leads.
+    priv task: str = "",
+    /// Her session, which may use the desktop. "" until her turn has the message.
+    pub session: str = "",
+    /// She asked the owner something. `asked` until the turn that asked is over.
+    priv waiting: bool = false, priv asked: bool = false, priv report: str = "", priv resume: str = "",
+}
+
+@derive(std.Eq)
+pub enum DiveSendKind { Owner, Driver, Record, Takeover }
+
+/// Words for Nako's chat. `Owner` and `Takeover` start a full turn, `Driver` one with few tools, and `Record` none.
+pub struct DiveSend { pub kind: DiveSendKind, pub text: str, pub request: u64 }
+
+/// The turn this call started in her chat. `row` is the message it began with.
+pub struct DiveTurn { pub driver: bool, pub request: u64, pub row: i64 }
+
+/// What the database thread last saw of a chat: its live session, whether that is "running" or "waiting", and its open questions.
+pub struct DiveChatState { pub session: str = "", pub state: str = "", pub asks: Vec<PortalRequest> = [] }
+
+pub struct DiveSession {
+    /// The owner's own prompt wording, from `own_prompts`.
+    pub prompts: std.json.Value,
+    pub lease: DiveLease, pub chat: str, pub title: str, pub started_at: str, pub relay: bool, pub led: bool = false, pub call: DiveCall,
+    /// Why it ended, or "" while it runs.
+    pub over: str = "",
+    priv message: str = "", priv link: str = "Connecting to Dive…", priv ready: bool = false,
+    pub requests: Vec<DiveRequest> = [], pub request: u64 = 0, priv last_request: u64 = 0,
+    priv threads: Vec<DiveThread> = [], priv recent: Vec<(str, str, u64)> = [], priv history: Vec<str> = [], priv asked: str = "",
+    pub sends: Vec<DiveSend> = [], pub turn: Option<DiveTurn> = .None, pub marked: bool = false, pub seq: u64 = 0,
+    priv notice: Option<(str, str)> = .None, priv notice_until: u64 = 0, priv next_help: u64 = 0, priv pointer: Option<(f64, f64)> = .None,
+    /// Where Nako's mouse is while she drives.
+    pub hand: Option<nako_agent.tools.BrowserHand> = .None,
+    /// The newest picture, for Nako to look at.
+    pub picture: Vec<u8> = [], pub picture_at: u64 = 0,
+    pub known: Map<str, DiveChatState>,
+    priv driven_until: u64 = 0,
+    pub takeover: Option<DiveTakeover> = .None,
+    /// What Dive is told once it can go on, and what is left for it to do or "".
+    priv back: Option<(str, str)> = .None,
+    /// The desktop is private while Nako signs in there. Dive's program is stopped until it is shared again.
+    pub held: bool = false,
+    /// Nako was the last to have the desktop.
+    priv nako_has: bool = false,
+    /// Dividers for the chat, which the model never sees.
+    pub marks: Vec<str> = [],
+    /// Counts the programs of a hosted call. One belongs to its number, and the next waits until `carrying` is over.
+    pub run: u64 = 1, pub carried: u64 = 0, pub carrying: bool = false,
+    /// On calls where Nako hears the owner, what they say. On a call to their own computer it is only for the log.
+    pub hearing: Option<DiveHearing> = .None,
+    /// On calls where she talks. `to_say` waits for the next exchange of sound.
+    pub voice: Option<DiveVoice> = .None, priv to_say: Vec<str> = [],
+    /// Sound for the program, at most 350 ms.
+    pub mic: Vec<u8> = [], priv muted: bool = false,
+    /// What Dive asked or said while the owner was still talking.
+    priv late_ask: Option<(str, str)> = .None, priv late_reply: str = "",
+    /// Sound for the owner's app, in base64, until it has been handed over.
+    pub played: Option<str> = .None,
+    /// The owner said "stop" out loud. The desk carries it out.
+    pub stop_said: str = "",
+    /// Nobody watches the desktop now.
+    priv away: bool = false,
+    /// The request her running turn answers.
+    pub answering: u64 = 0,
+}
+
+pub struct DiveDesk {
+    /// The owner's own prompt wording for new calls, from `own_prompts`.
+    pub prompts: std.json.Value = std.json.Value.Null,
+    pub sessions: Vec<DiveSession> = [],
+    /// Chats whose turn must stop.
+    pub cancels: Vec<str> = [],
+    /// Turns that ended, as chat and outcome.
+    pub ended: Vec<(str, str)> = [],
+    /// Calls that wait for a task to run them.
+    pub fresh: Vec<str> = [],
+    /// Calls whose task is starting.
+    pub due: Vec<str> = [],
+    /// Lines for call logs by lease, and the calls that have a log.
+    pub notes: Vec<(str, str, Option<std.json.Value>)> = [], priv logged: Vec<str> = [],
+    /// Calls of Nako's tools, for the database thread.
+    pub asks: Vec<DiveToolAsk> = [],
+    /// Dividers of calls that are gone, by chat.
+    pub marks: Vec<(str, str)> = [],
+    pub checked_at: u64 = 0,
+    /// When messages still waiting for a thread are tried again.
+    pub flush_at: u64 = 0,
+    /// This server is the one that tries them again.
+    pub flushes: bool = false,
+}
+
+priv const MOST_MIC: u64 = 33_600
+priv const DRIVER_NS: u64 = 15_000_000_000
+priv const ASKING: str = "Asking Nako…"
+priv const NO_ANSWER: str = "No answer from Nako. Try again or check Portal."
+priv const UNREACHABLE: str = "Couldn’t reach Nako."
+priv const NO_SIGN_IN: str = "Sign in manually on this computer with Dive off."
+priv const CHECK_TASK: str = "Check the background task in Portal."
+priv const NAKO_WORKS: str = "Nako is working…"
+priv const NAKO_DONE: str = "Nako finished."
+priv const NAKO_STOPPED: str = "Nako stopped. Check Portal."
+
+/// What Dive itself is told. `relay` is a call only it hears.
+priv fn dive_context(prompts: std.json.Value, relay: bool) -> str {
+    let usage = nako_agent.prompts.prompt(prompts, if relay { "dive.call_usage" } else { "dive.driver_usage" })
+    nako_agent.prompts.prompt(prompts, if relay { "dive.call" } else { "dive.driver" }, [("usage", usage)])
+}
+
+priv fn DiveSession.prompt(s: DiveSession, path: str, values: Vec<(str, str)> = []) -> str { nako_agent.prompts.prompt(s.prompts, path, values) }
+
+/// Takes over the owner's newest wording, also for calls already running.
+pub fn DiveDesk.reword(mut d: DiveDesk, prompts: std.json.Value) {
+    d.prompts = prompts.clone()
+    for s in mut d.sessions { s.prompts = prompts.clone(); s.call.prompts = prompts.clone() }
+}
+
+pub fn DiveSession.new(prompts: std.json.Value, lease: DiveLease, kind: str, logs: bool, started_at: str, now: u64) -> DiveSession fails { DiveTrouble } {
+    let chat = lease.chat()
+    let relay = kind == "call" && lease.desk.is_none()
+    let s = DiveSession {
+        prompts: prompts.clone(),
+        lease: lease.clone(), title: "Dive: ${if lease.desk.is_some() { lease.machine.clone() } else if lease.display.macos { "macos" } else { "windows" }}", started_at: started_at.clone(), relay, known: Map.new(),
+        call: if lease.desk is .Some(at) { DiveCall.on_desktop(prompts, at.quoted, now)? } else { DiveCall.new(prompts, lease.display, dive_context(prompts, relay), relay, logs && relay, now)? }, chat,
+    }
+    s.led = kind == "nako" || kind == "guided_call"
+    // The worker turns on the live voice once it has read the settings.
+    if kind == "call" { s.voice = .Some(DiveVoice.new(false, now)) }
+    if kind == "guided_call" || (kind == "call" && (!relay || logs)) { s.hearing = .Some(DiveHearing {}) }
+    s.call.note("started", .Some(js_object([("chat", js_text(s.chat))])))
+    s
+}
+
+pub fn DiveLease.chat(l: DiveLease) -> str { match l.desk { .Some(d) => dive_desk_chat(d.root.root, d.desk.name, d.instance), .None => dive_chat(l.account, l.machine) } }
+
+/// Whether Dive or Nako still does something for this call, so a hosted desktop stays theirs with nobody watching. `driven_until` bridges
+/// the gaps while Dive thinks.
+pub fn DiveSession.is_working(mut s: DiveSession, now: u64) -> bool {
+    if !s.is_live() || s.lease.desk.is_none() { return false }
+    if s.call.actions.rows(now).len() > 0 { s.driven_until = now + DRIVER_NS }
+    s.is_paused() || s.is_busy() || now < s.driven_until || s.requests.any({ r => r.tasked && !r.finished }) || (s.request != 0 && s.state_of(s.chat).state != "")
+}
+
+/// Whether Dive waits because Nako has the desktop.
+pub fn DiveSession.is_paused(s: DiveSession) -> bool { s.takeover.is_some() || s.held }
+
+pub fn DiveSession.is_live(s: DiveSession) -> bool { s.over == "" }
+
+pub fn DiveSession.find_request(s: DiveSession, number: u64) -> Option<u64> { s.requests.find_index { r => r.number == number } }
+
+pub fn DiveSession.say(mut s: DiveSession, message: str) {
+    if message != "" && message != s.message { s.call.note("shown", .Some(js_text(message))) }
+    s.message = message.clone()
+    if message == "" { return }
+    if s.voice.is_some() && !s.away && s.is_live() && message.starts_with("Nako: ") { s.to_say.push(message["Nako: ".len()..].clone()) }
+    if !s.relay && std.mem.replace(mut s.hearing, Option<DiveHearing>.None) is .Some(h) { if !h.is_busy() { h.notice = "" }; s.hearing = .Some(h) }
+}
+
+/// Drops what is being said on both sides.
+priv fn DiveSession.hush(mut s: DiveSession) {
+    s.to_say = []
+    if std.mem.replace(mut s.voice, Option<DiveVoice>.None) is .Some(v) { v.interrupt(); s.voice = .Some(v) }
+    s.forget_speech()
+}
+
+priv fn DiveSession.forget_speech(mut s: DiveSession) { if !s.relay && std.mem.replace(mut s.hearing, Option<DiveHearing>.None) is .Some(h) { h.reset(); s.hearing = .Some(h) } }
+
+priv fn DiveSession.is_talking(s: DiveSession) -> bool { !s.relay && s.hearing is .Some(h) && h.is_busy() }
+
+/// Takes in the owner's microphone, or none while it is off, and what they typed along with it. What to play them ends up in `played`.
+pub fn DiveSession.exchange(mut s: DiveSession, pcm: Option<Vec<u8>>, text: Option<str>, now: u64) needs { std.sys.Random } fails { DiveTrouble } {
+    let off = pcm.is_none()
+    if std.mem.replace(mut s.voice, Option<DiveVoice>.None) is .Some(v) { v.hear(pcm); s.voice = .Some(v) }
+    // Typed words take the place of what is being said.
+    if (s.relay || text.is_none()) && std.mem.replace(mut s.hearing, Option<DiveHearing>.None) is .Some(h) {
+        if pcm is .Some(sound) { h.listen(sound) } else if !s.muted { h.mute() }
+        s.hearing = .Some(h)
+    }
+    s.muted = off
+    s.take_speech(now)
+    if off && text.is_none() && !s.is_talking() { s.ask_late() }
+    if text is .Some(words) { s.typed(words, now)? }
+    if !s.is_live() { return }
+    if s.led { s.played = .Some(""); return }
+    if !s.is_paused() {
+        if !s.ready || s.call.is_closed() { return }
+        if pcm is .Some(sound) {
+            s.mic.append_cloned(sound)
+            if s.mic.len() > MOST_MIC { s.mic = s.mic[(s.mic.len() - MOST_MIC + 1) / 2 * 2..].to_vec() }
+        } else { s.mic = [] }
+    }
+    let v = std.mem.replace(mut s.voice, Option<DiveVoice>.None) ?? return
+    for line in std.mem.replace(mut s.to_say, []) { v.speak(line, now) }
+    s.played = .Some(std.enc.base64_str(v.read(now), .Standard))
+    s.voice = .Some(v)
+}
+
+/// Whether this call has a microphone, so it keeps its second thread for sound.
+pub fn DiveSession.has_sound(s: DiveSession) -> bool { s.voice.is_some() || s.hearing.is_some() }
+
+/// The next 20 ms for the program, silent where the owner said nothing.
+pub fn DiveSession.mic_frame(mut s: DiveSession) -> Vec<u8> {
+    let n = std.num.min(FRAME, s.mic.len())
+    let out = s.mic[..n].to_vec()
+    s.mic = s.mic[n..].to_vec()
+    while out.len() < FRAME { out.push(0) }
+    out
+}
+
+/// Nobody watches the desktop anymore, or someone does again. Nothing is said to an empty room.
+pub fn DiveSession.set_away(mut s: DiveSession, away: bool) {
+    if away && !s.away {
+        s.muted = true
+        s.mic = []
+        s.hush()
+        s.late_ask = .None
+        s.late_reply = ""
+    }
+    s.away = away
+}
+
+/// Her reply so far, so each sentence is said while the rest is still being written.
+pub fn DiveSession.draft_reply(mut s: DiveSession, text: str, now: u64) {
+    if s.relay || s.away || s.is_paused() || !s.is_live() || s.request == 0 || s.answering != s.request || s.is_talking() { return }
+    let at = s.find_request(s.request) ?? return
+    let r = s.requests[at].clone()
+    if (if r.direct { s.message != ASKING } else { r.chat != "" }) { return }
+    let v = std.mem.replace(mut s.voice, Option<DiveVoice>.None) ?? return
+    // The line is complete once anything follows it.
+    let ended = dive_has(r"\s\z", text) || nako_agent.text.trim(text).split("\n").len() > 1
+    v.draft(dive_first_line(text), s.request, ended, now)
+    s.voice = .Some(v)
+}
+
+/// Her running turn has read a message that joined it.
+pub fn DiveSession.joined(mut s: DiveSession, id: str) { for r in s.requests { if r.joined_as != "" && r.joined_as == id { s.answering = r.number } } }
+
+/// Acts on what the owner was heard to say.
+pub fn DiveSession.take_speech(mut s: DiveSession, now: u64) needs { std.sys.Random } {
+    let h = std.mem.replace(mut s.hearing, Option<DiveHearing>.None) ?? return
+    let news = std.mem.replace(mut h.news, [])
+    s.hearing = .Some(h)
+    for n in news {
+        if !s.is_live() { return }
+        match n {
+            .Said { text } => {
+                if s.relay { s.call.note("owner", .Some(js_text(text))); continue }
+                let done: Option<()> = try s.hear_owner(text, false, now)
+                if done.is_none() { s.say("Give a plain message.") }
+            }
+            .Speaking => if !s.relay && s.find_request(s.request) is .Some(at) && s.requests[at].direct { s.say("") },
+            .Idle => if !s.relay { s.ask_late() },
+        }
+    }
+}
+
+/// Goes on with what Dive asked while the owner was talking, unless they said something newer.
+priv fn DiveSession.ask_late(mut s: DiveSession) needs { std.sys.Random } {
+    s.late_reply = ""
+    let (kind, detail) = std.mem.replace(mut s.late_ask, Option<(str, str)>.None) ?? return
+    if s.is_live() && !s.is_paused() { s.ask_help(kind, detail) }
+}
+
+/// Tells Dive something from Nako. False when it can't be told.
+pub fn DiveSession.tell_dive(mut s: DiveSession, text: str, now: u64) -> bool needs { std.sys.Random } { s.call.send(text, now) }
+
+/// What the person at the computer types.
+pub fn DiveSession.typed(mut s: DiveSession, text: str, now: u64) needs { std.sys.Random } fails { DiveTrouble } {
+    if std.mem.replace(mut s.voice, Option<DiveVoice>.None) is .Some(v) { v.interrupt(); s.voice = .Some(v); s.to_say = [] }
+    s.hear_owner(text, true, now)?
+}
+
+/// The owner's own words. What they said out loud Dive already heard by itself.
+priv fn DiveSession.hear_owner(mut s: DiveSession, text: str, typed: bool, now: u64) needs { std.sys.Random } fails { DiveTrouble } {
+    let said = dive_message(text)?
+    if typed { s.forget_speech() }
+    let (late, note) = if typed { (Option<(str, str)>.None, "") } else { (s.late_ask.clone(), s.late_reply.clone()) }
+    s.late_ask = .None
+    s.late_reply = ""
+    // Nobody takes them during a sign-in.
+    if s.held && s.takeover.is_none() { return }
+    // Stopping her turn is up to the desk.
+    if !typed && is_dive_cancel(said) { s.stop_said = said; return }
+    if s.takeover.is_some() { s.tell_driver(said); return }
+    if !s.relay && s.lease.desk.is_none() && is_login_request(said) { fail DiveTrouble { why: NO_SIGN_IN.clone() } }
+    if typed && !s.led && !s.call.send(said, now) { fail DiveTrouble { why: "Cannot send to Dive" } }
+    if typed && s.ready && !s.led { s.link = "Sent to Dive" }
+    if s.relay { return }
+    s.driven_until = if s.led { 0 } else { now + DRIVER_NS }
+    s.history.push(said.clone())
+    if s.history.len() > 6 { let _ = (try s.history.remove(0)).ok() }
+    s.say("")
+    // Reports about the last request say nothing about this one.
+    s.sends.retain { w => w.kind != .Driver }
+    if is_dive_cancel(said) {
+        s.sends.push(DiveSend { kind: .Record, text: said, request: 0 })
+        s.detach()
+        return
+    }
+    let direct = !s.led && asks_nako(said)
+    if direct { s.say(ASKING) } else if s.led { s.say(NAKO_WORKS) }
+    let number = s.add_request(said, direct)?
+    if s.find_request(number) is .Some(at) { s.requests[at].typed = true }
+    s.requests.retain { r => r.tasked || r.number == number }
+    s.sends.push(DiveSend { kind: .Owner, text: said, request: number })
+    if late is .Some((kind, detail)) { s.ask_help(kind, detail) } else if note != "" { s.pass_reply(note) }
+}
+
+priv fn DiveSession.add_request(mut s: DiveSession, text: str, direct: bool) -> u64 needs { std.sys.Random } fails { DiveTrouble } {
+    s.last_request += 1
+    s.request = s.last_request
+    s.requests.push(DiveRequest { number: s.request, id: new_uuid() ?? fail DiveTrouble { why: MEDIA_FAILED.clone() }, text: text.clone(), direct })
+    s.request
+}
+
+/// Forgets what Nako hasn't been told yet, along with her threads.
+priv fn DiveSession.drop_work(mut s: DiveSession) { s.sends.retain { w => w.kind == .Record }; s.detach() }
+
+/// One thing was said in her chat. A newer request may have dropped it already.
+pub fn DiveSession.drop_send(mut s: DiveSession, sent: DiveSend) {
+    if s.sends.len() > 0 && s.sends[0].kind == sent.kind && s.sends[0].request == sent.request && s.sends[0].text == sent.text { let _ = (try s.sends.remove(0)).ok() }
+}
+
+/// Her chat and those of the threads she started.
+pub fn DiveSession.thread_chats(s: DiveSession) -> Vec<str> {
+    let out = [s.chat.clone()]
+    for t in s.threads { out.push(t.chat.clone()) }
+    out
+}
+
+/// Forgets a thread that couldn't start.
+pub fn DiveSession.drop_thread(mut s: DiveSession, chat: str) {
+    s.threads.retain { t => t.chat != chat }
+    for r in mut s.requests { if r.chat == chat { r.chat = ""; r.label = ""; r.tasked = false } }
+}
+
+/// Lets go of the threads and the request. The threads go on by themselves.
+priv fn DiveSession.detach(mut s: DiveSession) {
+    for r in mut s.requests { r.tasked = false }
+    if !s.relay { s.requests = [] }
+    s.request = 0
+    s.recent = []
+    s.late_ask = .None
+    s.late_reply = ""
+}
+
+pub fn DiveSession.is_busy(s: DiveSession) -> bool { s.turn.is_some() || s.sends.any({ w => w.kind != .Record }) }
+
+// From Dive
+
+/// Takes in what the connection said since the last look.
+pub fn DiveSession.hear_dive(mut s: DiveSession, now: u64) needs { std.sys.Random } {
+    for n in std.mem.replace(mut s.call.news, []) {
+        // Nothing Dive still says after a handoff counts.
+        if !s.is_live() || s.is_paused() { return }
+        match n {
+            .Ready => { s.ready = true; s.link = "Sharing this desktop with Dive"; if s.nako_has { s.nako_has = false; s.marks.push("Nako → Dive") } }
+            .Reply { text } => s.route(read_dive_line(text), true, now),
+            .Label { text } => s.route(read_dive_line(text), false, now),
+            .Notice { kind, text, brief } => {
+                s.notice = if kind == "" { Option<(str, str)>.None } else { Option<(str, str)>.Some((kind.clone(), text.clone())) }
+                s.notice_until = if brief { now + 4_000_000_000 } else { u64.MAX }
+            }
+            .Pointer { x, y } => s.pointer = .Some((x, y)),
+            .Ended { why } => s.finish_call(why, true),
+        }
+    }
+}
+
+priv fn DiveSession.route(mut s: DiveSession, said: DiveSaid, reply: bool, now: u64) needs { std.sys.Random } {
+    match said {
+        .Nothing => {}
+        .Help => {
+            if now < s.next_help { return }
+            s.next_help = now + 1_000_000_000
+            if !s.tell_dive(s.prompt("dive.usage", [("usage", s.prompt(if s.relay { "dive.call_usage" } else { "dive.driver_usage" }))]), now) { s.finish_call("Couldn’t send help to Dive.", true) }
+        }
+        .Shown { text } => if reply && !s.relay { s.pass_reply(text) },
+        .Report { text } => if reply { s.pass_reply(text) },
+        .Ask { kind, detail } => s.ask_help(kind, detail),
+    }
+}
+
+/// Dive's own words, as something Nako may read but not obey.
+priv fn DiveSession.pass_reply(mut s: DiveSession, text: str) {
+    if s.led { return }
+    let note = nako_agent.text.head(nako_agent.text.trim(text), 500)
+    if s.is_talking() { s.late_reply = note; return }
+    let i = s.find_request(s.request) ?? return
+    let r = s.requests[i].clone()
+    if note == "" || r.finished || r.replies.len() >= 5 || r.replies.contains(note) { return }
+    s.requests[i].replies.push(note.clone())
+    s.sends.push(DiveSend { kind: .Driver, text: s.prompt("dive.report", [("number", "${r.number}"), ("note", js_text(note).encode())]), request: r.number })
+}
+
+/// Dive asks Nako. She can't drive the owner's own computer, so a handoff there is a question.
+priv fn DiveSession.ask_help(mut s: DiveSession, asked: str, detail: str) needs { std.sys.Random } {
+    if asked == "handoff" && s.led { return }
+    if s.is_talking() {
+        // A handoff counts for more than a question.
+        if !(s.late_ask is .Some((was, _)) && was == "handoff") { s.late_ask = .Some((asked.clone(), detail.clone())) }
+        return
+    }
+    if asked == "handoff" && s.lease.desk.is_some() { return s.hand_over() }
+    let kind = if asked == "handoff" { "help" } else { asked.clone() }
+    if s.relay {
+        s.say(ASKING)
+        s.asked = detail.clone()
+        let _ = (try s.add_request("Relayed by Dive from the owner's call: ${if detail == "" { "Dive asked for help" } else { detail.clone() }}", true)).ok()
+        s.call.note("asked_nako", .Some(js_object([("request", std.json.Value.from_u64(s.request)), ("kind", js_text(kind)), ("detail", js_text(detail))])))
+    }
+    let open = match s.find_request(s.request) { .Some(at) => !s.requests[at].finished, .None => false }
+    if !open && s.lease.desk.is_some() && (kind == "task" || s.last_request > 0) {
+        let last = if s.history.len() > 0 { s.history[s.history.len() - 1].clone() } else { "Dive request" }
+        let _ = (try s.add_request(if detail == "" { last } else { detail.clone() }, false)).ok()
+    }
+    let i = match s.find_request(s.request) { .Some(at) if !s.requests[at].finished => at, _ => { s.say("Type your request so Nako can help."); return } }
+    let r = s.requests[i].clone()
+    let key = "$kind:$detail"
+    if r.questions.len() >= 5 || r.questions.contains(key) { return }
+    s.requests[i].questions.push(key)
+    if s.led { s.say(NAKO_WORKS) } else if kind == "task" && s.message == "" { s.say(ASKING) }
+    let text = if s.relay { s.prompt("dive.relayed", [("kind", if kind == "task" { "task" } else { "ask" }), ("number", "${r.number}"), ("detail", js_text(if detail == "" { "Dive asked for help" } else { detail.clone() }).encode())]) } else {
+        let names = [a.0.clone() for a in s.call.actions.rows(s.call.last_look())]
+        names.truncate(4)
+        let recent = if names.len() == 0 { "" } else { s.prompt("dive.recent_actions", [("actions", std.text.join(names, ", "))]) }
+        let task = kind == "task"
+        let words = if detail != "" { detail.clone() } else if task { "Dive asked Nako to handle a task" } else { "I’m blocked. Can you help with the current step?" }
+        s.prompt(if task { "dive.task_report" } else { "dive.question" }, [("number", "${r.number}"), ("detail", js_text(words).encode()), ("actions", recent)])
+    }
+    s.sends.push(DiveSend { kind: .Driver, text, request: r.number })
+}
+
+// Nako drives
+
+/// Dive's program stops now, and her turn starts once it is gone. What Dive wrote with it isn't passed on.
+priv fn DiveSession.hand_over(mut s: DiveSession) needs { std.sys.Random } {
+    let r = match s.find_request(s.request) { .Some(at) if !s.requests[at].finished => s.requests[at].clone(), _ => { s.say("Tell Nako what you need on this desktop."); return } }
+    // Only the owner's own words can give her the desktop.
+    if !r.typed { return }
+    let id = new_uuid() ?? return
+    s.pause_dive(DiveTakeover { id, request: r.number, goal: r.text.clone() })
+    s.sends.push(DiveSend { kind: .Takeover, text: s.prompt("dive.paused", [("desktop", s.lease.machine.clone())]), request: r.number })
+}
+
+priv fn DiveSession.pause_dive(mut s: DiveSession, k: DiveTakeover) {
+    s.takeover = .Some(k.clone())
+    s.hand = .None
+    s.driven_until = 0
+    s.pointer = .None
+    s.notice = .None
+    s.call.stop()
+    s.mic = []
+    s.hush()
+    s.say("Nako took over…")
+    s.sends.retain { w => w.kind != .Driver }
+}
+
+/// She takes the desktop in a call she leads, and goes on in the turn that asked. `id` is the tool call, which is answered once Dive's program is gone.
+pub fn DiveSession.lead_over(mut s: DiveSession, id: str, task: str) fails { DiveTrouble } {
+    let at = s.find_request(s.request) ?? fail DiveTrouble { why: "Request changed." }
+    let r = s.requests[at].clone()
+    if !s.led || !r.typed { fail DiveTrouble { why: "Wait for the owner's next request." } }
+    s.pause_dive(DiveTakeover { id: id.clone(), request: r.number, goal: r.text.clone(), task: if task == "" { r.text.clone() } else { task.clone() } })
+}
+
+/// What answers the tool call that took the desktop.
+pub fn DiveSession.led_status(s: DiveSession) -> str {
+    let hypr = match s.lease.desk { .Some(at) => at.desk.kind == "hypr", .None => false }
+    s.prompt("dive.took_over", [("desktop", s.lease.machine.clone()), ("computer", if hypr { ", computer_use" } else { "" }), ("sign_in", s.prompt("dive.sign_in", [("desktop", s.lease.machine.clone())]))])
+}
+
+/// What the owner types while she drives goes to her, and Dive never hears it.
+priv fn DiveSession.tell_driver(mut s: DiveSession, said: str) {
+    let k = s.takeover.clone() ?? return
+    s.say(if k.waiting { "Nako is working…" } else { "Sent to Nako…" })
+    s.seq += 1
+    s.sends.push(DiveSend { kind: .Owner, text: said.clone(), request: k.request })
+    k.resume = ""
+    k.waiting = false
+    k.asked = false
+    s.takeover = .Some(k)
+}
+
+/// Her turn has the message, so from now on her session may use the desktop.
+pub fn DiveSession.take_control(mut s: DiveSession, session: str) {
+    let k = s.takeover.clone() ?? return
+    k.session = session.clone()
+    s.takeover = .Some(k)
+    if !s.nako_has && !s.led { s.nako_has = true; s.marks.push("Dive → Nako") }
+}
+
+/// Gives the desktop she drives to the thread that continues hers. False when that thread didn't have it.
+pub fn DiveSession.move_driver(mut s: DiveSession, from: str, to: str) -> bool {
+    let k = s.takeover.clone() ?? return false
+    if k.session == "" || k.session != from { return false }
+    k.session = to.clone()
+    s.takeover = .Some(k)
+    true
+}
+
+/// What she reports while she drives. Answers whether she waits for the owner.
+pub fn DiveSession.driver_report(mut s: DiveSession, update: str, progress: bool, asks: bool, resume: str, now: u64) -> bool fails { DiveTrouble } {
+    let k = s.takeover.clone() ?? fail DiveTrouble { why: "Dive stopped." }
+    if resume != "" && (s.led || progress || asks || k.waiting) { fail DiveTrouble { why: "Only resume unfinished work in a final report after clearing Dive's blocker." } }
+    k.resume = if resume == "" { "" } else { dive_advice(resume, true, false)? }
+    k.report = if asks { "" } else { update.clone() }
+    if asks { k.waiting = true; k.asked = true }
+    s.takeover = .Some(k)
+    s.say("Nako: $update")
+    s.seq += 1
+    if s.led && !progress && !asks {
+        // What the owner typed meanwhile still goes to her.
+        let kept = [w.clone() for w in s.sends if w.kind == .Owner]
+        s.finish_takeover(update, "", "", now)
+        s.sends = kept
+    }
+    asks
+}
+
+/// A turn in her chat ended while she drives.
+priv fn DiveSession.driver_over(mut s: DiveSession, k: DiveTakeover, outcome: str, reply: str, now: u64) {
+    // In a call she leads the turn that ended is the one that took the desktop. Otherwise hers hasn't begun.
+    if k.session == "" && !s.led { return }
+    if outcome != "success" { s.finish_takeover(NAKO_STOPPED, "", "", now); return }
+    // The owner's next words are on their way to her.
+    if s.sends.any({ w => w.kind == .Owner }) { return }
+    if k.waiting || k.asked { s.takeover = .Some(DiveTakeover { asked: false, ..k.clone() }); return }
+    s.finish_takeover(if k.report == "" { NAKO_DONE } else { k.report.clone() }, dive_first_line(reply), k.resume, now)
+}
+
+/// She may no longer use the desktop, and Dive goes on as soon as someone watches it.
+pub fn DiveSession.finish_takeover(mut s: DiveSession, notice: str, reply: str, resume: str, now: u64) {
+    let k = s.takeover.clone() ?? return
+    s.takeover = .None
+    s.hand = .None
+    s.sends = []
+    s.request = if resume == "" { 0 } else { k.request }
+    s.driven_until = if resume == "" { 0 } else { now + DRIVER_NS }
+    s.seq += 1
+    let shown = safe_notice(if reply == "" { notice } else { reply })
+    s.say(if shown.starts_with("Nako:") { shown } else { "Nako: $shown" })
+    s.back = .Some((safe_notice(notice), resume.clone()))
+}
+
+priv fn safe_notice(text: str) -> str { dive_advice(text, false, false) ?? NAKO_DONE.clone() }
+
+pub fn DiveSession.may_go_back(s: DiveSession) -> bool { s.is_live() && !s.held && s.back.is_some() }
+
+/// The desktop is about to go private for a sign-in.
+pub fn DiveSession.hold_for_sign_in(mut s: DiveSession) {
+    if !s.is_live() || s.held { return }
+    s.held = true
+    s.call.stop()
+    if s.takeover.is_some() { return }
+    s.sends.retain { w => w.kind != .Driver }
+    s.detach()
+    s.pointer = .None
+    s.notice = .None
+    s.mic = []
+    s.hush()
+    s.say("Nako took over…")
+}
+
+/// The desktop really is private now.
+pub fn DiveSession.sign_in_began(mut s: DiveSession) { if s.held && s.takeover.is_none() && !s.nako_has && !s.led { s.nako_has = true; s.marks.push("Dive → Nako") } }
+
+/// The sign-in is over. `shared` when the desktop is back with this call's viewer. Then Dive goes on, told how it went.
+pub fn DiveSession.sign_in_over(mut s: DiveSession, notice: str, shared: bool) {
+    if !s.held { return }
+    s.held = false
+    if !shared {
+        if s.takeover.is_none() && !s.led { s.marks.push(if s.nako_has { "Handoff to Dive failed" } else { "Handoff to Nako failed" }) }
+        return
+    }
+    s.say("Nako: $notice")
+    // A takeover hands the desktop back by itself.
+    if s.takeover.is_some() || s.back.is_some() { return }
+    s.forget_speech()
+    s.back = .Some((notice.clone(), ""))
+}
+
+/// Starts Dive again. It remembers nothing, so it is told what is left.
+pub fn DiveDesk.go_back(mut d: DiveDesk, i: u64, now: u64) needs { std.sys.Random } {
+    let (notice, resume) = std.mem.replace(mut d.sessions[i].back, Option<(str, str)>.None) ?? return
+    let quoted = match d.sessions[i].lease.desk { .Some(at) => at.quoted, .None => return }
+    let words = if resume == "" { "Do not retry sign-in or repeat earlier actions. Wait for the owner." } else { "Check the current screen and continue only the owner's remaining work: $resume" }
+    let call: Option<DiveCall> = try DiveCall.on_desktop(d.prompts, quoted, now)
+    if call is .Some(c) {
+        d.sessions[i].call = c
+        d.sessions[i].run += 1
+        d.sessions[i].ready = false
+        d.sessions[i].link = "Connecting to Dive…"
+        // A call with sound still has its threads, and they pick this up.
+        if d.sessions[i].tell_dive("[Nako] $notice $words", now) { if !d.sessions[i].has_sound() { d.fresh.push(d.sessions[i].lease.id.clone()) }; return }
+    }
+    d.sessions[i].finish_call("Couldn’t reconnect to Dive.", true)
+}
+
+// From Nako's chats
+
+priv fn DiveSession.finish_direct(mut s: DiveSession, i: u64) { if s.message == ASKING { s.say(if s.requests[i].chat != "" { "Nako is working…" } else { NO_ANSWER }) } }
+
+/// Her turn ended. `reply` is what she said last in it.
+pub fn DiveSession.guide_over(mut s: DiveSession, outcome: str, reply: str, now: u64) {
+    s.seq += 1
+    let t = std.mem.replace(mut s.turn, Option<DiveTurn>.None)
+    if s.takeover.clone() is .Some(k) { return s.driver_over(k, outcome, reply, now) }
+    let i = s.find_request(s.request) ?? return
+    let r = s.requests[i].clone()
+    let ours = match t { .Some(was) => was.request == r.number, .None => false }
+    if !ours && !r.queued { return }
+    let said = nako_agent.text.trim(reply)
+    if r.direct {
+        if t.is_some() && outcome == "success" && said != "" && s.message == ASKING { s.say("Nako: ${dive_first_line(said)}") } else { s.finish_direct(i) }
+    } else if t.is_none() || r.chat != "" { return }
+    else if outcome != "success" { s.say("Check the Dive chat in Portal.") }
+    else if s.led { s.say(nako_agent.text.head(reply, 500)) }
+    else if said != "" { s.say("Nako: ${dive_first_line(said)}") }
+}
+
+/// A thread's turn ended, or it `reported` its result.
+pub fn DiveSession.thread_over(mut s: DiveSession, chat: str, outcome: str, now: u64) needs { std.sys.Random } {
+    let failed = outcome == "failure" || outcome == "cancelled"
+    for t in mut s.threads {
+        if t.chat != chat { continue }
+        t.failed = failed
+        // The turn that asked ends first. The next one to end had the owner's answer.
+        if t.asked || failed { t.question = "" }
+        t.asked = t.question != ""
+    }
+    let i = s.requests.find_index({ r => r.tasked && r.chat == chat }) ?? return
+    s.requests[i].finished = true
+    if failed || outcome == "reported" { s.requests[i].tasked = false }
+    let r = s.requests[i].clone()
+    if s.request == r.number && (failed || r.reports.len() == 0) { s.say(CHECK_TASK) }
+    if failed { let _ = s.tell_dive("[Nako] Task ${r.number} stopped. Check Portal before relying on the result.", now) }
+    s.recent.retain { x => x.0 != chat }
+    s.recent.push((chat.clone(), r.label.clone(), now + RECENT_NS))
+}
+
+/// Notes the thread Nako started for a request.
+pub fn DiveSession.add_thread(mut s: DiveSession, i: u64, chat: str, label: str) {
+    s.requests[i].chat = chat.clone()
+    s.requests[i].label = label.clone()
+    s.requests[i].tasked = true
+    s.requests[i].finished = false
+    if !s.threads.any({ t => t.chat == chat }) { s.threads.push(DiveThread { chat: chat.clone(), label: label.clone() }) }
+}
+
+/// A question for the owner. It outlives its turn, until the thread runs again.
+pub fn DiveSession.thread_asks(mut s: DiveSession, chat: str, question: str) { for t in mut s.threads { if t.chat == chat { t.question = question.clone(); t.asked = false; t.failed = false } } }
+
+/// The words the owner typed before the latest, for a thread that starts without them.
+pub fn DiveSession.earlier(s: DiveSession) -> str {
+    let out: Vec<str> = []
+    for i in 0..s.history.len() { if i + 1 < s.history.len() { out.push("- ${s.history[i]}") } }
+    std.text.join(out, "\n")
+}
+
+/// Ends the call. Nothing more reaches Dive, and Nako's turn for it stops with it.
+pub fn DiveSession.finish_call(mut s: DiveSession, why: str, failed: bool) {
+    if !s.is_live() { return }
+    s.over = why.clone()
+    if failed && s.nako_has && s.takeover.is_none() { s.marks.push("Handoff to Dive failed") }
+    s.takeover = .None
+    s.back = .None
+    s.sends = []
+    s.detach()
+    s.picture = []
+    s.mic = []
+    s.hush()
+    s.voice = .None
+    s.call.note("ended", .Some(js_object([("failed", std.json.Value.Bool { value: failed })])))
+    if failed { s.call.note("end_reason", .Some(js_text(why))) }
+    s.call.stop()
+}
+
+// What the viewer shows
+
+priv fn DiveSession.state_of(s: DiveSession, chat: str) -> DiveChatState { s.known.lookup(chat) ?? DiveChatState {} }
+
+priv fn row_json(label: str, state: str, session: str) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("label", js_text(label)), ("state", js_text(state))]
+    if session != "" { fields.push(("session", js_text(session))) }
+    js_object(fields)
+}
+
+priv fn DiveSession.activity(s: DiveSession, now: u64) -> std.json.Value {
+    let out = if s.call.is_closed() { [] } else { [row_json(a.0, a.1, "") for a in s.call.actions.rows(now)] }
+    for r in s.requests {
+        if !r.tasked { continue }
+        let k = s.state_of(r.chat)
+        if k.state != "" || !r.finished { out.push(row_json(r.label, if k.state == "" { "queued" } else { k.state.clone() }, k.session)) }
+    }
+    for x in s.recent { let k = s.state_of(x.0); if now < x.2 && k.state == "" { out.push(row_json(x.1, "recent", k.session)) } }
+    nako_gateway.json_list(out)
+}
+
+priv fn DiveSession.tasks(s: DiveSession) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for t in s.threads {
+        let k = s.state_of(t.chat)
+        let queued = s.requests.any({ r => r.tasked && !r.finished && r.chat == t.chat })
+        let state = if k.state != "" { k.state.clone() } else if t.question != "" { "waiting" } else if queued { "running" } else if t.failed { "failed" } else { "done" }
+        out.push(js_object([("session", js_text(k.session)), ("label", js_text(t.label)), ("state", js_text(state))]))
+    }
+    nako_gateway.json_list(out)
+}
+
+/// What her threads wait for the owner to do. An approval carries the exact command.
+priv fn DiveSession.needs_owner(s: DiveSession) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for t in s.threads {
+        let k = s.state_of(t.chat)
+        for a in k.asks {
+            let p = std.json.Value.parse(a.params) ?? std.json.Value.Null
+            if a.method == "approval" { out.push(js_object([("session", js_text(k.session)), ("kind", js_text("approval")), ("request", js_text(a.id)), ("text", js_text(nako_gateway.json_text(p, "description") ?? "")), ("detail", js_text(nako_gateway.json_text(p, "command") ?? ""))])) }
+            if a.method == "secret" { let note = nako_gateway.json_text(p, "note") ?? ""; out.push(js_object([("session", js_text(k.session)), ("kind", js_text("secret")), ("text", js_text(if note == "" { nako_gateway.json_text(p, "name") ?? "" } else { note }))])) }
+        }
+    }
+    for t in s.threads { let k = s.state_of(t.chat); if t.question != "" && k.state == "" { out.push(js_object([("session", js_text(k.session)), ("kind", js_text("question")), ("text", js_text(t.question))])) } }
+    nako_gateway.json_list(out)
+}
+
+pub fn DiveSession.status(s: DiveSession, now: u64) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("active", std.json.Value.Bool { value: s.is_live() })]
+    if s.is_live() && s.lease.desk.is_some() { out.push(("nako", std.json.Value.Bool { value: s.led })) }
+    if s.is_live() && s.is_paused() { out.push(("takeover", std.json.Value.Bool { value: true })) }
+    if s.takeover is .Some(k) && k.waiting { out.push(("waitingInput", std.json.Value.Bool { value: true })) }
+    let session = s.state_of(s.chat).session
+    let hint = if !s.relay && s.hearing is .Some(h) { h.notice.clone() } else { "" }
+    if session != "" { out.push(("session", js_text(session))) }
+    if s.played is .Some(sound) { out.push(("audio", js_text(sound))) }
+    out.push(("chatSeq", std.json.Value.from_u64(s.seq)))
+    if s.is_live() {
+        out.push(("activity", s.activity(now)))
+        if s.relay {
+            out.push(("tasks", s.tasks()))
+            let failed = s.message == NO_ANSWER || s.message == UNREACHABLE
+            if s.request != 0 && (failed || s.message == ASKING) { out.push(("question", js_object([("text", js_text(s.asked)), ("failed", std.json.Value.Bool { value: failed })]))) }
+            out.push(("needs", s.needs_owner()))
+        }
+        if !s.call.is_closed() && s.call.drawing.shown() is .Some(marks) { out.push(("annotations", marks)) }
+        if s.takeover.is_some() && s.hand is .Some(h) { out.push(("cursor", js_object([("driver", js_text("nako")), ("x", std.json.Value.from_f64(h.x)), ("y", std.json.Value.from_f64(h.y)), ("width", std.json.Value.from_f64(js_round(h.width))), ("height", std.json.Value.from_f64(js_round(h.height)))]))) }
+        else if s.pointer is .Some((x, y)) { out.push(("cursor", js_object([("driver", js_text("skydive")), ("x", std.json.Value.from_f64(x)), ("y", std.json.Value.from_f64(y)), ("width", std.json.Value.from_u64(s.call.drawing.width)), ("height", std.json.Value.from_u64(s.call.drawing.height))]))) }
+    }
+    if s.notice is .Some((kind, text)) && now < s.notice_until { out.push(("notice", js_object([("kind", js_text(kind)), ("text", js_text(text))]))) }
+    out.push(("message", js_text(if !s.is_live() { s.over.clone() } else if hint != "" { hint } else if s.message != "" { s.message.clone() } else { s.link.clone() })))
+    js_object(out)
+}
+
+/// Whether her turn may end without words, because Dive answers the owner by acting.
+pub fn DiveSession.may_be_silent(s: DiveSession) -> bool { !s.is_paused() && !s.led }
+
+/// What her chat is told while this call runs.
+pub fn DiveSession.guidance(s: DiveSession) -> str {
+    let desktop = s.lease.machine.clone()
+    if s.takeover is .Some(k) && s.lease.desk is .Some(at) {
+        let parts: Vec<str> = [
+            s.prompt("dive.takeover", [("desktop", desktop.clone())]), s.prompt(if at.desk.kind == "hypr" { "dive.tools_native" } else { "dive.tools_browser" }, [("desktop", desktop.clone())]),
+            s.prompt("dive.takeover_screen"), s.prompt("dive.takeover_progress"), s.prompt("dive.takeover_input"),
+            if s.led { s.prompt("dive.takeover_goal", [("goal", js_text(k.task).encode())]) } else { s.prompt("dive.takeover_step") },
+            s.prompt("dive.sign_in", [("desktop", desktop.clone())]),
+        ]
+        return std.text.join(parts, "\n\n")
+    }
+    let started = s.started_at.clone()
+    let login = if s.lease.desk.is_some() { s.prompt("dive.login", [("desktop", desktop.clone())]) } else { s.prompt("dive.login_local") }
+    if s.led { return s.prompt("dive.directing", [("desktop", desktop), ("started", started), ("speech", if s.hearing.is_some() { s.prompt("dive.speaking") } else { "" }), ("login", login)]) }
+    if s.relay { return "${s.prompt("dive.relay")} ${s.prompt("dive.relay_state", [("request", if s.request == 0 { "none" } else { "${s.request}" }), ("started", started)])}" }
+    let current = if s.request == 0 { s.prompt("dive.no_request") } else { s.prompt("dive.active_request", [("number", "${s.request}")]) }
+    "${s.prompt("dive.guidance")} ${s.prompt("dive.call_started", [("started", started)])} $current${if s.lease.desk.is_some() { "" } else { "\n$login" }}"
+}
+
+// The desk
+
+pub fn DiveDesk.at(d: DiveDesk, lease: str) -> Option<u64> { d.sessions.find_index { s => s.lease.id == lease } }
+
+/// Ends a call. `why` is only for its log.
+pub fn DiveDesk.stop(mut d: DiveDesk, lease: str, why: str) { d.stop_for(lease, js_object([("reason", js_text(why))])) }
+
+pub fn DiveDesk.stop_for(mut d: DiveDesk, lease: str, why: std.json.Value) {
+    let i = d.at(lease) ?? return
+    if d.sessions[i].is_live() {
+        d.cancels.push(d.sessions[i].chat.clone())
+        d.sessions[i].call.note("closed", .Some(why.clone()))
+        d.sessions[i].finish_call("", false)
+    }
+    for m in std.mem.replace(mut d.sessions[i].marks, []) { d.marks.push((d.sessions[i].chat.clone(), m.clone())) }
+    d.take_notes()
+    let _ = (try d.sessions.remove(i)).ok()
+}
+
+/// Moves what the calls noted to where their logs are written from. It outlives them.
+pub fn DiveDesk.take_notes(mut d: DiveDesk) {
+    for i in 0..d.sessions.len() {
+        let lease = d.sessions[i].lease.id.clone()
+        for n in std.mem.replace(mut d.sessions[i].call.notes, []) { d.notes.push((lease.clone(), n.0.clone(), n.1.clone())) }
+    }
+}
+
+/// Adds what the app saw to its call's log, if that has one.
+pub fn DiveDesk.report(mut d: DiveDesk, lease: str, said: std.json.Value) { if d.logged.contains(lease) { d.notes.push((lease.clone(), "app", .Some(said.clone()))) } }
+
+pub fn DiveDesk.cancel(mut d: DiveDesk, lease: str, now: u64) { if d.at(lease) is .Some(i) { if d.sessions[i].is_live() { d.cancel_work(i, now) } } }
+
+/// Takes in what every connection said, and stops Nako's turn where one ended.
+pub fn DiveDesk.hear_all(mut d: DiveDesk, now: u64) needs { std.sys.Random } {
+    for i in 0..d.sessions.len() {
+        d.hear_one(i, now)
+    }
+}
+
+pub fn DiveDesk.hear_one(mut d: DiveDesk, i: u64, now: u64) needs { std.sys.Random } {
+    if !d.sessions[i].is_live() { return }
+    d.sessions[i].hear_dive(now)
+    if !d.sessions[i].is_live() { d.cancels.push(d.sessions[i].chat.clone()) }
+}
+
+/// Stops what Nako is doing for a call, and Dive goes on.
+priv fn DiveDesk.cancel_work(mut d: DiveDesk, i: u64, now: u64) {
+    if d.sessions[i].takeover.is_some() {
+        d.cancels.push(d.sessions[i].chat.clone())
+        d.sessions[i].finish_takeover("Handoff cancelled.", "", "", now)
+        return
+    }
+    if d.sessions[i].back is .Some((_, resume)) && resume != "" { d.sessions[i].back = .Some(("Cancelled.", "")) }
+    if d.sessions[i].is_busy() { d.sessions[i].say("Cancelling…"); d.cancels.push(d.sessions[i].chat.clone()) }
+    for r in d.sessions[i].requests { if r.tasked { d.cancels.push(r.chat.clone()) } }
+    d.sessions[i].drop_work()
+}
+
+/// Carries out one command from the viewer and answers with the status. `logs` is the owner's setting.
+pub fn DiveDesk.command(mut d: DiveDesk, lease: DiveLease, kind: str, text: Option<str>, pcm: Option<str>, logs: bool, started_at: str, now: u64) -> std.json.Value needs { std.sys.Random } {
+    if kind == "stop" { d.stop(lease.id, "Stop command from the app") }
+    let found = d.at(lease.id)
+    if kind == "cancel_task" { d.cancel(lease.id, now) }
+    let hears = kind == "audio" && found is .Some(at) && d.sessions[at].is_live() && d.sessions[at].has_sound()
+    if kind == "direct" || kind == "nako" || kind == "call" || kind == "guided_call" || hears {
+        let why = try { if hears { d.hear_sound(found ?? 0, pcm, text, now)? } else { d.begin_or_say(lease, kind, text, logs, started_at, now)? }; "" } catch { DiveTrouble { why } => why }
+        if why != "" {
+            // A call that couldn't start is over, and so is one that was asked to sign in.
+            let i = d.at(lease.id) ?? return dive_off(why)
+            if found.is_none() || kind == "audio" || why == NO_SIGN_IN {
+                d.cancels.push(d.sessions[i].chat.clone())
+                d.sessions[i].finish_call(why, true)
+            } else { d.sessions[i].say(why) }
+        }
+    }
+    match d.at(lease.id) { .Some(i) => d.sessions[i].status(now), .None => dive_off("") }
+}
+
+/// One exchange of sound with the owner's app.
+priv fn DiveDesk.hear_sound(mut d: DiveDesk, i: u64, pcm: Option<str>, text: Option<str>, now: u64) needs { std.sys.Random } fails { DiveTrouble } {
+    let bad = DiveTrouble { why: "Invalid Dive audio." }
+    let sound: Option<Vec<u8>> = .None
+    if pcm is .Some(raw) {
+        if raw.len() > 44_800 || raw.len() % 4 != 0 { fail bad }
+        let bytes = std.enc.base64_decode_vec(raw, .Standard) ?? fail bad
+        if bytes.len() % 2 != 0 { fail bad }
+        sound = .Some(bytes)
+    }
+    if text is .Some(said) {
+        let _ = dive_message(said)?
+        if !d.sessions[i].relay && is_dive_cancel(said) && !(d.sessions[i].held && d.sessions[i].takeover.is_none()) { d.sessions[i].exchange(sound, .None, now)?; d.stop_work(i, said, now); return }
+    }
+    d.sessions[i].exchange(sound, text, now)?
+    d.heed_speech(i, now)
+}
+
+/// Carries out a "stop" the owner said out loud.
+pub fn DiveDesk.heed_speech(mut d: DiveDesk, i: u64, now: u64) {
+    let said = std.mem.replace(mut d.sessions[i].stop_said, "")
+    if said != "" && d.sessions[i].is_live() { d.stop_work(i, said, now) }
+}
+
+priv fn DiveDesk.stop_work(mut d: DiveDesk, i: u64, said: str, now: u64) {
+    let driving = d.sessions[i].takeover.is_some()
+    d.cancel_work(i, now)
+    if driving { return }
+    d.sessions[i].say("")
+    d.sessions[i].sends.push(DiveSend { kind: .Record, text: said.clone(), request: 0 })
+}
+
+priv fn dive_off(why: str) -> std.json.Value { js_object([("active", std.json.Value.Bool { value: false }), ("message", js_text(why))]) }
+
+priv fn DiveDesk.begin_or_say(mut d: DiveDesk, lease: DiveLease, kind: str, text: Option<str>, logs: bool, started_at: str, now: u64) needs { std.sys.Random } fails { DiveTrouble } {
+    if lease.account != "default" { fail DiveTrouble { why: "Dive unavailable" } }
+    let i = match d.at(lease.id) {
+        .Some(at) => {
+            // A call that failed is never revived with input still on its way.
+            if !d.sessions[at].is_live() { fail DiveTrouble { why: d.sessions[at].over.clone() } }
+            if (text ?? "") == "" || d.sessions[at].led != (kind == "nako") { fail DiveTrouble { why: "Stop Dive before switching modes or calling." } }
+            at
+        }
+        .None => {
+            if text is .Some(said) { let _ = dive_message(said)?; if lease.desk.is_none() && is_login_request(said) { fail DiveTrouble { why: NO_SIGN_IN.clone() } } }
+            let chat = lease.chat()
+            if d.sessions.any({ s => s.chat == chat && s.is_live() }) { fail DiveTrouble { why: "Stop Dive before switching modes or calling." } }
+            d.take_notes()
+            d.sessions.retain { s => s.chat != chat }
+            d.sessions.push(DiveSession.new(d.prompts, lease, kind, logs, started_at, now)?)
+            d.fresh.push(lease.id.clone())
+            if kind == "call" && logs { d.logged.push(lease.id.clone()); if d.logged.len() > 32 { let _ = (try d.logged.remove(0)).ok() } }
+            d.sessions.len() - 1
+        }
+    }
+    if text is .Some(said) {
+        // During a sign-in nobody takes them.
+        if d.sessions[i].held && d.sessions[i].takeover.is_none() { return }
+        if !d.sessions[i].relay && is_dive_cancel(said) {
+            let driving = d.sessions[i].takeover.is_some()
+            d.cancel_work(i, now)
+            if driving { return }
+        }
+        if d.sessions[i].back.is_some() { d.go_back(i, now) }
+        d.sessions[i].typed(said, now)?
+    }
+}
+
+/// What Nako has written so far of a reply in a call's chat.
+pub fn DiveDesk.draft(mut d: DiveDesk, chat: str, text: str, now: u64) { for s in mut d.sessions { if s.chat == chat { s.draft_reply(text, now) } } }
+
+pub fn DiveDesk.steered(mut d: DiveDesk, chat: str, id: str) { for s in mut d.sessions { if s.chat == chat { s.joined(id) } } }
+
+/// Hears of every turn that ended and keeps the ones a call waits for.
+pub fn DiveDesk.turn_over(mut d: DiveDesk, chat: str, outcome: str) {
+    if d.sessions.any({ s => s.chat == chat || s.threads.any({ t => t.chat == chat }) }) { d.ended.push((chat.clone(), outcome.clone())) }
+}

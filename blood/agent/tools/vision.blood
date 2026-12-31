@@ -1,0 +1,174 @@
+/// The `vision_analyze` tool: puts an image into the conversation, cropped and shrunk with ImageMagick when needed.
+namespace nako_agent.tools
+
+priv const MAX_SIDE: i64 = 2000
+/// Below Anthropic's 5 MB limit for an image in base64.
+pub const MAX_IMAGE_BASE64: u64 = 4_500_000
+priv const MAGICK_NS: u64 = 60_000_000_000
+
+pub struct FittedImage { pub mime: str, pub data: str }
+
+priv struct ImageTrouble { why: str }
+
+/// The kind of image these bytes start like, or "".
+pub fn sniff_image(b: [u8]) -> str {
+    if b.starts_with(b"\x89PNG") { return "image/png" }
+    if b.starts_with(b"\xff\xd8\xff") { return "image/jpeg" }
+    if b.starts_with(b"GIF") { return "image/gif" }
+    if b.len() > 9 && b.starts_with(b"RIFF") && b[8] == 'W' && b[9] == 'E' { return "image/webp" }
+    if b.starts_with(b"BM") { return "image/bmp" }
+    ""
+}
+
+/// Runs ImageMagick on files, since it may write before it has read everything. `kind` is what it writes.
+priv fn magick(args: Vec<str>, kind: str, input: Vec<u8>, root_home: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState } fails { ImageTrouble, std.sys.IoError }
+{
+    magick_from("", [], args, kind, input, root_home)?
+}
+
+/// `from` fixes the format ImageMagick reads and takes only the first frame. `first` goes before the image is read.
+priv fn magick_from(from: str, first: Vec<str>, args: Vec<str>, kind: str, input: Vec<u8>, root_home: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState } fails { ImageTrouble, std.sys.IoError }
+{
+    let dir = "${scratch_dir(root_home)?}/image-${random_name()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/in"), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, input)?
+    }
+    let cmd = std.sys.command("magick")
+    for a in first { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, if from == "" { "$dir/in" } else { "$from:$dir/in[0]" })
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "$kind:$dir/out")
+    cmd.env = .Some(ToolState.env())
+    cmd.timeout_ns = MAGICK_NS
+    let ran = std.sys.Process.run_status(cmd)?
+    if !(ran.status is .Code { code: 0 }) { fail ImageTrouble { why: "ImageMagick failed: ${nako_agent.text.trim(ran.stderr)}" } }
+    std.sys.Fs.read("$dir/out")?
+}
+
+/// A picture made here, as WebP. None without ImageMagick.
+pub fn to_webp(png: Vec<u8>, root_home: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState } {
+    if which("magick") == "" { return .None }
+    (try magick(["-quality", "85"], "webp", png, root_home)).ok()
+}
+
+/// Width and height, or none without ImageMagick.
+priv fn image_size(b: Vec<u8>, root_home: str) -> Option<(i64, i64)> needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState } fails { ImageTrouble, std.sys.IoError } {
+    if which("magick") == "" { return .None }
+    let said = std.text.from_utf8_lossy(magick(["-format", "%w %h"], "info", b, root_home)?)
+    let parts = nako_agent.text.trim(said).split(" ")
+    // An animation prints one pair after another, and the first two numbers are used, as in the TypeScript.
+    if parts.len() < 2 { return .None }
+    let wide = std.num.parse_i64(parts[0]) ?? 0
+    let high = std.num.parse_i64(parts[1]) ?? 0
+    if wide > 0 && high > 0 { .Some((wide, high)) } else { .None }
+}
+
+priv fn base64_len(raw: u64) -> u64 { (raw + 2) / 3 * 4 }
+
+/// The image as a model takes it, as a JPEG when it is too large. None when it can't be made small enough.
+pub fn fit_image(b: Vec<u8>, mime: str, root_home: str) -> Option<FittedImage> needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState } {
+    if base64_len(b.len()) <= MAX_IMAGE_BASE64 && mime != "image/bmp" { return .Some(FittedImage { mime: mime.clone(), data: std.enc.base64_str(b, .Standard) }) }
+    if which("magick") == "" { return .None }
+    for step in [("", "85"), ("1600x1600>", "80"), ("1200x1200>", "75"), ("800x800>", "65")] {
+        let args: Vec<str> = if step.0 == "" { [] } else { ["-resize", step.0.clone()] }
+        for a in ["-background", "white", "-alpha", "remove", "-alpha", "off", "-quality"] { args.push(a.clone()) }
+        args.push(step.1.clone())
+        let out = magick(args, "jpeg", b, root_home) ?? return .None
+        if base64_len(out.len()) <= MAX_IMAGE_BASE64 { return .Some(FittedImage { mime: "image/jpeg", data: std.enc.base64_str(out, .Standard) }) }
+    }
+    .None
+}
+
+priv const MOST_PIXELS: i64 = 24_000_000
+
+/// A teammate's image drawn again as a plain JPEG, so nothing else in the file reaches the model. None when it can't be.
+pub fn remake_image(b: Vec<u8>, root_home: str) -> Option<FittedImage> needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState } {
+    let mime = sniff_image(b)
+    if mime == "" || which("magick") == "" { return .None }
+    let from = mime[6..].clone()
+    let limits: Vec<str> = ["-limit", "time", "20", "-limit", "memory", "512MiB", "-limit", "map", "512MiB", "-limit", "disk", "0"]
+    let look = limits.clone()
+    look.push("-ping")
+    let said = std.text.from_utf8_lossy(magick_from(from, look, ["-format", "%w %h"], "info", b, root_home) ?? return .None)
+    let parts = nako_agent.text.trim(said).split(" ")
+    if parts.len() != 2 { return .None }
+    let wide = std.num.parse_i64(parts[0]) ?? return .None
+    let high = std.num.parse_i64(parts[1]) ?? return .None
+    if wide <= 0 || high <= 0 || wide > MOST_PIXELS || high > MOST_PIXELS || wide * high > MOST_PIXELS { return .None }
+    let out = magick_from(from, limits, ["-auto-orient", "-resize", "1800x1800>", "-background", "white", "-alpha", "remove", "-alpha", "off", "-strip", "-quality", "85"], "jpeg", b, root_home) ?? return .None
+    if out.len() == 0 || base64_len(out.len()) > MAX_IMAGE_BASE64 { return .None }
+    .Some(FittedImage { mime: "image/jpeg", data: std.enc.base64_str(out, .Standard) })
+}
+
+/// The bytes a `data:` address holds.
+priv fn data_bytes(source: str) -> Vec<u8> fails { ImageTrouble } {
+    let comma = (try source.find(",")).ok() ?? fail ImageTrouble { why: "Malformed data: URL" }
+    let held = std.bytes.of_str(source[comma + 1..])
+    if source[..comma].ends_with(";base64") { return std.enc.base64_decode_vec_with(held, .Standard, .Lenient) ?? [] }
+    std.enc.percent_decode_bytes(held) ?? fail ImageTrouble { why: "URI error" }
+}
+
+priv fn load_image(source: str, ctx: ToolContext) -> Vec<u8> needs { std.sys.Fs, ToolState, HostTools } fails { ImageTrouble, std.sys.IoError } {
+    if source.starts_with("data:") { return data_bytes(source)? }
+    let lower = std.text.ascii_lower_str(source)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let got = HostTools.open([LinkAsk { url: source.clone() }], ctx.turn)[0].clone()
+        if got.problem != "" { fail ImageTrouble { why: got.problem.clone() } }
+        if got.status < 200 || got.status > 299 { fail ImageTrouble { why: "HTTP ${got.status} fetching $source" } }
+        return got.body.clone()
+    }
+    let path = expand_path(source, ctx.cwd)
+    if !std.sys.Fs.exists(path)? { fail ImageTrouble { why: "Image not found: $path" } }
+    std.sys.Fs.read(path)?
+}
+
+priv fn look_at(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState, HostTools } fails { ImageTrouble, std.sys.IoError } {
+    let source = arg_text(args, "image_url")
+    let bytes = load_image(source, ctx)?
+    let mime = sniff_image(bytes)
+    if mime == "" { return error("Not a recognized image (png, jpeg, gif, webp, bmp)") }
+    let original = image_size(bytes, ctx.root_home)?
+    let size = original
+    let area: Vec<i64> = []
+    let given = args.get("region") ?? std.json.Value.Null
+    for i in 0..given.len() { area.push((given.at(i) ?? std.json.Value.Null).as_i64() ?? 0) }
+    if area.len() == 4 {
+        if which("magick") == "" { return error("Cropping needs ImageMagick (magick) installed") }
+        if area[2] <= area[0] || area[3] <= area[1] { return error("region must be [x1, y1, x2, y2] with x2 > x1 and y2 > y1") }
+        bytes = magick(["-crop", "${area[2] - area[0]}x${area[3] - area[1]}+${area[0]}+${area[1]}", "+repage"], "png", bytes, ctx.root_home)?
+        mime = "image/png"
+        size = image_size(bytes, ctx.root_home)?
+    }
+    if size is .Some(s) && std.num.max(s.0, s.1) > MAX_SIDE {
+        bytes = magick(["-resize", "${MAX_SIDE}x${MAX_SIDE}>"], "png", bytes, ctx.root_home)?
+        mime = "image/png"
+    }
+    let fitted = fit_image(bytes, mime, ctx.root_home) ?? return error("Image exceeds the 5MB API limit and could not be resized to fit.")
+    let about: Vec<str> = ["source: $source"]
+    if original is .Some(s) { about.push("original size: ${s.0}x${s.1}") }
+    if area.len() == 4 { about.push("cropped to region ${area[0]},${area[1]},${area[2]},${area[3]}") }
+    about.push("question: ${arg_text(args, "question")}")
+    let words = std.json.object()
+    words.push("type", text("text"))
+    words.push("text", text(std.text.join(about, "\n")))
+    let image = std.json.object()
+    image.push("type", text("image"))
+    image.push("mimeType", text(fitted.mime))
+    image.push("base64", text(fitted.data))
+    let parts: buf<std.json.Value> = std.buf.new()
+    parts.push(words.finish())
+    parts.push(image.finish())
+    let o = std.json.object()
+    o.push("content", .List { items: move parts })
+    o.finish()
+}
+
+priv fn vision_analyze(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState, HostTools } fails { std.sys.IoError } {
+    try { look_at(args, ctx)? } catch { ImageTrouble { why } => error(why), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}

@@ -1,0 +1,99 @@
+/// Keeps the open chat's page in sync with socket frames and answers sent from this window.
+namespace nako_desktop
+
+pub struct PageSync {
+    /// Counts updates that could make an in-flight read stale.
+    priv heard: u64 = 0,
+    /// A page read before an answer still has the request.
+    priv answered: Set<str> = Set.new(),
+}
+
+pub struct PageRead { pub session: str, pub since: Option<i64>, priv heard: u64 }
+
+pub fn PageSync.new() -> PageSync { PageSync {} }
+
+pub fn created_chat(open: str, delivery: Delivery) -> Option<str> {
+    if open.len() == 0 { .Some(delivery.session.clone()) } else { .None }
+}
+
+pub fn empty_page() -> Page {
+    Page { session: "", title: "", messages: [], running: false, start: 0, cursor: .None, refresh_from: .None, requests: [], live: .None }
+}
+
+pub fn last_row(messages: Vec<Message>) -> Option<i64> {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].row_id is .Some(row) { return .Some(row) }
+    }
+    .None
+}
+
+/// A page just read, with the older messages of `had` kept when only the newest part was asked for.
+pub fn joined(had: Page, move page: Page, since: Option<i64>) -> Page {
+    if page.refresh_from is .None { page.refresh_from = last_row(page.messages) }
+    if since is .Some(from) && had.session == page.session {
+        let kept = had.messages.clone()
+        let keep: u64 = 0
+        while keep < kept.len() && (kept[keep].row_id ?? 0) < from { keep += 1 }
+        kept.truncate(keep)
+        kept.append_move(std.mem.replace(mut page.messages, []))
+        page.messages = move kept
+        page.start = had.start
+        page.cursor = had.cursor
+    }
+    page
+}
+
+/// Asks for only the newest part of a chat that is already loaded.
+pub fn PageSync.read(p: PageSync, open: str, page: Page) -> PageRead {
+    let known = if page.refresh_from is .Some(_) { page.refresh_from } else { last_row(page.messages) }
+    let since: Option<i64> = if page.session == open { known } else { .None }
+    PageRead { session: open.clone(), since, heard: p.heard }
+}
+
+pub fn PageSync.opened(p: PageSync, mut page: Page, move next: Page, read: PageRead) -> Option<PageRead> {
+    page = joined(page, move next, read.since)
+    page.requests.retain { r => !p.answered.contains(r.id) }
+    if read.heard != p.heard { .Some(p.read(page.session, page)) } else { .None }
+}
+
+/// The server may have had requests for us before it knew this window was watching.
+pub fn PageSync.watched(mut p: PageSync, open: str, page: Page, session: str) -> Option<PageRead> {
+    if session.len() == 0 || session != open { return .None }
+    p.heard += 1
+    .Some(p.read(open, page))
+}
+
+pub fn PageSync.frame(mut p: PageSync, open: str, mut page: Page, f: Frame) {
+    // A running reply's text comes whole each time, so a loaded page catches up by itself.
+    if open.len() > 0 && f.session == open {
+        let changed = f.kind == "event" && (f.r#type != "gateway.message" || page.session != open)
+        if changed || f.kind == "request" || f.kind == "request.closed" { p.heard += 1 }
+    }
+    if f.kind == "request" && f.request is .Some(request) && page.session == f.session && !p.answered.contains(request.id) {
+        drop_request(mut page, request.id)
+        page.requests.push(request.clone())
+    }
+    if f.kind == "request.closed" { drop_request(mut page, f.id) }
+}
+
+priv fn drop_request(mut page: Page, id: str) {
+    page.requests.retain { r => r.id != id }
+}
+
+pub fn PageSync.answer(mut p: PageSync, mut page: Page, request: str) {
+    let _ = p.answered.insert(request.clone())
+    drop_request(mut page, request)
+}
+
+pub fn PageSync.approve(mut p: PageSync, mut page: Page, request: str, choice: str) -> str {
+    p.answer(mut page, request)
+    "{\"choice\":${std.json.encode<str>(choice)}}"
+}
+
+pub fn PageSync.not_answered(mut p: PageSync, open: str, page: Page, request: str, mut error: str, move message: str) -> Option<PageRead> {
+    let _ = p.answered.remove(request)
+    error = move message
+    if open.len() > 0 { .Some(p.read(open, page)) } else { .None }
+}

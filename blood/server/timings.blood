@@ -1,0 +1,198 @@
+/// Where a turn's time went, from its saved trace.
+namespace nako_server
+
+priv const TIMINGS_PAGE: u64 = 50
+
+priv const PHASES: [str; 13] = [
+    "waiting behind an earlier turn", "nako setup", "starting the model", "waiting for the model to answer", "model thinking",
+    "model writing a tool call", "model writing text", "model before its first token", "model writing", "tools the model's own CLI ran",
+    "sleeping or polling", "tools nako ran", "other",
+]
+priv const SETUP: [str; 8] = ["save user message", "load session", "tell turn started", "build prompt", "read chat settings", "check compaction", "load history", "tell turn finished"]
+priv const MODEL_START: [str; 4] = ["claude pick account", "claude spawn", "claude startup and replay", "agy open session"]
+
+@derive(sql.Row)
+priv struct Trace {
+    id: i64, session_id: str, title: Option<str>, source: str, started_at: f64, duration_ms: f64, model: Option<str>, rounds: i64, outcome: str, error: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SpanRow { turn_id: i64, round: i64, name: str, start_ms: f64, duration_ms: f64, attrs: Option<str> }
+
+priv struct Span { round: i64, name: str, start: f64, ms: f64, tool: str, waiting_on: str, in_provider: bool, failed: bool, error: Option<str> }
+
+@derive(std.Json)
+priv struct TurnTiming {
+    id: i64, session: str, title: Option<str>, source: str, at: f64, ms: f64, model: Option<str>, rounds: i64, outcome: str, phases: Map<str, f64>,
+}
+
+@derive(std.Json)
+pub struct TimingsPage { turns: Vec<TurnTiming>, before: Option<f64> }
+
+@derive(std.Json)
+priv struct TurnStep {
+    round: i64, phase: str, start: f64, ms: f64,
+    @std.Json(omit_empty: true) tool: Option<str> = .None,
+    @std.Json(omit_empty: true, rename: "waitingOn") waiting_on: Option<str> = .None,
+    @std.Json(omit_empty: true) failed: Option<bool> = .None,
+    @std.Json(omit_empty: true) error: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct TurnTimeline {
+    id: i64, session: str, title: Option<str>, at: f64, ms: f64, model: Option<str>, rounds: i64, outcome: str, error: Option<str>, steps: Vec<TurnStep>,
+}
+
+/// A model round's parts in order, and the time none of them accounts for.
+priv struct Cut { pieces: Vec<TurnStep>, rest: f64, rest_start: Option<f64> }
+
+priv fn low(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn high(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn among(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn is_true(v: std.json.Value) -> bool { v is .Bool { value: true } }
+
+priv fn read_span(row: SpanRow) -> Span {
+    let attrs = std.json.decode<std.json.Value>(row.attrs ?? "{}") ?? std.json.Value.Null
+    let error: Option<str> = match attrs.get_view("error") { .Some(e) => e.as_str(), .None => .None }
+    Span {
+        round: row.round, name: row.name.clone(), start: row.start_ms, ms: row.duration_ms, tool: text_field(attrs, "tool"),
+        waiting_on: text_field(attrs, "waitingOn"), in_provider: is_true(attrs.get("inProvider") ?? .Null),
+        failed: is_true(attrs.get("isError") ?? .Null), error,
+    }
+}
+
+/// Time covered by at least one span: tools that ran side by side count once.
+priv fn covered(spans: Vec<Span>) -> f64 {
+    let total = 0.0
+    let end = -1.0e300
+    for s in spans {
+        let stop = s.start + s.ms
+        if stop <= end { continue }
+        total += stop - high(end, s.start)
+        end = stop
+    }
+    total
+}
+
+priv fn inside(round: Span, s: Span) -> bool {
+    s.name != round.name && s.round == round.round && s.start >= round.start - 1.0 && s.start < round.start + round.ms + 1.0
+}
+
+priv fn cut_round(round: Span, spans: Vec<Span>) -> Cut {
+    let own = [s.clone() for s in spans if inside(round, s)]
+    let first_token = 0.0
+    let starting = 0.0
+    let first_byte: Option<f64> = .None
+    for s in own {
+        if s.name == "time to first token" { first_token += s.ms }
+        if among(MODEL_START, s.name) { starting += s.ms }
+        if s.name == "model first byte" && first_byte is .None { first_byte = .Some(s.ms) }
+    }
+    first_token = low(round.ms, first_token)
+    starting = low(first_token, starting)
+    let pieces: Vec<TurnStep> = [TurnStep { round: round.round, phase: "starting the model", start: round.start, ms: starting }]
+    let .Some(answered) = first_byte else {
+        pieces.push(TurnStep { round: round.round, phase: "model before its first token", start: round.start + starting, ms: first_token - starting })
+        return Cut { pieces, rest: round.ms - first_token, rest_start: .Some(round.start + first_token) }
+    }
+    pieces.push(TurnStep { round: round.round, phase: "waiting for the model to answer", start: round.start + starting, ms: high(0.0, answered - starting) })
+    for s in own {
+        let phase = match s.name { "model thinking" => "model thinking", "model tool call" => "model writing a tool call", "model text" => "model writing text", _ => "" }
+        if phase == "" { continue }
+        pieces.push(TurnStep { round: s.round, phase, start: s.start, ms: s.ms, tool: if s.tool == "" { .None } else { .Some(s.tool.clone()) } })
+    }
+    let used = 0.0
+    for p in pieces { used += p.ms }
+    Cut { pieces, rest: high(0.0, round.ms - used), rest_start: .None }
+}
+
+priv fn is_tool(s: Span) -> bool { s.name.starts_with("tool ") }
+
+priv fn grow(mut out: Map<str, f64>, phase: str, ms: f64) { out.insert(phase.clone(), (out.lookup(phase) ?? 0.0) + ms) }
+
+/// How a turn's time splits across the phases. They add up to the turn.
+priv fn phases_of(duration: f64, spans: Vec<Span>) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    for phase in PHASES { out.insert(phase.clone(), 0.0) }
+    for s in spans {
+        if s.name == "wait for earlier turn" { grow(mut out, "waiting behind an earlier turn", s.ms) }
+        if among(SETUP, s.name) { grow(mut out, "nako setup", s.ms) }
+        if s.name != "model round" { continue }
+        let cut = cut_round(s, spans)
+        for p in cut.pieces { grow(mut out, p.phase, p.ms) }
+        let theirs = low(cut.rest, covered([t.clone() for t in spans if is_tool(t) && t.in_provider && inside(s, t)]))
+        grow(mut out, "tools the model's own CLI ran", theirs)
+        grow(mut out, "model writing", cut.rest - theirs)
+    }
+    let ours = [t.clone() for t in spans if is_tool(t) && !t.in_provider]
+    let asleep = covered([t.clone() for t in ours if t.waiting_on != ""])
+    grow(mut out, "sleeping or polling", asleep)
+    grow(mut out, "tools nako ran", high(0.0, covered(ours) - asleep))
+    let known = 0.0
+    for ms in out.values_view() { known += ms }
+    grow(mut out, "other", high(0.0, duration - known))
+    out
+}
+
+priv fn steps_of(spans: Vec<Span>) -> Vec<TurnStep> {
+    let steps: Vec<TurnStep> = []
+    for s in spans {
+        if s.name == "wait for earlier turn" { steps.push(TurnStep { round: 0, phase: "waiting behind an earlier turn", start: s.start, ms: s.ms }) }
+        if is_tool(s) {
+            let waits = s.waiting_on != ""
+            steps.push(TurnStep {
+                round: s.round, phase: if s.in_provider { "tools the model's own CLI ran" } else if waits { "sleeping or polling" } else { "tools nako ran" },
+                start: s.start, ms: s.ms, tool: .Some(s.name[5..].clone()), waiting_on: if waits { .Some(s.waiting_on.clone()) } else { .None },
+                failed: if s.failed { .Some(true) } else { .None }, error: if s.failed { s.error.clone() } else { .None },
+            })
+        }
+        if s.name != "model round" { continue }
+        let cut = cut_round(s, spans)
+        for p in cut.pieces { steps.push(p.clone()) }
+        if cut.rest_start is .Some(at) { steps.push(TurnStep { round: s.round, phase: "model writing", start: at, ms: cut.rest }) }
+    }
+    let shown = [s.clone() for s in steps if s.ms > 0.0]
+    shown.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    shown
+}
+
+priv fn spans_of(turns: Vec<i64>) -> Map<i64, Vec<Span>> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, Vec<Span>> = Map.new()
+    if turns.len() == 0 { return out }
+    let ids = sql.list(turns)
+    for row in sql"SELECT turn_id, round, name, start_ms, duration_ms, attrs FROM turn_spans WHERE turn_id IN $ids ORDER BY turn_id, start_ms".query_as<SpanRow>()? {
+        let list = out.lookup(row.turn_id) ?? []
+        list.push(read_span(row))
+        out.insert(row.turn_id, list)
+    }
+    out
+}
+
+/// Recent turns of one chat, or of every owner chat.
+pub fn turn_timings(session: Option<str>, before: Option<f64>) -> TimingsPage needs { sql.Db } fails { sql.Error } {
+    let from = before ?? 1.0e300
+    let page = sql"SELECT t.id AS id, t.session_id AS session_id, s.title AS title, t.source AS source, t.started_at AS started_at, t.duration_ms AS duration_ms, t.model AS model, t.rounds AS rounds, t.outcome AS outcome, t.error AS error FROM turn_traces t LEFT JOIN sessions s ON s.id = t.session_id WHERE t.profile = 'default' AND ($session IS NULL OR t.session_id = $session) AND t.started_at < $from ORDER BY t.started_at DESC LIMIT 50".query_as<Trace>()?
+    // A slash command answered on the spot never reached the model.
+    let timed = [t.clone() for t in page if t.rounds > 0 || t.outcome != "success"]
+    let spans = spans_of([t.id for t in timed])?
+    let turns = [TurnTiming {
+        id: t.id, session: t.session_id.clone(), title: t.title.clone(), source: t.source.clone(), at: t.started_at, ms: t.duration_ms,
+        model: t.model.clone(), rounds: t.rounds, outcome: t.outcome.clone(), phases: phases_of(t.duration_ms, spans.lookup(t.id) ?? []),
+    } for t in timed]
+    TimingsPage { turns, before: if page.len() == TIMINGS_PAGE { .Some(page[page.len() - 1].started_at) } else { .None } }
+}
+
+pub fn turn_timeline(id: i64) -> Option<TurnTimeline> needs { sql.Db } fails { sql.Error } {
+    let t = sql"SELECT t.id AS id, t.session_id AS session_id, s.title AS title, t.source AS source, t.started_at AS started_at, t.duration_ms AS duration_ms, t.model AS model, t.rounds AS rounds, t.outcome AS outcome, t.error AS error FROM turn_traces t JOIN sessions s ON s.id = t.session_id WHERE t.id = $id AND t.profile = 'default'".query_opt<Trace>()? ?? return .None
+    if owner_session(t.session_id)? is .None { return .None }
+    let spans = spans_of([t.id])?
+    .Some(TurnTimeline {
+        id: t.id, session: t.session_id.clone(), title: t.title.clone(), at: t.started_at, ms: t.duration_ms, model: t.model.clone(),
+        rounds: t.rounds, outcome: t.outcome.clone(), error: t.error.clone(), steps: steps_of(spans.lookup(t.id) ?? []),
+    })
+}

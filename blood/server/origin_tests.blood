@@ -1,0 +1,113 @@
+/// Which threads may send work into the owner's chats, under the Portal's sender rules.
+namespace nako_server
+
+priv fn origin_line(kind: str, id: Option<str>, text: str = "") -> nako_gateway.SenderRow {
+    nako_gateway.SenderRow { sender_type: .Some(kind.clone()), sender_id: id.clone(), text: .Some(text.clone()) }
+}
+
+priv fn origin_data(revoked: bool) -> nako_gateway.AccessData {
+    let data = nako_gateway.AccessData {}
+    data.values.insert("config:default", r#"{"modules":{"discord":{"enabled":true,"settings":{"my_account":"123"}}}}"#)
+    data.values.insert("access:default:discord-users", r#"["123"]"#)
+    if !revoked { data.values.insert("access:default:discord-owners", r#"["123"]"#) }
+    data.values.insert("task_origin:legacy", r#"{"replyTo":"slack:C1:1"}"#)
+    data.values.insert("task_origin:old", r#"{"replyTo":"slack:C1:1700000000.000001","rules":"hold the PR for review"}"#)
+    for id in ["target", "worker", "legacy", "review", "watcher", "adopted", "unknown", "lead", "old", "relay", "dm-work"] {
+        data.sessions.push(portal_row(id, "default", "owner", id))
+    }
+    for id in ["lead", "worker"] {
+        data.sessions.push(nako_agent.db.Session { parent_session_id: .Some(id.clone()), ..portal_row("live-$id", "default", "owner", id) })
+    }
+    data.sessions.push(nako_agent.db.Session { source: "discord", ..portal_row("external", "default", "123", "channel") })
+    data.sessions.push(nako_agent.db.Session { source: "discord", chat_type: .Some("dm"), ..portal_row("dm", "default", "123", "123:owner:123") })
+    data.sessions.push(nako_agent.db.Session { source: "cli", user_id: .None, ..portal_row("owner", "default", "owner", "source") })
+    data.sessions.push(portal_row("member", "work", "member", "other"))
+    data.sessions.push(portal_row("elsewhere", "work", "owner", "elsewhere"))
+    for (source, user) in [("unknown", "owner"), ("portal", "other"), ("portal", "member"), ("cli", "other")] {
+        data.sessions.push(nako_agent.db.Session { source: source.clone(), ..portal_row("$source:$user", "default", user, "taken") })
+    }
+    data.senders.insert("worker", [origin_line("thread", .Some("external"))])
+    data.senders.insert("review", [origin_line("", .None, "old brief\n\n(review:0123456789abcdef01234567)")])
+    data.senders.insert("watcher", [origin_line("process", .Some("review-followups"))])
+    data.senders.insert("adopted", [origin_line("user", .Some("U1"))])
+    data.senders.insert("unknown", [origin_line("thread", .None)])
+    data.senders.insert("owner", [origin_line("", .None, "new review\n\n(review-owner:0123456789abcdef01234567)")])
+    data.senders.insert("lead", [origin_line("user", .Some("owner")), origin_line("thread", .Some("review"))])
+    if revoked { data.senders.insert("dm-work", [origin_line("thread", .Some("dm"))]) }
+    data
+}
+
+priv layer OriginCheck.Example(revoked: bool): OriginCheck {
+    fn trusted(id: str) fails { nako_gateway.Refused, sql.Error } {
+        provide { nako_gateway.AccessRows.Memory, nako_gateway.OriginRows.Memory } { nako_gateway.trusted_from(origin_data(revoked), id, .Work)? }
+    }
+    fn private_reply(message: Inbound) -> bool fails { Refused, nako_gateway.Refused, sql.Error } {
+        provide { nako_gateway.AccessRows.Memory, nako_gateway.OriginRows.Memory } {
+            let data = origin_data(revoked)
+            let row = nako_gateway.OriginRows.session(data, message.session)? ?? fail refuse("no chat")
+            nako_gateway.private_reply_from(data, row, .Some("owner"), .Some(message.sender.clone()))?
+        }
+    }
+}
+
+priv fn refused_origin(session: str, kind: str, id: str, text: str = "continue") -> str needs { OriginCheck } fails { sql.Error } {
+    let message = Inbound { session: session.clone(), chat: session.clone(), text: text.clone(), files: [], id: .None, sender: nako_agent.db.Sender { kind: kind.clone(), id: .Some(id.clone()) } }
+    try { allow_origin(message)?; "" } catch { Refused { message: why, .. } => why, err => fail err }
+}
+
+test "an outside chat can't steer an owner thread, not even through a worker it started" {
+    provide { OriginCheck.Example(false) } {
+        for id in ["external", "live-worker", "legacy", "review", "watcher", "member", "elsewhere", "adopted", "unknown", "gone", ""] {
+            assert refused_origin("target", "thread", id)? != ""
+        }
+        for id in ["unknown:owner", "portal:other", "portal:member", "cli:other"] {
+            assert refused_origin(id, "user", "owner", "[from the owner] hello")? == "This chat can't accept that message. Start a new Portal chat instead."
+        }
+        assert refused_origin("target", "thread", "owner")? == ""
+    }
+}
+
+test "an old review reply leaves the owner's chat usable but lets the reviewer send nothing more" {
+    provide { OriginCheck.Example(false) } {
+        assert refused_origin("live-lead", "thread", "review")? == "Unverified thread origin"
+        assert refused_origin("live-lead", "user", "owner")? == ""
+    }
+}
+
+test "taking away an owner's Discord access also stops the Portal work it started from sending more" {
+    provide { OriginCheck.Example(false) } { assert refused_origin("dm-work", "thread", "dm")? == "" }
+    provide { OriginCheck.Example(true) } { assert refused_origin("target", "thread", "dm-work")? == "Not an owner chat" }
+}
+
+test "a private reply about old Slack work gets no tools or old rules, and nobody else can continue it" {
+    provide { OriginCheck.Example(false), nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for (kind, id) in [("thread", "relay"), ("process", "job"), ("agent", "owner"), ("user", "U1")] {
+            assert refused_origin("old", kind, id)? != ""
+        }
+        assert refused_origin("old", "user", "owner")? == ""
+        for text in ["also do this", "/stop"] { assert refused_origin("old", "thread", "relay", text)? != "" }
+        let options = private_options(portal_row("old", "default", "owner", "old"), "old", "turn", nako_agent.model.TurnModel { routes: portal_turn("old", "m", false).options.routes.clone(), instructions: "hold the PR for review" }, nako_agent.prompts.prompt(.Null, "portal.private_slack_reply"))
+        let turn = nako_agent.turn.Turn.new(options)
+        for text in ["old question", "continue here"] {
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "old", role: "user", content: .Some(text.clone()) })?
+        }
+        let job = only_reply(mut turn)?
+        let .Reply { request, preset, .. } = job.work else { fail Refused { status: 500, message: "not a model call" } }
+        assert request.tools.len() == 0 && request.system.contains("Reply privately in Portal")
+        let sent = "${request.system}$preset"
+        for m in request.messages { sent.push(m.content.plain()) }
+        assert sent.contains("continue here") && !sent.contains("hold the PR for review")
+        // A tool the model makes up is refused here and never reaches a worker.
+        let call = nako_agent.db.ToolCall { id: "a", name: "send_message", arguments: nako_agent.db.parse_object(r#"{"target":"slack:C1:1700000000.000001","message":"made up"}"#) }
+        for e in [nako_agent.model.StreamEvent.Call { call }, nako_agent.model.StreamEvent.Done { reason: "tool_use" }] {
+            turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .Event { route: 0, event: e.clone() } })?
+        }
+        turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ReplyEnded { error: .None } })?
+        let jobs = turn.take_jobs()
+        assert jobs.len() == 1 && jobs[0].work is .Reply { .. }
+        let rows = nako_agent.turn.TurnStore.rows(turn.saved, "old", false)?
+        assert rows.any({ m => m.role == "tool" && (m.content ?? "").contains("isn't available here") }) && rows.filter({ m => m.role == "user" }).len() == 2
+        assert finish_reply(mut turn, jobs[0], "private answer")? == "completed"
+        assert answers_in(turn)?.contains("private answer") && turn.take_jobs().len() == 0
+    }
+}

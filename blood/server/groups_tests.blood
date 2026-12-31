@@ -1,0 +1,34 @@
+namespace nako_server
+
+test "a saved working state only counts while a turn is live, and other states stick" {
+    let rules = waiting_rules()?
+    let idle = Standing { hub_status: "", asked: false, explicit: .Some("working"), archived: false }
+    assert classify(rules, idle, Tail { last_role: "assistant", last_at: 100.0, last_text: "Finished." }, 200.0).0 == "idle"
+    assert classify(rules, idle, Tail { last_role: "assistant", last_at: 100.0, last_text: "Should I merge it?" }, 200.0) == ("needs_you", "Asked you")
+    assert classify(rules, idle, Tail { last_role: "assistant", last_at: 100.0, last_text: "Waiting for CI to finish." }, 200.0) == ("waiting", "Waiting on CI")
+    assert classify(rules, Standing { hub_status: WORKING.clone(), asked: false, explicit: .Some("done"), archived: false }, Tail {}, 200.0).0 == "working"
+    assert classify(rules, Standing { hub_status: "", asked: false, explicit: .Some("waiting"), archived: true }, Tail {}, 200.0).0 == "waiting"
+}
+
+test "a group's lead follows its chat through a handoff" {
+    let stored = ChatGroup { id: "g", name: "WMS", color: "blue", goal: "", lead_session: .Some("lead") }
+    let live: Map<str, str> = Map.new()
+    live.insert("lead", "first")
+    assert lead_in(stored, live).lead_session == .Some("first")
+    live.insert("lead", "next")
+    assert stored.lead_session == .Some("lead") && lead_in(stored, live).lead_session == .Some("next")
+}
+
+priv layer OriginCheck.OwnerOnly: OriginCheck {
+    fn trusted(id: str) fails { nako_gateway.Refused, sql.Error } { if id != "target" { fail nako_gateway.Refused { why: "Unknown thread" } } }
+    fn private_reply(_message: Inbound) -> bool fails { Refused, nako_gateway.Refused, sql.Error } { false }
+}
+
+test "work from a thread that can't be traced to the owner is refused" {
+    provide { OriginCheck.OwnerOnly } {
+        let message = Inbound { session: "target", chat: "target", text: "go", files: [], id: .None, sender: nako_agent.db.Sender { kind: "thread", id: .Some("member") } }
+        assert (try { allow_origin(message)?; "" } catch { Refused { message: why, .. } => why.clone(), _ => "failed" }) == "Unknown thread"
+        message.sender = nako_agent.db.Sender { kind: "user", id: .Some("owner") }
+        allow_origin(message)?
+    }
+}

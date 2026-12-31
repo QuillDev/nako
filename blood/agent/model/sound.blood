@@ -1,0 +1,58 @@
+/// The sound tool owns the request, cancellation and local files. Each provider handles its own subscription.
+namespace nako_agent.model
+
+pub fn sound_tool() -> nako_agent.tools.ToolSpec {
+    let providers = std.text.join([p.label.clone() for p in sound_providers()], ", ")
+    nako_agent.tools.ToolSpec {
+        name: "sound_generate", deferred: true,
+        description: "Generate sound effects, ambience or original instrumental music. Returns a WAV audio file. For SFX describe the source, timing and perspective; for a soundtrack describe mood, tempo and instruments. No speech or vocals. Follows the owner's sound provider preferences. Subscription only. Available for audiogen: $providers.",
+        schema: r#"{"type":"object","properties":{"prompt":{"type":"string","minLength":1},"seconds":{"type":"number","minimum":0.1,"maximum":180,"description":"Duration in 0.1-second steps"},"output_path":{"type":"string","description":"Optional new .wav file. Defaults to sounds/ in the agent home."}},"required":["prompt","seconds"],"additionalProperties":false}"#,
+    }
+}
+
+priv struct NoSound { why: str }
+priv struct Clip { model: str, wav: Vec<u8>, state: Vec<u8> = [] }
+
+priv fn save_track(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    errdefer { let _ = (try std.sys.Fs.remove(path)).ok() }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn make_sound(reach: Reach, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoSound, std.sys.IoError }
+{
+    if !reach.secure.on || reach.secure.test_ca != "" { fail NoSound { why: "Sound requires direct HTTPS on this server." } }
+    let seconds = at(args, "seconds")
+    let tenths = (seconds.as_f64() ?? 0.0) * 10.0
+    if tenths < 1.0 || tenths > 1800.0 || tenths != std.f64.floor(tenths) { fail NoSound { why: "Use 0.1 to 180 seconds in tenths." } }
+    let prompt = text_at(args, "prompt").trim()
+    if prompt == "" { fail NoSound { why: "Describe the sound to make." } }
+    let folder = "${reach.home}/sounds"
+    let base = "$folder/${nako_agent.tools.random_name()}"
+    let given = text_at(args, "output_path")
+    let out = if given == "" { "$base.wav" } else { nako_agent.tools.expand_path(given, ctx.cwd) }
+    if !std.text.lower(out).ends_with(".wav") || std.sys.Fs.exists(out)? { fail NoSound { why: "Choose a new .wav file." } }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.make_dir_all(std.path.parent(out) ?? "/")?
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(ctx.turn, call, std.num.min(ctx.until, std.sys.Clock.now() + 960_000_000_000))
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    let provider = pick_sound_provider(order, sound_providers())?
+    let clip = render_sound(provider, prompt, seconds, call.token())?
+    if clip.wav.is_empty() { fail NoSound { why: "Couldn't save the WAV from Sound. Don't generate a replacement." } }
+    save_track(out, clip.wav)?
+    if !clip.state.is_empty() { let _ = (try save_track("$base.dat", clip.state)).ok() }
+    obj([("path", t(out)), ("provider", t(provider.id)), ("model", t(clip.model)), ("bytes", nako_agent.tools.int(clip.wav.len().to_i64())), ("mime_type", t("audio/wav")), ("seconds", seconds)])
+}
+
+pub fn sound_generate(reach: Reach, order: Vec<str>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    try { make_sound(reach, order, args, ctx)? } catch {
+        NoSound { why } => nako_agent.tools.error(why),
+        std.sys.IoError { kind, path } => nako_agent.tools.error("$kind: $path"),
+    }
+}

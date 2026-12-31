@@ -1,0 +1,91 @@
+/// A chat's own model: reading it, changing it, and picking one for a new chat.
+namespace nako_server
+
+/// A model change from a request. Fields may be left out, but not null.
+pub fn read_model_change(raw: std.json.Value, wrong: str) -> nako_agent.model.ModelChange fails { Refused } {
+    if !(raw is .Object { .. }) { fail refuse(wrong) }
+    refuse_null(raw, ["presetId", "provider", "model", "effort", "speed", "reset", "confirm"], wrong)?
+    if raw.get_view("confirm") is .Some(c) && !(c is .Str { .. }) { fail refuse(wrong) }
+    std.json.decode<nako_agent.model.ModelChange>(raw.encode()) ?? fail refuse(wrong)
+}
+
+/// The model a new chat's form asks for.
+pub fn initial_model(raw: Option<str>) -> Option<nako_agent.model.ModelChange> fails { Refused } {
+    let given = raw ?? return .None
+    let value = std.json.decode<std.json.Value>(given) ?? fail refuse("Invalid model JSON")
+    if value.is_null() { return .None }
+    .Some(read_model_change(value, "Pick model settings")?)
+}
+
+/// The preset with this id, or the only one with this name.
+pub fn preset_named(name: str) -> nako_agent.model.ModelChange needs { sql.Db } fails { sql.Error, Refused } {
+    let needle = std.text.lower(nako_agent.text.trim(name))
+    if needle == "" { fail refuse("Choose a preset by name") }
+    let all = nako_agent.model.read_presets()?
+    let found = [p.id.clone() for p in all if p.id == name]
+    if found.len() == 0 { found = [p.id.clone() for p in all if std.text.lower(p.name) == needle] }
+    if found.len() != 1 { fail refuse("Unknown or ambiguous preset: $name") }
+    nako_agent.model.ModelChange { preset: .Some(found[0].clone()), provider: .None, model: .None, effort: .None, speed: .None, reset: .None }
+}
+
+priv fn model_config() -> std.json.Value needs { sql.Db } fails { sql.Error, Refused } {
+    try { nako_gateway.get_config()?.root } catch {
+        nako_gateway.Refused { why } => fail refuse(why),
+        err => fail err,
+    }
+}
+
+pub fn change_model(realm: std.sync.Shared<std.sync.Mutex<Realm>>, reach: nako_agent.model.Reach, session: str, change: nako_agent.model.ModelChange) -> nako_agent.model.SessionModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let config = model_config()?
+    let now = try { nako_agent.model.set_session_model(reach, config, session, change)? } catch {
+        nako_agent.model.NoChoice { why } => fail refuse(why),
+        nako_agent.vault.BadToken { why } => fail refuse(why),
+        err => fail err,
+    }
+    realm.with_mutex { mut r => r.hub.broadcast(Frame.ModelChanged { session: session.clone() }) }
+    now
+}
+
+priv fn current_model(reach: nako_agent.model.Reach, session: str) -> nako_agent.model.SessionModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let missing = Refused { status: 404, message: "" }
+    if chat_of(session)? is .None { fail missing }
+    let config = model_config()?
+    try { nako_agent.model.session_model(reach, config, session)? } catch {
+        nako_agent.model.NoChoice { .. } => fail Refused { status: 404, message: "" },
+        nako_agent.vault.BadToken { why } => fail refuse(why),
+        err => fail err,
+    }
+}
+
+pub fn answer_model(route: Route, req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    if route is .ModelOptions {
+        let provider = query_value(req, "provider") ?? ""
+        let model = query_value(req, "model") ?? ""
+        if (provider == "" || model == "") && account != "default" { fail refuse("Pick a provider and model") }
+        if provider == "" || model == "" { return http.Response.text(400, "Pick a provider and model").with_content_type("text/plain; charset=utf-8") }
+        if account != "default" { return json_reply(member_options(site, account, provider, model)?) }
+        if !Gateway.online() { fail offline() }
+        let config = model_config()?
+        let options = try { nako_agent.model.model_options(site.home, config, provider, model)? } catch {
+            nako_agent.vault.BadToken { why } => fail refuse(why),
+            err => fail err,
+        }
+        return json_reply(options)
+    }
+    if account != "default" { return answer_member_model(route, req, account, realm, site)? }
+    if !(route is .GetModel | .SetModel) { return answer_default_model(route, req, realm, site)? }
+    let session = session_param(req)?
+    if !Gateway.online() { fail offline() }
+    let now = current_model(site.reach, session)?
+    if route is .GetModel { return json_reply(now) }
+    let live = nako_agent.db.live_session(session)? ?? fail Refused { status: 404, message: "" }
+    if realm.with_mutex({ mut r => r.hub.running.contains(session) || r.hub.running.contains(live.id) }) { fail Refused { status: 409, message: "Wait for this turn to finish" } }
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    json_reply(change_model(realm, site.reach, session, read_model_change(raw, "Invalid request body")?)?)
+}

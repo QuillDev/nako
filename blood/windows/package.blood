@@ -1,0 +1,12 @@
+/// The wake module ABI and the resources built by build.sh.
+Package {
+    name: "nako_windows"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "LoadLibraryExW", "FreeLibrary", "GetProcAddress", "nako_wake_begin", "nako_wake_hear", "nako_wake_finish"
+            "@indirect"
+        ]
+        windows: Link { libs: ["nako_resources"], lib_dirs: ["."] }
+    }
+}

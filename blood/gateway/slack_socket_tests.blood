@@ -1,0 +1,57 @@
+namespace nako_gateway
+
+priv layer SlackWeb.Socket: SlackWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } { fail Refused { why: "no files" } }
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files" } }
+    fn send(method: str, body: std.json.Value, as_app: bool) -> SlackReply fails { Refused } {
+        if method != "conversations.open" || as_app { fail Refused { why: "expected a DM lookup" } }
+        let raw: str = match json_text(body, "users") ?? "" {
+            "UA" => r#"{"ok":true,"channel":{"id":"D1"}}"#,
+            "UB" => r#"{"ok":true,"channel":{"id":"D2"}}"#,
+            _ => fail Refused { why: "unknown user" },
+        }
+        SlackReply { status: 200, retry_after: 1, body: parse_json(raw)? }
+    }
+}
+
+test "a quiet connection stays open, and every envelope is queued and acknowledged" {
+    provide { SlackWeb.Socket } {
+        assert slack_envelope(.Quiet, { => "" }, { _ => false }) == Option<str>.Some("")
+        let frames: Vec<str> = [
+            r#"{"type":"hello"}"#,
+            r#"{"type":"events_api","envelope_id":"e1","payload":{"team_id":"TEAM","event":{"type":"message","text":"hi"}}}"#,
+            r#"{"type":"slash_commands","envelope_id":"e2","payload":{"command":"/model","text":"fast","team_id":"TEAM","channel_id":"C1","user_id":"UA"}}"#,
+            r#"{"type":"slash_commands","envelope_id":"e3","payload":{"command":"/model","text":"fast","team_id":"TEAM","channel_id":"D1","user_id":"UA"}}"#,
+            r#"{"type":"interactive","envelope_id":"e4","payload":{}}"#,
+            r#"{"type":"slash_commands","envelope_id":"e5","payload":{"command":"/model","text":"OPUS","team_id":"TEAM","channel_id":"D9","user_id":"UA"}}"#,
+            r#"{"type":"slash_commands","envelope_id":"e6","payload":{"command":"/model","text":"OPUS","team_id":"TEAM","channel_id":"D2","user_id":"UB"}}"#,
+        ]
+        let news: Vec<SlackNews> = []
+        let heard: Vec<str> = []
+        for frame in frames {
+            let ack = slack_envelope(.Text { text: frame.clone() }, { => "1700000000.000001" }, { item => news.push(item.clone()); true }) ?? fail Refused { why: "unexpected close" }
+            if ack != "" { heard.push(ack) }
+        }
+        assert slack_envelope(.Text { text: frames[1].clone() }, { => "" }, { _ => false }) is .None
+        assert heard.len() == 6
+        assert heard[0] == r#"{"envelope_id":"e1"}"#
+        assert heard[1].contains("only works in a DM")
+        assert heard[2] == r#"{"envelope_id":"e3"}"# && heard[3] == r#"{"envelope_id":"e4"}"#
+        assert heard[4].contains("only works in a DM") && heard[5] == r#"{"envelope_id":"e6"}"#
+        assert news.len() == 4 && news[0] is .Ready
+        let texts: Vec<str> = []
+        for item in news {
+            if item is .Event { team, event } {
+                assert team == "TEAM"
+                texts.push("${json_text(event, "user") ?? "-"} ${json_text(event, "channel_type") ?? "-"}: ${json_text(event, "text") ?? ""}")
+            }
+        }
+        assert texts == ["- -: hi", "UA im: /model fast", "UB im: /model OPUS"]
+    }
+}
+
+test "the socket only opens through a proxy on this machine" {
+    assert is_local_socket("ws://127.0.0.1:4010/link?ticket=x") && !is_local_socket("wss://wss-primary.slack.com/link")
+    assert !is_local_socket("ws://127.0.0.1:80@evil.test/") && !is_local_socket("ws://10.0.0.5:80/")
+}

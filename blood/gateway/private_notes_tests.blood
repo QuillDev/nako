@@ -1,0 +1,127 @@
+/// Who is given the owner's private notes, and who may run the tools that only some turns have.
+namespace nako_gateway
+
+/// Every place the owner's private words are kept, each beside the part teammates may see.
+priv fn private_config() -> Config fails { Refused } {
+    let c = read_config(TEST_CONFIG)?
+    let notes = parse_json(r#"{"slack":{"append":"TEAM-NOTES\n<!-- owner only below -->\nPRIVATE-NOTES"}}"#)?
+    let channels = parse_json(r#"{"C1":"CHANNEL-RULES\n<!-- owner only below -->\nPRIVATE-RULES","D1":"PRIVATE-DM"}"#)?
+    let slack = json_with(json_with(c.slack(), "shared_threads", json_strings(["C1"])), "channel_prompts", channels)
+    read_config(json_with(json_with(c.root, "platform_hints", notes), "slack", slack).encode())?
+}
+
+/// Everything the model is given: its instructions, the conversation and the tools it is told of.
+priv fn all_text(job: nako_agent.turn.Job) -> str fails { Refused } {
+    let .Reply { request, preset, .. } = job.work else { fail Refused { why: "not a model call" } }
+    let (system, said) = call_text(job)?
+    "$system\n$said\n$preset\n${std.text.join(["${t.name} ${t.description}" for t in request.tools], "\n")}"
+}
+
+priv fn holds_private(text: str) -> bool { ["OWNER-FILE", "PRIVATE-NOTES", "PRIVATE-RULES", "PRIVATE-DM", "Owner secrets"].any({ p => text.contains(p) }) }
+
+/// The names of the tools sent with a request.
+priv fn sent_tools(job: nako_agent.turn.Job) -> str fails { Refused } {
+    let .Reply { request, .. } = job.work else { fail Refused { why: "not a model call" } }
+    std.text.join([t.name.clone() for t in request.tools], " ")
+}
+
+test "a teammate never gets the private part of the notes, and the owner's file only from a shared thread the owner spoke in" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = private_config()?
+        let personal = sample_run(c, "UMATE", "count orders", false, nako_agent.turn.Saved {}, "OWNER-FILE")?
+        let alone = all_text(sample_job(mut personal)?)?
+        assert !holds_private(alone) && alone.contains("TEAM-NOTES") && alone.contains("CHANNEL-RULES")
+        let chat = sample_run(c, "UMATE", "hello", true, nako_agent.turn.Saved {}, "OWNER-FILE")?
+        let before = sample_job(mut chat)?
+        assert !holds_private(all_text(before)?) && !chat.turn.saved.rows.any({ m => (m.content ?? "").contains("OWNER-FILE") })
+        sample_answer(mut chat, before, .Text { text: "hi" }, "stop")?
+        let team = chat.with.plan.shared ?? fail Refused { why: "not shared" }
+        let owner = sample_run(c, "UOWNER", "start the report", true, chat.turn.saved, "OWNER-FILE", team.speakers)?
+        let first = sample_job(mut owner)?
+        let owners = all_text(first)?
+        assert owners.contains("OWNER-FILE") && !holds_private(owners.replace("OWNER-FILE", "")) && owners.contains("TEAM-NOTES")
+        sample_answer(mut owner, first, .Text { text: "started" }, "stop")?
+        let both = owner.with.plan.shared ?? fail Refused { why: "not shared" }
+        let later = sample_run(c, "UMATE", "what next", true, owner.turn.saved, "OWNER-FILE", both.speakers)?
+        let next = sample_job(mut later)?
+        let seen = all_text(next)?
+        assert seen.contains("OWNER-FILE") && !holds_private(seen.replace("OWNER-FILE", "")) && seen.contains("TEAM-NOTES")
+        assert [m.id for m in later.turn.saved.rows if (m.content ?? "").contains("OWNER-FILE")].len() == 1
+        assert sent_tools(first)? == sent_tools(next)? && sent_tools(before)? == sent_tools(next)?
+    }
+}
+
+test "the owner's own private chat is given the file and all of the notes" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let live = sample_run(private_config()?, "UOWNER", "hi", false, nako_agent.turn.Saved {}, "OWNER-FILE")?
+        let seen = all_text(sample_job(mut live)?)?
+        assert ["OWNER-FILE", "TEAM-NOTES", "PRIVATE-NOTES", "PRIVATE-DM", "Owner secrets"].all({ p => seen.contains(p) })
+    }
+}
+
+test "a teammate's help call can reach the owner once, and only after Slack confirms them again" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed, AccessRows.Memory } {
+        let c = private_config()?
+        let live = sample_run(c, "UMATE", "please open the sheet", true)?
+        let job = sample_job(mut live)?
+        let p = live.with.plan.clone()
+        let ask = OwnAsk { id: "own-1", turn: job.turn.clone(), session: job.context.session.clone(), name: "request_owner_help", args: parse_json(r#"{"offered":false,"question":"Can I open the sheet?"}"#)? }
+        assert !sent_tools(job)?.contains(ask.name) && job.context.added.any({ s => s.name == ask.name }) && offers_tool(p, ask.name)
+        let check = own_check(p, ask) ?? fail Refused { why: "no Slack check" }
+        assert check.user == "UMATE"
+        for allowed in [true, false] {
+            let all = SlackTurns { own: [ask.clone()] }
+            assert take_own(mut all.own, ask.id, false) is .Some(.Wait { .. })
+            let ready = take_own_check(mut all, check.id, allowed)
+            assert take_own_check(mut all, check.id, true) is .None
+            if !allowed {
+                assert ready is .None && take_own(mut all.own, ask.id, false) is .Some(.Done { value }) && value.encode().contains("unconfirmed")
+                continue
+            }
+            let (_, call) = ready ?? fail Refused { why: "ignored confirmed call" }
+            assert call.name == "request_owner_help" && json_text(call.args, "question") == .Some("Can I open the sheet?")
+            let from = request_sender_from(sample_access(c), p.ask.session, p.actor, "Mira")? ?? fail Refused { why: "lost sender" }
+            let shot = chat_snapshot(p.ask.session, p.ask.row, .None, live.with.sent, .None, from) ?? fail Refused { why: "lost request" }
+            assert shot.ask == "please open the sheet" && shot.requester == "Mira"
+        }
+    }
+}
+
+test "a teammate's turn rejects the owner's tool and loses help access when blocked" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed, AccessRows.Memory } {
+        let c = private_config()?
+        let live = sample_run(c, "UMATE", "accept Mira’s request", true)?
+        let job = sample_job(mut live)?
+        let p = live.with.plan.clone()
+        assert !job.context.added.any({ s => s.name == "owner_requests" }) && !offers_tool(p, "owner_requests")
+        assert offers_tool(p, "prepare_owner_help")
+        let data = sample_access(c)
+        assert platform_audience(data, c, p.ask)? is .Team { .. }
+        data.values.insert("access:default:slack-blocked", r#"["UMATE"]"#)
+        let lost: Option<Audience> = try platform_audience(data, c, p.ask)
+        assert lost is .None
+    }
+}
+
+priv layer OwnerRequests.Decline: OwnerRequests {
+    fn answer(id: str, answer: OwnerAnswer, files: Vec<AnswerFile>, model: Option<std.json.Value>) -> Option<str> fails { Refused, sql.Error } {
+        let row = answered_request(slack_request()?, answer, files.len(), model is .Some(_), 3.0)?
+        if row.id != id || row.decision != .Some("decline") || row.delivery != .Some("queued") { fail Refused { why: "wrong decision" } }
+        .None
+    }
+}
+
+test "the owner finds and answers a request in their private chat without a teammate check" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed, OwnerRequests.Decline } {
+        let live = sample_run(private_config()?, "UOWNER", "decline Mira’s request", false)?
+        let job = sample_job(mut live)?
+        let p = live.with.plan.clone()
+        let ask = OwnAsk { id: "own-2", turn: job.turn.clone(), session: job.context.session.clone(), name: "owner_requests", args: parse_json(r#"{"action":"answer"}"#)? }
+        assert job.context.added.any({ s => s.name == ask.name }) && offers_tool(p, ask.name) && own_check(p, ask) is .None
+        let r = slack_request()?
+        let row = InboxRow { id: r.id.clone(), requester: r.requester.clone(), place: r.place.clone(), ask: r.ask.clone(), created: 1.0, expires: .None, decision: .None, answered: .None, origin: r.origin.clone() }
+        let t = OwnerTurn { ask: p.ask.clone(), sent: live.with.sent.clone() }
+        let result = owner_response(mut t, json_text(ask.args, "action") ?? "", "", [Item { row, origin: read_request_origin(r.origin)?, expired: false }], 2.0)?
+        assert result.encode().contains("Recorded.")
+    }
+}

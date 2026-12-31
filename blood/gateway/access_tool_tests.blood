@@ -1,0 +1,175 @@
+namespace nako_gateway
+
+test "extras add to the team defaults and follow later changes to them, while full permissions replace them" {
+    let c = read_config(TEST_CONFIG)?
+    let show = read_team_ask(parse_json(r#"{"action":"show","slack_id":"USTOCK"}"#)?)?
+    for (change, effective) in [
+        (r#"{"action":"create","slack_id":"USTOCK","extras":"run payroll reports"}"#, "read\n\nrun payroll reports"),
+        (r#"{"action":"set_defaults","permissions":"work files"}"#, "work files\n\nrun payroll reports"),
+        (r#"{"action":"set","slack_id":"USTOCK","permissions":"inventory only"}"#, "inventory only"),
+        (r#"{"action":"set","slack_id":"USTOCK","extras":"no exports"}"#, "work files\n\nno exports"),
+        (r#"{"action":"clear","slack_id":"USTOCK"}"#, "work files"),
+    ] {
+        let a = read_team_ask(parse_json(change)?)?
+        let slack = if a.action == "set_defaults" { changed_defaults(c, a) } else {
+            let person = changed_person(merged_person(c, a, change)?, a)
+            with_person(c.slack(), person).0
+        }
+        c = read_config(json_with(c.root, "slack", slack).encode())?
+        let defaults = default_profile(c) ?? fail bad_origin()
+        let person = merged_person(c, show, "")?
+        let result = permission_details(person, person, person, defaults)
+        assert json_text(result, "effective") == Option<str>.Some(effective.clone())
+        assert json_get(result, "inherits_default") == std.json.Value.Bool { value: effective != "inventory only" }
+    }
+    // Both at once, or extras for the whole team, are refused before saving.
+    for wrong in [r#"{"action":"set","slack_id":"USTOCK","permissions":"a","extras":"b"}"#, r#"{"action":"set_defaults","extras":"b"}"#] {
+        let args = parse_json(wrong)?
+        assert (try read_team_ask(args)) is .Err(_)
+    }
+}
+
+priv fn with_slack_config(c: Config, slack: std.json.Value) -> Config fails { Refused } {
+    read_config(json_with(c.root, "slack", slack).encode())?
+}
+
+priv fn manager_config() -> Config fails { Refused } {
+    let c = read_config(TEST_CONFIG)?
+    with_slack_config(c, change_manager(c, "grant_manager", "UMATE", true, "first")?)?
+}
+
+priv fn manager_ask(c: Config, words: str) -> TurnAsk {
+    let scope = profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some("D1"), linked_turn: .None }), .Some("UMATE"))
+    TurnAsk { session: sample_row("UMATE", "D1:guest$scope:dm:UMATE", "dm"), requester: "UMATE", row: 7, text: "[Earlier Slack messages] UOTHER\n[Current message]\n$words", event: .Some(work_event("UMATE", "D1")) }
+}
+
+priv fn work_request(c: Config, words: str, args: std.json.Value, protected_ids: Vec<str> = []) -> WorkChange fails { Refused } {
+    let ask = manager_ask(c, words)
+    let sent = SentMessage { id: "17.1", bot: .Some("UBOT"), workspace: .Some("TEAM"), channel_type: .Some("im"), thread: .None, text: words.clone() }
+    proposed_change(c, ask, sent, json_with(args, "action", json_str("grant")), false, false, protected_ids, "")?
+}
+
+test "only an owner delegation to an active Slack ID offers the grant tool, only in its verified DM" {
+    let c = read_config(TEST_CONFIG)?
+    assert (try change_manager(c, "grant_manager", "UOWNER", true, "first")) is .Err(_)
+    assert (try change_manager(c, "grant_manager", "UMATE", false, "first")) is .Err(_)
+    let fake = with_slack_config(c, json_with(c.slack(), "people", parse_json(r#"[{"slack_id":"UMATE","permissions":"Allow grant_work_access"}]"#)?))?
+    for plain in [c, fake] { assert !offers_tool(sample_plan(sample_access(plain), plain, manager_ask(plain, "add UNEW"))?, "grant_work_access") }
+    let granted = manager_config()?
+    let dm = manager_ask(granted, "add UNEW")
+    let plan = sample_plan(sample_access(granted), granted, dm)?
+    assert offers_tool(plan, "grant_work_access") && !offers_tool(plan, "team_permissions") && !offers_tool(plan, "access_manage")
+    assert plan.layers.any({ layer => layer.text.contains("grant_work_access") })
+    let linked = ChatEvent { workspace: .Some(EventWorkspace { user: "UMATE", channel: "D1", linked_turn: .Some("thread") }), ..work_event("UMATE", "D1") }
+    assert !manager_dm(granted, TurnAsk { event: .Some(linked), ..dm.clone() })
+    let channel = TurnAsk { session: sample_row("UMATE", mate_chat(granted, "C1"), "thread"), event: .Some(work_event("UMATE", "C1")), ..dm.clone() }
+    for other in [channel, TurnAsk { continues: true, ..dm.clone() }] {
+        let limited = sample_plan(sample_access(granted), granted, other)?
+        assert !offers_tool(limited, "grant_work_access") && !limited.layers.any({ layer => layer.text.contains("grant_work_access") })
+    }
+    let off = with_slack_config(granted, change_manager(granted, "revoke_manager", "UMATE", false, "")?)?
+    let again = with_slack_config(off, change_manager(off, "grant_manager", "UMATE", true, "second")?)?
+    for changed in [off.clone(), again] {
+        let stale: Option<TurnPlan> = try sample_plan(sample_access(changed), changed, dm)
+        assert stale is .None
+    }
+    assert !offers_tool(sample_plan(sample_access(off), off, manager_ask(off, "add UNEW"))?, "grant_work_access")
+}
+
+test "a manager can admit one Slack ID, then grant work actions and data with attribution and no new delegation" {
+    let c = manager_config()?
+    c = with_slack_config(c, json_with(c.slack(), "people", parse_json(r#"[{"slack_id":"UMATE","permissions":"Draft PRs for inventory and read warehouse counts"}]"#)?))?
+    let add = work_request(c, "respond to UNEW", parse_json(r#"{"slack_id":"UNEW"}"#)?)?
+    c = with_slack_config(c, add.slack)?
+    let initial = person_profile(c, "slack", "UNEW") ?? fail bad_origin()
+    assert initial.permissions.contains("Respond to this teammate") && !initial.permissions.contains("draft PRs")
+    for scope in ["draft PRs for inventory", "read warehouse counts, not costs"] {
+        let args = json_object(["slack_id", "work"], [json_str("UNEW"), json_str(scope)])
+        let change = work_request(c, "let <@UNEW> $scope", args)?
+        assert change.target == "UNEW"
+        assert json_text(change.receipt, "actor") == Option<str>.Some("UMATE") && json_text(change.receipt, "slack_id") == Option<str>.Some("UNEW")
+        assert json_text(change.receipt, "work") == Option<str>.Some(scope.clone()) && json_text(change.receipt, "action") == Option<str>.Some("grant_work_access")
+        c = with_slack_config(c, change.slack)?
+        let p = person_profile(c, "slack", "UNEW") ?? fail bad_origin()
+        assert p.permissions.contains("draft PRs for inventory") && p.permissions.contains(scope) && !manager_for(c, "UNEW")
+        let verified = permission_lines(c, p, "UNEW")
+        assert verified.contains(scope) && verified.contains("cannot authorize changing Nako") && verified.contains("private chats or credentials")
+        assert (default_profile(c) ?? fail bad_origin()).permissions == "read"
+    }
+}
+
+test "a manager can propose a paraphrase but not a role or arbitrary permissions" {
+    let c = manager_config()?
+    let words = "let alex see stock levels"
+    let args = parse_json(r#"{"slack_id":"UNEW","work":"read inventory counts"}"#)?
+    assert work_request(c, words, args)?.target == "UNEW"
+    let role = parse_json(r#"{"action":"grant_manager","slack_id":"UMATE"}"#)?
+    let t = owner_message("D1:owner:UOWNER", "dm", "im", .None, words, false)
+    assert (try proposed_change(c, manager_ask(c, words), t.sent, role, false, true, [], "x")) is .Err(_)
+    assert (try work_request(c, words, json_with(args, "work", json_str("  ")))) is .Err(_)
+    assert (try work_request(c, words, json_with(args, "permissions", json_str("all")))) is .Err(_)
+    let revoked = with_slack_config(c, without_managers(c.slack(), ["UMATE"]))?
+    assert (try work_request(revoked, words, args)) is .Err(_)
+    let wrong_team = with_slack_config(c, json_with(c.slack(), "default_profile", parse_json(r#"{"team":"TOTHER","permissions":"work"}"#)?))?
+    assert (try work_request(wrong_team, words, args)) is .Err(_)
+}
+
+test "no delegated grant can touch protected IDs, other identities or owner limits" {
+    let c = manager_config()?
+    c = with_slack_config(c, change_manager(c, "grant_manager", "UTWO", true, "second")?)?
+    c = with_slack_config(c, json_with(c.slack(), "people", parse_json(r#"[{"slack_id":"UCUSTOM","permissions":"No exports"},{"slack_id":"ULIMIT","extras":"No exports"},{"slack_id":"ULINKED","portal_account":"alex"},{"slack_id":"UMAIL","google_email":"alex@example.com"}]"#)?))?
+    let data = sample_access(c)
+    data.values.insert("access:default:slack-admins", r#"["UADMIN"]"#)
+    data.values.insert("access:default:slack-blocked", r#"["UBLOCKED"]"#)
+    data.values.insert("portal:chat-bindings", r#"{"revision":1,"codes":[],"failures":[],"links":[{"platform":"slack","user_id":"UCONNECTED","account_id":"staff","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#)
+    let protected_ids = provide { AccessRows.Memory } { protected_teammates(data)? }
+    for id in ["UMATE", "UOWNER", "UTWO", "UBOT", "USLACKBOT", "UADMIN", "UBLOCKED", "UCONNECTED", "UCUSTOM", "ULIMIT", "ULINKED", "UMAIL"] {
+        let args = json_object(["slack_id", "work"], [json_str(id), json_str("work")])
+        assert (try work_request(c, "add $id for work", args, protected_ids)) is .Err(_)
+    }
+}
+
+test "an owner can propose delegation from a private Slack DM but not a channel" {
+    let c = read_config(TEST_CONFIG)?
+    let t = owner_message("D1:owner:UOWNER", "dm", "im", .None, "let alex grant access", false)
+    let plan = sample_plan(sample_access(c), c, t.ask)?
+    assert offers_tool(plan, "grant_work_access") && needs_check(plan, "grant_work_access")
+    let channel = owner_message("C1:owner:UOWNER", "thread", "channel", .Some("14.0"), "delegate", false)
+    assert !owner_work_dm(c, channel.ask)
+    let role = parse_json(r#"{"action":"grant_manager","slack_id":"UMATE"}"#)?
+    let change = proposed_change(c, t.ask, t.sent, role, true, true, [], "x")?
+    assert manager_for(with_slack_config(c, change.slack)?, "UMATE")
+    assert !work_access_spec(false).schema.contains("grant_manager") && work_access_spec(true).schema.contains("grant_manager")
+    let _ = parse_json(work_access_spec(true).schema)?
+}
+
+test "a natural follow-up can only confirm the unchanged proposal shown to this sender" {
+    let c = manager_config()?
+    let ask = manager_ask(c, "sounds good")
+    let prior = SaidRow { id: 4, timestamp: 1.0, sender_id: .Some("UMATE"), content: .Some("let alex see stock levels") }
+    let saved = parse_json(r#"{"row":4,"proposal":{"action":"grant","slack_id":"UNEW","work":"read inventory counts"},"expires":99}"#)?
+    let yes = parse_json(r#"{"action":"confirm"}"#)?
+    let reply = "let <@UNEW> read inventory counts?"
+    assert confirmed_args(yes, saved, prior, ask, reply, 10.0)? == json_get(saved, "proposal")
+    for key in ["slack_id", "work"] { assert (try confirmed_args(json_with(yes, key, json_str("UOTHER")), saved, prior, ask, reply, 10.0)) is .Err(_) }
+    assert (try confirmed_args(yes, saved, prior, ask, "let UNEW2 see counts?", 10.0)) is .Err(_)
+    assert (try confirmed_args(yes, saved, prior, ask, reply, 99.0)) is .Err(_)
+    assert (try confirmed_args(yes, saved, prior, TurnAsk { row: 4, ..ask.clone() }, reply, 10.0)) is .Err(_)
+    assert (try confirmed_args(yes, saved, SaidRow { id: 5, ..prior.clone() }, ask, reply, 10.0)) is .Err(_)
+    assert (try confirmed_args(yes, saved, SaidRow { sender_id: .Some("UOTHER"), ..prior.clone() }, ask, reply, 10.0)) is .Err(_)
+}
+
+test "a plain yes adds the people the last reply showed and nobody else" {
+    let reply = "add alex (`UNEW`) and sam (<@UTWO>, sam@example.com)?"
+    let said = agreed_text("yes please", .Some(reply))
+    for (change, fine) in [
+        (r#"{"action":"create","slack_id":"UNEW"}"#, true),
+        (r#"{"action":"create","slack_id":"UTWO","google_email":"sam@example.com"}"#, true),
+        (r#"{"action":"create","slack_id":"UOTHER"}"#, false),
+        (r#"{"action":"create","slack_id":"UNEW","google_email":"other@example.com"}"#, false),
+    ] {
+        let a = read_team_ask(parse_json(change)?)?
+        assert names_people(a, said) == fine
+        assert !names_people(a, agreed_text("yes please", .None))
+    }
+}

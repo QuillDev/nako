@@ -1,0 +1,50 @@
+/// Private notes and worker calls on Portal turns.
+namespace nako_server
+
+test "only the current owner turn sees private notes and can ask a worker to change access for an exact ID" {
+    let runner = nako_gateway.Runner<Live> {}
+    let config = nako_gateway.read_config(TEAM)?
+    let args = nako_gateway.parse_json(r#"{"action":"add","list":"slack-users","ids":["UNEW"]}"#)?
+    let mine = portal_row("s", "default", "owner", "mine")
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for (row, key, text) in [(my_topic(), "member", "add UNEW"), (mine.clone(), "first", "add UNEWER"), (mine.clone(), "second", "add UNEW to slack")] {
+            let sender = nako_agent.db.Sender { kind: "user", id: row.user_id.clone() }
+            let said = owner_instruction(row, sender, text, 1)
+            assert said.is_some() == (key != "member")
+            let tools = nako_gateway.access_specs(row, config)
+            assert tools.any({ t => t.name == "team_permissions" }) == (key != "member")
+            let layers = portal_layers(row, "", "", [nako_agent.turn.ContextLayer { key: "owner", text: "OWNER-FILE" }])
+            let routes: Vec<nako_agent.model.Route> = [nako_agent.model.Route { provider: "openai", model: "m", wire: .Chat, base_url: "", key: "" }]
+            let turn = nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions { session: row.id.clone(), key: key.clone(), routes, layers, tools })
+            turn.start()?
+            let jobs = turn.take_jobs()
+            let .Reply { request, .. } = jobs[0].work else { fail refuse("not a model call") }
+            assert !request.tools.any({ t => t.name == "access_manage" })
+            assert !request.system.contains("OWNER-FILE")
+            assert request.messages.any({ m => m.content.plain().contains("OWNER-FILE") }) == (key != "member")
+            let live = Live { account: row.account_id.clone(), chat: row.chat_id.clone() ?? "", reply_id: "reply", sender, said }
+            runner.live.insert(row.id.clone(), nako_gateway.Run { session: row.id.clone(), turn, with: live })
+            let ask = nako_gateway.OwnAsk { id: "call", turn: key.clone(), session: row.id.clone(), name: "access_manage", args: args.clone() }
+            if key == "member" {
+                assert (try worker_turn(runner, ask)) is .Err(Refused { message, .. }) && message.contains("Unknown tool")
+                continue
+            }
+            let current = worker_turn(runner, ask)?.with.said ?? fail refuse("no owner message")
+            if key == "first" { assert (try nako_gateway.access_change(ask.args, current.text)) is .Err(_); continue }
+            let stale = nako_gateway.OwnAsk { turn: "first", ..ask.clone() }
+            assert (try worker_turn(runner, stale)) is .Err(_)
+            let (list, ids) = nako_gateway.access_change(ask.args, current.text)?
+            assert list == "slack-users" && ids == ["UNEW"]
+            let blocked = runner.live.remove(row.id) ?? fail refuse("no live turn")
+            blocked.turn.options.disabled.push(ask.name.clone())
+            runner.live.insert(row.id.clone(), blocked.clone())
+            assert (try worker_turn(runner, ask)) is .Err(_)
+            blocked.turn.options.disabled = []
+            blocked.with.lost = true
+            runner.live.insert(row.id.clone(), blocked)
+            assert (try worker_turn(runner, ask)) is .Err(_)
+            let _ = runner.live.remove(row.id)
+            assert (try worker_turn(runner, ask)) is .Err(_)
+        }
+    }
+}

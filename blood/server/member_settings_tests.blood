@@ -1,0 +1,142 @@
+/// Settings that change while a member's Portal turn runs.
+namespace nako_server
+
+priv fn asked_model(job: nako_agent.turn.Job) -> str { match job.work { .Reply { routes, .. } => routes[0].model.clone(), _ => "" } }
+
+priv fn answers_in(turn: nako_agent.turn.Turn) -> Vec<str> needs { nako_agent.turn.TurnStore } fails { sql.Error } {
+    [r.content.clone() ?? "" for r in nako_agent.turn.TurnStore.rows(turn.saved, turn.options.session, false)? if r.role == "assistant"]
+}
+
+priv fn ended_as(mut turn: nako_agent.turn.Turn) -> str {
+    for n in turn.take_notices() { if n is .Finished { result } { return result.status.clone() } }
+    ""
+}
+
+priv fn finish_reply(mut turn: nako_agent.turn.Turn, job: nako_agent.turn.Job, text: str, current: bool = true) -> str
+    needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { sql.Error }
+{
+    for e in [nako_agent.model.StreamEvent.Text { text: text.clone() }, nako_agent.model.StreamEvent.Done { reason: "stop" }] {
+        turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .Event { route: 0, event: e.clone() } })?
+    }
+    update_member_turn(mut turn, current)
+    turn.hear(nako_agent.turn.News { turn: job.turn.clone(), step: job.step, what: .ReplyEnded { error: .None } })?
+    ended_as(mut turn)
+}
+
+test "a switched turn drops the stale answer, keeps follow-ups for the next model and explains lost access" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let original = nako_gateway.read_config(TEAM)?
+        let scope = nako_gateway.portal_scope(original, "ann", true, nako_gateway.WorkAccounts.none())
+        for change in ["none", "unrelated", "model", "permissions", "role", "stop"] {
+            let turn = portal_turn("mine", "m", true)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "mine", role: "user", content: .Some("count the boxes") })?
+            let first = only_reply(mut turn)?
+            assert asked_model(first) == "m"
+            let config: str = match change {
+                "unrelated" => TEAM.replace("\"modules\":{", "\"modules\":{\"skydive\":{\"enabled\":true},"),
+                "model" | "stop" => TEAM.replace("\"team_preset\":\"tp\"", "\"team_preset\":\"other\""),
+                "permissions" => TEAM.replace("\"permissions\":\"read\"", "\"permissions\":\"less\""),
+                _ => TEAM.clone(),
+            }
+            let now = nako_gateway.read_config(config)?
+            let active = nako_gateway.active_member("ann", if change == "role" { .None } else { .Some("user") })
+            let allowed = active && scope == nako_gateway.portal_scope(now, "ann", true, nako_gateway.WorkAccounts.none())
+            let current = allowed && nako_gateway.work_settings(original) == nako_gateway.work_settings(now)
+            if change == "model" { turn.steer(nako_agent.turn.Steer { text: "and the crates" }) }
+            let status = finish_reply(mut turn, first, "Seven boxes.", current)?
+            if change == "none" || change == "unrelated" {
+                assert status == "completed" && answers_in(turn)? == ["Seven boxes."]
+                continue
+            }
+            assert status == "switched" && answers_in(turn)?.len() == 0
+            if change == "stop" { turn.stop()?; assert turn.take_jobs().len() == 0 && answers_in(turn)?.len() == 0; continue }
+            if change != "model" {
+                assert member_failure(!allowed, MEMBER_ROUTE) == nako_gateway.ACCESS_CHANGED
+                continue
+            }
+            assert allowed && nako_gateway.team_preset(now, "portal") == .Some("other")
+            turn.steer(nako_agent.turn.Steer { text: "and the pallets" })
+            turn.save_waiting()?
+            let next = portal_turn("mine", "other-model", true)
+            next.saved = turn.saved.clone()
+            let again = only_reply(mut next)?
+            let heard = reply_text(again)
+            assert asked_model(again) == "other-model" && heard.contains("count the boxes") && heard.contains("and the crates") && heard.contains("and the pallets")
+            assert finish_reply(mut next, again, "Eight boxes.")? == "completed"
+            assert answers_in(next)? == ["Eight boxes."] && next.take_jobs().len() == 0
+        }
+    }
+}
+
+test "revoking access between a model call and its tools stops the worker before anything runs" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for change in ["none", "model", "revoked"] {
+            let turn = portal_turn("worker", "m", true)
+            turn.options.tools = [nako_agent.tools.ToolSpec { name: "search_context", description: "Find a quote", schema: "{}" }]
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "worker", role: "user", content: .Some("find the quote") })?
+            turn.start()?
+            let lost = false
+            let role = Option<str>.Some("user")
+            let first = ready_jobs(mut turn, mut lost, nako_gateway.active_member("ann", role), true)?
+            assert first.len() == 1 && asked_model(first[0]) == "m"
+            let call = nako_agent.db.ToolCall { id: "a", name: "search_context", arguments: nako_agent.db.parse_object(r#"{"query":"quote"}"#) }
+            for e in [nako_agent.model.StreamEvent.Call { call }, nako_agent.model.StreamEvent.Done { reason: "tool_use" }] {
+                turn.hear(nako_agent.turn.News { turn: first[0].turn.clone(), step: first[0].step, what: .Event { route: 0, event: e.clone() } })?
+            }
+            turn.hear(nako_agent.turn.News { turn: first[0].turn.clone(), step: first[0].step, what: .ReplyEnded { error: .None } })?
+            let completion = nako_agent.turn.News { turn: turn.jobs[0].turn.clone(), step: turn.jobs[0].step, what: .ToolEnded { index: 0, result: nako_agent.tools.text("private quote") } }
+            if change == "revoked" { role = .None }
+            let admitted = nako_gateway.active_member("ann", role)
+            let work = ready_jobs(mut turn, mut lost, admitted && change != "model", admitted)?
+            turn.hear(completion)?
+            if change == "none" {
+                assert work.len() == 1 && work[0].work is .Tool { call: request, .. } && request.name == "search_context"
+                assert reply_text(turn.take_jobs()[0]).contains("private quote")
+                continue
+            }
+            assert work.is_empty() && turn.take_jobs().is_empty()
+            if change == "model" { assert !lost && ended_as(mut turn) == "switched"; continue }
+            assert ended_as(mut turn) == "interrupted" && turn.saved.halted == ["turn-m"]
+            assert member_failure(lost, MEMBER_ROUTE) == nako_gateway.ACCESS_CHANGED
+        }
+    }
+}
+
+test "a switch that fails still ends the member's turn, and leaves a chat another server took alone" {
+    for taken in [false, true] {
+        let .Notify { event } = switch_failure(taken, false, "topic") else { fail refuse("missing end of turn") }
+        let .TurnFinished { chat, outcome } = event else { fail refuse("expected end of turn") }
+        assert chat == "topic" && outcome == (if taken { "cancelled" } else { "failure" })
+    }
+    assert switch_failure(true, true, "worker") is .Silent
+}
+
+test "a switched worker only reports the new answer or the reason it stopped" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for preset in ["other", "gone", "database"] {
+            let turn = portal_turn("worker", "m", true)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: "worker", role: "user", content: .Some("count them") })?
+            let job = only_reply(mut turn)?
+            assert finish_reply(mut turn, job, "Six boxes.", false)? == "switched" && answers_in(turn)?.len() == 0
+            let answer = if preset == "other" {
+                let next = portal_turn("worker", "other-model", true)
+                next.saved = turn.saved.clone()
+                let again = only_reply(mut next)?
+                assert asked_model(again) == "other-model" && reply_text(again).contains("count them")
+                assert finish_reply(mut next, again, "Seven boxes.")? == "completed"
+                answers_in(next)?[0].clone()
+            } else if preset == "gone" { member_failure(true, MEMBER_ROUTE) } else {
+                let .Report { text } = switch_failure(false, true, "worker") else { fail refuse("missing worker failure") }
+                text.clone()
+            }
+            let report = worker_report("worker", MEMBER_ROUTE, answer) ?? fail refuse("no findings")
+            let waiting: Vec<MemberWork> = [report]
+            let batch = take_member_work(mut waiting)
+            assert batch.len() == 1 && take_member_work(mut waiting).len() == 0
+            let parent = portal_turn(batch[0].session, "m", true)
+            let _ = nako_agent.turn.TurnStore.append(mut parent.saved, waiting_work(my_topic(), batch[0]))?
+            let found = reply_text(only_reply(mut parent)?)
+            assert found.contains(match preset { "other" => "Seven boxes.", "gone" => nako_gateway.ACCESS_CHANGED, _ => MEMBER_FAILED }) && !found.contains("Six boxes.")
+        }
+    }
+}

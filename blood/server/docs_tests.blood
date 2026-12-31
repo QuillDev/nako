@@ -1,0 +1,7 @@
+/// Which files a synced document may name.
+namespace nako_server
+
+test "a document's path never leads out of the store" {
+    for bad in ["../outside", "../../outside", "a/../../outside", "/etc", "..", ""] { assert inside_dir("/store/repo", bad) is .None }
+    assert inside_dir("/store/repo", "drive/./work/../Plan") == .Some("/store/repo/drive/Plan")
+}

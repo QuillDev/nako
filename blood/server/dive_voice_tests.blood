@@ -1,0 +1,45 @@
+namespace nako_server
+
+priv fn taken(mut v: DiveVoice) -> str { std.text.join([l.text.clone() for l in std.mem.replace(mut v.lines, [])], "|") }
+
+test "nako says each sentence of a reply once, as soon as it is complete" {
+    let v = DiveVoice.new(true, 0)
+    v.draft("Yep, it is. And the", 1, false, 1)
+    assert taken(mut v) == "Yep, it is."
+    v.draft("Yep, it is. And the backup too.", 1, false, 2)
+    assert taken(mut v) == ""
+    v.speak("Yep, it is. And the backup too.", 3)
+    assert taken(mut v) == "And the backup too."
+    v.speak("Yep, it is. And the backup too.", 4)
+    assert taken(mut v) == ""
+    v.speak("[shouting] See https://example.test/x now", 5)
+    assert taken(mut v) == "shouting See now"
+}
+
+test "an interruption drops what she was saying and any sound that comes late" {
+    let v = DiveVoice.new(true, 0)
+    v.speak("One. Two.", 1)
+    let round = v.round
+    v.interrupt()
+    v.add_sound(round, [1u8 for _ in 0..9600])
+    assert taken(mut v) == "" && v.read(2).len() == 0
+    // The rest of the reply stays quiet too, and the next one doesn't.
+    v.speak("Three.", 3)
+    assert taken(mut v) == "Three."
+}
+
+test "sound is handed out a little ahead of playing, and speech the live voice lost goes to the built-in one once" {
+    let ms: u64 = 1_000_000
+    let v = DiveVoice.new(true, 1000 * ms)
+    v.speak("Hello.", 1000 * ms)
+    let asked = std.mem.replace(mut v.lines, [])
+    assert !asked[0].builtin && asked[0].first
+    v.lost_live(asked, 9000 * ms)
+    assert v.lines.len() == 1 && v.lines[0].builtin
+    v.speak("Bye.", 2000 * ms)
+    assert v.lines[0].builtin
+    v.add_sound(v.round, [1u8 for _ in 0..96_000])
+    let first = v.read(2060 * ms).len()
+    assert first > 0 && first <= 300 * 96 && v.read(2060 * ms).len() == 0
+    assert v.read(2160 * ms).len() > 0
+}

@@ -1,0 +1,133 @@
+/// The vault's values, and hiding them in text a chat will see.
+namespace nako_agent.vault
+
+pub struct Secret { pub name: str, pub value: str }
+
+priv const VALUES: str = "SELECT name, value FROM secrets"
+
+/// A saved secret without its value.
+pub struct SecretAbout { pub name: str, pub note: str, pub origin: str, pub updated_at: f64 }
+
+/// What is saved, by name. Reads no values.
+pub fn list_secrets(root_home: str) -> Vec<SecretAbout> needs { std.sys.Fs, std.sys.Clock } fails { BadToken } {
+    let path = "$root_home/agent-secrets/vault.db"
+    let out: Vec<SecretAbout> = []
+    if !(std.sys.Fs.exists(path) ?? true) { return out }
+    let rows = read_rows(path, "SELECT name, note, origin, updated_at FROM secrets ORDER BY name COLLATE NOCASE") ?? fail BadToken { why: "The vault can't be read" }
+    for i in 0..rows.len() {
+        let cells = [match rows.cell(i, c) { .Some(v) => v.as_str() ?? "", .None => "" } for c in 0u64..3u64]
+        out.push(SecretAbout { name: cells[0].clone(), note: cells[1].clone(), origin: cells[2].clone(), updated_at: match rows.cell(i, 3) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 } })
+    }
+    out
+}
+
+/// The name without spaces around it.
+pub fn check_secret_name(raw: str) -> str fails { BadToken } {
+    let name = nako_agent.text.trim(raw)
+    let good = name.len() > 0 && name.len() <= 64 && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { good = false } }
+    if !good { fail BadToken { why: "A secret's name is letters, digits and _ (like STRIPE_KEY), up to 64 characters" } }
+    name
+}
+
+/// Every saved value as it is. A home without a vault has none.
+pub fn read_values(root_home: str) -> Vec<Secret> needs { std.sys.Fs, std.sys.Clock } fails { BadToken } {
+    let out: Vec<Secret> = []
+    let dir = "$root_home/agent-secrets"
+    if !(std.sys.Fs.exists("$dir/vault.db") ?? true) { return out }
+    let key = std.sys.Fs.read_text("$dir/vault.key") ?? fail BadToken { why: "The vault key can't be read" }
+    let rows = read_rows("$dir/vault.db", VALUES) ?? fail BadToken { why: "The vault can't be read" }
+    for i in 0..rows.len() {
+        let name = match rows.cell(i, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
+        let token = match rows.cell(i, 1) {
+            .Some(v) => match v { .Blob(b) => std.text.from_utf8_lossy(b), .Text(b) => std.text.from_utf8_lossy(b), _ => "" },
+            .None => "",
+        }
+        out.push(Secret { name, value: open_token(key, token)? })
+    }
+    out
+}
+
+/// Every value worth hiding.
+pub fn read_secrets(root_home: str) -> Vec<Secret> needs { std.sys.Fs, std.sys.Clock } fails { BadToken } {
+    let out: Vec<Secret> = []
+    for s in read_values(root_home)? {
+        if nako_agent.text.units(s.value) >= 6 { out.push(s.clone()) }
+        if s.name.starts_with("PASSKEY_") && s.value.contains("\"nako_passkey\"") {
+            let private = (std.json.Value.parse(s.value) ?? std.json.Value.Null).get("privateKey") ?? std.json.Value.Null
+            if private.as_str() is .Some(k) && nako_agent.text.units(k) >= 6 { out.push(Secret { name: s.name.clone(), value: k.clone() }) }
+        }
+    }
+    out
+}
+
+/// Opening the vault while another task has it open can answer Busy, so that is tried again for a few seconds.
+priv fn read_rows(path: str, query: str) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        try { return read_once(path, query)? } catch {
+            bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(5)),
+            err => fail err,
+        }
+    }
+    read_once(path, query)?
+}
+
+priv fn read_once(path: str, query: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.query(query)?
+}
+
+/// One saved value by name.
+pub fn read_secret(root_home: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { BadToken } {
+    let dir = "$root_home/agent-secrets"
+    if !(std.sys.Fs.exists("$dir/vault.db") ?? true) { return .None }
+    let key = std.sys.Fs.read_text("$dir/vault.key") ?? fail BadToken { why: "The vault key can't be read" }
+    let rows = read_rows("$dir/vault.db", VALUES) ?? fail BadToken { why: "The vault can't be read" }
+    for i in 0..rows.len() {
+        if (match rows.cell(i, 0) { .Some(v) => v.as_str() ?? "", .None => "" }) != name { continue }
+        let token = match rows.cell(i, 1) { .Some(v) => match v { .Blob(b) => std.text.from_utf8_lossy(b), .Text(b) => std.text.from_utf8_lossy(b), _ => "" }, .None => "" }
+        return .Some(open_token(key, token)?)
+    }
+    .None
+}
+
+pub fn redact(body: str, secrets: Vec<Secret>) -> str {
+    let out = body.clone()
+    for s in secrets { if out.contains(s.value) { out = out.replace(s.value, "[REDACTED:${s.name}]") } }
+    out
+}
+
+priv fn longest(secrets: Vec<Secret>) -> u64 {
+    let most: u64 = 0
+    for s in secrets { most = std.num.max(most, s.value.len()) }
+    most
+}
+
+/// How far text that is still growing can be shown: never into a secret, nor into what may be the start of one.
+pub fn readable_end(bytes: [u8], secrets: Vec<Secret>) -> u64 {
+    let hold = longest(secrets)
+    if hold == 0 { return bytes.len() }
+    past_secret(bytes, if bytes.len() > hold - 1 { bytes.len() - (hold - 1) } else { 0 }, secrets)
+}
+
+/// `at`, or the end of the secrets that `at` falls inside.
+pub fn past_secret(bytes: [u8], at: u64, secrets: Vec<Secret>) -> u64 {
+    let end = at
+    let moved = true
+    while moved {
+        moved = false
+        for s in secrets {
+            let size = s.value.len()
+            let from = if end > size { end - size } else { 0 }
+            while true {
+                let found = std.bytes.find(bytes, from, bytes.len(), s.value)
+                if found >= end { break }
+                if found + size > end { end = found + size; moved = true; break }
+                from = found + 1
+            }
+        }
+    }
+    end
+}

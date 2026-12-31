@@ -1,0 +1,11 @@
+namespace nako_server
+
+test "a brief is queued for the other server only after an explicit refusal, never if sent or uncertain" {
+    let id = message_id(DIVE_CHANNEL, "a")
+    let sent = worker_delivery(id, "brief", false, { text => text == "brief\n\n($DIVE_CHANNEL:$id)" })
+    assert sent is .Delivered
+    assert worker_delivery(id, "brief", true, { _ => true }) is .Known
+    assert worker_delivery(id, "brief", false, { _ => false }) is .Queue
+    let uncertain: Option<WorkerDelivery> = try worker_delivery(id, "brief", false, { _ => fail refuse("timeout") })
+    assert uncertain.is_none()
+}

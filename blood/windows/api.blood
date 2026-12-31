@@ -1,0 +1,34 @@
+/// Win64 ABI. Handles and addresses are pointer-sized, not DWORDs.
+namespace nako_windows
+
+pub shareable extern service WakeApi {
+    @target(os: "windows") fn library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    @target(os: "windows") fn unload(library: u64) -> i32 = "FreeLibrary";
+    @target(os: "windows") fn symbol(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    @target(os: "windows") fn begin(f: u64, folder: [u8]) -> i32 = "nako_wake_begin";
+    @target(os: "windows") fn hear(f: u64, pcm: [u8], samples: i32) -> i32 = "nako_wake_hear";
+    @target(os: "windows") fn finish(f: u64) = "nako_wake_finish";
+}
+
+/// Keep indirect calls to the optional wake DLL inside this package.
+priv extern service Module {
+    @indirect fn begin(f: u64, @ptr folder: [u8]) -> i32;
+    @indirect fn hear(f: u64, @ptr pcm: [u8], samples: i32) -> i32;
+    @indirect fn finish(f: u64);
+}
+
+@target(os: "windows")
+@export("nako_wake_begin")
+pub fn wake_begin(f: u64, folder: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Module } { Module.begin(f, folder) } }
+}
+@target(os: "windows")
+@export("nako_wake_hear")
+pub fn wake_hear(f: u64, pcm: [u8], samples: i32) -> i32 {
+    provide { std.Unsafe } { provide { Module } { Module.hear(f, pcm, samples) } }
+}
+@target(os: "windows")
+@export("nako_wake_finish")
+pub fn wake_finish(f: u64) {
+    provide { std.Unsafe } { provide { Module } { Module.finish(f) } }
+}

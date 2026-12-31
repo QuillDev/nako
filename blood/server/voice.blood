@@ -1,0 +1,123 @@
+/// Read-aloud settings. `speak.blood` makes the clips.
+namespace nako_server
+
+priv const VOICE_KEY: str = "ELEVENLABS_API_KEY"
+priv const VOICE_MODEL: str = "eleven_v3_conversational"
+
+@derive(std.Json)
+priv struct VoiceProvider { id: str, kind: str, secret: str, model: str, voice: str, voice_name: str }
+
+@derive(std.Json)
+priv struct SavedVoice { active: Option<str>, providers: Vec<VoiceProvider>, speed: f64 }
+
+@derive(std.Json)
+priv struct VoiceProviderInfo { @std.Json(flatten: true) saved: VoiceProvider, has_key: Option<bool> }
+
+@derive(std.Json)
+priv struct VoiceKind { kind: str, label: str, secret: str, model: str, has_key: Option<bool> }
+
+@derive(std.Json)
+priv struct VoiceSettings { active: Option<str>, providers: Vec<VoiceProviderInfo>, speed: f64, kinds: Vec<VoiceKind> }
+
+@derive(std.Json)
+priv struct VoicePut { kind: str, id: Option<str>, secret: Option<str>, model: Option<str>, voice: Option<str>, voice_name: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct VoiceActive { active: Option<str> }
+
+@derive(std.Json)
+priv struct VoiceSpeed { speed: f64 }
+
+priv fn saved_voice() -> SavedVoice needs { PortalStore } fails { sql.Error } {
+    let mine = PortalStore.meta("voice:default")? ?? "null"
+    let raw = if mine == "null" { PortalStore.meta("voice")? ?? "null" } else { mine }
+    let v = std.json.decode<std.json.Value>(raw) ?? std.json.Value.Null
+    let providers = std.json.decode<Vec<VoiceProvider>>(std.json.encode(v.get("providers") ?? std.json.Value.Null)) ?? []
+    let speed = (v.get("speed") ?? std.json.Value.Null).as_f64() ?? 1.0
+    let active = text_field(v, "active")
+    SavedVoice { active: if active == "" { .None } else { .Some(active) }, providers, speed: if speed > 0.0 { speed } else { 1.0 } }
+}
+
+pub fn is_secret_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 || (s.byte(0) >= '0' && s.byte(0) <= '9') { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '_' { return false } }
+    true
+}
+
+priv fn given_or(given: Option<str>, other: str) -> str { some_text(given) ?? other.clone() }
+
+priv fn put_voice(req: http.Request, mut v: SavedVoice) needs { std.sys.Random } fails { Refused, std.os.Errno } {
+    let wrong = "Unknown voice provider"
+    let body = read_body<VoicePut>(req, wrong)?
+    refuse_null(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong), ["id", "secret", "model", "voice", "voice_name"], wrong)?
+    if body.kind != "elevenlabs" { fail refuse(wrong) }
+    let secret = given_or(body.secret, VOICE_KEY)
+    if !is_secret_name(secret) { fail refuse("The key's secret name can only use letters, digits and _") }
+    let given = body.id.clone() ?? ""
+    let id = if given == "" { std.text.to_hex(std.sys.Random.bytes(6)?) } else { given.clone() }
+    let at = v.providers.find_index({ p => p.id == id })
+    if given != "" && at is .None { fail refuse("No such voice provider") }
+    let old = match at { .Some(i) => v.providers[i].clone(), .None => VoiceProvider { id: "", kind: "", secret: "", model: VOICE_MODEL.clone(), voice: "", voice_name: "" } }
+    let row = VoiceProvider {
+        id: id.clone(), kind: body.kind.clone(), secret, model: given_or(body.model, given_or(.Some(old.model.clone()), VOICE_MODEL)),
+        voice: body.voice.clone() ?? old.voice, voice_name: body.voice_name.clone() ?? old.voice_name,
+    }
+    if at is .Some(i) { v.providers[i] = row } else { v.providers.push(row) }
+    if v.active is .None { v.active = .Some(id) }
+}
+
+/// The names in the vault, or none when it can't be read. The values stay encrypted.
+priv fn vault_names(home: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let path = "$home/agent-secrets/vault.db"
+    if !(std.sys.Fs.exists(path) ?? return .None) { return .Some([]) }
+    (try read_vault_names(path)).ok()
+}
+
+priv fn read_vault_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT name FROM secrets")?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { if rows.cell(i, 0) is .Some(v) { out.push(v.as_str() ?? "") } }
+    out
+}
+
+priv fn holds(names: Option<Vec<str>>, secret: str) -> Option<bool> {
+    match names { .Some(all) => .Some(all.contains(secret)), .None => .None }
+}
+
+pub fn answer_voice(route: Route, req: http.Request, home: str) -> http.Response needs { PortalStore, std.sys.Fs, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let v = saved_voice()?
+    match route {
+        .PutVoice => put_voice(req, mut v)?,
+        .RemoveVoice => {
+            let id = path_param(req)
+            v.providers.retain { p => p.id != id }
+            if v.active == .Some(id.clone()) { v.active = .None }
+        }
+        .VoiceActive => {
+            let wrong = "Expected active to be a voice provider ID or null"
+            let active = read_body<VoiceActive>(req, wrong)?.active
+            let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong)
+            if raw.get_view("active") is .None { fail refuse(wrong) }
+            if active is .Some(id) { if !v.providers.any({ p => p.id == id }) { fail refuse("No such voice provider") } }
+            v.active = active
+        }
+        .VoiceSpeed => {
+            let wrong = "Pick one of the listed speeds"
+            let speed = read_body<VoiceSpeed>(req, wrong)?.speed
+            if !(speed == 1.0 || speed == 1.25 || speed == 1.5 || speed == 2.0 || speed == 2.5 || speed == 3.0) { fail refuse(wrong) }
+            v.speed = speed
+        }
+        _ => {}
+    }
+    if !(route is .Voice) { PortalStore.set_meta("voice:default", std.json.encode(v))? }
+    let names = vault_names(home)
+    let providers: Vec<VoiceProviderInfo> = []
+    for p in v.providers { providers.push(VoiceProviderInfo { saved: p.clone(), has_key: holds(names, p.secret) }) }
+    json_reply(VoiceSettings {
+        active: v.active.clone(), providers, speed: v.speed,
+        kinds: [VoiceKind { kind: "elevenlabs", label: "ElevenLabs", secret: VOICE_KEY.clone(), model: VOICE_MODEL.clone(), has_key: holds(names, VOICE_KEY) }],
+    })
+}

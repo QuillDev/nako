@@ -1,0 +1,42 @@
+namespace nako_server
+
+priv const MEMBER_ROUTE: str = r#"{"source":"portal","account":"ann","chat":"topic","user":"member","session":"mine","message":1,"external":null,"thread":null,"profile":null,"generation":null}"#
+
+priv fn portal_turn(session: str, model: str, team: bool) -> nako_agent.turn.Turn {
+    let route = nako_agent.model.Route { provider: "openai", model: model.clone(), wire: .Chat, base_url: "https://model.test", key: "test" }
+    nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions { session: session.clone(), key: "turn-$model", routes: [route], coworker: team, platform: "portal" })
+}
+
+priv fn only_reply(mut turn: nako_agent.turn.Turn) -> nako_agent.turn.Job needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { sql.Error, Refused } {
+    turn.start()?
+    let jobs = turn.take_jobs()
+    if jobs.len() != 1 || !(jobs[0].work is .Reply { .. }) { fail refuse("expected one reply") }
+    jobs[0].clone()
+}
+
+priv fn reply_text(job: nako_agent.turn.Job) -> str {
+    let .Reply { request, .. } = job.work else { return "" }
+    std.text.join([m.content.plain() for m in request.messages], "\n")
+}
+
+test "worker findings are hidden in the current thread and reach its next model call" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let old = my_topic()
+        let next = nako_agent.db.Session { id: "next", parent_session_id: .Some(old.id.clone()), ..old.clone() }
+        let found = worker_report("worker", MEMBER_ROUTE, "Seven boxes.") ?? fail refuse("no findings")
+        assert found.session == old.id && worker_report("worker", "{}", "Seven boxes.").is_none()
+        let waiting: Vec<MemberWork> = [found]
+        let batch = take_member_work(mut waiting)
+        assert batch.len() == 1 && take_member_work(mut waiting).len() == 0
+        let taken: Set<str> = Set.new()
+        assert reserve_chat(mut taken, next) && !reserve_chat(mut taken, next)
+        let message = waiting_work(next, batch[0])
+        assert message.session_id == "next" && message.display_kind == .Some(nako_agent.turn.HANDOFF_HIDDEN)
+        assert message.sender is .Some(sender) && sender.kind == "thread" && sender.id == .Some("worker")
+        let turn = portal_turn(next.id, "m", true)
+        let _ = nako_agent.turn.TurnStore.append(mut turn.saved, message)?
+        let job = only_reply(mut turn)?
+        assert job.context.session == "next" && reply_text(job).contains("Seven boxes.")
+        assert nako_agent.turn.TurnStore.rows(turn.saved, old.id, true)?.len() == 0
+    }
+}

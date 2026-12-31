@@ -1,0 +1,60 @@
+/// The short list of what Dive is doing. It keeps only each action's name, never what was typed or clicked.
+namespace nako_server
+
+pub struct DiveUpdate { pub op: str, pub id: str, pub command: std.json.Value }
+
+/// A batch waits here until its results are sent. "" stands for an action that isn't shown.
+pub struct DiveActions { priv seen: Vec<str>, priv waiting: Vec<Vec<str>>, priv recent: Vec<(str, u64)>, priv until: u64, priv lost: bool }
+
+pub fn DiveActions.new() -> DiveActions { DiveActions { seen: [], waiting: [], recent: [], until: 0, lost: false } }
+
+priv const RECENT_NS: u64 = 6_000_000_000
+priv const BATCH_NS: u64 = 30_000_000_000
+
+priv fn action_name(v: std.json.Value) -> str {
+    let kind = nako_gateway.json_text(v, "type") ?? ""
+    let tool = if kind == "computer.ink" { nako_gateway.json_text(v, "tool") ?? "" } else { "" }
+    if (tool == "text1" || kind == "text1" || kind == "computer.text1" || kind == "drawing.text1") && is_control_label(drawn_words(v) ?? "") { return "" }
+    if tool == "eraser" || kind == "eraser" { return "Erase annotation" }
+    if PENS.any({ p => p == kind }) { return "Annotate" }
+    match kind {
+        "computer.move" => "Move pointer", "computer.click" => "Click", "computer.scroll" => "Scroll", "computer.text" => "Type text", "computer.press" | "computer.hotkey" => "Press key",
+        "computer.hold" => "Hold key", "computer.drag" => "Drag", "computer.release" => "Release", "computer.ink" | "text1" | "computer.text1" | "drawing.text1" => "Annotate",
+        "annotations.clear" | "computer.annotations.clear" | "drawing.clear" => "Clear annotation", "computer.confirm.cancel" => "Cancel prompt", "computer.wait" | "computer.sleep" => "Wait",
+        _ => "Desktop action",
+    }
+}
+
+pub fn DiveActions.begin(mut a: DiveActions, updates: Vec<DiveUpdate>, now: u64) {
+    a.until = now + BATCH_NS
+    let names: Vec<str> = []
+    for u in updates {
+        if u.op != "ready" || a.seen.contains(u.id) { continue }
+        a.seen.push(u.id.clone())
+        if a.seen.len() > 1024 { let _ = (try a.seen.remove(0)).ok() }
+        names.push(action_name(u.command))
+    }
+    if names.len() == 0 { return }
+    // The result of a batch that was dropped must not retire the next one.
+    if a.waiting.len() < 32 { a.waiting.push(names) } else { a.waiting = []; a.lost = true }
+}
+
+pub fn DiveActions.complete(mut a: DiveActions, count: u64, now: u64) {
+    if a.lost { a.lost = false; return }
+    let done = a.waiting.remove(0) ?? return
+    if done.len() != count { a.waiting = []; return }
+    done.reverse()
+    let shown: Vec<(str, u64)> = [(name.clone(), now + RECENT_NS) for name in done if name != ""]
+    if shown.len() == 0 { return }
+    shown.append_cloned(a.recent)
+    shown.truncate(3)
+    a.recent = shown
+}
+
+/// Each action with whether it is running, queued or just done.
+pub fn DiveActions.rows(a: DiveActions, now: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if now < a.until { for batch in a.waiting { for name in batch { if name != "" { out.push((name.clone(), if out.len() == 0 { "running" } else { "queued" })) } } } }
+    for r in a.recent { if r.1 > now { out.push((r.0.clone(), "recent")) } }
+    out
+}

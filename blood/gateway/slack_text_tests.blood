@@ -1,0 +1,6 @@
+namespace nako_gateway
+
+test "a tag after a very long word still notifies the person" {
+    let word = "nospace".repeat(3000)
+    assert slack_mentions("$word @Robin (UALPHA123)", Map.new()) == "$word <@UALPHA123>"
+}

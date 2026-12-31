@@ -1,0 +1,24 @@
+namespace nako_agent.model
+
+priv fn read_as(kind: str, raw: str) -> str {
+    let body = std.json.Value.parse(raw) ?? return "not JSON"
+    let found = try { match kind { "codex" => codex_models(body)?, "anthropic" => anthropic_page(body)?.rows, "claude" => claude_models(body)?, _ => compatible_models(kind, body)? } } catch { BadList { .. } => return "refused" }
+    std.text.join(["${f.id}:${match f.efforts { .Some(e) => std.text.join(e, "+"), .None => "unsaid" }}" for f in found], " ")
+}
+
+test "one unreadable model refuses the whole list, so a saved one is kept" {
+    assert read_as("openrouter", r#"{"data":[{"id":"a"},{"name":"no id"}]}"#) == "refused"
+    assert read_as("codex", r#"{"models":[{"slug":"a"},{"slug":"b","service_tiers":[{}]}]}"#) == "refused"
+    assert read_as("anthropic", r#"{"data":[{"id":"a"}],"has_more":true}"#) == "refused"
+    assert read_as("claude", r#"{"models":[{"value":"a","displayName":"A"},{"value":"b"}]}"#) == "refused"
+}
+
+test "only chat models are listed" {
+    assert read_as("openai", r#"{"data":[{"id":"gpt-5.5"},{"id":"babbage"},{"id":"gpt-realtime"},{"id":"o3"}]}"#) == "gpt-5.5:unsaid o3:unsaid"
+    assert read_as("openrouter", r#"{"data":[{"id":"a/b"},{"id":"a/pic","architecture":{"output_modalities":["image"]}}]}"#) == "a/b:unsaid"
+}
+
+test "OpenRouter's null means every level, and a missing field means none are known" {
+    assert read_as("openrouter", r#"{"data":[{"id":"a","reasoning":{"supported_efforts":null,"mandatory":true}},{"id":"b","reasoning":{}}]}"#) == "a:minimal+low+medium+high+xhigh+max b:unsaid"
+    assert read_as("other", r#"{"data":[{"id":"a","reasoning":{"supported_efforts":null}}]}"#) == "a:unsaid"
+}

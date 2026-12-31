@@ -1,0 +1,50 @@
+/// Which connected servers' tools each kind of sender's turn can find.
+namespace nako_gateway
+
+priv fn connected_look(server: str) -> nako_agent.tools.ToolSpec {
+    nako_agent.tools.ToolSpec { name: "mcp__${server}__look", description: "Look in $server", schema: r#"{"type":"object"}"#, deferred: true, source: "mcp:$server" }
+}
+
+priv fn sees(job: nako_agent.turn.Job, server: str) -> bool fails { Refused } {
+    let on = nako_agent.tools.Shelf { servers: if job.context.connected { [connected_look("notes"), connected_look("github")] } else { [] } }
+    let result = nako_agent.tools.tool_describe(parse_json("{\"names\":[\"mcp__${server}__look\"]}")?, on, job.context)
+    result.encode().contains("Look in $server")
+}
+
+priv fn draft_job(data: AccessData, c: Config, row: nako_agent.db.Session, event: ChatEvent) -> nako_agent.turn.Job needs { nako_agent.turn.TurnStore, std.sys.Clock, AccessRows } fails { sql.Error, Refused } {
+    let ask = TurnAsk { session: row.clone(), requester: (row.user_id ?? "").clone(), text: "fix the typo", row: 1, event: .Some(event.clone()) }
+    let .Team { who } = platform_audience(data, c, ask)? else { fail bad_origin() }
+    let _ = draft_access(c, ask, who)? ?? fail bad_origin()
+    let plan = guest_plan(c, ask, who, "tp", SAMPLE_SOUL)
+    let sent = SentMessage { id: "18.1", workspace: .Some("TEAM"), bot: .Some("UBOT"), thread: .Some("17.1"), channel_type: .Some("channel"), text: ask.text.clone() }
+    let launch = Launch { task: "t", row: row.clone(), plan: plan.clone(), sent, offer: .None, route: "", worker: false }
+    let model = nako_agent.model.TurnModel { routes: [sample_route("openai", "team-model")], effort: "low" }
+    let live = prepare_run(shared_setup(), c, launch, "turn", model, SAMPLE_SOUL, nako_agent.tools.builtin_specs(), [], .None)
+    live.turn.start()?
+    live.turn.take_jobs()[0].clone()
+}
+
+test "the owner and teammates find connected tools, except those a teammate's own login replaces, and a draft-only sender finds none" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed, AccessRows.Memory } {
+        let c = read_config(json_with(read_config(TEST_CONFIG)?.root, "mcp_servers", parse_json(r#"{"notes":{"command":"notes"},"github":{"command":"gh"}}"#)?).encode())?
+        for user in ["UOWNER", "UMATE"] {
+            let live = sample_run(c, user, "hi", false)?
+            let first = live.turn.take_jobs()[0].clone()
+            assert sees(first, "notes")? && sees(first, "github")?
+        }
+        let data = sample_access(c)
+        data.values.insert("portal:role:ann", "user")
+        data.values.insert("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6")
+        data.values.insert("portal:chat-bindings", r#"{"revision":1,"links":[{"platform":"slack","user_id":"UMATE","account_id":"ann","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"codes":[],"failures":[]}"#)
+        let token = work_identity_from(data, c, "slack", "UMATE")?.token ?? fail bad_origin()
+        let chat = mate_chat(c, "C1").replace("guest", token)
+        let turn = sample_chat(c, sample_row("UMATE", chat, "thread"), "UMATE", "hi", nako_agent.turn.Saved {}, "", .Null, TEAM_PRESETS, .Some(data.clone()))?
+        let linked = sample_job(mut turn)?
+        assert sees(linked, "notes")? && !sees(linked, "github")?
+        let target = json_get(json_get(c.slack(), "draft_channels"), "C1").encode()
+        let event = ChatEvent { team: "TEAM", internal: true, workspace: .None, draft: .Some(EventDraft { channel: "C1", target, text: "fix the typo" }) }
+        let drafter = draft_job(data, c, sample_row("UDRAFT", "C1:17.3:draft:team:UDRAFT", "channel"), event)?
+        let .Reply { request, .. } = drafter.work else { fail bad_origin() }
+        assert !drafter.context.connected && !sees(drafter, "notes")? && [t.name.clone() for t in request.tools] == [DRAFT_TOOL.clone()]
+    }
+}

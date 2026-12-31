@@ -1,0 +1,52 @@
+/// The optional wake module has its own ABI and lifetime, separate from the audio devices.
+namespace nako_windows
+
+pub bundle C = { WakeApi, Detector.Live }
+
+pub shareable service Detector {
+    fn open_wake(folder: str) -> bool;
+    fn hear_wake(pcm: [u8]) -> bool;
+    fn close_wake();
+}
+
+pub layer Detector.Live: Detector needs { WakeApi } {
+    let ear: std.sync.Mutex<Wake> = std.sync.Mutex.new(Wake {})
+    defer shutdown(ear)
+
+    fn open_wake(folder: str) -> bool { ear.with { mut e => e.open(folder) } }
+    fn hear_wake(pcm: [u8]) -> bool { ear.with { mut e => e.hear != 0 && pcm.len() >= 2 && WakeApi.hear(e.hear, pcm, (pcm.len() / 2).to_i32()) == 1 } }
+    fn close_wake() { ear.with { mut e => e.close() } }
+}
+
+priv fn shutdown(ear: std.sync.Mutex<Wake>) needs { WakeApi } {
+    if std.os.target() is .Windows { ear.with { mut e => e.close() } }
+}
+
+pub fn open_wake(folder: str) -> bool needs { C } { std.os.target() is .Windows && Detector.open_wake(folder) }
+pub fn hear_wake(pcm: [u8]) -> bool needs { C } { std.os.target() is .Windows && Detector.hear_wake(pcm) }
+pub fn close_wake() needs { C } { if std.os.target() is .Windows { Detector.close_wake() } }
+
+@derive(Copy)
+struct Wake { library: u64 = 0, hear: u64 = 0, finish: u64 = 0 }
+fn Wake.close(mut e: Wake) needs { WakeApi } {
+    if e.finish != 0 { WakeApi.finish(e.finish) }
+    if e.library != 0 { let _ = WakeApi.unload(e.library) }
+    e = Wake {}
+}
+fn Wake.open(mut e: Wake, folder: str) -> bool needs { WakeApi } {
+    e.close()
+    if folder.len() == 0 || folder.len() > 32000 || folder.contains("\0") { return false }
+    // LOAD_WITH_ALTERED_SEARCH_PATH finds the module's onnxruntime.dll before Windows' copy.
+    let path = std.utf16.utf8_to_utf16("$folder\\wake.dll")
+    path.push(0)
+    e.library = WakeApi.library(path, 0, 8)
+    if e.library == 0 { return false }
+    let start = WakeApi.symbol(e.library, c"wake_open")
+    e.hear = WakeApi.symbol(e.library, c"wake_hear")
+    e.finish = WakeApi.symbol(e.library, c"wake_close")
+    if start == 0 || e.hear == 0 || e.finish == 0 || WakeApi.begin(start, std.bytes.of_str("$folder\0")) != 1 {
+        e.close()
+        return false
+    }
+    true
+}

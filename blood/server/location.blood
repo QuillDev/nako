@@ -1,0 +1,122 @@
+/// Where the owner's phone last said it was.
+namespace nako_server
+
+@derive(std.Json)
+priv struct LocationFix { lat: f64, lon: f64, accuracy: Option<f64>, captured_at: i64, received_at: i64, provider: Option<str> }
+
+@derive(std.Json)
+priv struct LocationSnapshot { location: Option<LocationFix>, age_seconds: Option<i64> }
+
+/// Rounds halves up, as JavaScript does.
+pub fn nearest(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+
+priv fn snapshot(fix: LocationFix, now: f64) -> http.Response {
+    let age = nearest(now - fix.captured_at.to_f64()).to_i64()
+    json_reply(LocationSnapshot { location: .Some(fix.clone()), age_seconds: .Some(if age > 0 { age } else { 0 }) })
+}
+
+/// A number the phone may leave out or send as null.
+priv fn optional_number(body: std.json.Value, key: str, wrong: str) -> Option<f64> fails { Refused } {
+    let v = body.get(key) ?? std.json.Value.Null
+    if v.is_null() { return .None }
+    .Some(v.as_f64() ?? fail refuse(wrong))
+}
+
+priv fn degrees(body: std.json.Value, key: str, most: f64, wrong: str) -> f64 fails { Refused } {
+    let n = optional_number(body, key, wrong)? ?? fail refuse(wrong)
+    if !(n >= 0.0 - most && n <= most) { fail refuse(wrong) }
+    n
+}
+
+priv fn read_fix(req: http.Request, now: f64) -> LocationFix fails { Refused } {
+    let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    let .Object { keys, .. } = body else { fail refuse("body is not an object") }
+    let lat = degrees(body, "lat", 90.0, "lat must be a number between -90 and 90")?
+    let lon = degrees(body, "lon", 180.0, "lon must be a number between -180 and 180")?
+    let accuracy = optional_number(body, "accuracy", "accuracy must be a non-negative number")?
+    let wrong_time = "captured_at must be a positive unix timestamp in seconds"
+    let captured = optional_number(body, "captured_at", wrong_time)?
+    let given = body.get("provider") ?? std.json.Value.Null
+    if !(given is .Null | .Str { .. }) { fail refuse("provider must be a string") }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if key != "lat" && key != "lon" && key != "accuracy" && key != "captured_at" && key != "provider" { fail refuse("Invalid location") }
+    }
+    if accuracy is .Some(a) {
+        if a < 0.0 { fail refuse("accuracy must be a non-negative number") }
+        accuracy = .Some(nearest(a * 10.0) / 10.0)
+    }
+    let at = captured ?? now
+    if at <= 0.0 { fail refuse(wrong_time) }
+    // Phones may send milliseconds, or a clock that runs ahead.
+    if at > 1.0e12 { at = at / 1000.0 }
+    if at > now + 60.0 { at = now + 60.0 }
+    let provider = nako_agent.text.head(nako_agent.text.trim(given.as_str() ?? ""), 32)
+    LocationFix {
+        lat, lon, accuracy, captured_at: nearest(at).to_i64(), received_at: nearest(now).to_i64(),
+        provider: if provider == "" { .None } else { .Some(provider) },
+    }
+}
+
+priv fn saved_fix() -> Option<LocationFix> needs { PortalStore } fails { sql.Error } { std.json.decode<Option<LocationFix>>(PortalStore.meta("location")? ?? "null") ?? Option<LocationFix>.None }
+
+pub fn answer_location(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { PortalStore, std.sys.Clock } fails { sql.Error, Refused } {
+    let now = nako_agent.db.now()
+    match route {
+        .ReportLocation => {
+            let fix = read_fix(req, now)?
+            PortalStore.set_meta("location", std.json.encode(fix))?
+            realm.with_mutex { mut r => r.whereabouts.fix = .Some(fix.clone()); r.whereabouts.reports += 1 }
+            snapshot(fix, now)
+        }
+        .ClearLocation => {
+            PortalStore.set_meta("location", "null")?
+            realm.with_mutex { mut r => r.whereabouts.fix = .None }
+            ok_reply()
+        }
+        _ => {
+            match saved_fix()? { .Some(fix) => snapshot(fix, now), .None => json_reply(LocationSnapshot { location: .None, age_seconds: .None }) }
+        }
+    }
+}
+
+// Asking the phone where it is now
+
+priv struct LocationAsk { reports: u64, wait_ms: u64 }
+
+/// The last known fix, how often phones have reported, and who is waiting for a new one, by request.
+pub struct Whereabouts { priv fix: Option<LocationFix>, priv reports: u64, priv asks: Map<u64, LocationAsk> }
+
+pub fn Whereabouts.new() -> Whereabouts { Whereabouts { fix: .None, reports: 0, asks: Map.new() } }
+
+pub fn Whereabouts.forget(mut w: Whereabouts, request: u64) { let _ = w.asks.remove(request) }
+
+@derive(std.Json)
+priv struct Located { location: Option<LocationFix>, age_seconds: Option<i64>, refreshed: bool }
+
+/// Reads the saved fix and asks open windows for a new one, on the database thread.
+pub fn admit_locate(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, req: http.Request) needs { PortalStore } fails { sql.Error, Refused } {
+    let refresh = query_value(req, "refresh") ?? ""
+    let wait = if refresh == "0" || refresh == "false" { 0 } else { bounded(query_value(req, "timeout_ms"), 4000, 100, 10_000)? }
+    let fix = saved_fix()?
+    realm.with_mutex { mut r =>
+        r.whereabouts.fix = fix.clone()
+        if r.hub.viewers.len() == 0 { wait = 0 }
+        r.whereabouts.asks.insert(request, LocationAsk { reports: r.whereabouts.reports, wait_ms: wait.to_u64() })
+        if wait > 0 { r.hub.broadcast(Frame.LocationRequest) }
+    }
+}
+
+/// Waits on a worker for a phone to report.
+pub fn answer_locate(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { std.sys.Clock } fails { Refused } {
+    let ask = realm.with_mutex({ mut r => r.whereabouts.asks.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let end = std.sys.Clock.now() + ask.wait_ms * 1_000_000
+    let refreshed = false
+    while !refreshed && std.sys.Clock.now() < end && !is_closing(realm) {
+        std.sys.Clock.sleep(std.time.millis(20))
+        refreshed = realm.with_mutex { mut r => r.whereabouts.reports != ask.reports }
+    }
+    let fix = realm.with_mutex { mut r => r.whereabouts.fix.clone() }
+    let age: Option<i64> = match fix { .Some(f) => .Some(std.num.max<i64>(nearest(nako_agent.db.now() - f.captured_at.to_f64()).to_i64(), 0)), .None => .None }
+    json_reply(Located { location: fix, age_seconds: age, refreshed })
+}

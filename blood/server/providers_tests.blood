@@ -1,0 +1,19 @@
+/// Judge settings, and keeping a typed key out of errors.
+namespace nako_server
+
+priv fn judge_change(body: str, slack: bool) -> Option<(str, str)> {
+    (try judge_setting(slack, std.json.Value.parse(body) ?? return .None, ["p"])).ok()
+}
+
+test "each judge keeps its own preset, and only a real one" {
+    let pick = r#"{"presetId":"p"}"#
+    assert judge_change(pick, true) == .Some(("slack_judge_preset:default", "p"))
+    assert judge_change(pick, false) == .Some(("comment_judge_preset:default", "p"))
+    for bad in [r#"{"presetId":"gone"}"#, "{}", r#"{"presetId":"p","speed":"warp"}"#] { assert judge_change(bad, true).is_none() }
+    assert judge_change(r#"{"reset":true}"#, true) == .Some(("slack_judge_preset:default", ""))
+}
+
+test "a typed key never comes back in an error" {
+    assert hide_key("Provider \"sk-1\" is odd", " sk-1 ") == "Provider \"[redacted]\" is odd"
+    assert hide_key("nothing here", "") == "nothing here"
+}

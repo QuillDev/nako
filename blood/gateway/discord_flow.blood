@@ -1,0 +1,639 @@
+/// A Discord conversation from arrival to reply. Workers make the Discord calls, and the database thread makes every decision.
+namespace nako_gateway
+
+/// `retry_after` is in milliseconds.
+pub struct DiscordReply { pub status: u16, pub retry_after: u64, pub body: std.json.Value }
+
+/// One request to Discord's REST API. An empty `body` sends none.
+pub service DiscordWeb {
+    fn send(method: str, path: str, body: str) -> DiscordReply fails { Refused };
+    /// Reads the files a text names.
+    fn attached(text: str) -> Attached;
+    /// Posts a message with files.
+    fn send_files(path: str, body: str, files: Vec<ChatFile>) -> DiscordReply fails { Refused };
+    /// Downloads a file Discord holds, of at most `most` bytes.
+    fn get_file(url: str, most: u64, ms: u64) -> FetchedFile fails { Refused };
+}
+
+priv fn discord_reply(res: http.ClientResponse) -> DiscordReply fails { Refused } {
+    // A redirect could carry the token elsewhere, so it counts as a failure.
+    if res.status >= 300 && res.status < 400 { fail Refused { why: "Discord redirected a request" } }
+    let json = std.json.Value.parse_bytes(res.bytes()) ?? std.json.Value.Null
+    let wait = json_get(json, "retry_after").as_f64() ?? 1.0
+    DiscordReply { status: res.status, retry_after: std.num.parse_u64(js_number((wait * 1000.0).ceil())) ?? 1000, body: json }
+}
+
+pub const DISCORD_API: str = "https://discord.com/api/v10"
+/// Discord blocks clients that don't say what they are.
+priv const DISCORD_AGENT: str = "DiscordBot (Nako, 1)"
+
+/// `files` is where `https://cdn.discordapp.com` is reached. Without it no file can be read.
+pub layer DiscordWeb.Http(api: str, token: str, files: str, secure: nako_agent.model.Secure): DiscordWeb needs { ChatWire, std.sys.Fs } {
+    fn get_file(url: str, most: u64, ms: u64) -> FetchedFile fails { Refused } { fetch_file(secure, files, DISCORD_FILES, url, "", most, ms)? }
+
+    fn attached(text: str) -> Attached { read_attached(text, true) }
+
+    fn send_files(path: str, body: str, files: Vec<ChatFile>) -> DiscordReply fails { Refused } {
+        if !may_carry(secure, api, DISCORD_API) { fail Refused { why: "Discord must go over https or through a proxy on this machine" } }
+        // Long enough that no file holds it by chance.
+        let mark = "nako-${sha256_hex("$body${files.len()}${files[0].name}")}"
+        try {
+            let req = http.ClientRequest.post("$api$path").with_bytes_body(file_form(body, files, mark)).with_header("Content-Type", "multipart/form-data; boundary=$mark")?.with_header("Authorization", "Bot $token")?.with_header("User-Agent", DISCORD_AGENT)?.with_timeout(http.ClientTimeout { total_ms: 120_000 })
+            discord_reply(ChatWire.ask(req)?)?
+        } catch { Refused { why } => fail Refused { why }, _ => fail Refused { why: "Couldn't reach Discord" } }
+    }
+
+    fn send(method: str, path: str, body: str) -> DiscordReply fails { Refused } {
+        if !may_carry(secure, api, DISCORD_API) { fail Refused { why: "Discord must go over https or through a proxy on this machine" } }
+        try {
+            let req = match method {
+                "GET" => http.ClientRequest.get("$api$path"),
+                "PUT" => http.ClientRequest.put("$api$path").with_text_body(body),
+                "DELETE" => http.ClientRequest.delete("$api$path"),
+                _ => http.ClientRequest.post("$api$path").with_text_body(body),
+            }
+            let ready = req.with_header("Content-Type", "application/json")?.with_header("Authorization", "Bot $token")?.with_header("User-Agent", DISCORD_AGENT)?.with_timeout(http.ClientTimeout { total_ms: 30_000 })
+            let res = ChatWire.ask(ready)?
+            discord_reply(res)?
+        } catch {
+            Refused { why } => fail Refused { why },
+            // The error can hold the request, so it isn't reported.
+            _ => fail Refused { why: "Couldn't reach Discord" },
+        }
+    }
+}
+
+/// `seen` holds the messages whose eyes reaction comes off with this answer.
+pub struct DiscordReplyJob { pub chat: str, pub reply_to: str, pub done: SlackDone, pub seen: Vec<str> = [] }
+
+pub enum DiscordAsk {
+    Begin { event: std.json.Value, edit: bool },
+    Place { m: DiscordMessage, token: str, team: bool, place: DiscordPlace },
+    MayJudge { chat: str },
+    Judged { plan: DiscordPlan, session: str, said: ModelSaid },
+    /// The plan again, now with its files.
+    Take { plan: DiscordPlan },
+    Current { chat: str },
+    /// Whether a message still waits for its answer.
+    Running { id: str },
+    AdmissionMay { job: AdmissionJob },
+    AdmissionDone { job: AdmissionJob, sent: bool },
+    /// Answers with the person's access, which every later step must find unchanged.
+    MayReact { user: str },
+    /// Yes when the message's text is still needed to save a vote.
+    Reacted { reaction: DiscordReaction, token: str },
+    Voted { reaction: DiscordReaction, token: str, text: str },
+    Deleted { event: std.json.Value },
+    Sent { chat: str, id: str, text: str },
+    Failed { job: DiscordReplyJob },
+    Replied { job: DiscordReplyJob, ids: Vec<str> },
+    /// A worker is done with one event.
+    Handled,
+    /// A finished turn's answer is posted, or never will be.
+    Settled { job: DiscordReplyJob },
+    HostMay { id: str },
+    HostDone { send: HostSend, value: std.json.Value },
+    /// The owner's own Discord account.
+    HostAccount,
+    ClaimRequest { job: RequestJob },
+    FinishRequest { job: RequestJob, how: RequestSent },
+    ClaimReply { job: ReplyJob },
+    ReplyCurrent { job: ReplyJob, draft: ReplyDraft },
+    FinishReply { job: ReplyJob, draft: ReplyDraft, text: Option<str> },
+}
+
+pub enum DiscordAnswer { No, Yes, Judge { plan: DiscordPlan, session: str, setup: Option<JudgeSetup>, system: str, prompt: str }, AskPlace { m: DiscordMessage, token: str, team: bool }, Started { chat: str, id: str }, Fetch { plan: DiscordPlan }, Draft { work: ReplyWork }, Account { id: str }, Voter { token: str } }
+
+/// Reaches the database thread. A refusal stops the message.
+pub shareable service DiscordDesk { fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused }; }
+
+/// `joined` is set for a message that joined a running turn instead of starting one.
+priv struct DiscordRun { chat: str, reply_to: str, joined: bool = false, seen: Vec<str> = [] }
+
+pub struct DiscordState { pub bot: str, pub my_account: str, runs: Map<str, DiscordRun> = Map.new(), count: u64 = 0,
+    /// Chats where returned findings are being written up, and the messages waiting for that.
+    writing: Set<str> = Set.new(), waiting: Vec<DiscordPlan> = [],
+    /// The turn whose answer each chat is posting now, and the answers that wait behind one. Discord can be slow to take an answer.
+    posting: Map<str, str> = Map.new(), unsent: Vec<DiscordReplyJob> = [],
+    /// How many events the workers still have.
+    handling: u64 = 0,
+    /// Set to look for owner answers at once instead of at the next minute.
+    pub requests_due: bool = false, requests_checked: u64 = 0,
+    /// Discord accepted this bot and hasn't refused it since. A dropped connection doesn't change it.
+    pub accepted: bool = false,
+    /// Notices for the owner that open windows still have to show.
+    pub posted: Vec<PortalPost> = [],
+}
+
+pub fn DiscordState.new(bot: str, my_account: str) -> DiscordState { DiscordState { bot: bot.clone(), my_account: my_account.clone() } }
+
+/// Commands a teammate can't use. `/stop` and naming a skill are fine.
+priv fn is_member_command(text: str) -> bool {
+    let t = nako_agent.text.trim(text)
+    t != "/stop" && says(r"^(?:/|!model(?:\s|\z))", t) && !text_matches(r"/skill:[a-z0-9][a-z0-9_-]{0,63}(?:\s[\s\S]*)?", t)
+}
+
+priv fn discord_session(p: DiscordPlan) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    match nako_agent.db.find_by_chat("discord", p.chat, "default")? {
+        .Some(row) => {
+            if (row.user_id ?? "") != p.m.user || row.hidden != 0 { fail Refused { why: "Chat unavailable" } }
+            row.id.clone()
+        }
+        .None => {
+            let made = nako_agent.db.NewSession { source: "discord", chat_id: .Some(p.chat.clone()), chat_type: p.kind.clone(), user_id: .Some(p.m.user.clone()), display_name: .Some(p.m.name.clone()) }
+            try { nako_agent.db.create_session(made)?.id.clone() } catch { _ => fail Refused { why: "Couldn't open the chat" } }
+        }
+    }
+}
+
+priv fn start_discord(mut s: DiscordState, p: DiscordPlan) -> DiscordAnswer needs { sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused } {
+    let ready = provide { AccessRows.Db } { ready_discord(AccessData {}, mut s, p)? }
+    if !ready { return .Yes }
+    launch_discord(mut s, p, discord_session(p)?, { task => try SlackAgent.accept(task) })?
+}
+
+/// Check access before opening a session. A message behind returned findings waits here instead.
+priv fn ready_discord(data: AccessData, mut s: DiscordState, p: DiscordPlan) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    if !p.owner && is_member_command(p.text) { fail Refused { why: "Send text only" } }
+    let who = audience_from(data, config_from(data)?, "discord", .Some(p.chat.clone()), .Some(p.kind.clone()), .Some(p.m.user.clone()), .None)?
+    if who is .Nobody || (who is .Owner) != p.owner { fail Refused { why: "Chat unavailable" } }
+    if s.writing.contains(p.chat) { s.waiting.push(p.clone()); return false }
+    s.count += 1
+    true
+}
+
+priv fn launch_discord(mut s: DiscordState, p: DiscordPlan, session: str, accept: SlackTask -> Result<SlackAccepted, Refused> from { accept }) -> DiscordAnswer fails { Refused } {
+    let id = "discord-${s.count}"
+    let task = SlackTask {
+        id: id.clone(), session: session.clone(), chat: p.chat.clone(), text: p.text.clone(), user: p.m.user.clone(), owner: p.owner, correction: false,
+        event: ChatEvent { team: "", internal: false, draft: .None, workspace: .None },
+        discord: .Some(DiscordSeen { id: p.m.id.clone(), bot: s.bot.clone(), guild: p.m.guild.clone(), text: p.text.clone() }),
+        sent: SentMessage { id: p.m.id.clone(), workspace: p.m.guild.clone(), bot: .Some(s.bot.clone()), thread: .Some(p.m.id.clone()), channel_type: .None, text: p.said.clone() },
+        files: p.got.clone() ?? Incoming {},
+    }
+    // Saved first, because a turn that is refused at once is already done.
+    s.runs.insert(id.clone(), DiscordRun { chat: p.chat.clone(), reply_to: p.m.id.clone() })
+    let took = accept(task)
+    if took is .Ok(how) && how is .Started { return .Started { chat: p.chat.clone(), id: p.m.id.clone() } }
+    if took is .Ok(how) && how is .Queued {
+        s.runs.insert(id.clone(), DiscordRun { chat: p.chat.clone(), reply_to: p.m.id.clone(), joined: true })
+        return .Started { chat: p.chat.clone(), id: p.m.id.clone() }
+    }
+    let _ = s.runs.remove(id)
+    if took is .Err(e) { fail Refused { why: e.why.clone() } }
+    .Yes
+}
+
+/// Only earlier messages in this channel go to the judge, never into a sender's turn.
+priv fn discord_recent(rows: Vec<LogRow>, m: DiscordMessage, bot: str, allowed: Vec<str>) -> str {
+    let seen: Set<str> = Set.new()
+    let lines: Vec<str> = []
+    for row in rows {
+        let id = row.message_id ?? ""
+        if row.kind == "decision" || id == "" || id == m.id || !seen.insert(id.clone()) { continue }
+        let user = row.user_id ?? ""
+        let text = row.text ?? ""
+        if row.kind == "deleted" || row.backfilled != 0 || text == "" || text.contains("MEDIA:") { continue }
+        if user != bot && user != m.user && !allowed.contains(user) { continue }
+        let name = if user == bot { "Nako" } else { "<@$user>" }
+        let reply = if m.reply_to == .Some(id.clone()) { " (replying to this)" } else { "" }
+        lines.push("$name$reply: ${nako_agent.text.head(text, 500)}")
+        if lines.len() == 12 { break }
+    }
+    lines.reverse()
+    std.text.join(lines, "\n")
+}
+
+priv fn discord_brief(s: DiscordState, p: DiscordPlan) -> DiscordAnswer needs { sql.Db, SlackAgent } fails { sql.Error, Refused } {
+    let c = get_config()?
+    let session = match nako_agent.db.find_by_chat("discord", p.chat, "default")? { .Some(row) => row.id.clone(), .None => "" }
+    let recent = discord_recent(recent_events("discord", p.m.channel, .None)?, p.m, s.bot, access_list("discord-users")?)
+    let reached = c.prompt("slack.judge_untagged", [("names", "Nako")])
+    let prompt = c.prompt("slack.judge_input", [("reached", reached), ("rules", "(none)"), ("recent", recent), ("message", "<@${p.m.user}>: ${p.said}")])
+    .Judge { plan: p.clone(), setup: SlackAgent.judge_setup("discord", p.chat, session, false, ""), session, system: c.prompt("slack.judge"), prompt }
+}
+
+priv fn may_judge_discord(s: DiscordState, chat: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    discord_watches(get_config()?, chat_channel(chat)) && discord_chat_current(s.my_account, chat)?
+}
+
+priv fn discord_verdict(mut log: DiscordLog, p: DiscordPlan, answer: Option<str>) -> DiscordNext {
+    let verdict = read_verdict(answer ?? "") ?? SlackVerdict { respond: false, reason: "no verdict" }
+    discord_decided(mut log, p.m, if verdict.respond { "judge respond" } else { "judge skip" }, verdict.reason)
+    if verdict.respond { .Turn { plan: p.clone() } } else { .Done }
+}
+
+priv fn take_next(mut s: DiscordState, next: DiscordNext) -> DiscordAnswer needs { sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused } {
+    match next {
+        .Done => .No,
+        .Asked => { s.requests_due = true; .No }
+        .AskPlace { m, token, team } => .AskPlace { m: m.clone(), token: token.clone(), team },
+        .Judge { plan } => discord_brief(s, plan)?,
+        .Turn { plan } => if plan.m.files > 0 { .Fetch { plan: plan.clone() } } else { start_discord(mut s, plan)? },
+    }
+}
+
+/// Whether an owner's answer may still go to the person who asked, through this same bot.
+priv fn discord_request_current(data: AccessData, s: DiscordState, o: RequestOrigin) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    let at = parse_discord_chat(o.chat) ?? return false
+    let e = o.external.clone() ?? return false
+    at.token != "self" && at.user == o.user && e.bot == Option<str>.Some(s.bot.clone()) && is_digits(e.id, 1, 20) && discord_chat_current_from(data, s.my_account, o.chat)?
+}
+
+priv fn is_discord_busy(s: DiscordState, chat: str) -> bool { s.writing.contains(chat) || s.posting.contains(chat) || s.runs.values().any({ r => r.chat == chat }) }
+
+priv fn is_discord_running(s: DiscordState, id: str) -> bool { s.runs.values().any({ r => r.reply_to == id }) }
+
+priv enum DiscordClaim { Wait, Block, Take }
+
+/// Only composing and delivering findings must wait for a quiet chat.
+priv fn discord_claim(data: AccessData, s: DiscordState, origin: RequestOrigin, wait: bool) -> DiscordClaim needs { AccessRows } fails { sql.Error, Refused } {
+    if wait && is_discord_busy(s, origin.chat) { return .Wait }
+    if !discord_request_current(data, s, origin)? { return .Block }
+    .Take
+}
+
+priv fn discord_post_claim(data: AccessData, s: DiscordState, job: RequestJob, delivery: Option<str>) -> DiscordClaim needs { AccessRows } fails { sql.Error, Refused } {
+    if delivery != Option<str>.Some(job.pending.clone()) { return .Wait }
+    discord_claim(data, s, job.origin, job.pending == "result")?
+}
+
+priv enum DiscordDraft { Wait, Block, Start { work: ReplyWork } }
+
+priv fn start_discord_draft(data: AccessData, mut s: DiscordState, job: ReplyJob, begin: str -> Option<ReplyWork> from { begin }) -> DiscordDraft needs { AccessRows } fails { sql.Error, Refused } {
+    let claim = discord_claim(data, s, job.origin, true)?
+    if claim is .Wait { return .Wait }
+    if claim is .Block { return .Block }
+    let work = begin(job.id) ?? return .Wait
+    s.writing.insert(job.origin.chat.clone())
+    .Start { work }
+}
+
+priv fn claim_discord_request(s: DiscordState, job: RequestJob) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let row = request_row(job.id)? ?? return false
+    let claim = provide { AccessRows.Db } { discord_post_claim(AccessData {}, s, job, row.delivery)? }
+    if claim is .Wait { return false }
+    if claim is .Block || request_destination(row.session_id, job.origin)? is .None { block_request(job)?; return false }
+    move_request(job.id, job.pending, if job.pending == "notice" { "notifying" } else { "sending" })?
+}
+
+priv fn end_discord_draft(data: AccessData, mut s: DiscordState, origin: RequestOrigin, text: Option<str>) -> Option<str> needs { AccessRows } {
+    let _ = s.writing.remove(origin.chat)
+    s.requests_due = true
+    if discord_request_current(data, s, origin) ?? false { text.clone() } else { .None }
+}
+
+priv fn settle_discord(mut s: DiscordState, job: DiscordReplyJob) {
+    if (s.posting.lookup(job.chat) ?? "") == job.done.id { let _ = s.posting.remove(job.chat); s.requests_due = true }
+}
+
+priv fn discord_handled(mut s: DiscordState) { if s.handling > 0 { s.handling -= 1 } }
+
+/// Answers one worker's question. Any failure stops that message.
+pub fn answer_discord_ask(mut s: DiscordState, ask: DiscordAsk) -> DiscordAnswer needs { sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused } {
+    match ask {
+        .Begin { event, edit } => { let next = begin_discord(s.bot, s.my_account, event, edit)?; take_next(mut s, next)? }
+        .Place { m, token, team, place } => { let next = place_discord(s.bot, s.my_account, m, token, team, place)?; take_next(mut s, next)? }
+        .MayJudge { chat } => if may_judge_discord(s, chat)? { .Yes } else { .No },
+        .Judged { plan, session, said } => {
+            if session != "" { record_judge_usage(session, said.used)? }
+            if !may_judge_discord(s, plan.chat)? || was_changed("discord", plan.m.channel, plan.m.id)? { return .No }
+            let log = DiscordLog {}
+            let next = discord_verdict(mut log, plan, said.text)
+            take_next(mut s, save_discord_route(log, next)?)?
+        }
+        .Take { plan } => start_discord(mut s, plan)?,
+        // The tick stops a platform up to a second after its settings change, so they are read again here.
+        .HostMay { id } => if SlackAgent.may_send(id) && is_same_connector(get_config()?, "discord", s.my_account) { .Yes } else { .No },
+        .HostDone { send, value } => { SlackAgent.end_send(send.id, value); .Yes }
+        .HostAccount => .Account { id: s.my_account.clone() },
+        .AdmissionMay { job } => if admission_current(job, "")? { .Yes } else { .No },
+        .AdmissionDone { job, sent } => { finish_admission(job, sent)?; .Yes }
+        .MayReact { user } => match voter_token(s, user)? { .Some(token) => .Voter { token }, .None => .No },
+        .Reacted { reaction, token } => if log_discord_reaction(s, reaction, token)? { .Yes } else { .No },
+        .Voted { reaction, token, text } => { save_discord_vote(s, reaction, token, text)?; .Yes }
+        .Deleted { event } => { log_discord_delete(event)?; .Yes }
+        .Current { chat } => if discord_chat_current(s.my_account, chat)? { .Yes } else { .No },
+        .Running { id } => if is_discord_running(s, id) { .Yes } else { .No },
+        .Sent { chat, id, text } => {
+            log_event(LogEvent { platform: "discord", kind: "sent", channel: chat_channel(chat).clone(), message_id: .Some(id.clone()), user_id: .Some(s.bot.clone()), text: .Some(text.clone()) })?
+            .Yes
+        }
+        .Failed { job } => {
+            log_event(LogEvent { platform: "discord", kind: "decision", channel: chat_channel(job.chat).clone(), target_id: .Some(job.reply_to.clone()), session_id: .Some(job.done.session.clone()), detail: .Some("turn failed"), reason: .Some(job.done.text.clone()) })?
+            .Yes
+        }
+        .Handled => { discord_handled(mut s); .Yes }
+        .Settled { job } => { settle_discord(mut s, job); .Yes }
+        .Replied { job, ids } => {
+            let channel: str = chat_channel(job.chat).clone()
+            for id in ids { log_event(LogEvent { platform: "discord", kind: "decision", channel: channel.clone(), message_id: .Some(id.clone()), target_id: .Some(job.reply_to.clone()), session_id: .Some(job.done.session.clone()), detail: .Some("replied") })? }
+            remember_sent("discord", channel, ids, job.done.session)?
+            .Yes
+        }
+        .ClaimRequest { job } => if claim_discord_request(s, job)? { .Yes } else { .No },
+        .FinishRequest { job, how } => {
+            finish_request(job, how)?
+            // A result can come in while its notice is posting. A rate-limited post waits for the next minute instead.
+            if !(how is .Queued) { s.requests_due = true }
+            .Yes
+        }
+        .ClaimReply { job } => {
+            let answer = provide { AccessRows.Db } { start_discord_draft(AccessData {}, mut s, job, { id => SlackAgent.begin_reply(id, .None) })? }
+            match answer {
+                .Block => { block_reply(job.id)?; .No }
+                .Wait => .No,
+                .Start { work } => .Draft { work: work.clone() },
+            }
+        }
+        .ReplyCurrent { job, draft } => if provide { AccessRows.Db } { discord_request_current(AccessData {}, s, job.origin)? } && reply_current(draft, .None)? { .Yes } else { .No },
+        .FinishReply { job, draft, text } => {
+            let reply = provide { AccessRows.Db } { end_discord_draft(AccessData {}, mut s, job.origin, text) }
+            if SlackAgent.end_reply(draft, reply, .None) { .Yes } else { .No }
+        }
+    }
+}
+
+/// Turns a finished turn into a reply to post. None when it isn't this chat's.
+pub fn finish_discord(mut s: DiscordState, done: SlackDone) -> Option<DiscordReplyJob> needs { sql.Db } fails { sql.Error } {
+    let run = end_discord_run(mut s, done) ?? return .None
+    let row = nako_agent.db.get_session(done.session)? ?? return .None
+    discord_answer(run, done, row.source, row.chat_id, row.user_id)
+}
+
+priv fn end_discord_run(mut s: DiscordState, done: SlackDone) -> Option<DiscordRun> {
+    let run = match done.back { .Some(b) => DiscordRun { chat: b.chat.clone(), reply_to: (b.thread ?? "").clone() }, .None => s.runs.remove(done.id) ?? return .None }
+    if done.back is .None { run.seen.push(run.reply_to.clone()) }
+    // Once the turn is over, no message that joined it waits for an answer.
+    if !done.more && !s.runs.values().any({ r => r.chat == run.chat && !r.joined }) {
+        for r in s.runs.values() { if r.chat == run.chat { run.seen.push(r.reply_to.clone()) } }
+        s.runs.retain { _, r => r.chat != run.chat }
+    }
+    s.requests_due = true
+    .Some(run)
+}
+
+priv fn discord_answer(run: DiscordRun, done: SlackDone, source: str, chat: Option<str>, user: Option<str>) -> Option<DiscordReplyJob> {
+    let at = parse_discord_chat(run.chat) ?? return .None
+    if source != "discord" || (chat ?? "") != run.chat || (user ?? "") != at.user { return .None }
+    .Some(DiscordReplyJob { chat: run.chat.clone(), reply_to: run.reply_to.clone(), done: done.clone(), seen: run.seen.clone() })
+}
+
+priv fn send_discord_post(path: str, body: str, files: Vec<ChatFile>) -> Result<DiscordReply, Refused> needs { DiscordWeb } {
+    if files.len() > 0 { try DiscordWeb.send_files(path, body, files) } else { try DiscordWeb.send("POST", path, body) }
+}
+
+/// Sends to a chat, waiting out rate limits. Its audience is checked before every attempt.
+priv fn discord_write(chat: str, path: str, body: str, files: Vec<ChatFile>) -> std.json.Value needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    discord_write_with(chat, path, body, files, { a => try DiscordDesk.ask(a) },
+        { url, payload, attachments => send_discord_post(url, payload, attachments) }, { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) })?
+}
+
+priv fn discord_write_with(chat: str, path: str, body: str, files: Vec<ChatFile>,
+    ask: DiscordAsk -> Result<DiscordAnswer, Refused> from { ask },
+    send: (str, str, Vec<ChatFile>) -> Result<DiscordReply, Refused> from { send },
+    wait: u64 -> () from { wait },
+) -> std.json.Value fails { Refused } {
+    for _ in 0..5 {
+        if !(ask(.Current { chat: chat.clone() })? is .Yes) { fail Refused { why: "Discord chat unavailable" } }
+        let r = send(path, body, files)?
+        if r.status == 429 { wait(std.num.min<u64>(r.retry_after, 60_000)); continue }
+        if r.status < 200 || r.status >= 300 { fail Refused { why: "Discord answered HTTP ${r.status}" } }
+        return r.body.clone()
+    }
+    fail Refused { why: "Discord stayed rate limited" }
+}
+
+priv const DISCORD_LIMIT: u64 = 2000
+
+/// Discord renders a bot's masked link as literal text if its label contains emoji.
+priv fn discord_parts(text: str) -> Vec<str> {
+    if !text.contains("](") { return chunk_text(text, DISCORD_LIMIT) }
+    let code_or_link = r"(`+)[\s\S]*?\1|(?<![!\\])\[([^\[\]`\r\n]+)\]\((<?https?://[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)"
+    let emoji = r"(?=\p{Emoji_Presentation}|\p{Emoji}\x{FE0F}|[0-9#*]\x{20E3})\X|<a?:\w+:\d+>"
+    let formatted = replace_matches(text, code_or_link, regex.PcreOptions {}, { link =>
+        if link[1].len() > 0 { return link[0].clone() }
+        let icons = ""
+        let label = replace_matches(link[2], emoji, regex.PcreOptions {}, { icon =>
+            icons.push(icon[0])
+            " "
+        })
+        if icons.len() == 0 { return link[0].clone() }
+        let name = nako_agent.text.squash(label)
+        if name.len() == 0 { "$icons ${link[3]}" } else { "[$name](${link[3]}) $icons" }
+    })
+    chunk_text(formatted, DISCORD_LIMIT)
+}
+
+/// Posts text without pinging anyone. Only the first part answers `reply_to`.
+priv fn post_discord_with(chat: str, reply_to: str, text: str,
+    ask: DiscordAsk -> Result<DiscordAnswer, Refused> from { ask },
+    send: (str, str, Vec<ChatFile>) -> Result<DiscordReply, Refused> from { send },
+    wait: u64 -> () from { wait },
+) -> Vec<str> needs { DiscordWeb } fails { Refused } {
+    let ids: Vec<str> = []
+    let with = DiscordWeb.attached(text)
+    let said = nako_agent.text.trim(without_media(with.text))
+    if said.len() == 0 && with.files.len() == 0 { return ids }
+    let parts: Vec<str> = discord_parts(said)
+    if parts.len() == 0 { parts.push("") }
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        // The files go with the last part.
+        let files = if i + 1 == parts.len() { with.files.clone() } else { [] }
+        let keys: Vec<str> = ["content", "allowed_mentions"]
+        let values: Vec<std.json.Value> = [json_str(part), json_object(["parse"], [json_list([])])]
+        if ids.len() == 0 && reply_to.len() > 0 { keys.push("message_reference"); values.push(json_object(["message_id", "fail_if_not_exists"], [json_str(reply_to), .Bool { value: false }])) }
+        let sent = discord_write_with(chat, "/channels/${chat_channel(chat)}/messages", json_object(keys, values).encode(), files, ask, send, wait)?
+        let id = json_text(sent, "id") ?? fail Refused { why: "Discord returned no message id" }
+        ids.push(id.clone())
+        let _ = ask(.Sent { chat: chat.clone(), id, text: join_filled([part, file_lines(files)], "\n") })?
+    }
+    ids
+}
+
+priv fn discord_eyes(method: str, chat: str, id: str) needs { DiscordWeb, std.sys.Clock } fails { Refused } {
+    for _ in 0..5 {
+        let r = DiscordWeb.send(method, "/channels/${chat_channel(chat)}/messages/$id/reactions/%F0%9F%91%80/@me", "")?
+        if r.status == 429 { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(r.retry_after, 60_000).to_i64())); continue }
+        if r.status < 200 || r.status >= 300 { fail Refused { why: "Discord answered HTTP ${r.status} to an eyes reaction" } }
+        return
+    }
+    fail Refused { why: "Discord stayed rate limited" }
+}
+
+/// Shows that a message is being worked on, until `reply_discord` answers it.
+priv fn mark_discord(chat: str, id: str) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    discord_eyes("PUT", chat, id)?
+    // A quick answer can come before the eyes do.
+    if !(DiscordDesk.ask(.Running { id: id.clone() })? is .Yes) { discord_eyes("DELETE", chat, id)? }
+}
+
+/// Takes one Discord message from arrival to a started turn.
+pub fn handle_discord(event: std.json.Value, edit: bool) needs { DiscordWeb, DiscordDesk, ChatImages, ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused } {
+    let next = DiscordDesk.ask(.Begin { event: event.clone(), edit })?
+    if next is .AskPlace { m, token, team } {
+        let r = DiscordWeb.send("GET", "/channels/${m.channel}", "")?
+        let place: DiscordPlace = if r.status == 200 { discord_place(m, r.body) } else { .Unclear }
+        next = DiscordDesk.ask(.Place { m: m.clone(), token: token.clone(), team, place })?
+    }
+    if next is .Judge { plan, session, setup, system, prompt } {
+        let said = match setup {
+            .None => ModelSaid {},
+            .Some(j) => run_judge(j.model, session, "discord", system, prompt, DISCORD_REPLIES, { => (DiscordDesk.ask(.MayJudge { chat: plan.chat.clone() }) ?? DiscordAnswer.No) is .Yes }),
+        }
+        next = DiscordDesk.ask(.Judged { plan: plan.clone(), session: session.clone(), said })?
+    }
+    if next is .Fetch { plan } { next = DiscordDesk.ask(.Take { plan: DiscordPlan { got: .Some(take_discord_files(plan)), ..plan.clone() } })? }
+    if next is .Started { chat, id } {
+        let _ = try discord_write(chat, "/channels/${chat_channel(chat)}/typing", "", [])
+        mark_discord(chat, id)?
+    }
+}
+
+/// Posts a finished turn's answer. Only the owner's own DM sees why a turn failed.
+pub fn reply_discord(job: DiscordReplyJob) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    let sent = try reply_discord_with(job, { a => try DiscordDesk.ask(a) },
+        { url, payload, attachments => send_discord_post(url, payload, attachments) }, { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) })
+    for id in job.seen { let _ = try discord_eyes("DELETE", job.chat, id) }
+    sent?
+}
+
+priv fn reply_discord_with(job: DiscordReplyJob,
+    ask: DiscordAsk -> Result<DiscordAnswer, Refused> from { ask },
+    send: (str, str, Vec<ChatFile>) -> Result<DiscordReply, Refused> from { send },
+    wait: u64 -> () from { wait },
+) needs { DiscordWeb } fails { Refused } {
+    let at = parse_discord_chat(job.chat) ?? return
+    if job.done.paused || job.done.text.len() == 0 || !(ask(.Current { chat: job.chat.clone() })? is .Yes) { return }
+    if job.done.outcome == "success" && nako_agent.text.trim(job.done.text) == "NO_REPLY" { return }
+    if job.done.outcome == "failure" { let _ = ask(.Failed { job: job.clone() })? }
+    if !at.owner_dm && job.done.outcome != "success" { let _ = post_discord_with(job.chat, job.reply_to, if job.done.notice { job.done.text.clone() } else { TURN_FAILED_NOTE.clone() }, ask, send, wait)?; return }
+    let ids = post_discord_with(job.chat, job.reply_to, job.done.text, ask, send, wait)?
+    let _ = ask(.Replied { job: job.clone(), ids })?
+}
+
+/// Posts one owner answer under the message that asked: a single attempt after the claim. Anything unclear counts as possibly sent.
+pub fn post_discord_request(job: RequestJob) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    post_discord_request_with(job, { a => try DiscordDesk.ask(a) },
+        { url, payload, attachments => send_discord_post(url, payload, attachments) }, { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) })?
+}
+
+priv fn post_discord_request_with(job: RequestJob,
+    ask: DiscordAsk -> Result<DiscordAnswer, Refused> from { ask },
+    send: (str, str, Vec<ChatFile>) -> Result<DiscordReply, Refused> from { send },
+    wait: u64 -> () from { wait },
+) fails { Refused } {
+    if !(ask(.ClaimRequest { job: job.clone() })? is .Yes) { return }
+    let o = job.origin.clone()
+    let about: str = match o.external { .Some(e) => e.id.clone(), .None => "" }
+    let quiet = json_object(["parse", "replied_user"], [json_list([]), .Bool { value: false }])
+    let under = json_object(["message_id", "fail_if_not_exists"], [json_str(about), .Bool { value: true }])
+    let body = json_object(["content", "nonce", "enforce_nonce", "allowed_mentions", "flags", "message_reference"],
+        [json_str(job.text), json_str(nako_agent.text.head(job.post_id.replace("-", ""), 25)), .Bool { value: true }, quiet, std.json.Value.from_i64(4), under])
+    let how: RequestSent = if (try discord_write_with(o.chat, "/channels/${chat_channel(o.chat)}/messages", body.encode(), [], ask, send, wait)) is .Ok(_) { .Sent } else { .Uncertain }
+    let _ = ask(.FinishRequest { job: job.clone(), how })?
+}
+
+/// Writes one reply for returned findings.
+pub fn write_discord_reply(job: ReplyJob) needs { DiscordDesk, ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused } {
+    let .Draft { work } = DiscordDesk.ask(.ClaimReply { job: job.clone() })? else { return }
+    let text = write_reply(work, DISCORD_REPLIES, REPLY_TIME, { => (DiscordDesk.ask(.ReplyCurrent { job: job.clone(), draft: work.draft.clone() }) ?? DiscordAnswer.No) is .Yes })
+    let _ = DiscordDesk.ask(.FinishReply { job: job.clone(), draft: work.draft.clone(), text })?
+}
+
+pub linear struct DiscordCall { ask: DiscordAsk, back: std.sync.Sink<Option<DiscordAnswer>> }
+
+pub enum DiscordWork { Event { event: std.json.Value, edit: bool }, Change { kind: str, event: std.json.Value }, Reply { job: DiscordReplyJob }, Mark { chat: str, id: str }, Request { job: RequestJob }, Admission { job: AdmissionJob }, Write { job: ReplyJob }, Send { send: HostSend },
+    /// One worker ends.
+    Leave }
+
+priv fn drop_discord_call(move c: DiscordCall) {
+    let DiscordCall { ask: _, back } = move c
+    std.sync.Sink.release(move back)
+}
+
+/// Closes the question channel. Workers still waiting are refused.
+pub fn close_discord_calls(move calls: std.sync.Channel<DiscordCall>) { calls.close_drain({ move c => drop_discord_call(move c) }) }
+
+pub layer DiscordDesk.Remote(calls: std.sync.Channel<DiscordCall>): DiscordDesk {
+    fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused } {
+        let back: std.sync.Channel<Option<DiscordAnswer>> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move back)
+        match move calls.send(DiscordCall { ask: ask.clone(), back: back.sink() }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => drop_discord_call(move item),
+            .Err(.Closed { item }) => drop_discord_call(move item),
+        }
+        let got = (try back.recv()).ok() ?? fail Refused { why: "Nako is stopping" }
+        got ?? fail Refused { why: "Discord message refused" }
+    }
+}
+
+priv fn answer_next_discord(mut s: DiscordState, calls: std.sync.Channel<DiscordCall>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, SlackAgent } {
+    match move calls.try_recv() {
+        .Ok(c) => {
+            let DiscordCall { ask, back } = move c
+            let said: Option<DiscordAnswer> = try { .Some(answer_discord_ask(mut s, ask)?) } catch {
+                Refused { why } => { std.sys.Stdio.eprintln("discord: $why"); .None }
+                _ => { std.sys.Stdio.eprintln("discord: the database failed"); .None }
+            }
+            let _ = back.send(move said)
+            std.sync.Sink.release(move back)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Owner answers and returned findings that are ready for Discord: every minute, and at once when something changed.
+priv fn send_discord_requests(mut s: DiscordState, work: std.sync.Channel<DiscordWork>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    if !s.requests_due && s.requests_checked > 0 && now < s.requests_checked + 60_000_000_000 { return }
+    s.requests_due = false
+    s.requests_checked = now
+    settle_requests()?
+    let notes: Option<Vec<AdmissionJob>> = try due_admissions("discord", mut s.posted)
+    if notes is .None { std.sys.Stdio.eprintln("discord: access requests couldn't be read") }
+    for job in notes ?? [] { let _ = work.send(DiscordWork.Admission { job: job.clone() }) }
+    for job in due_requests("discord", .None, [])? { let _ = work.send(DiscordWork.Request { job: job.clone() }) }
+    for job in due_replies("discord", .None)? { let _ = work.send(DiscordWork.Write { job: job.clone() }) }
+}
+
+priv fn post_ready_discord(mut s: DiscordState, post: DiscordReplyJob -> () from { post }) {
+    // One answer at a time in each chat, in the order their turns ended.
+    for job in std.mem.take(mut s.unsent) {
+        if s.posting.contains(job.chat) { s.unsent.push(job.clone()); continue }
+        s.posting.insert(job.chat.clone(), job.done.id.clone())
+        post(job.clone())
+    }
+}
+
+/// Does all the Discord work that is ready on the database thread. Never blocks.
+pub fn pump_discord(mut s: DiscordState, calls: std.sync.Channel<DiscordCall>, work: std.sync.Channel<DiscordWork>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, SlackAgent } {
+    while answer_next_discord(mut s, calls) {}
+    while SlackAgent.next_done() is .Some(done) {
+        let ended = try finish_discord(mut s, done)
+        if ended is .Err(_) { std.sys.Stdio.eprintln("discord: a finished turn couldn't be read") }
+        if ended is .Ok(found) && found is .Some(job) { s.unsent.push(job.clone()) }
+    }
+    post_ready_discord(mut s, { job => let _ = work.send(DiscordWork.Reply { job: job.clone() }) })
+    while SlackAgent.next_send() is .Some(send) { let _ = work.send(DiscordWork.Send { send: send.clone() }) }
+    for p in std.mem.take(mut s.waiting) {
+        if s.writing.contains(p.chat) { s.waiting.push(p.clone()); continue }
+        let started: Option<DiscordAnswer> = try start_discord(mut s, p)
+        if started is .None { std.sys.Stdio.eprintln("discord: a waiting message couldn't start") }
+        if started is .Some(how) && how is .Started { chat, id } { let _ = work.send(DiscordWork.Mark { chat: chat.clone(), id: id.clone() }) }
+    }
+    if (try send_discord_requests(mut s, work)) is .Err(_) { std.sys.Stdio.eprintln("discord: owner answers couldn't be read") }
+}
+
+/// Takes Discord work until the channel closes.
+pub fn work_discord(work: std.sync.Channel<DiscordWork>) needs { DiscordWeb, DiscordDesk, ChatImages, ReplyModel, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    while (try work.recv()).ok() is .Some(item) {
+        let ran = match item { .Leave => return, .Event { event, edit } => try handle_discord(event, edit), .Change { kind, event } => try handle_discord_change(kind, event), .Reply { job } => try reply_discord(job), .Mark { chat, id } => try mark_discord(chat, id), .Request { job } => try post_discord_request(job), .Admission { job } => try send_discord_admission(job), .Write { job } => try write_discord_reply(job), .Send { send } => try send_host_discord(send) }
+        if ran is .Err(e) { std.sys.Stdio.eprintln("discord: ${e.why}") }
+        if item is .Event { .. } | .Change { .. } { let _ = try DiscordDesk.ask(.Handled) }
+        if item is .Reply { job } { let _ = try DiscordDesk.ask(.Settled { job: job.clone() }) }
+    }
+}

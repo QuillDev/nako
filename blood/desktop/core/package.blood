@@ -1,0 +1,1 @@
+Package { name: "nako_desktop.core", caps: [] }

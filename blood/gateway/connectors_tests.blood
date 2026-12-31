@@ -1,0 +1,155 @@
+namespace nako_gateway
+
+priv const DISCORD_OWNER: str = "99999999999999999"
+priv const NEXT_OWNER: str = "99999999999999998"
+
+priv fn replaced_accounts(off: bool) -> Config fails { Refused } {
+    read_config(if off { TEST_CONFIG.replace("\"enabled\":true", "\"enabled\":false") } else { TEST_CONFIG.replace("UOWNER", "UNEW").replace(DISCORD_OWNER, NEXT_OWNER) })?
+}
+
+test "answers are deliverable from the first accepted connection until the bot is refused" {
+    let d: Option<DiscordState> = .None
+    let early: Vec<DiscordNews> = []
+    assert accepted_account("slack", .None, d) is .None && accepted_account("discord", .None, d) is .None
+    // Signing in identifies the bot to the background server, but does not yet allow delivery.
+    let s = SlackState.new(test_self(), "BSELF")
+    assert slack_connection(.Some(s.clone()), true) is .Some(link) && link.bot == "UBOT"
+    assert slack_connection(.Some(s.clone()), false) is .None && discord_connection(d, true) is .None
+    assert accepted_account("slack", .Some(s.clone()), d) is .None
+    let _ = slack_news(mut s, .Ready)
+    let _ = discord_news(mut d, DISCORD_OWNER, mut early, .Ready { bot: "900" })
+    assert accepted_account("slack", .Some(s.clone()), d) == .Some("UOWNER")
+    assert accepted_account("discord", .Some(s.clone()), d) == .Some(DISCORD_OWNER)
+    assert accepted_account("portal", .Some(s.clone()), d) is .None
+    assert discord_connection(d, true) is .Some(link) && link.bot == "900"
+    let _ = slack_news(mut s, .Down { why: "closed" })
+    let _ = discord_news(mut d, DISCORD_OWNER, mut early, .Down { why: "closed" })
+    assert accepted_account("slack", .Some(s.clone()), d) == .Some("UOWNER")
+    assert accepted_account("discord", .None, d) == .Some(DISCORD_OWNER)
+    let _ = slack_news(mut s, .Refused { why: "invalid_auth" })
+    let _ = discord_news(mut d, DISCORD_OWNER, mut early, .Refused { code: 4004 })
+    assert accepted_account("slack", .Some(s.clone()), d) is .None && accepted_account("discord", .None, d) is .None
+    let _ = slack_news(mut s, .Ready)
+    assert accepted_account("slack", .Some(s.clone()), d) == .Some("UOWNER") && accepted_account("discord", .None, d) is .None
+}
+
+test "a changed owner account or a module turned off ends delivery at once, before the next tick" {
+    let settings = read_config(TEST_CONFIG)?
+    let s = SlackState.new(test_self(), "BSELF")
+    let d: Option<DiscordState> = .None
+    let early: Vec<DiscordNews> = []
+    let _ = slack_news(mut s, .Ready)
+    let _ = discord_news(mut d, DISCORD_OWNER, mut early, .Ready { bot: "900" })
+    for platform in ["slack", "discord"] {
+        let who = accepted_account(platform, .Some(s.clone()), d) ?? fail Refused { why: "not accepted" }
+        assert is_same_connector(settings, platform, who)
+        assert !is_same_connector(replaced_accounts(false)?, platform, who)
+        assert !is_same_connector(replaced_accounts(true)?, platform, who)
+    }
+}
+
+test "a stop waits for a message that was queued as the connection closed, until a worker is done with it" {
+    let s = SlackState.new(test_self(), "BSELF")
+    let d: Option<DiscordState> = .None
+    let early: Vec<DiscordNews> = []
+    let ready = DiscordNews.Ready { bot: "900" }
+    let _ = discord_news(mut d, DISCORD_OWNER, mut early, ready)
+    assert !slack_heard_all(.Some(s.clone())) && discord_ended(ready) == .Some(false)
+    let message = parse_json(r#"{"type":"message","channel":"C1","ts":"1.1"}"#)?
+    assert slack_news(mut s, .Event { team: "TEAM", event: message.clone() }) is .Some(.Event { .. })
+    assert discord_news(mut d, DISCORD_OWNER, mut early, .Event { event: discord_dm("202", "hi"), edit: false }).len() == 1
+    let _ = slack_news(mut s, .Ended)
+    assert discord_ended(.Ended) == .Some(true)
+    assert !slack_heard_all(.Some(s.clone())) && !discord_handled_all(d)
+    slack_handled(mut s, message)
+    let bot = d ?? fail Refused { why: "missing bot" }
+    discord_handled(mut bot)
+    assert slack_heard_all(.Some(s.clone())) && discord_handled_all(.Some(bot.clone()))
+}
+
+test "after an account change the next connection waits for the old one, and takes no message the old one took" {
+    let seat = Seat { want: wanted_account(read_config(TEST_CONFIG)?, "slack") }
+    assert take_seat(mut seat, false, false) == .Some("UOWNER")
+    let held = Option<SlackState>.Some(SlackState { recent_keys: ["C1:1.1"], ..SlackState.new(test_self(), "BSELF") })
+    assert slack_seat_now(mut seat, held) is .Open { .. }
+    seat.want = wanted_account(replaced_accounts(false)?, "slack")
+    assert slack_seat_now(mut seat, held) is .Changed
+    assert slack_seat_now(mut seat, .None) is .Ending && seat.on == .Some("UOWNER")
+    let left: Vec<SlackNews> = [.Event { team: "TEAM", event: parse_json(r#"{"ts":"2.1"}"#)? }, .Ended]
+    keep_slack_news(mut left, seat.want.is_some())
+    assert left.len() == 1 && left[0] is .Event { .. }
+    leave_seat(mut seat)
+    assert take_seat(mut seat, false, false) == .Some("UNEW") && seat.keys == ["C1:1.1"]
+    assert slack_seat_now(mut seat, .None) is .Empty
+    leave_seat(mut seat)
+    assert take_seat(mut seat, true, false) is .None && take_seat(mut seat, false, true) is .None
+}
+
+test "new tokens end the connection made with the old ones, for the same owner account" {
+    let seat = Seat { want: .Some("UOWNER"), tokens: "1" }
+    let _ = take_seat(mut seat, false, false)
+    assert seat_now(mut seat) is .Open { .. }
+    seat.tokens = "2"
+    assert seat_now(mut seat) is .Changed
+    leave_seat(mut seat)
+    let _ = take_seat(mut seat, false, false)
+    assert seat_now(mut seat) is .Open { .. }
+}
+
+test "a Discord message no worker had begun goes to the next connection once, and nowhere when the module is off" {
+    for off in [false, true] {
+        let seat = Seat { on: .Some(DISCORD_OWNER), want: wanted_account(replaced_accounts(off)?, "discord") }
+        assert seat_now(mut seat) is .Changed
+        let left = return_discord_work([.Event { event: discord_dm("202", "first"), edit: false }], [])
+        left.push(.Event { event: discord_dm("202", "second"), edit: false })
+        left.push(.Ended)
+        keep_discord_news(mut left, seat.want.is_some())
+        leave_seat(mut seat)
+        if off { assert left.len() == 0; continue }
+        let who = take_seat(mut seat, false, false) ?? fail Refused { why: "no next connection" }
+        assert who == NEXT_OWNER
+        let d: Option<DiscordState> = .None
+        let early: Vec<DiscordNews> = []
+        for item in left { assert discord_news(mut d, who, mut early, item).len() == 0 }
+        let jobs = discord_news(mut d, who, mut early, .Ready { bot: "900" })
+        assert jobs.len() == 2
+        assert jobs[0] is .Event { event, .. } && json_text(event, "content") == .Some("first")
+        assert jobs[1] is .Event { event, .. } && json_text(event, "content") == .Some("second")
+        assert discord_news(mut d, who, mut early, .Ready { bot: "900" }).len() == 0
+    }
+}
+
+test "a Slack message no worker had begun goes to the next connection once, and nowhere when the module is off" {
+    for off in [false, true] {
+        let seat = Seat { on: .Some("UOWNER"), want: wanted_account(replaced_accounts(off)?, "slack") }
+        assert slack_seat_now(mut seat, .Some(SlackState.new(test_self(), "BSELF"))) is .Changed
+        let work: Vec<SlackWork> = [.Check { check: SlackCheck { id: "c", user: "UMATE", chat: "C1" } }]
+        for ts in ["1.1", "2.1"] { work.push(.Event { team: "TEAM", event: json_object(["ts"], [json_str(ts)]) }) }
+        let left = return_slack_work(move work, [.Event { team: "TEAM", event: parse_json(r#"{"ts":"3.1"}"#)? }])
+        left.push(.Event { team: "TEAM", event: parse_json(r#"{"ts":"4.1"}"#)? })
+        left.push(.Ended)
+        keep_slack_news(mut left, seat.want.is_some())
+        leave_seat(mut seat)
+        if off { assert left.len() == 0; continue }
+        let who = take_seat(mut seat, false, false) ?? fail Refused { why: "no next connection" }
+        assert who == "UNEW"
+        assert slack_seat_now(mut seat, .None) is .Empty
+        let s = SlackState.new(SlackSelf { my_account: who, ..test_self() }, "BSELF")
+        assert slack_seat_now(mut seat, .Some(s.clone())) is .Open { .. }
+        let delivered: Vec<str> = []
+        for item in left {
+            let job = slack_news(mut s, item)
+            if job is .Some(.Event { event, .. }) { delivered.push(json_text(event, "ts") ?? "") }
+        }
+        assert delivered == ["1.1", "2.1", "3.1", "4.1"]
+    }
+}
+
+test "connecting again keeps the messages the front still holds, and waits for the new connection" {
+    let line = FrontLine.new(1)
+    take_slack(mut line, .Ready)
+    take_slack(mut line, .Event { team: "TEAM", event: parse_json(r#"{"ts":"1.1"}"#)? })
+    assert json_flag(parse_json(line.redial())?, "again")
+    let said = parse_json(line.reply(.Some(0)))?
+    assert !json_flag(said, "ready") && json_get(said, "items").len() == 1
+}

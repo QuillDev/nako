@@ -1,0 +1,152 @@
+/// Opens and seals the Fernet tokens the vault stores: AES-128-CBC with an HMAC-SHA256 signature.
+namespace nako_agent.vault
+
+pub struct BadToken { pub why: str }
+
+priv fn double(b: u8) -> u8 { ((b & 0x7f) << 1) ^ (if (b & 0x80) != 0 { 0x1b } else { 0 }) }
+
+priv fn times(a: u8, b: u8) -> u8 {
+    let out: u8 = 0
+    let left = a
+    let right = b
+    while right != 0 {
+        if (right & 1) != 0 { out = out ^ left }
+        left = double(left)
+        right = right >> 1
+    }
+    out
+}
+
+priv fn turn_left(b: u8, by: u32) -> u8 { (((b.to_u32() << by) | (b.to_u32() >> (8 - by))) & 0xff).to_u8() }
+
+priv struct Boxes { forward: [u8; 256], back: [u8; 256] }
+
+/// The AES substitution table and its inverse, worked out from the field they are defined on.
+priv fn make_boxes() -> Boxes {
+    let forward: [u8; 256] = [0; 256]
+    let back: [u8; 256] = [0; 256]
+    let p: u8 = 1
+    let q: u8 = 1
+    while true {
+        p = p ^ double(p)
+        // Divides q by 3, so q stays the inverse of p.
+        q = times(q, 0xf6)
+        let s = q ^ turn_left(q, 1) ^ turn_left(q, 2) ^ turn_left(q, 3) ^ turn_left(q, 4) ^ 0x63
+        forward[p.to_u64()] = s
+        back[s.to_u64()] = p
+        if p == 1 { break }
+    }
+    forward[0] = 0x63
+    back[0x63] = 0
+    Boxes { forward, back }
+}
+
+priv fn round_keys(key: [u8], boxes: Boxes) -> [u8; 176] {
+    let out: [u8; 176] = [0; 176]
+    for i in 0..16 { out[i] = key[i] }
+    let step: u8 = 1
+    let at: u64 = 16
+    while at < 176 {
+        let word: [u8; 4] = [out[at - 4], out[at - 3], out[at - 2], out[at - 1]]
+        if at % 16 == 0 {
+            word = [boxes.forward[word[1].to_u64()] ^ step, boxes.forward[word[2].to_u64()], boxes.forward[word[3].to_u64()], boxes.forward[word[0].to_u64()]]
+            step = double(step)
+        }
+        for i in 0..4 { out[at + i] = out[at + i - 16] ^ word[i] }
+        at += 4
+    }
+    out
+}
+
+priv fn open_block(block: [u8], keys: [u8; 176], boxes: Boxes) -> [u8; 16] {
+    let s: [u8; 16] = [0; 16]
+    for i in 0..16 { s[i] = block[i] ^ keys[160 + i] }
+    for passed in 0..10 {
+        let round = 9 - passed
+        let moved: [u8; 16] = [0; 16]
+        for i in 0..16 { moved[(i + 4 * (i % 4)) % 16] = s[i] }
+        for i in 0..16 { s[i] = boxes.back[moved[i].to_u64()] ^ keys[round * 16 + i] }
+        if round == 0 { break }
+        for c in 0..4 {
+            let w: [u8; 4] = [s[c * 4], s[c * 4 + 1], s[c * 4 + 2], s[c * 4 + 3]]
+            for r in 0..4 { s[c * 4 + r] = times(w[r], 14) ^ times(w[(r + 1) % 4], 11) ^ times(w[(r + 2) % 4], 13) ^ times(w[(r + 3) % 4], 9) }
+        }
+    }
+    s
+}
+
+priv fn seal_block(block: [u8; 16], keys: [u8; 176], boxes: Boxes) -> [u8; 16] {
+    let s: [u8; 16] = [0; 16]
+    for i in 0..16 { s[i] = block[i] ^ keys[i] }
+    for round in 1..11 {
+        let moved: [u8; 16] = [0; 16]
+        for i in 0..16 { moved[i] = boxes.forward[s[(i + 4 * (i % 4)) % 16].to_u64()] }
+        if round < 10 {
+            for c in 0..4 {
+                let w: [u8; 4] = [moved[c * 4], moved[c * 4 + 1], moved[c * 4 + 2], moved[c * 4 + 3]]
+                for r in 0..4 { moved[c * 4 + r] = double(w[r]) ^ times(w[(r + 1) % 4], 3) ^ w[(r + 2) % 4] ^ w[(r + 3) % 4] }
+            }
+        }
+        for i in 0..16 { s[i] = moved[i] ^ keys[round * 16 + i] }
+    }
+    s
+}
+
+priv fn read_key(key: str) -> Vec<u8> fails { BadToken } {
+    let secret = std.enc.base64_decode_vec(nako_agent.text.trim(key), .Url) ?? fail BadToken { why: "The vault key is damaged" }
+    if secret.len() != 32 { fail BadToken { why: "The vault key is damaged" } }
+    secret
+}
+
+/// A key for a new vault.
+pub fn new_key() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.base64_str(std.sys.Random.bytes(32)?, .Url) }
+
+/// `text` as a token only `key` opens.
+pub fn seal_token(key: str, text: str) -> str needs { std.sys.Clock, std.sys.Random } fails { BadToken, std.os.Errno } {
+    seal_with(key, text, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), std.sys.Random.bytes(16)?)?
+}
+
+priv fn seal_with(key: str, text: str, seconds: u64, iv: Vec<u8>) -> str fails { BadToken } {
+    let secret = read_key(key)?
+    let boxes = make_boxes()
+    let keys = round_keys(secret[16..], boxes)
+    let plain = std.bytes.of_str(text)
+    let padding = 16 - plain.len() % 16
+    for _ in 0..padding { plain.push(padding.to_u8()) }
+    let out: Vec<u8> = [0x80]
+    out.push_u64_be(seconds)
+    for b in iv { out.push(b) }
+    let at: u64 = 0
+    while at < plain.len() {
+        let block: [u8; 16] = [0; 16]
+        // Each block is mixed with the 16 bytes before it, the first with the iv.
+        for i in 0..16 { block[i] = plain[at + i] ^ out[9 + at + i] }
+        let sealed = seal_block(block, keys, boxes)
+        for i in 0..16 { out.push(sealed[i]) }
+        at += 16
+    }
+    let mac = std.crypto.hmac_sha256(secret[..16], out)
+    for i in 0..32 { out.push(mac[i]) }
+    std.enc.base64_str(out, .Url)
+}
+
+/// The text inside `token`. `key` is the 44-character key the vault keeps beside its database.
+pub fn open_token(key: str, token: str) -> str fails { BadToken } {
+    let secret = read_key(key)?
+    let raw = std.enc.base64_decode_vec(nako_agent.text.trim(token), .Url) ?? fail BadToken { why: "A vault entry is damaged" }
+    if raw.len() < 73 || raw[0] != 0x80 || (raw.len() - 57) % 16 != 0 { fail BadToken { why: "A vault entry is damaged" } }
+    let end = raw.len() - 32
+    if !std.crypto.hmac_sha256_verify(secret[..16], raw[..end], raw[end..]) { fail BadToken { why: "A vault entry wasn't sealed with this key" } }
+    let boxes = make_boxes()
+    let keys = round_keys(secret[16..], boxes)
+    let plain: Vec<u8> = []
+    let at: u64 = 25
+    while at < end {
+        let block = open_block(raw[at..at + 16], keys, boxes)
+        for i in 0..16 { plain.push(block[i] ^ raw[at + i - 16]) }
+        at += 16
+    }
+    let padding = plain[plain.len() - 1].to_u64()
+    if padding == 0 || padding > 16 { fail BadToken { why: "A vault entry is damaged" } }
+    std.text.from_utf8_lossy(plain[..plain.len() - padding])
+}

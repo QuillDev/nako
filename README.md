@@ -2,38 +2,60 @@
   <img src="assets/banner.png" alt="nako" width="100%">
 </p>
 
-<p align="center">
-  i remember what you tell me, write down what i learn, and answer on web, desktop, android, slack and discord.
-</p>
+# Nako
 
----
+Nako is a personal AI agent that lives on your own machine. She uses tools, remembers past conversations and documents, learns reusable skills, runs scheduled jobs, and drives desktop browsers when a task needs a real screen. Talk to her from the desktop app, the web, Android, Slack, or Discord.
 
-## install
+## Why Nako
 
-**macos / linux**
+- **Yours, on your machine.** Conversations, documents, credentials, and skills stay under your control instead of scattered across hosted bots.
+- **Reachable everywhere.** Use the native Blood desktop app, Android app, or web Portal, or ping her in Slack and Discord.
+- **Actually remembers and learns.** Searches past chats, Slack, Discord, GitHub, and cached docs, and saves repeatable workflows as skills.
+- **Works in the background.** Runs scheduled tasks, manages multi-step coding work, and hands off browser sessions when you want to step in.
+- **Built for teams too.** Share an instance with coworkers using per-person permissions, connected accounts, and explicit approval rules.
+
+## Install
+
+### Windows (x64)
+
+Run this in PowerShell (no admin rights needed):
+
+```powershell
+irm https://nako.bot/install.ps1 | iex
+```
+
+Installs Nako, adds a Start menu shortcut, and opens it. Future updates happen automatically inside the app.
+
+### Linux server and web app (x64)
+
+Run this as the user Nako should run as. It needs systemd:
 
 ```bash
 curl -fsSL https://nako.bot/install.sh | bash
 ```
 
-that installs the newest stable release. for nightly (every merge to develop), add `--nightly`:
+Installs Nako, starts it, and prints a link to make your passkey and sign in. Then connect an AI provider under Settings > Models.
 
-```bash
-curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly
-```
+### macOS and Android
 
-rerun either one any time to update; it remembers the channel. it also sets up nako to run in the background. when a newer build is out, an update button shows by nako's version in the portal.
+- **macOS (Apple Silicon):** Download `Nako-Mac.zip` from the [macOS nightly release](https://github.com/QuillDev/nako/releases/tag/blood-macos-nightly). The app checks for updates on its own.
+- **Android:** Grab the APK from the [Android nightly release](https://github.com/QuillDev/nako/releases/tag/blood-android-nightly). Updates automatically.
 
-**windows (powershell)**
+## Guides
 
-```powershell
-iex (irm https://nako.bot/install.ps1)
-```
+- [Design principles](docs/design.md): what belongs in the agent, Portal, and clients, and how Nako learns.
+- [Architecture](docs/architecture.md): how the proxy, adapters, runner, and agent fit together.
+- [Team access](docs/team.md): invite people, connect accounts, and set permissions.
+- [Slack and GitHub](docs/slack-and-github.md): draft PRs, thread links, and reviews.
+- [Desktops](docs/desktops.md): browser tasks, sign-in, and live takeover.
+- [Development](docs/development.md): build, test, and run a local sandbox.
 
-for nightly on windows:
+## Contributing
 
-```powershell
-& ([scriptblock]::Create((irm https://nako.bot/install.ps1))) -Nightly
-```
+Read [design principles](docs/design.md), [architecture](docs/architecture.md), and [AGENTS.md](AGENTS.md) before making or reviewing changes.
 
-dev setup and rolling releases live in [docs/development.md](docs/development.md).
+Never hardcode personal names, email addresses, account IDs, or channel details in code, prompts, or defaults. Read them from instance or module settings, and use fictional data in tests, demos, and examples.
+
+On Slack and Discord, identify the owner by matching the sender's platform ID to "My account" in that module. A display name or admin role is not proof of identity, and linking an account grants no permissions.
+
+Reviewers: block changes that break these rules.

@@ -1,0 +1,27 @@
+namespace nako_gateway
+
+priv const ANN_REQUEST: str = r#"{"source":"portal","chat":"thread","user":"member","account":"ann","generation":null,"message":1,"thread":null,"external":null}"#
+
+test "a member reads a decline at once, and an instruction opens one private chat" {
+    let c = read_config(TEST_CONFIG)?
+    let row = OwnerRequestRow { requester: "Ann", place: "Portal", ask: "blue posters?", ..open_row(ANN_REQUEST) }
+    let decline = answered_request(row, OwnerAnswer { decision: "decline", text: "" }, 0, false, 1.0)?
+    assert !opens_request_chat(decline) && decline.delivery == .Some("queued")
+    let messages = member_messages(c, decline, .Some(request_session(read_request_origin(ANN_REQUEST)?)), true)
+    assert messages.len() == 1 && messages[0].content == .Some("Owner response: Declined.")
+    let a = OwnerAnswer { decision: "reply", text: "tell her yes", instruction: true }
+    let private = answered_request(row, a, 0, false, 2.0)?
+    assert opens_request_chat(private) && private.delivery == .Some("private")
+    let quote = request_quote(row, read_request_origin(row.origin)?, true, [], [])
+    let first = answer_messages("work", false, a.instruction, OwnerMessage { text: private.response.clone() ?? "", images: .None }, quote, .None)
+    assert first.len() == 2 && (first[0].content ?? "").contains("> blue posters?") && first[1].content == .Some("tell her yes")
+    assert (try answered_request(private, OwnerAnswer { decision: "accept", text: "" }, 0, false, 3.0)) is .Err(_)
+}
+
+test "the in-memory service answers each open request once" {
+    let ids: Vec<str> = ["r1"]
+    let said = OwnerAnswer { decision: "reply", text: "yes" }
+    assert memory_answer(mut ids, "r1", said, 0, false)? == .Some("chat-r1")
+    let again: str = try { let _ = memory_answer(mut ids, "r1", said, 0, false)?; "answered twice" } catch { Refused { why } => why }
+    assert again == "This request has already been answered or expired."
+}

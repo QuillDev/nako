@@ -1,0 +1,16 @@
+namespace nako_server
+
+test "Slack thread replies open the thread, but the root opens the channel" {
+    assert conversation_thread("slack", .Some("1.0"), .None).is_none()
+    assert conversation_thread("slack", .Some("1.0"), .Some("1.0")).is_none()
+    assert conversation_thread("slack", .Some("1.5"), .Some("1.0")) == .Some("1.0")
+}
+
+test "Portal messages are listed by when they were said, not by when they were saved" {
+    let first = SaidRow { id: 1, session_id: "s", role: "user", content: .Some("newest"), timestamp: 3.0, title: .None }
+    let oldest = SaidRow { id: 2, timestamp: 1.0, content: .Some("oldest"), ..first.clone() }
+    let middle = SaidRow { id: 3, role: "assistant", timestamp: 2.0, content: .Some("middle"), ..first.clone() }
+    let rows = [portal_log_row(p, .None) for p in [first, oldest, middle]]
+    let page = log_page(move rows)
+    assert [r.text.clone() for r in page.rows] == ["newest", "middle", "oldest"] && page.rows[1].nako
+}

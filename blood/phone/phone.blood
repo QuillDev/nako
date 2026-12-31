@@ -1,0 +1,40 @@
+/// Connect the activity to the shared mobile services.
+namespace nako_phone
+
+pub shareable extern service Native {
+    pub fn movie(code: i32, a: u64, b: u64) -> bool = "nako_phone_movie";
+    pub fn movie_status(mut status: [u8]) -> i32 = "nako_phone_movie_status";
+    pub fn here() -> i32 = "nako_phone_here";
+    pub fn open(url: [u8]) -> i32 = "nako_phone_open";
+    pub fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_phone_pick";
+    pub fn save(name: [u8], bytes: [u8]) -> i32 = "nako_phone_save";
+    pub fn microphone(on: i32) -> i32 = "nako_phone_microphone";
+    pub fn hear(mut out: [u8]) -> i32 = "nako_phone_hear";
+    pub fn install(path: [u8]) -> i32 = "nako_phone_install";
+    pub fn direct_touch(on: i32) = "nako_phone_direct_touch";
+    pub fn grip(top: i32, bottom: i32) = "nako_phone_grip";
+    pub fn typing(on: i32) -> i32 = "nako_phone_typing";
+    pub fn light() -> i32 = "nako_phone_light";
+    pub fn leave() -> i32 = "nako_phone_leave";
+    pub fn front() -> i32 = "nako_phone_front";
+    pub fn backs() -> i32 = "nako_phone_backs";
+    pub fn swipe(mut out: [i32]) = "nako_phone_swipe";
+}
+
+pub layer Activity: nako.native.Mobile needs { Native } {
+    fn here() -> i32 { Native.here() }
+    fn open(url: [u8]) -> i32 { Native.open(url) }
+    fn pick(picture: i32, mut out: [u8]) -> i32 { Native.pick(picture, mut out) }
+    fn save(name: [u8], bytes: [u8]) -> i32 { Native.save(name, bytes) }
+    fn microphone(on: i32) -> i32 { Native.microphone(on) }
+    fn hear(mut out: [u8]) -> i32 { Native.hear(mut out) }
+    fn install(path: [u8]) -> i32 { Native.install(path) }
+    fn direct_touch(on: i32) { Native.direct_touch(on) }
+    fn grip(top: i32, bottom: i32) { Native.grip(top, bottom) }
+    fn typing(on: i32) -> i32 { Native.typing(on) }
+    fn light() -> i32 { Native.light() }
+    fn leave() -> i32 { Native.leave() }
+    fn front() -> i32 { Native.front() }
+    fn backs() -> i32 { Native.backs() }
+    fn swipe(mut out: [i32]) { Native.swipe(mut out) }
+}

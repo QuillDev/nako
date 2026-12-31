@@ -1,0 +1,37 @@
+/// Linking chat identities to member accounts.
+namespace nako_gateway
+
+test "a link code works once, for the account that enters it, and never displaces another link" {
+    provide { AccessRows.Memory, std.sys.Random.Fixed } {
+        let data = test_access()
+        for m in ["ann", "bob"] { data.values.insert("portal:role:$m", "user") }
+        let b = read_book(links_from(data)?)?
+        let who = ChatUser { platform: "slack", user_id: "U1" }
+        assert apply_change(data, mut b, .Issue { who: ChatUser { platform: "slack", user_id: "UOWNER" } }, 0.0)? is .None
+        let code = apply_change(data, mut b, .Issue { who: who.clone() }, 0.0)? ?? ""
+        assert code.len() == 11 && !write_book(b).contains(code)
+        assert apply_change(data, mut b, .Claim { account: "ann", code: code.clone(), platform: .Some("discord") }, 0.0)? is .None
+        assert apply_change(data, mut b, .Claim { account: "ann", code: std.text.lower(code), platform: .Some("slack") }, 0.0)?.is_some()
+        assert apply_change(data, mut b, .Claim { account: "bob", code, platform: .Some("slack") }, 0.0)? is .None
+        assert apply_change(data, mut b, .Assign { account: "bob", who: who.clone() }, 0.0)? is .None
+        assert apply_change(data, mut b, .Assign { account: "default", who: ChatUser { platform: "slack", user_id: "U2" } }, 0.0)? is .None
+        assert connections_in(parse_json(write_book(b))?, .None)? == [Connection { account_id: "ann", platform: "slack", user_id: "U1" }]
+
+        assert apply_change(data, mut b, .Unlink { account: "bob", who: who.clone() }, 0.0)? is .None
+        let _ = apply_change(data, mut b, .Clear { account: "ann" }, 0.0)?
+        assert connections_in(parse_json(write_book(b))?, .None)?.len() == 0
+        // The contact stays remembered as hers, so her connected accounts still block the shared login.
+        assert read_links(parse_json(write_book(b))?, "former", false)?.any({ l => l.account_id == "ann" && l.user_id == "U1" })
+    }
+}
+
+test "five wrong codes lock an account out, even for a right one" {
+    provide { AccessRows.Memory, std.sys.Random.Fixed } {
+        let data = test_access()
+        for m in ["ann", "bob"] { data.values.insert("portal:role:$m", "user") }
+        let b = read_book(links_from(data)?)?
+        let code = apply_change(data, mut b, .Issue { who: ChatUser { platform: "slack", user_id: "U1" } }, 0.0)? ?? ""
+        for _ in 0..5 { assert apply_change(data, mut b, .Claim { account: "ann", code: "WRONG-CODES", platform: .None }, 0.0)? is .None }
+        assert apply_change(data, mut b, .Claim { account: "ann", code, platform: .None }, 0.0)? is .None && connections_in(parse_json(write_book(b))?, .None)?.len() == 0
+    }
+}

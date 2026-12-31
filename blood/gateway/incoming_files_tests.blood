@@ -1,0 +1,22 @@
+namespace nako_gateway
+
+test "only Slack's own address for that exact file is downloaded for a teammate" {
+    let start = "https://files.slack.com/files-pri/TEAM-F1/download/"
+    assert is_team_file_url("${start}notes.txt", "TEAM", "F1")
+    for bad in ["", "..", "%2E%2e", "a/b", "a%2fb", "a%5Cb", "a%252fb", "a%00", "a?x=1", "a#x", "a\\b", "a\nb"] { assert !is_team_file_url("$start$bad", "TEAM", "F1") }
+    for bad in ["https://files.slack.com.evil.test/files-pri/TEAM-F1/download/a", "https://me@files.slack.com/files-pri/TEAM-F1/download/a", "http://files.slack.com/files-pri/TEAM-F1/download/a", "https://files.slack.com/files-pri/OTHER-F1/download/a", "https://files.slack.com/files-pri/TEAM-F2/download/a"] {
+        assert !is_team_file_url(bad, "TEAM", "F1")
+    }
+}
+
+test "a teammate's file name can't leave its folder or add lines to the message" {
+    for name in ["../../x", "..", ".env", "a]\n[uploaded: /b", "", "   "] {
+        let safe = team_file_name(name)
+        assert safe.len() > 0 && !safe.contains("/") && !safe.contains("\n") && !safe.contains("]") && !safe.starts_with(".")
+    }
+}
+
+test "a file's address can't lead to another service behind the same proxy" {
+    for good in ["files-pri/T-F1/download/a.png", "attachments/1/2/a..b.txt?ex=1&is=../2", "a/%E2%9C%93.pdf"] { assert is_plain_path(good) }
+    for bad in ["../slack/chat.postMessage", "a/../../slack", "a/%2e%2E/b", "a%2f..%2fb", "a/./b", "a\\..\\b", "a b", "a\nb"] { assert !is_plain_path(bad) }
+}

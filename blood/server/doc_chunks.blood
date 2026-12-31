@@ -1,0 +1,260 @@
+/// Splits a synced document into the pieces that search finds, each with a link to its place. Ported from docs/chunking.ts.
+namespace nako_server
+
+priv const CHUNK_UNITS: u64 = 1800
+priv const ROWS_PER_CHUNK: u64 = 25
+priv const LINES_PER_CHUNK: u64 = 40
+
+@derive(std.Eq)
+pub struct DocChunk { pub location: str, pub link: str, pub content: str, pub line_start: Option<i64> = .None, pub line_end: Option<i64> = .None }
+
+/// Where a document's pieces link to. `file` is its Google id, or "" for a file that only has a web link. `erp` is its id in the ERP.
+pub struct ChunkPlace { pub file: str = "", pub link: str = "", pub tab: str = "", pub headings: Map<str, str>, pub erp: str = "", pub web: str = "" }
+
+pub struct SheetTab { pub id: str, pub title: str, pub rows: Vec<Vec<str>>, pub formulas: Map<str, str> }
+
+pub struct ChunkRules {
+    priv heading: regex.PcreMatcher, priv item: regex.PcreMatcher, priv image: regex.PcreMatcher,
+    priv inline_image: regex.PcreMatcher, priv named_image: regex.PcreMatcher, priv anchor: regex.PcreMatcher, priv marks: regex.PcreMatcher,
+}
+
+pub fn ChunkRules.compile() -> ChunkRules fails { regex.Refused } {
+    ChunkRules {
+        heading: regex.compile_pcre(r##"^(#{1,6})\s+(.*)$"##)?,
+        item: regex.compile_pcre(r#"^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$"#)?,
+        image: regex.compile_pcre(r#"^\[[^\]]+\]:\s*<?data:image/[^>]+>?\s*$"#)?,
+        inline_image: regex.compile_pcre(r#"!\[[^\]]*\]\([^)]*\)"#)?,
+        named_image: regex.compile_pcre(r#"!\[[^\]]*\]\[[^\]]*\]"#)?,
+        anchor: regex.compile_pcre(r#"\[([^\]]+)\]\([^)]+\)"#)?,
+        marks: regex.compile_pcre(r#"[*_~`]+"#)?,
+    }
+}
+
+/// A column's letters, counted from 1.
+pub fn column_name(column: u64) -> str {
+    let n = std.num.max<u64>(column, 1)
+    let out = ""
+    while n > 0 {
+        let letter = ""
+        letter.push_scalar((65 + (n - 1) % 26).to_u32())
+        out = "$letter$out"
+        n = (n - 1) / 26
+    }
+    out
+}
+
+pub fn doc_kind(mime: str, name: str) -> str {
+    let m = std.text.lower(mime)
+    let n = std.text.lower(name)
+    if m == "application/vnd.google-apps.document" { return "doc" }
+    if m == "application/vnd.google-apps.spreadsheet" { return "sheet" }
+    if m == "application/vnd.google-apps.presentation" || m == "application/vnd.openxmlformats-officedocument.presentationml.presentation" || n.ends_with(".pptx") { return "slides" }
+    if m == "application/pdf" || n.ends_with(".pdf") { return "pdf" }
+    if m == "text/csv" || m == "application/csv" || n.ends_with(".csv") { return "csv" }
+    if m.starts_with("text/") || m == "application/json" || m == "application/xml" || [".md", ".txt", ".json", ".yaml", ".yml", ".tsv"].any({ end => n.ends_with(end) }) { return "text" }
+    "other"
+}
+
+// Markdown
+
+priv enum DocBlock { Heading { text: str, plain: str }, Words { text: str } }
+
+priv fn plain_heading(rules: ChunkRules, raw: str) -> str {
+    let text = replaced(rules.named_image, replaced(rules.inline_image, raw, false), false)
+    nako_agent.text.squash(replaced(rules.marks, replaced(rules.anchor, text, true), false))
+}
+
+priv fn trim_newlines(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s.byte(from) == '\n' { from += 1 }
+    while to > from && s.byte(to - 1) == '\n' { to -= 1 }
+    s[from..to].clone()
+}
+
+priv fn close_block(mut lines: Vec<str>, mut blocks: Vec<DocBlock>) {
+    let text = trim_newlines(std.text.join(lines, "\n"))
+    lines = []
+    if !nako_agent.text.is_blank(text) { blocks.push(.Words { text }) }
+}
+
+/// Embedded pictures are left out.
+priv fn markdown_blocks(rules: ChunkRules, markdown: str) -> Vec<DocBlock> {
+    let blocks: Vec<DocBlock> = []
+    let held: Vec<str> = []
+    // What the held lines are: "code", "table", "quote", "words", or "" for none.
+    let kind = ""
+    for line in markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let bare = nako_agent.text.trim(line)
+        if bare.starts_with("```") {
+            let ends = kind == "code"
+            if !ends { close_block(mut held, mut blocks) }
+            held.push(line.clone())
+            kind = if ends { "" } else { "code" }
+            if ends { close_block(mut held, mut blocks) }
+            continue
+        }
+        if kind == "code" { held.push(line.clone()); continue }
+        if bare == "" { close_block(mut held, mut blocks); kind = ""; continue }
+        if rules.heading.captures_at(line, 0) is .Some(g) {
+            close_block(mut held, mut blocks)
+            kind = ""
+            let said = if g[2] is .Some(x) { nako_agent.text.trim(line[x.lo..x.hi]) } else { "" }
+            blocks.push(.Heading { text: nako_agent.text.trim_end(line), plain: plain_heading(rules, said) })
+            continue
+        }
+        let image = rules.image.captures_at(line, 0).is_some()
+        if image || rules.item.captures_at(line, 0).is_some() {
+            close_block(mut held, mut blocks)
+            kind = ""
+            if !image { blocks.push(.Words { text: line.clone() }) }
+            continue
+        }
+        let now = if bare.starts_with("|") { "table" } else if bare.starts_with(">") { "quote" } else { "words" }
+        if kind != now { close_block(mut held, mut blocks) }
+        kind = now
+        held.push(line.clone())
+    }
+    close_block(mut held, mut blocks)
+    blocks
+}
+
+/// Cuts between paragraphs, and inside one only when it is too long by itself.
+priv fn split_long(text: str) -> Vec<str> {
+    if nako_agent.text.units(text) <= CHUNK_UNITS { return [text.clone()] }
+    let parts: Vec<str> = []
+    let held: Vec<str> = []
+    let size: u64 = 0
+    for para in text.split("\n\n") {
+        let long = nako_agent.text.units(para)
+        if held.len() > 0 && size + long + 2 > CHUNK_UNITS { parts.push(std.text.join(held, "\n\n")); held = []; size = 0 }
+        if long <= CHUNK_UNITS { held.push(para.clone()); size += long + 2; continue }
+        let from: u64 = 0
+        while from < para.len() {
+            let to = from + nako_agent.text.unit_offset(para[from..], CHUNK_UNITS)
+            parts.push(para[from..to].clone())
+            from = to
+        }
+    }
+    if held.len() > 0 { parts.push(std.text.join(held, "\n\n")) }
+    parts
+}
+
+priv fn push_parts(mut out: Vec<DocChunk>, text: str, location: str, link: str, line: Option<i64>) {
+    let n: u64 = 0
+    for part in split_long(text) {
+        n += 1
+        out.push(DocChunk { location: if n == 1 { location.clone() } else { "$location (part $n)" }, link: link.clone(), content: part.clone(), line_start: line, line_end: line })
+    }
+}
+
+/// `title` is the heading's own text, which the ERP links to. Google links to its id.
+priv fn section_link(at: ChunkPlace, heading: str, title: str) -> str {
+    if at.erp != "" { return erp_link(at.web, at.erp, title) }
+    if at.file == "" { return at.link.clone() }
+    let tab = if at.tab == "" { "" } else { "?tab=${at.tab}" }
+    "https://docs.google.com/document/d/${at.file}/edit$tab${if heading == "" { "" } else { "#heading=$heading" }}"
+}
+
+/// `web` is the ERP's site. Without it there is no link.
+pub fn erp_link(web: str, id: str, title: str) -> str {
+    if web == "" { return "" }
+    let slug = ""
+    for c in std.text.lower(title).chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { slug.push_scalar(c) } else if slug != "" && !slug.ends_with("-") { slug.push("-") }
+    }
+    if slug.ends_with("-") { slug = slug[..slug.len() - 1].clone() }
+    "$web/context/$id${if slug == "" { "" } else { "#$slug" }}"
+}
+
+pub fn chunk_markdown(rules: ChunkRules, markdown: str, at: ChunkPlace) -> Vec<DocChunk> {
+    let out: Vec<DocChunk> = []
+    let heading = ""
+    let id = ""
+    let held: Vec<str> = []
+    for block in markdown_blocks(rules, markdown) {
+        if block is .Heading { text, plain } {
+            let body = nako_agent.text.trim(std.text.join(held, "\n\n"))
+            if body != "" { push_parts(mut out, body, if heading == "" { "Section: Top" } else { "Heading: $heading" }, section_link(at, id, heading), .None) }
+            let hashes: u64 = std.text.skip_bytes(text, 0, { c => c == '#' })
+            heading = if plain == "" { nako_agent.text.trim(text[hashes..]) } else { plain.clone() }
+            id = at.headings.lookup(std.text.lower(heading)) ?? ""
+            held = [text.clone()]
+        } else if block is .Words { text } { held.push(text.clone()) }
+    }
+    let body = nako_agent.text.trim(std.text.join(held, "\n\n"))
+    if body != "" { push_parts(mut out, body, if heading == "" { "Section: Top" } else { "Heading: $heading" }, section_link(at, id, heading), .None) }
+    if out.len() == 0 && (at.file != "" || at.erp != "") { out.push(DocChunk { location: "Document (empty)", link: section_link(at, "", ""), content: "" }) }
+    out
+}
+
+// Tables
+
+priv fn sheet_row(tab: SheetTab, n: u64) -> str {
+    let cells: Vec<str> = []
+    let row = tab.rows[n - 1].clone()
+    for i in 0..row.len() {
+        let formula = tab.formulas.lookup("${column_name(i + 1)}$n") ?? ""
+        cells.push(if formula == "" || formula == row[i] { row[i].clone() } else if row[i] == "" { "[$formula]" } else { "${row[i]} [$formula]" })
+    }
+    "R$n: ${std.text.join(cells, " | ")}"
+}
+
+/// Rows in groups that each start with the first row. `line` writes one, and `place` answers a group's location and link.
+priv fn chunk_rows(mut out: Vec<DocChunk>, count: u64, line: |u64| -> str, place: |u64, u64| -> (str, str)) {
+    if count == 0 { return }
+    let start: u64 = 2
+    loop {
+        let end = if count == 1 { 1 } else { std.num.min<u64>(start + ROWS_PER_CHUNK - 1, count) }
+        let from = if start == 2 { 1 } else { start }
+        let lines: Vec<str> = [line(1)]
+        for n in start..end + 1 { lines.push(line(n)) }
+        let (location, link) = place(from, end)
+        out.push(DocChunk { location, link, content: std.text.join(lines, "\n"), line_start: .Some(from.to_i64()), line_end: .Some(end.to_i64()) })
+        start = end + 1
+        if start > count { return }
+    }
+}
+
+pub fn chunk_sheet(tabs: Vec<SheetTab>, file: str) -> Vec<DocChunk> {
+    let out: Vec<DocChunk> = []
+    for tab in tabs {
+        let wide: u64 = 1
+        for row in tab.rows { wide = std.num.max<u64>(wide, row.len()) }
+        chunk_rows(mut out, tab.rows.len(), { n => sheet_row(tab, n) }, { from, to =>
+            ("Tab: ${tab.title}, Rows $from-$to", "https://docs.google.com/spreadsheets/d/$file/edit#gid=${tab.id}&range=A$from:${column_name(wide)}$to")
+        })
+    }
+    out
+}
+
+pub fn chunk_csv(text: str, link: str) -> Vec<DocChunk> {
+    let (rows, _) = csv_rows(text, 1_000_000)
+    let out: Vec<DocChunk> = []
+    chunk_rows(mut out, rows.len(), { n => "R$n: ${std.text.join(rows[n - 1], " | ")}" }, { from, to => ("Rows $from-$to", link.clone()) })
+    out
+}
+
+// Pages and lines
+
+pub fn chunk_pages(pages: Vec<(i64, str)>, file: str) -> Vec<DocChunk> {
+    let out: Vec<DocChunk> = []
+    for (page, text) in pages {
+        let body = nako_agent.text.trim(text)
+        if body != "" { push_parts(mut out, body, "Page $page", "https://drive.google.com/file/d/$file/view#page=$page", .Some(page)) }
+    }
+    out
+}
+
+pub fn chunk_lines(text: str, link: str) -> Vec<DocChunk> {
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let out: Vec<DocChunk> = []
+    let from: u64 = 0
+    while from < lines.len() {
+        let to = std.num.min<u64>(from + LINES_PER_CHUNK, lines.len())
+        let body = nako_agent.text.trim(std.text.join([lines[i].clone() for i in from..to], "\n"))
+        if body != "" { out.push(DocChunk { location: "Lines ${from + 1}-$to", link: link.clone(), content: body, line_start: .Some((from + 1).to_i64()), line_end: .Some(to.to_i64()) }) }
+        from = to
+    }
+    out
+}

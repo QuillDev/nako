@@ -1,34 +1,68 @@
-# Nako
+# Developing Nako
 
-One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server, the web app, and the Electron and Android shells. Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link. One UI deployment serves all three clients.
+## Local setup
 
-Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely; the web client uses React 19, Vite 8, Tailwind 4 and nakomponents.
+Use the Blood version pinned in [workspace.blood](../blood/workspace.blood). Setup checks out `nako-native` at `blood/nako-native`, including its pinned `ui`, `platform`, `tls` and `renderer` submodules. Run it again after pulling a change to the pin. From the repository root:
 
-## Development
+```bash
+bash scripts/setup.sh
+cd blood
+blood check
+sandbox=$(mktemp -d)
+blood build nako_server.main -o "$sandbox/nako"
+bash web/build.sh
+cp -r web/dist "$sandbox/web"
+```
 
-From the repository root on Linux or macOS, install Bun 1.4.2 and Node 26/npm. Run `bun run setup`, then `bun run check`. The root check runs agent checks, runs the portal server checks, and builds the Portal web bundle. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
+Use a temporary home, an empty environment and a free loopback port. Never inherit the live router settings, copy real credentials, open a live database or contact live services. For example, on Linux with bubblewrap:
 
-## Branches
+```bash
+env -i HOME="$sandbox" PATH="$PATH" NAKO_BUN_HOME="$sandbox" \
+  NAKO_BLOOD_DB="$sandbox/nako.db" NAKO_BLOOD_PORT=19001 NAKO_BLOOD_TOKEN=made-up \
+  bwrap --dev-bind / / --unshare-net --die-with-parent "$sandbox/nako"
+```
 
-Every change goes through a pull request. Feature PRs target `develop` and are squash merged, so each PR is one commit there. To release, open a PR from `develop` to `main` and merge it with a merge commit, so `main` carries the same squashed history. A required check refuses a PR into `main` from any other branch. Both branches refuse direct pushes, force pushes and deletion.
+Use `blood check` while working. Review `blood lint` for new findings. Run `bash scripts/check.sh` from the root once at the end. Build the affected clients too: `blood build desktop` on Linux or macOS, `android/build.sh`, `windows/build.sh` or `web/build.sh` from `blood/`. Check the UI by using it. See the [workspace notes](../blood/PORTING.md) for platform requirements and offline scenarios.
+
+## Where changes belong
+
+Read the [architecture](architecture.md) first. The [agent](../blood/agent/) calls models and tools, the [gateway](../blood/gateway/) connects services, and the [server](../blood/server/) hosts the Portal API. The [desktop](../blood/desktop/) UI also runs on Android and the web. The WebAssembly target shares its browser host with other `nako-native` apps. Use `nako.native` for native windows and device services rather than picking a platform or renderer in a screen. Android links the UI library’s Blood host directly. Its activity bridge supplies windows, input and font shaping, not a renderer. Keep [server](../blood/server/contracts.blood) and [client](../blood/desktop/core/contracts.blood) JSON compatible with installed apps.
+
+### Portal chat attachments
+
+Owner chats accept files up to 5 GiB each. Keep small files in the message form. For larger files, send consecutive pieces of at most 8 MiB to `POST /api/upload?size=<bytes>&at=<offset>`. Pass the returned ticket as `id` on later pieces and as the contents of a multipart `upload` part with the original filename. The server links a complete file into `attachments` on send. All server instances use the same private `attaching` folder. The next new upload clears abandoned files older than a day. Team uploads and preview limits are separate.
+
+### Context
+
+[Context search](../blood/gateway/context_search.blood) exposes `search_context` over local chats, cached documents and logged Slack, Discord and GitHub PR events within the reader's scope. For a new source, log eligible records through the shared event log, register the source and check that both text search and SQL return the original source link for an authorized reader.
+
+Use `query` for ranked text matches, `doc_id` for a whole cached document or `sql` for one read-only SQLite query. For example, to trace a decision across sources:
+
+```sql
+SELECT at, who, place, text, link
+FROM context
+WHERE text LIKE '%supplier key%'
+ORDER BY at DESC LIMIT 10;
+```
+
+`at` is UTC in Unix seconds. With `query` and `sql` together, `hits` contains the ranked matches. Use the service itself for Gmail, Calendar, GitHub code and CI, events predating logging or anything that needs live data.
+
+[Google Drive sync](../blood/server/doc_sync.blood) runs on a worker thread. Keep heavy synchronous document work off the server's main thread.
+
+### Prompts
+
+Keep shipped wording in [prompt defaults](../blood/agent/prompts/defaults.blood). Code picks which prompt to use and fills its placeholders. Identity and permission checks stay in code.
+
+`prompts.<group>.<name>` in the configuration replaces one default. Replacements must keep the default's placeholders. Blank or incomplete wording falls back to the default. System instructions are saved when a chat starts, so changes to them reach new chats only.
 
 ## Releases
 
-CI only builds releases ([release.yml](../.github/workflows/release.yml)). Every push to `develop` replaces the rolling `nightly` prerelease. Pushing a `v*` tag on a `main` commit publishes that stable release; a tag that isn't on `main` fails. Each release carries the source archive, `install.sh` (from [scripts/release/install.sh](../scripts/release/install.sh)) and `SHA256SUMS`. Installed releases are never edited in place: a fix goes live by merging it, letting the release publish, and installing that release.
+Open a PR against `develop` and squash merge. Promotion from `develop` to `main` uses a PR with a merge commit. Never push to either branch directly.
 
-[scripts/install.sh](../scripts/install.sh) installs and updates from a channel (`--stable` by default, or `--nightly`; a rerun keeps the channel saved in `~/.config/nako/gateway.env`). It installs the newest release under `~/.local/share/nako/releases/`, points `~/.local/share/nako/current` at it and hands Nako over to it with `systemctl --user restart nako-bun.service`. If the new release refuses the handover, `current` goes back to the old release. The Portal restarts only when the release changed its files. It keeps the three newest releases; to roll back, point `current` at an older one and restart `nako-bun.service`. It sets up the same background services on every platform: systemd user units on Linux ([scripts/systemd](../scripts/systemd/)), launchd agents on macOS ([scripts/launchd](../scripts/launchd/)), and scheduled tasks on Windows ([scripts/install.ps1](../scripts/install.ps1)). Each runs the agent, the Portal when `~/.nako/nako-portal/server.json` exists, and an update job that reruns the installer. Nothing schedules that job: the Portal checks the channel once a minute while it is open (`install.sh --check`), and when a newer release is out, an update button beside Nako's version starts the job. An installer run removes the 15-minute timer older installers set up. launchd and Windows scheduled tasks track one process, so on macOS and Windows an update restarts the agent on the new release: running turns pause after their current tool calls and continue after the restart.
+The release service runs [release.sh](../blood/release/release.sh) on `develop`. After tests pass, it builds the server, web app and any changed Android, Windows and Mac apps in parallel. If any build fails, nothing is published. Otherwise it publishes the server with the web app as `blood-nightly`, then publishes changed apps as `blood-android-nightly`, `blood-windows-nightly` and `blood-macos-nightly`. Each staged app records its version in `blood/release/dist/`. The server package lists only matching apps so the client knows which uploads to wait for. Don't publish by hand or edit an installed release.
 
-For a headless sandbox, set `NAKO_BUN_HOME` to a fresh private directory and run `bun run agent serve --port 0 --no-portal --no-cron --no-discord --no-slack --no-mcp`. To run both services, start `bun run portal /path/to/sandbox/server.json` first, then launch the agent with `--portal-dir` pointing at that portal's data directory instead of `--no-portal`. Use separate homes, tokens and ports for development; never point a second writer at the live stores.
+For a stable release, promote `develop` to `main`, then run `release.sh --stable <version> <notes file>`. It builds `main` with every app and publishes `v<version>`. Set the nightly version in the script to the next minor first, so nightlies stay newer than the release. Installers and installed apps still follow the nightlies.
 
-## Rolling agent releases
+The Mac app is cross compiled on the same Linux host as `blood-macos-nightly`. [build.sh](../blood/macos/build.sh) needs clang, lld, LLVM tools and a macOS SDK. [macos.sh](../blood/release/macos.sh) signs it with `rcodesign` and the `NAKO_MACOS_DEVELOPER_ID_*` keys in Nako's vault. `Nako-Mac.zip` there is the first install. It isn't notarized, so macOS blocks the first open until it is allowed in System Settings > Privacy & Security.
 
-`nako-bun.ts serve` runs the whole agent in one process: the Portal connection, Slack and Discord ingress, the API listener, the cron clock, the model loop, providers, MCP clients and tools. Only the newest process of a handover chain listens.
-
-`bun /path/to/the/new/release/agent/bin/nako-bun.ts handoff`, run under the agent's account with the same `NAKO_BUN_HOME`, starts the new release beside the running one. The new process takes the lock, the API port, the cron clock, Slack, Discord (resuming its session, so Discord replays what arrived in between) and the Portal link, then becomes the service's main process. The old one stops listening and only finishes the turns it was running; a steer, stop or approval for one of them reaches the new process and is relayed to the old one, and the old one's Portal updates go out through the new one's link. It exits once nothing runs there. Any number of old processes may finish at once, and the sidebar version popover lists their threads and running tools. A new release that fails before it serves leaves the old one listening. A cron job still running on an old process isn't started again by the new one. Background processes a chat started live as long as the process that started them. Use backward-compatible database migrations while releases overlap.
-
-For user systemd deployments, install the units in [scripts/systemd](../scripts/systemd/) under `~/.config/systemd/user/` and point `~/.local/share/nako/current` at the release to run. Both units can read site-specific environment settings from `~/.config/nako/gateway.env`. Put custom ingress flags, including the Portal directory and API port, on `nako-bun-supervisor.service`. After changing `current`, `systemctl --user restart nako-bun.service` hands over to it; the agent unit stays up. Stopping `nako-bun-supervisor.service` stops every process of the chain the normal way: running turns pause after their tool calls and continue on the next start.
-
-On Linux with a configured Portal, the first update from 0.3.12 uses the old launcher's `serve` entry to bring up the router. The first worker checks its private API and link before takeover. The router binds the released port, connects to Portal, and waits for Portal to acknowledge the release before it registers as the service's main process. The old agent finishes its active turns. Later updates replace workers, not the router. A cold start runs the router from the selected release. Headless and non-systemd starts retain their existing entry points.
-
-
-The first update from a release that still runs gateway workers restarts the agent once, since that release can't hand over in place. Its running turns pause and continue after the restart. Later updates hand over in place. The Portal server has its own service lifecycle.
+The TypeScript agent and Rune clients are retired. Their source and cross-runtime comparisons are in Git at `d75c799d`. An existing installation may still use the old CLI for [commands not yet supported in Blood](../blood/PORTING.md#the-nako-command). The legacy installers use the last published bundles.

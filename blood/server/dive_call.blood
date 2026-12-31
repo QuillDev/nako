@@ -1,0 +1,461 @@
+/// One Dive call to a personal computer. `run_dive` runs the program that carries the video and the control channel,
+/// and the viewer hands in pictures and receipts and takes out input. Nothing here waits while the call is locked.
+namespace nako_server
+
+pub enum DiveNews {
+    Ready, Reply { text: str }, Label { text: str },
+    /// Why Dive waits or skipped something. No `kind` clears it, and a brief one clears itself.
+    Notice { kind: str, text: str, brief: bool },
+    Pointer { x: f64, y: f64 }, Ended { why: str },
+}
+
+@derive(std.Eq)
+priv enum DiveStage { Offer, Signaling, Connecting, Connected, Ready, Closed }
+
+@derive(std.Eq)
+priv enum HandState { Queued, Sent, Applied }
+
+/// Input on its way to the computer.
+priv struct DiveHand { events: Vec<DeskEvent>, letting_go: bool, state: HandState = .Queued, sent_at: u64 = 0 }
+
+/// The command being carried out, with what will be held once it is.
+priv struct DiveDoing { step: DiveStep, held: DiveHeld, until: u64 }
+
+priv struct DiveBatch { items: Vec<(str, std.json.Value)>, results: Vec<std.json.Value> = [], denied: bool = false }
+
+priv struct DiveHealth { since: u64, frames: u64 = 0, bytes: u64 = 0, longest: u64 = 0 }
+
+pub struct DiveCall {
+    pub display: DiveDisplay, pub actions: DiveActions, pub drawing: DiveDrawing, pub news: Vec<DiveNews> = [],
+    /// The owner's own prompt wording, from `own_prompts`.
+    pub prompts: std.json.Value,
+    priv context: str, priv voice: bool, priv logs: bool, pub notes: Vec<(str, Option<std.json.Value>)> = [],
+    priv stage: DiveStage = .Offer, priv started: u64, priv deadline: u64, priv offer: str = "",
+    /// Bytes for the program, how many were ever queued and written, and where the picture among them ends.
+    /// Set when a program on this machine drives a hosted desktop. It takes a line for each message, as JSON if `quoted`.
+    pub hosted: bool = false, pub quoted: bool = false,
+    pub out: std.bytes.Bytes, priv queued: u64 = 0, priv written: u64 = 0, priv picture: Option<(u64, u64)> = .None,
+    /// When the last picture the program took was handed in.
+    priv framed_at: Option<u64> = .None, priv heard_at: Option<u64> = .None, priv health: DiveHealth,
+    priv goals: Vec<str> = [], priv seen: Set<str>, priv batches: Vec<DiveBatch> = [], priv backlog: u64 = 0,
+    priv held: DiveHeld, priv doing: Option<DiveDoing> = .None, priv hand: Option<DiveHand> = .None, priv took: Option<bool> = .None,
+    priv checking: bool = false, priv no_pointer: bool = false, priv no_keyboard: bool = false,
+}
+
+priv const FRESH_NS: u64 = 5_000_000_000
+priv const CONNECT_NS: u64 = 20_000_000_000
+priv const MAX_QUEUED: u64 = 4_194_304
+priv const MAX_LINE: u64 = 524_288
+priv const MEDIA_FAILED: str = "Dive media connection failed."
+priv const VIDEO_LOST: str = "Dive stopped receiving video."
+priv const NO_CONNECTION: str = "Couldn’t connect. Check the Codex login and Skydive access on the host."
+priv const STALE: str = "Lost sight of the screen for a moment"
+/// `voice` opens the microphone. `logs` keeps notes for the call log.
+pub fn DiveCall.new(prompts: std.json.Value, display: DiveDisplay, context: str, voice: bool, logs: bool, now: u64) -> DiveCall fails { DiveTrouble } {
+    for n in [display.width, display.height] { if n < 2 || n > 1600 || n % 2 != 0 { fail DiveTrouble { why: "Invalid Dive display" } } }
+    let c = DiveCall {
+        actions: DiveActions.new(), drawing: DiveDrawing.new(display.width, display.height), held: DiveHeld.new(display), display: display.clone(),
+        prompts: prompts.clone(), context: context.clone(), voice, logs, started: now, deadline: now + CONNECT_NS, out: std.bytes.Bytes.new(), health: DiveHealth { since: now }, seen: Set.new(),
+    }
+    c.write(js_object([("mic", std.json.Value.Bool { value: voice }), ("play", std.json.Value.Bool { value: false }), ("input", std.json.Value.Null), ("output", std.json.Value.Null)]))
+    c
+}
+
+priv fn js_object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for f in fields { out.push(f.0, f.1) }
+    out.finish()
+}
+
+/// Callers read the clock before they wait for the call, so `now` can be a little older than `at`.
+priv fn ms_since(at: u64, now: u64) -> u64 { if now > at { (now - at) / 1_000_000 } else { 0 } }
+
+priv fn js_text(s: str) -> std.json.Value { nako_gateway.json_str(s) }
+
+/// When the newest picture came, or when the call started.
+/// A call on a hosted desktop. Its program sees the screen and acts by itself, so only words go through here.
+/// `quoted` when the program takes JSON. The other one draws by itself unless told not to, which would show private lines.
+pub fn DiveCall.on_desktop(prompts: std.json.Value, quoted: bool, now: u64) -> DiveCall fails { DiveTrouble } {
+    let c = DiveCall.new(prompts, DiveDisplay { macos: false, width: 1280, height: 720 }, "", false, false, now)?
+    c.hosted = true
+    c.quoted = quoted
+    c.out.clear()
+    if !quoted { c.out.push_str("/overlay off\n") }
+    c
+}
+
+pub fn DiveCall.last_look(c: DiveCall) -> u64 { c.heard_at ?? c.started }
+
+pub fn DiveCall.is_closed(c: DiveCall) -> bool { c.stage == .Closed }
+
+/// Ends the call. Keys and buttons are let go by whoever ends the viewer's lease.
+pub fn DiveCall.stop(mut c: DiveCall) {
+    c.stage = .Closed
+    c.goals = []
+    c.batches = []
+    c.held.keys = []
+    c.seen = Set.new()
+    c.doing = .None
+    c.hand = .None
+    c.offer = ""
+    c.out = std.bytes.Bytes.new()
+}
+
+/// Ends it for a reason of ours, never anything the provider said.
+pub fn DiveCall.end(mut c: DiveCall, why: str) {
+    if c.is_closed() { return }
+    c.stop()
+    c.news.push(DiveNews.Ended { why: why.clone() })
+}
+
+/// Adds a line to the call log, when it is kept.
+pub fn DiveCall.note(mut c: DiveCall, kind: str, data: Option<std.json.Value>) { if c.logs { c.notes.push((kind.clone(), data.clone())) } }
+
+// To the program
+
+priv fn DiveCall.write_bytes(mut c: DiveCall, body: [u8]) {
+    if c.is_closed() { return }
+    if c.queued - c.written + 4 + body.len() > MAX_QUEUED { c.end(MEDIA_FAILED); return }
+    c.out.push_u32_be(body.len().to_u32())
+    c.out.push_bytes(body)
+    c.queued += 4 + body.len()
+}
+
+priv fn DiveCall.write(mut c: DiveCall, message: std.json.Value) { c.write_bytes(std.bytes.of_str(message.encode())) }
+
+priv fn DiveCall.tell(mut c: DiveCall, fields: Vec<(str, std.json.Value)>) needs { std.sys.Random } {
+    c.note("to_dive", .Some(js_object(fields)))
+    let id = (new_uuid() ?? { c.end(MEDIA_FAILED); return }).replace("-", "")
+    let all: Vec<(str, std.json.Value)> = [("event_id", js_text("evt_$id"))]
+    all.append_cloned(fields)
+    c.write(js_object([("kind", js_text("dc_send")), ("event", js_object(all))]))
+}
+
+priv fn DiveCall.tell_text(mut c: DiveCall, text: str) needs { std.sys.Random } {
+    let id = new_uuid() ?? { c.end(MEDIA_FAILED); return }
+    c.tell([("type", js_text("input.text.append")), ("text", js_text(text)), ("source", js_text("typed")), ("submission_id", js_text(id))])
+}
+
+/// Sends a goal once Dive can see the screen. False when it can't be taken.
+pub fn DiveCall.send(mut c: DiveCall, text: str, now: u64) -> bool needs { std.sys.Random } {
+    if c.is_closed() || c.goals.len() >= 8 { return false }
+    if c.hosted {
+        // The stock program trims each line and can take one for an approval.
+        if !c.quoted && dive_has(r"[\r\n]|\A\s|\s\z|\A/|\A(?:y|n|yes|no)\z", text) { return false }
+        c.out.push_str("${if c.quoted { js_text(text).encode() } else { text.clone() }}\n")
+        return true
+    }
+    c.goals.push(text.clone())
+    c.flush_goals(now)
+    true
+}
+
+priv fn DiveCall.is_fresh(c: DiveCall, now: u64) -> bool { match c.framed_at { .Some(at) => !c.is_closed() && now <= at + FRESH_NS, .None => false } }
+
+priv fn DiveCall.flush_goals(mut c: DiveCall, now: u64) needs { std.sys.Random } {
+    if !c.is_fresh(now) { return }
+    // The microphone stays closed until Dive has a picture to act on.
+    if c.stage == .Connected { c.stage = .Ready; c.news.push(DiveNews.Ready) }
+    if c.stage != .Ready { return }
+    for text in std.mem.replace(mut c.goals, []) { c.tell_text(text) }
+}
+
+/// The program took this many more bytes.
+pub fn DiveCall.wrote(mut c: DiveCall, count: u64, now: u64) needs { std.sys.Random } {
+    c.written += count
+    let (end, at) = c.picture ?? return
+    if c.written < end || c.is_closed() { return }
+    c.picture = .None
+    if now > at + FRESH_NS { c.end(VIDEO_LOST); return }
+    c.framed_at = .Some(at)
+    if c.stage == .Ready || c.stage == .Connected { c.deadline = now + FRESH_NS }
+    c.flush_goals(now)
+}
+
+// The computer
+
+/// A new picture of the screen. One that comes while another is still being written is left out.
+pub fn DiveCall.frame(mut c: DiveCall, jpeg: Vec<u8>, now: u64) {
+    if c.is_closed() { return }
+    c.measure(jpeg.len(), now)
+    c.heard_at = .Some(now)
+    if c.stage != .Offer && c.stage != .Signaling {
+        if jpeg.len() < 2 || jpeg.len() > MAX_JPEG || jpeg[0] != 255 || jpeg[1] != 216 { c.end(VIDEO_LOST); return }
+        if c.picture.is_none() {
+            c.write_bytes(jpeg.view_of())
+            if !c.is_closed() { c.picture = .Some((c.queued, now)) }
+        }
+    }
+    if c.hand is .Some(h) && h.state == .Applied { c.settle(true, now) }
+}
+
+priv fn DiveCall.measure(mut c: DiveCall, bytes: u64, now: u64) {
+    let gap = ms_since(c.heard_at ?? now, now)
+    if gap >= 1000 { c.note("video_gap", .Some(js_object([("ms", std.json.Value.from_u64(gap))]))) }
+    c.health.frames += 1
+    c.health.bytes += bytes
+    c.health.longest = std.num.max(c.health.longest, gap)
+    if now < c.health.since + FRESH_NS { return }
+    c.note("video", .Some(js_object([("ms", std.json.Value.from_u64(ms_since(c.health.since, now))), ("frames", std.json.Value.from_u64(c.health.frames)), ("bytes", std.json.Value.from_u64(c.health.bytes)), ("longestGapMs", std.json.Value.from_u64(c.health.longest))])))
+    c.health = DiveHealth { since: now }
+}
+
+/// Input to send to the computer now, once.
+pub fn DiveCall.next_input(mut c: DiveCall, now: u64) -> Option<Vec<DeskEvent>> {
+    let h = c.hand.clone() ?? return .None
+    if h.state != .Queued { return .None }
+    // The picture may have gone stale while it waited.
+    if !h.letting_go && !c.is_fresh(now) { c.hand = .None; c.took = .Some(false); return .None }
+    let events = h.events.clone()
+    h.state = .Sent
+    h.sent_at = now
+    c.hand = .Some(h)
+    .Some(events)
+}
+
+/// Whether the computer carried out the last input. Dive has to see what a click or key did before it acts again.
+pub fn DiveCall.receipt(mut c: DiveCall, ok: bool, now: u64) {
+    let h = c.hand.clone() ?? return
+    if h.state != .Sent { return }
+    h.state = .Applied
+    let moved = !h.events.any { e => !(e is .Motion { .. }) }
+    c.hand = .Some(h)
+    if !ok || moved { c.settle(ok, now) }
+}
+
+priv fn DiveCall.settle(mut c: DiveCall, ok: bool, now: u64) {
+    let h = c.hand.clone() ?? return
+    c.hand = .None
+    c.took = .Some(ok)
+    let kinds = nako_gateway.json_list([nako_gateway.json_get(event_json(e), "kind") for e in h.events])
+    c.note("input", .Some(js_object([("kinds", kinds), ("ok", std.json.Value.Bool { value: ok }), ("ms", std.json.Value.from_u64(ms_since(h.sent_at, now)))])))
+}
+
+// From the program
+
+/// What isn't text there, or null, isn't something the program sends.
+priv fn said_or_none(v: std.json.Value, key: str) -> Option<str> fails { DiveTrouble } {
+    let found = given_field(v, key) ?? return .None
+    .Some(found.as_str() ?? fail DiveTrouble { why: MEDIA_FAILED.clone() })
+}
+
+priv fn is_description(s: str) -> bool { s != "" && nako_agent.text.units(s) <= 262_144 }
+
+/// Reads one line of its output.
+pub fn DiveCall.hear(mut c: DiveCall, line: str, now: u64) needs { std.sys.Random } {
+    if c.is_closed() { return }
+    try { c.read_packet(std.json.Value.parse(line) ?? std.json.Value.Null, now)? } catch { _ => c.end(MEDIA_FAILED) }
+}
+
+priv fn DiveCall.read_packet(mut c: DiveCall, v: std.json.Value, now: u64) needs { std.sys.Random } fails { DiveTrouble } {
+    let bad = DiveTrouble { why: MEDIA_FAILED.clone() }
+    let kind = nako_gateway.json_text(v, "kind") ?? fail bad
+    let raw = said_or_none(v, "raw")? ?? ""
+    let state = said_or_none(v, "state")? ?? ""
+    let sdp = said_or_none(v, "sdp")?
+    if sdp is .Some(s) && !is_description(s) { fail bad }
+    if kind == "offer" && c.stage == .Offer && sdp.is_some() {
+        c.stage = .Signaling
+        c.offer = dive_offer(c.prompts, c.display, sdp ?? "", c.context)
+        return
+    }
+    if kind == "dc_recv" && raw != "" {
+        let data = std.json.Value.parse(raw) ?? fail bad
+        c.note("from_dive", .Some(data.clone()))
+        c.read_event(data, now)?
+        return
+    }
+    match kind {
+        "ice_state" => if !["new", "checking", "connected", "completed"].any({ s => s == state }) { c.end("Dive lost its network connection.") },
+        "dc_closed" => c.end("Dive’s control channel closed."),
+        "log" | "stats" | "dc_open" | "mic_level" | "voice_activity" => {}
+        _ => c.end(MEDIA_FAILED),
+    }
+}
+
+/// The offer to trade for an answer, once.
+pub fn DiveCall.take_offer(mut c: DiveCall) -> str { std.mem.replace(mut c.offer, "") }
+
+/// The answer, or none when the helper gave none.
+pub fn DiveCall.answered(mut c: DiveCall, answer: Option<str>) {
+    if c.stage != .Signaling { return }
+    let sdp = answer ?? ""
+    if !is_description(sdp) { c.end(NO_CONNECTION); return }
+    c.stage = .Connecting
+    c.write(js_object([("kind", js_text("answer")), ("sdp", js_text(sdp))]))
+}
+
+priv fn dive_offer(prompts: std.json.Value, d: DiveDisplay, sdp: str, context: str) -> str {
+    let yes = std.json.Value.Bool { value: true }
+    let keys = if d.macos { "" } else { nako_agent.prompts.prompt(prompts, "dive.windows_keys") }
+    let computer_words = nako_agent.prompts.prompt(prompts, "dive.computer", [("width", "${d.width}"), ("height", "${d.height}"), ("platform", if d.macos { "macos" } else { "windows" }), ("keys", keys)])
+    let about = "$computer_words\n$context"
+    // Freefall uses the macOS command vocabulary on both platforms.
+    let computer = js_object([
+        ("platform", js_text("macos")), ("reasoning_effort", js_text("low")),
+        ("drawing", js_object([("supported", nako_gateway.json_list([js_text("ink"), js_text("annotations.clear")]))])),
+        ("timing", js_object([("sleep_mode", js_text("relative")), ("client_monotonic", yes.clone()), ("client_action_freshness", yes)])),
+    ])
+    js_object([
+        ("transport", js_object([("type", js_text("webrtc")), ("dcid", std.json.Value.from_u64(0)), ("sdp", js_text(sdp))])),
+        ("session", js_object([("type", js_text("skydive")), ("computer", computer), ("context", js_text(about))])),
+    ]).encode()
+}
+
+priv fn DiveCall.read_event(mut c: DiveCall, v: std.json.Value, now: u64) needs { std.sys.Random } fails { DiveTrouble } {
+    let kind = nako_gateway.json_text(v, "type") ?? fail DiveTrouble { why: MEDIA_FAILED.clone() }
+    let outcome = said_or_none(v, "outcome")? ?? ""
+    let (title, text, label) = (said_or_none(v, "title")?, said_or_none(v, "text")?, said_or_none(v, "label")?)
+    if kind == "session.created" && c.stage == .Connecting {
+        c.stage = .Connected
+        c.deadline = now + FRESH_NS
+        c.flush_goals(now)
+        return
+    }
+    if c.stage != .Ready && c.stage != .Connected { return }
+    match kind {
+        "annotations.clear" | "computer.annotations.clear" => c.drawing.clear(),
+        "computer.safety.started" => { c.checking = true; c.news.push(DiveNews.Notice { kind: "checking", text: "Safety check…", brief: false }) }
+        "computer.safety.finished" => {
+            c.checking = false
+            let why = nako_agent.text.head(nako_agent.text.trim(nako_gateway.json_text(v, "explanation") ?? ""), 200)
+            c.news.push(if outcome == "allowed" { DiveNews.Notice { kind: "", text: "", brief: false } } else { DiveNews.Notice { kind: "blocked", text: why, brief: true } })
+        }
+        "computer.label.updated" => {
+            let said = title ?? text ?? label ?? ""
+            if said != "" { c.news.push(DiveNews.Label { text: said }) }
+        }
+        "computer.commands" => c.queue_commands(nako_gateway.json_get(v, "updates"), now),
+        "session.closed" => c.end("Dive ended the session."),
+        "error" => c.end("Dive reported a service error."),
+        _ => {}
+    }
+}
+
+// Commands
+
+priv fn read_updates(v: std.json.Value) -> Option<Vec<DiveUpdate>> {
+    if !v.is_array() || v.len() > 64 { return .None }
+    let out: Vec<DiveUpdate> = []
+    for u in list_items(v) {
+        let op = nako_gateway.json_text(u, "op") ?? return .None
+        let id = nako_gateway.json_text(u, "command_id") ?? return .None
+        let command = given_field(u, "command")
+        if !["begin", "delta", "ready"].any({ o => o == op }) || id == "" || nako_agent.text.units(id) > 128 { return .None }
+        if command is .Some(cmd) {
+            if !cmd.is_object() { return .None }
+            if given_field(cmd, "type") is .Some(kind) { if kind.as_str().is_none() { return .None } }
+        }
+        out.push(DiveUpdate { op, id, command: command ?? std.json.Value.Null })
+    }
+    .Some(out)
+}
+
+priv fn DiveCall.queue_commands(mut c: DiveCall, given: std.json.Value, now: u64) {
+    let updates = read_updates(given) ?? { c.end("Dive received an unsupported desktop action."); return }
+    let items: Vec<(str, std.json.Value)> = []
+    for u in updates { if u.op == "ready" && c.seen.insert(u.id.clone()) { items.push((u.id.clone(), u.command.clone())) } }
+    if items.len() == 0 { return }
+    c.backlog += items.len()
+    if c.backlog > 64 || c.seen.len() > 8192 { c.end("Dive reached its action limit."); return }
+    c.actions.begin(updates, now)
+    c.batches.push(DiveBatch { items })
+}
+
+/// Names what would have been done, without any of its content.
+priv fn DiveCall.skipped(mut c: DiveCall, events: Vec<DeskEvent>, why: str) {
+    let what = if events.any({ e => e is .Button { .. } }) { "a click" } else if events.any({ e => e is .Text { .. } | .Key { .. } }) { "some typing" } else if events.any({ e => e is .Scroll { .. } }) { "a scroll" } else { "an action" }
+    // A running safety check stays on screen until it ends.
+    if !c.checking { c.news.push(DiveNews.Notice { kind: "skipped", text: "Skipped $what. ${if why == "" { "Your computer blocked it" } else { why.clone() }}", brief: true }) }
+    c.note("skipped", .Some(js_text(if why == "" { "The computer blocked it" } else { why })))
+}
+
+/// Dive only hears that an action failed, so it is told why once, until that kind of input works again.
+priv fn DiveCall.track_blocked(mut c: DiveCall, events: Vec<DeskEvent>, refused: bool) needs { std.sys.Random } {
+    if events.any({ e => e is .Motion { .. } | .Button { .. } | .Scroll { .. } }) {
+        if refused && !c.no_pointer { c.tell_text("[Nako] ${nako_agent.prompts.prompt(c.prompts, "dive.blocked_pointer")}") }
+        c.no_pointer = refused
+    }
+    if events.any({ e => e is .Text { .. } | .Key { .. } }) {
+        if refused && !c.no_keyboard { c.tell_text("[Nako] ${nako_agent.prompts.prompt(c.prompts, "dive.blocked_keyboard")}") }
+        c.no_keyboard = refused
+    }
+}
+
+/// Starts the first waiting command. Answers whether it worked, or none while it is being carried out.
+priv fn DiveCall.start_command(mut c: DiveCall, command: std.json.Value, now: u64) -> Option<bool> needs { std.sys.Random } {
+    let held = c.held.clone()
+    let step = try { dive_step(c.display, command, mut held)? } catch { BadStep { .. } => { c.skipped([], "Dive can’t do that here"); return .Some(false) } }
+    // Letting go is always safe, even without a recent picture.
+    let letting_go = nako_gateway.json_text(command, "type") == .Some("computer.release")
+    let until = now + ((step.delay_ms ?? 0.0) * 1_000_000.0).to_u64()
+    let acts = step.delay_ms.is_none() && step.events.len() > 0
+    c.doing = .Some(DiveDoing { step: step.clone(), held, until })
+    c.took = .None
+    if step.delay_ms.is_some() { return .None }
+    if !acts { return .Some(c.finish_command(true, now)) }
+    if !letting_go && !c.is_fresh(now) { return .Some(c.finish_command(false, now)) }
+    c.hand = .Some(DiveHand { events: step.events.clone(), letting_go })
+    .None
+}
+
+/// `took` is false when the computer refused the input. Answers whether the command counts as done.
+priv fn DiveCall.finish_command(mut c: DiveCall, took: bool, now: u64) -> bool needs { std.sys.Random } {
+    let d = std.mem.replace(mut c.doing, Option<DiveDoing>.None) ?? return false
+    if !took {
+        let lost = !c.is_fresh(now)
+        c.skipped(d.step.events, if lost { STALE } else { "" })
+        if !lost {
+            // A computer that refuses input lets go by itself.
+            c.held.keys = []
+            c.held.button = ""
+            c.track_blocked(d.step.events, true)
+        }
+        return false
+    }
+    for e in d.step.events {
+        if e is .Motion { x, y } {
+            let at = DiveNews.Pointer { x: x.to_f64() / 65535.0 * (c.display.width - 1).to_f64(), y: y.to_f64() / 65535.0 * (c.display.height - 1).to_f64() }
+            if c.news.len() > 0 && c.news[c.news.len() - 1] is .Pointer { .. } { let _ = (try c.news.pop()).ok() }
+            c.news.push(at)
+        }
+    }
+    c.held = d.held.clone()
+    c.track_blocked(d.step.events, false)
+    if d.step.clear { c.drawing.clear() }
+    let drawn = match d.step.draw { .Some(v) => c.drawing.draw(v), .None => true }
+    if d.step.reply != "" { c.news.push(DiveNews.Reply { text: d.step.reply.clone() }) }
+    drawn
+}
+
+/// Carries out waiting commands as far as it can, and ends a call that lost its picture or never connected.
+pub fn DiveCall.go_on(mut c: DiveCall, now: u64) needs { std.sys.Random } {
+    if !c.hosted && !c.is_closed() && now >= c.deadline { c.end(if c.stage == .Ready || c.stage == .Connected { VIDEO_LOST } else { "Dive connection timed out." }) }
+    while !c.is_closed() && c.batches.len() > 0 {
+        let at = c.batches[0].results.len()
+        if at == c.batches[0].items.len() {
+            let results = std.mem.replace(mut c.batches[0].results, [])
+            let _ = c.batches.remove(0) ?? return
+            c.actions.complete(results.len(), now)
+            c.tell([("type", js_text("computer.command.results")), ("results", nako_gateway.json_list(results)), ("held_modifiers", nako_gateway.json_list([js_text(k.1) for k in c.held.keys]))])
+            continue
+        }
+        let (id, command) = c.batches[0].items[at].clone()
+        let done: Option<bool> = .None
+        if c.doing is .Some(d) {
+            if d.step.delay_ms.is_some() { if now >= d.until { done = .Some(c.finish_command(true, now)) } }
+            else if c.took is .Some(ok) { c.took = .None; done = .Some(c.finish_command(ok, now)) }
+        } else {
+            // Nobody can approve a confirmation here, so what follows it in the batch doesn't run either.
+            let kind = nako_gateway.json_text(command, "type") ?? ""
+            if kind == "computer.confirm" { c.batches[0].denied = true }
+            done = if c.batches[0].denied && kind != "computer.release" { .Some(false) } else { c.start_command(command, now) }
+        }
+        if c.is_closed() { return }
+        let ok = done ?? return
+        let result: Vec<(str, std.json.Value)> = [("command_id", js_text(id)), ("timestamp", std.json.Value.from_u64((now - c.started) / 1000)), ("status", js_text(if ok { "succeeded" } else { "failed" }))]
+        if !ok { result.push(("code", js_text("execution_failed"))) }
+        c.batches[0].results.push(js_object(result))
+        c.backlog -= 1
+    }
+}

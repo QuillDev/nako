@@ -1,0 +1,28 @@
+namespace nako_server
+
+test "a push message is sealed as the example in RFC 8291" {
+    let secret: [u8; 32] = [0; 32]
+    let raw = unb64url("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")?
+    for i in 0..32 { secret[i] = raw[i] }
+    let browser = unb64url("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")?
+    let sealed = seal_push(std.bytes.of_str("When I grow up, I want to be a watermelon"), browser, unb64url("BTBZMqHH6r4Tts7J_aSIgg")?, secret, unb64url("DGv6ra1nlYgDCS1FRnbzlw")?)?
+    assert b64url(sealed) == "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+}
+
+test "a signature's numbers keep their place when DER drops or adds a zero" {
+    let short: Vec<u8> = [0x30, 7, 2, 1, 5, 2, 2, 0, 0x80]
+    let raw = raw_signature(short)?
+    assert raw[31] == 5 && raw[30] == 0 && raw[63] == 0x80 && raw[62] == 0
+}
+
+test "an alert is queued for a subscribed browser, but not on a read-only server, with https off, or for a member's chat" {
+    let mine = portal_row("mine", "default", "owner", "one")
+    assert alert_owner(.Some(mine)) && !alert_owner(.Some(my_topic())) && !alert_owner(.None)
+    assert web_push_on(false, true) && !web_push_on(true, true) && !web_push_on(false, false)
+    let rows: Vec<PushRow> = [PushRow { endpoint: "https://push.test/made-up", keys_json: "{}" }]
+    let due = browser_alerts(rows, "mine", "alert", "made up")
+    assert due.len() == 1 && due[0].to.endpoint == "https://push.test/made-up"
+    let sent = std.json.Value.parse(due[0].payload)?
+    assert text_field(sent, "session") == "mine" && text_field(sent, "body") == "made up"
+    assert browser_alerts([], "mine", "alert", "made up").len() == 0
+}

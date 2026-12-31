@@ -1,0 +1,294 @@
+/// The modules Nako ships, and what their settings accept. The checks and their wording match the TypeScript schemas.
+namespace nako_server
+
+priv service ModuleSyntax {
+    fn address(url: str) -> Option<std.url.Url>;
+    fn valid(pattern: str) -> bool;
+    fn finds(pattern: str, s: str) -> bool;
+}
+
+pub layer ModuleSyntax.Live: ModuleSyntax {
+    fn address(url: str) -> Option<std.url.Url> { (try std.url.parse(url)).ok() }
+    fn valid(pattern: str) -> bool { (try regex.Matcher.compile(pattern, regex.CompileOptions { unicode: true, budget: .Runtime })).is_ok() }
+    fn finds(pattern: str, s: str) -> bool {
+        let m = regex.Matcher.compile(pattern, regex.CompileOptions { unicode: true, budget: .Runtime }) ?? return false
+        m.find_bytes_at(s, 0).is_some()
+    }
+}
+
+pub enum FieldRule {
+    Text, Flag, Names, Domains, Emails, Providers(Vec<(str, str)>), AgentName, Topic, WebUrl, Origin,
+    /// Text that can't be empty. `why` is also what a wrong type says.
+    Pick { why: str }, Filled { why: str },
+    /// The name of a vault secret, or null.
+    Secret, Matches { source: str }, Trimmed { source: str, most: u64 }, Above { min: i64 }, AtLeast { min: i64 },
+    /// A setting of the owner's own module. `limits` is the setting as its manifest has it.
+    Own { kind: str, optional: bool, limits: std.json.Value },
+}
+
+/// `fallback` is JSON, or "" when there is none.
+pub struct FieldSpec { pub key: str, pub label: str, pub kind: str, pub rule: FieldRule, pub fallback: str = "", pub setup: str = "", pub destinations: bool = false }
+
+/// What a "secret" field that holds a platform's token must look like. `shape` says so. Without a pick, the token comes from `env`.
+pub struct TokenSpec { pub key: str, pub label: str, pub env: str, pub source: str, pub shape: str }
+
+/// One step of setting a module up, with a page to open when it has a `link`.
+@derive(std.Json)
+pub struct GuideStep { pub text: str, @std.Json(omit_empty: true) pub link: Option<str> = .None, @std.Json(omit_empty: true) pub label: Option<str> = .None }
+
+pub struct ModuleSpec { pub name: str, pub title: str, pub fields: Vec<FieldSpec>, pub tokens: Vec<TokenSpec> = [], pub guide: Vec<GuideStep> = [] }
+
+priv struct BadValue { why: str }
+
+priv const REVIEW_BRIEF: str = "Automatic review: {repo}#{number} by {author} (head {head}). {url}\n\nRead the live PR first; if it's a draft, closed, or already reviewed on this head, stop. Review it and post one review on GitHub. Then call review_watch with what you're waiting for, so this thread hears when the author answers, pushes, or CI has a problem."
+priv const TOPIC_SETUP: str = "Help me set up instant comment and reply notifications in Nako’s Google Drive Comment Channel. Check the Drive sign-in and Cloud project first. Ask before making changes. Keep secrets out of chat.\n\nCheck the Drive, Workspace Events and Pub/Sub APIs. Create or reuse a dedicated topic and a same-named pull subscription. Grant Google’s Drive event publisher access to publish to that topic. Use a separate OAuth sign-in named drive-events for Pub/Sub with subscriber access to that subscription.\n\nSave the full topic name (projects/PROJECT/topics/TOPIC) as events_topic in the drive_comments settings. Verify pull access and the module’s Drive event subscriptions."
+priv const WEBHOOK_SETUP: str = "Help me set up instant notifications for new shares in Nako’s Google Drive Comment Channel. Check the Drive sign-in and existing HTTPS routes first. Ask before making changes. Keep secrets out of chat and logs.\n\nForward only POST requests at one public HTTPS URL to /modules/drive_comments/changes on the local gateway. Preserve the X-Goog headers. Keep Portal and the rest of the API private. The module registers with Drive and validates the channel token.\n\nSave the public HTTPS URL as changes_url in the drive_comments settings. Verify that Drive confirmed the channel and a POST without a token returns 401."
+
+priv const SLACK_ID: str = "^(?:[UW][A-Z0-9]+)?$$"
+priv const DISCORD_ID: str = "^(?:[0-9]{17,20})?$$"
+
+priv fn field(key: str, label: str, kind: str, rule: FieldRule, fallback: str) -> FieldSpec {
+    FieldSpec { key: key.clone(), label: label.clone(), kind: kind.clone(), rule: rule.clone(), fallback: fallback.clone() }
+}
+
+/// The Slack app Nako needs, as Slack's page for new apps reads it.
+priv const SLACK_APP: str = r#"{"display_information":{"name":"Nako"},"features":{"app_home":{"home_tab_enabled":false,"messages_tab_enabled":true,"messages_tab_read_only_enabled":false},"bot_user":{"display_name":"Nako","always_online":true},"slash_commands":[{"command":"/model","description":"Choose a model","usage_hint":"[name]","should_escape":false}]},"oauth_config":{"scopes":{"bot":["app_mentions:read","channels:history","channels:read","chat:write","commands","files:read","files:write","groups:history","groups:read","im:history","im:read","im:write","mpim:history","mpim:read","reactions:read","reactions:write","users:read"]}},"settings":{"event_subscriptions":{"bot_events":["app_mention","message.channels","message.groups","message.im","message.mpim"]},"org_deploy_enabled":false,"socket_mode_enabled":true,"token_rotation_enabled":false}}"#
+
+priv fn slack_guide() -> Vec<GuideStep> {
+    let link = "https://api.slack.com/apps?new_app=1&manifest_json="
+    std.url.encode_component(mut link, SLACK_APP)
+    [
+        GuideStep { text: "Create the Slack app. Its settings are filled in for you.", link: .Some(link), label: .Some("Create Slack app") },
+        GuideStep { text: "In Basic Information, under App-Level Tokens, generate a token with the connections:write scope. That's the app token." },
+        GuideStep { text: "In Install App, install it to your workspace and copy the Bot User OAuth Token. That's the bot token." },
+        GuideStep { text: "In Slack, open your profile, press the three dots and copy your member ID. Paste it under My account, which makes you Nako's owner there." },
+        GuideStep { text: "Turn it on and DM Nako in Slack. In a channel, invite Nako first." },
+    ]
+}
+
+priv fn discord_guide() -> Vec<GuideStep> {
+    [
+        GuideStep { text: "Create an application on Discord's developer page.", link: .Some("https://discord.com/developers/applications"), label: .Some("Open Discord developers") },
+        GuideStep { text: "In Bot, turn on Message Content Intent. Then reset the token and copy it. That's the bot token." },
+        GuideStep { text: "In OAuth2, under URL Generator, pick the bot scope. Allow it to view channels, send messages, send messages in threads, read message history, add reactions and attach files. Open the link to add Nako to your server." },
+        GuideStep { text: "In Discord, turn on Developer Mode under Advanced settings. Right-click your name and copy your user ID. Paste it under My account, which makes you Nako's owner there." },
+        GuideStep { text: "Turn it on and DM Nako in Discord." },
+    ]
+}
+
+priv fn document_fields() -> Vec<FieldSpec> {
+    [
+        field("interval_seconds", "Check every (seconds)", "number", .AtLeast { min: 15 }, "120"),
+        FieldSpec { destinations: true, ..field("alert_target", "Send alerts to", "text", .Text, "\"portal:inbox\"") },
+    ]
+}
+
+priv fn review_fields() -> Vec<FieldSpec> {
+    [
+        field("webhook_secret", "Webhook secret", "secret", .Pick { why: "Pick a secret" }, ""),
+        field("preset", "Preset", "preset", .Pick { why: "Pick a preset" }, ""),
+        field("repos", "Only these repos", "list", .Names, "[]"),
+        field("skip_repos", "Skip repos", "list", .Names, "[]"),
+        field("mention", "Tag that asks for a review", "text", .Text, "\"\""),
+        field("skip_authors", "Skip authors", "list", .Names, "[]"),
+        field("skip_bases", "Skip releases into", "list", .Names, "[\"main\",\"master\",\"production\"]"),
+        field("skip_heads", "Skip releases from", "list", .Names, "[\"develop\",\"staging\"]"),
+        field("me", "Nako's accounts", "list", .Names, "[]"),
+        field("owner_id", "GitHub owner ID for automatic reviews", "text", .Matches { source: "^([1-9]\\d*)?$$" }, "\"\""),
+        field("allowed_bots", "Bots to listen to", "list", .Names, "[]"),
+        field("ignored_checks", "Checks to ignore", "list", .Names, "[]"),
+        field("slack_replies", "Read Slack replies", "switch", .Flag, "true"),
+        field("max_age_days", "Stop watching after (days)", "number", .Above { min: 0 }, "60"),
+        field("give_up_after_minutes", "Retry a thread for (minutes)", "number", .Above { min: 0 }, "60"),
+        field("brief", "Review brief", "longtext", .Filled { why: "Write a brief" }, std.json.encode(REVIEW_BRIEF)),
+    ]
+}
+
+priv fn erp_fields() -> Vec<FieldSpec> {
+    let out: Vec<FieldSpec> = [
+        field("api_url", "API URL", "text", .Origin, "\"\""),
+        field("web_url", "Web address", "text", .Origin, "\"\""),
+        field("session_cookie", "Session cookie name", "text", .Trimmed { source: "^[A-Za-z0-9_-]*$$", most: 100 }, "\"\""),
+        field("client_id", "Client ID", "secret", .Secret, "null"),
+        field("client_secret", "Client secret", "secret", .Secret, "null"),
+        field("mcp_enabled", "MCP tools", "switch", .Flag, "true"),
+        field("sync_enabled", "Sync context documents", "switch", .Flag, "true"),
+    ]
+    for f in document_fields() { out.push(f.clone()) }
+    out
+}
+
+priv fn provider_field(options: Vec<(str, str)>) -> FieldSpec {
+    let ids: Vec<str> = [p.0.clone() for p in options]
+    field("providers", "Use first", "list", .Providers(options.clone()), std.json.encode(ids))
+}
+
+/// In the order Settings lists them.
+pub fn shipped_modules() -> Vec<ModuleSpec> {
+    let bot = field("bot_token", "Bot token", "secret", .Secret, "null")
+    let account = field("my_account", "My account", "text", .Matches { source: DISCORD_ID.clone() }, "\"\"")
+    [
+        ModuleSpec { name: "review", title: "Pull request reviews", fields: review_fields() },
+        ModuleSpec { name: "drive_comments", title: "Google Drive Comment Channel", fields: [
+            field("agent_name", "Agent name for mentions across Drive", "text", .AgentName, "\"nako\""),
+            FieldSpec { setup: TOPIC_SETUP.clone(), ..field("events_topic", "Dedicated Pub/Sub topic (projects/…/topics/…)", "text", .Topic, "\"\"") },
+            FieldSpec { setup: WEBHOOK_SETUP.clone(), ..field("changes_url", "Drive changes webhook (HTTPS, optional)", "text", .WebUrl, "\"\"") },
+            field("interval_seconds", "Backup check every (seconds)", "number", .AtLeast { min: 30 }, "120"),
+            field("allowed_emails", "Who can ask Nako (emails, or whole domains like @example.com)", "list", .Emails, "[]"),
+            field("extra_rules", "Extra rules for answering comments", "longtext", .Text, "\"\""),
+        ] },
+        ModuleSpec { name: "drive_sync", title: "Google Drive Document Sync", fields: document_fields() },
+        ModuleSpec { name: "erp", title: "ERP", fields: erp_fields() },
+        ModuleSpec { name: "google", title: "Google", fields: [
+            field("client", "Web OAuth client JSON", "secret", .Secret, "null"),
+            field("workspace_domains", "Workspace domains", "list", .Domains, "[]"),
+        ] },
+        ModuleSpec { name: "discord", title: "Discord", fields: [bot.clone(), account.clone()], guide: discord_guide(), tokens: [
+            TokenSpec { key: "bot_token", label: "Bot token", env: "DISCORD_BOT_TOKEN", source: "[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", shape: "A bot token has three parts with dots between them" },
+        ] },
+        ModuleSpec { name: "slack", title: "Slack", fields: [bot.clone(), field("app_token", "App token", "secret", .Secret, "null"), FieldSpec { rule: .Matches { source: SLACK_ID.clone() }, ..account.clone() }], guide: slack_guide(), tokens: [
+            TokenSpec { key: "bot_token", label: "Bot token", env: "SLACK_BOT_TOKEN", source: "xoxb-[A-Za-z0-9-]+", shape: "The bot token starts with xoxb-" },
+            TokenSpec { key: "app_token", label: "App token", env: "SLACK_APP_TOKEN", source: "xapp-[A-Za-z0-9-]+", shape: "The app token starts with xapp-" },
+        ] },
+        ModuleSpec { name: "desktops", title: "Desktops", fields: [] },
+        ModuleSpec { name: "skydive", title: "Dive (experimental)", fields: [
+            field("save_calls", "Save logs of calls on your own computer", "switch", .Flag, "false"),
+            field("voice_key", "ElevenLabs key for Nako’s voice", "secret", .Secret, "null"),
+            field("voice_id", "ElevenLabs voice ID", "text", .Trimmed { source: "^[a-zA-Z0-9]*$$", most: u64.MAX }, "\"\""),
+            field("voice_delivery", "How she talks, like “deadpan, casual”", "text", .Trimmed { source: "^[^\\[\\]]*$$", most: 200 }, "\"\""),
+        ] },
+        ModuleSpec { name: "image", title: "Image generation", fields: [provider_field([("openai-codex", "ChatGPT"), ("antigravity", "Antigravity (Nano Banana)")])] },
+        ModuleSpec { name: "sound", title: "Sound generation", fields: [provider_field([(p.id.clone(), p.label.clone()) for p in nako_agent.model.sound_providers()])] },
+    ]
+}
+
+priv fn type_name(v: Option<std.json.Value>) -> str {
+    let one = v.clone() ?? return "undefined"
+    match one { .Null => "null", .Bool { .. } => "boolean", .Number { .. } => "number", .Str { .. } => "string", .List { .. } => "array", .Object { .. } => "object" }
+}
+
+priv fn wrong_type(want: str, v: Option<std.json.Value>) -> BadValue { BadValue { why: "Invalid input: expected $want, received ${type_name(v)}" } }
+
+priv fn bad_pattern(source: str) -> BadValue { BadValue { why: "Invalid string: must match pattern /$source/" } }
+
+/// `source` as JavaScript writes it, anchored at both ends.
+priv fn fits(source: str, s: str) -> bool { nako_gateway.text_matches(source[1..source.len() - 1].clone(), s) }
+
+priv fn texts_in(v: Option<std.json.Value>) -> Vec<str> fails { BadValue } {
+    let list = v.clone() ?? fail wrong_type("array", v)
+    if !list.is_array() { fail wrong_type("array", v) }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let one = list.at(i) ?? std.json.Value.Null
+        out.push(one.as_str() ?? fail wrong_type("string", .Some(one.clone())))
+    }
+    out
+}
+
+/// `scheme://host[:port]`, lowercase and without the scheme's own port. "" when it isn't a web address.
+priv fn web_origin_of(url: str) -> str { provide { ModuleSyntax.Live } { module_origin(url) } }
+
+priv fn check_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Value fails { BadValue } {
+    provide { ModuleSyntax.Live } { module_value(rule, v)? }
+}
+
+priv fn module_origin(url: str) -> str needs { ModuleSyntax } {
+    let u = ModuleSyntax.address(url.replace(" ", "%20")) ?? return ""
+    let scheme = std.text.lower(u.scheme)
+    if u.host == "" || (scheme != "https" && scheme != "http") { return "" }
+    let own: u16 = if scheme == "https" { 443 } else { 80 }
+    let host = std.text.lower(u.host)
+    if host.contains("%") { return "" }
+    if host.contains(":") && !host.starts_with("[") { host = "[$host]" }
+    match u.port { .Some(p) if p != own => "$scheme://$host:$p", _ => "$scheme://$host" }
+}
+
+priv fn is_api_origin(s: str) -> bool needs { ModuleSyntax } {
+    let origin = module_origin(s)
+    if origin == "" { return false }
+    let host = (ModuleSyntax.address(s) ?? return false).host
+    let here = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+    (origin.starts_with("https://") || here) && (if s.ends_with("/") { s[..s.len() - 1].clone() } else { s.clone() }) == origin
+}
+
+/// The value as the module would read it.
+priv fn module_value(rule: FieldRule, v: Option<std.json.Value>) -> std.json.Value needs { ModuleSyntax } fails { BadValue } {
+    let given = v.clone() ?? std.json.Value.Null
+    match rule {
+        .Own { kind, optional, limits } => check_own(kind, optional, limits, v)?,
+        .Flag => { if !given.is_bool() { fail wrong_type("boolean", v) }; given }
+        .Above { min } => { let n = given.as_f64() ?? fail wrong_type("number", v); if !(n > min.to_f64()) { fail BadValue { why: "Too small: expected number to be >$min" } }; given }
+        .AtLeast { min } => { let n = given.as_f64() ?? fail wrong_type("number", v); if n < min.to_f64() { fail BadValue { why: "Too small: expected number to be >=$min" } }; given }
+        .Names => { let _ = texts_in(v)?; given }
+        .Domains => {
+            let out: Vec<str> = []
+            for one in texts_in(v)? {
+                let domain = std.text.lower(nako_agent.text.trim(one))
+                let source = "^(?:[a-z0-9][a-z0-9-]*\\.)+[a-z]{2,}$$"
+                if !fits(source, domain) { fail bad_pattern(source) }
+                out.push(domain)
+            }
+            nako_gateway.json_strings(out)
+        }
+        .Emails => {
+            let out: Vec<str> = []
+            for one in texts_in(v)? {
+                let entry = std.text.lower(nako_agent.text.trim(one))
+                let source = "^(?:[^@\\s]*@)?(?:[a-z0-9][a-z0-9-]*\\.)+[a-z]{2,}$$"
+                if !fits(source, entry) { fail bad_pattern(source) }
+                out.push(entry)
+            }
+            nako_gateway.json_strings(out)
+        }
+        .Providers(options) => {
+            if !given.is_array() { fail wrong_type("array", v) }
+            for i in 0..given.len() {
+                let one = (given.at(i) ?? std.json.Value.Null).as_str() ?? ""
+                if !options.any({ p => p.0 == one }) {
+                    let allowed = std.text.join([std.json.encode(p.0) for p in options], "|")
+                    fail BadValue { why: "Invalid option: expected one of $allowed" }
+                }
+            }
+            given
+        }
+        .Secret => {
+            if v is .Some(_) && given.is_null() { return given }
+            let s = given.as_str() ?? fail wrong_type("string", v)
+            if s == "" { fail BadValue { why: "Too small: expected string to have >=1 characters" } }
+            given
+        }
+        .Pick { why } => { if (given.as_str() ?? "") == "" { fail BadValue { why: why.clone() } }; given }
+        .Filled { why } => { let s = given.as_str() ?? fail wrong_type("string", v); if s == "" { fail BadValue { why: why.clone() } }; given }
+        .Text => { if !given.is_str() { fail wrong_type("string", v) }; given }
+        .Matches { source } => { let s = given.as_str() ?? fail wrong_type("string", v); if !fits(source, s) { fail bad_pattern(source) }; given }
+        .Trimmed { source, most } => {
+            let s = nako_agent.text.trim(given.as_str() ?? fail wrong_type("string", v))
+            if nako_agent.text.units(s) > most { fail BadValue { why: "Too big: expected string to have <=$most characters" } }
+            if !fits(source, s) { fail bad_pattern(source) }
+            nako_agent.tools.text(s)
+        }
+        .AgentName => {
+            let s = nako_agent.text.trim(given.as_str() ?? fail wrong_type("string", v))
+            if s.starts_with("@") { s = nako_agent.text.trim(s[1..].clone()) }
+            if s == "" { fail BadValue { why: "Too small: expected string to have >=1 characters" } }
+            if nako_agent.text.units(s) > 40 { fail BadValue { why: "Too big: expected string to have <=40 characters" } }
+            if s.contains("@") || s.contains("\r") || s.contains("\n") || s.contains("\u{2028}") || s.contains("\u{2029}") { fail bad_pattern("^[^@\\r\\n\\u2028\\u2029]+$$") }
+            nako_agent.tools.text(s)
+        }
+        .Topic => {
+            let s = nako_agent.text.trim(given.as_str() ?? fail wrong_type("string", v))
+            if s != "" && !nako_gateway.text_matches("projects/[a-z0-9-]+/topics/[a-zA-Z][a-zA-Z0-9._~-]{2,254}", s) { fail bad_pattern("^$$|^projects\\/[a-z0-9-]+\\/topics\\/[a-zA-Z][a-zA-Z0-9._~-]{2,254}$$") }
+            nako_agent.tools.text(s)
+        }
+        .WebUrl => {
+            let s = nako_agent.text.trim(given.as_str() ?? fail wrong_type("string", v))
+            if s != "" && !module_origin(s).starts_with("https://") { fail BadValue { why: "Invalid URL" } }
+            nako_agent.tools.text(s)
+        }
+        .Origin => {
+            let s = nako_agent.text.trim(given.as_str() ?? fail wrong_type("string", v))
+            if s != "" && !is_api_origin(s) { fail BadValue { why: "Enter an HTTPS origin without a path" } }
+            nako_agent.tools.text(s)
+        }
+    }
+}

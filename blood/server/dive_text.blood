@@ -1,0 +1,91 @@
+/// Reads what Dive writes to Nako and what the owner types to Dive. Dive's words only pick a route. They never count as the owner's.
+namespace nako_server
+
+pub enum DiveSaid { Nothing, Help, Shown { text: str }, Ask { kind: str, detail: str }, Report { text: str } }
+
+priv const DIVE_PREFIX: str = r#"\A(?:@label\s+|\[[^\]]{1,24}\]\s*|[>$*-]\s*|['"`]\s*)*nako_agent\b\s*:?\s*"#
+priv const LOGIN_WORDS: str = r"\b(?:log(?:ging)?\s*(?:me\s*)?(?:back\s*)?in(?:to)?|sign(?:ing)?\s*(?:me\s*)?(?:back\s*)?in(?:to)?|login|signin|authenticate|switch (?:my )?accounts?)\b"
+
+/// The whole match and each group, whatever the case.
+priv fn dive_match(pattern: str, text: str) -> Option<Vec<str>> {
+    let m = regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: true }) ?? return .None
+    let caps = m.captures_at(text, 0) ?? return .None
+    let out: Vec<str> = []
+    for c in caps { match c { .Some(s) => out.push(text[s.lo..s.hi].clone()), .None => out.push("") } }
+    .Some(out)
+}
+
+priv fn dive_has(pattern: str, text: str) -> bool { dive_match(pattern, text).is_some() }
+
+priv fn has_control(text: str) -> bool { dive_has(r"\p{Cc}", text) }
+
+/// The rest of a line after `mark`, or none when it is too long or holds control characters.
+priv fn detail_after(text: str, mark: str, most: u64) -> Option<str> {
+    let rest = text[mark.len()..].clone()
+    if rest.starts_with(":") { rest = rest[1..].clone() }
+    rest = nako_agent.text.trim(rest)
+    if nako_agent.text.units(rest) > most || has_control(rest) { .None } else { .Some(rest) }
+}
+
+/// Which of Dive's private lines this is. `Nothing` for one that isn't, or that can't be used.
+pub fn read_dive_line(raw: str) -> DiveSaid {
+    let text = nako_agent.text.trim(raw)
+    if text == "" { return .Nothing }
+    if dive_match(DIVE_PREFIX, text) is .Some(found) {
+        let rest = text[found[0].len()..].clone()
+        while rest.ends_with("`") || rest.ends_with("\"") || rest.ends_with("'") { rest = rest[..rest.len() - 1].clone() }
+        rest = nako_agent.text.trim(rest)
+        if dive_match(r"\Ahandoff(?:(?:\s*[:;-]\s*|\s+)([^\r\n]*)|[.!?]*)(?:[\r\n][\s\S]*)?\z", rest) is .Some(parts) {
+            let detail = nako_agent.text.trim(parts[1])
+            return .Ask { kind: "handoff", detail: if nako_agent.text.units(detail) <= 300 && !has_control(detail) { detail } else { "" } }
+        }
+        let parts = dive_match(r"\A(ask|task|report)(?:\s*:\s*|\s+)([^\r\n]{1,400})\z", rest) ?? return .Help
+        let detail = nako_agent.text.trim(parts[2])
+        if detail == "" || has_control(rest) { return .Help }
+        return match std.text.lower(parts[1]) { "report" => .Report { text: detail }, "ask" => .Ask { kind: "help", detail }, _ => .Ask { kind: "task", detail } }
+    }
+    for (mark, kind, most, ends) in [("NAKO_HANDOFF", "handoff", 300u64, r"(?::|\s|\z)"), ("NAKO_TASK", "task", 400u64, r"(?::|\z)"), ("NAKO_HELP", "help", 400u64, r"(?::|\z)")] {
+        if dive_has("\\A$mark$ends", text) { return match detail_after(text, mark, most) { .Some(detail) => .Ask { kind: kind.clone(), detail }, .None => .Nothing } }
+    }
+    if dive_has(r"\bnako_agent\b", text) { return .Help }
+    if is_control_label(text) || dive_has(r"\A@label\s", text) { .Nothing } else { .Shown { text } }
+}
+
+/// A message the owner may send to Dive.
+pub fn dive_message(text: str) -> str fails { DiveTrouble } {
+    if nako_agent.text.trim(text) == "" || nako_agent.text.units(text) > 4000 || text.contains("\0") { fail DiveTrouble { why: "Send a plain message of up to 4,000 characters." } }
+    text.clone()
+}
+
+/// What Nako may tell Dive: short, and never a secret, a private line or, in a `step`, an approval.
+pub fn dive_advice(text: str, step: bool, may_hand_off: bool) -> str fails { DiveTrouble } {
+    let line = dive_message(text)?
+    let checked = if may_hand_off { nako_gateway.replace_matches(line, r"\bnako_agent\s+handoff\b", regex.PcreOptions { case_insensitive: true }, { _ => "" }) } else { line.clone() }
+    if nako_agent.text.units(line) > 400 || dive_has(r"SECRET\s*:", line) || is_control_label(checked) || (step && dive_has(r"\b(?:approve|confirm)\b", line)) {
+        fail DiveTrouble { why: "Give only a short, non-sensitive update." }
+    }
+    line
+}
+
+/// The owner wants to be signed in, which Dive may not do on their own computer.
+pub fn is_login_request(text: str) -> bool {
+    let line = nako_agent.text.trim(nako_gateway.replace_matches(text, "[\\r\\n\\x{85}]+", regex.PcreOptions {}, { _ => " " }))
+    nako_agent.text.units(line) <= 400 && !dive_has(r"\b(?:don['’]?t|do not|never|stop|cancel|not)\b", line) && dive_has(LOGIN_WORDS, line)
+}
+
+priv fn is_dive_cancel(text: str) -> bool { dive_has(r"\A(?:stop|cancel|never ?mind)[.!]?\z", nako_agent.text.trim(text)) }
+
+/// A question for Nako, so she answers it out loud.
+priv fn asks_nako(text: str) -> bool {
+    if dive_has(r"\A(?:(?:hey[, ]+)?dive[, ]+)?(?:(?:can|could|would) you )?(?:please )?ask nako[, ]+\S", text) { return true }
+    let words = nako_gateway.replace_matches(text, r"\A(?:(?:hey[, ]+)?(?:dive|nako)[, ]+)?(?:(?:can|could|would) you )?(?:please )?", regex.PcreOptions { case_insensitive: true }, { _ => "" })
+    dive_has(r"\A(?:what|which|when|where|who|how|is|are|was|were|do|does|did|has|have)\b[^\r\n]+\?\z", words) || dive_has(r"\A(?:why|how come|explain|help me understand)\s+\S", words)
+}
+
+priv fn dive_first_line(text: str) -> str { nako_agent.text.head(nako_agent.text.trim(text).split("\n")[0], 200) }
+
+/// The chat of Dive on one computer. The TypeScript derives the same id.
+pub fn dive_chat(account: str, machine: str) -> str { "skydive-machine-${nako_gateway.sha256_hex(nako_gateway.json_strings([account.clone(), machine.clone()]).encode())[..24]}" }
+
+/// The chat of Dive on one hosted desktop. A later desktop of the same name gets another.
+pub fn dive_desk_chat(root: str, name: str, instance: str) -> str { "skydive-desk-${nako_gateway.sha256_hex(nako_gateway.json_strings([root.clone(), name.clone(), instance.clone()]).encode())[..24]}" }

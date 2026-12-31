@@ -1,0 +1,215 @@
+/// Chat groups and thread notes, as stored. A group's lead is kept by chat id so it survives handoffs.
+namespace nako_server
+
+priv const GROUP_COLORS: [str; 8] = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"]
+priv const THREAD_STATES: [str; 5] = ["working", "needs_you", "waiting", "idle", "done"]
+
+@derive(std.Json, std.Eq)
+pub struct AttachedLink { pub label: str, pub url: str, pub kind: str }
+
+pub struct ThreadNote { pub task_state: Option<str>, pub summary: str, pub links: Vec<AttachedLink> }
+
+@derive(sql.Row)
+priv struct GroupRow { id: str, name: str, color: str, goal: Option<str>, lead_session: Option<str> }
+
+@derive(sql.Row)
+priv struct MemberRow { chat: str, id: str, name: str, color: str, goal: Option<str>, lead_session: Option<str> }
+
+@derive(sql.Row)
+priv struct NoteRow { chat: str, task_state: Option<str>, summary: Option<str>, links_json: Option<str> }
+
+pub fn some_text(text: Option<str>) -> Option<str> { match text { .Some(t) if t != "" => .Some(t.clone()), _ => .None } }
+
+priv fn group_of(row: GroupRow) -> ChatGroup {
+    ChatGroup { id: row.id.clone(), name: row.name.clone(), color: row.color.clone(), goal: row.goal.clone() ?? "", lead_session: some_text(row.lead_session) }
+}
+
+pub fn all_groups() -> Vec<ChatGroup> needs { sql.Db } fails { sql.Error } {
+    [group_of(row) for row in sql"SELECT id, name, color, goal, lead_session FROM chat_groups ORDER BY created_at".query_as<GroupRow>()?]
+}
+
+/// The group with this id or name.
+pub fn find_group(ref: str) -> ChatGroup needs { sql.Db } fails { sql.Error, Refused } {
+    let clean = nako_agent.text.trim(ref)
+    let lower = std.text.lower(clean).clone()
+    let rows = sql"SELECT id, name, color, goal, lead_session FROM chat_groups WHERE id = $clean OR lower(name) = $lower".query_as<GroupRow>()?
+    for row in rows { if row.id == clean { return group_of(row) } }
+    if rows.len() == 0 { fail refuse("No group called ${std.json.encode(clean)}") }
+    group_of(rows[0])
+}
+
+/// Each grouped chat's group, by chat id.
+pub fn chat_groups() -> Map<str, ChatGroup> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, ChatGroup> = Map.new()
+    for row in sql"SELECT m.chat AS chat, g.id AS id, g.name AS name, g.color AS color, g.goal AS goal, g.lead_session AS lead_session FROM chat_group_members m JOIN chat_groups g ON g.id = m.group_id".query_as<MemberRow>()? {
+        out.insert(row.chat.clone(), ChatGroup { id: row.id.clone(), name: row.name.clone(), color: row.color.clone(), goal: row.goal.clone() ?? "", lead_session: some_text(row.lead_session) })
+    }
+    out
+}
+
+pub fn group_members(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT chat FROM chat_group_members WHERE group_id = $id")?
+}
+
+priv fn group_name(raw: str) -> str fails { Refused } {
+    let name = nako_agent.text.head_chars(nako_agent.text.squash(raw), 60)
+    if name == "" { fail refuse("Give the group a name") }
+    name
+}
+
+priv fn check_color(color: str) fails { Refused } {
+    for c in GROUP_COLORS { if c == color { return } }
+    fail refuse("Pick a color from ${std.text.join([c.clone() for c in GROUP_COLORS], ", ")}")
+}
+
+priv fn group_goal(raw: str) -> str {
+    let lines = [nako_agent.text.squash(line) for line in text_lines(nako_agent.text.trim(raw))]
+    nako_agent.text.head_chars(nako_agent.text.trim(std.text.join(lines, "\n")), 500)
+}
+
+priv fn group_lead(raw: str) -> Option<str> fails { Refused } {
+    let lead = nako_agent.text.trim(raw)
+    if nako_agent.text.count_chars(lead) > 120 { fail refuse("Lead session id is too long") }
+    if lead == "" { .None } else { .Some(lead.clone()) }
+}
+
+priv fn check_unused(name: str, except: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let lower = std.text.lower(name).clone()
+    if sql"SELECT id FROM chat_groups WHERE lower(name) = $lower AND id <> $except LIMIT 1".scalar_opt<str>()?.is_some() {
+        fail refuse("There's already a group called ${std.json.encode(name)}")
+    }
+}
+
+/// The color the fewest groups use.
+priv fn spare_color() -> str needs { sql.Db } fails { sql.Error } {
+    let used = sql.column<str>(sql"SELECT color FROM chat_groups")?
+    let best = GROUP_COLORS[0].clone()
+    let fewest = std.u64.MAX
+    for c in GROUP_COLORS {
+        let n: u64 = 0
+        for u in used { if u == c { n += 1 } }
+        if n < fewest { fewest = n; best = c.clone() }
+    }
+    best
+}
+
+@derive(std.Json)
+pub struct CreateGroup { pub name: str, pub color: Option<str>, pub goal: Option<str>, pub lead_session: Option<str> }
+
+/// Leaving a field out keeps it. A null goal or lead clears it.
+@derive(std.Json)
+pub struct UpdateGroup {
+    pub name: Option<str>,
+    pub color: Option<str>,
+    @std.Json(default: true) pub goal: std.FieldPatch<str>,
+    @std.Json(default: true) pub lead_session: std.FieldPatch<str>,
+}
+
+@derive(std.Json)
+pub struct ThreadMetaUpdate {
+    @std.Json(default: true) pub task_state: std.FieldPatch<str>,
+    @std.Json(default: true) pub summary: std.FieldPatch<str>,
+    @std.Json(default: true) pub links: std.FieldPatch<Vec<ThreadLinkInput>>,
+}
+
+@derive(std.Json)
+pub struct ThreadLinkInput { pub label: str, pub url: str, pub kind: Option<str> }
+
+pub fn create_group(new: CreateGroup) -> ChatGroup needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let name = group_name(new.name)?
+    let goal = group_goal(new.goal ?? "")
+    let lead = group_lead(new.lead_session ?? "")?
+    check_unused(name, "")?
+    let color = new.color.clone() ?? ""
+    if color == "" { color = spare_color()? }
+    check_color(color)?
+    let id = std.text.to_hex(std.sys.Random.bytes(6)?)
+    let _ = sql"INSERT INTO chat_groups(id, name, color, goal, lead_session, created_at) VALUES($id, $name, $color, $goal, $lead, ${nako_agent.db.now()})".exec()?
+    ChatGroup { id, name, color, goal, lead_session: lead }
+}
+
+pub fn update_group(ref: str, change: UpdateGroup) -> ChatGroup needs { sql.Db } fails { sql.Error, Refused } {
+    let name: Option<str> = match change.name { .Some(raw) => .Some(group_name(raw)?), .None => .None }
+    let color = change.color.clone() ?? ""
+    if color != "" { check_color(color)? }
+    let lead: Option<str> = match change.lead_session { .Set(raw) => group_lead(raw)?, _ => .None }
+    let group = find_group(ref)?
+    if name is .Some(next) { check_unused(next, group.id)?; group.name = next.clone() }
+    if color != "" { group.color = color }
+    match change.goal { .Set(raw) => { group.goal = group_goal(raw) }, .Clear => { group.goal = "" }, .Unchanged => {} }
+    if !(change.lead_session is .Unchanged) { group.lead_session = lead }
+    let _ = sql"UPDATE chat_groups SET name = ${group.name}, color = ${group.color}, goal = ${group.goal}, lead_session = ${group.lead_session} WHERE id = ${group.id}".exec()?
+    group
+}
+
+pub fn remove_group(ref: str) -> ChatGroup needs { sql.Db } fails { sql.Error, Refused } {
+    let group = find_group(ref)?
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"DELETE FROM chat_group_members WHERE group_id = ${group.id}")?
+        let _ = tx.exec(sql"DELETE FROM chat_groups WHERE id = ${group.id}")?
+    }?
+    group
+}
+
+/// Puts a chat in a group, or in none.
+pub fn set_chat_group(chat: str, group: Option<str>) needs { sql.Db } fails { sql.Error } {
+    if group is .Some(id) {
+        let _ = sql"INSERT INTO chat_group_members(chat, group_id) VALUES($chat, $id) ON CONFLICT(chat) DO UPDATE SET group_id = excluded.group_id".exec()?
+    } else {
+        let _ = sql"DELETE FROM chat_group_members WHERE chat = $chat".exec()?
+    }
+}
+
+/// Stops a chat leading any group but `keep`.
+pub fn clear_lead(ref: str, keep: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE chat_groups SET lead_session = NULL WHERE lead_session = $ref AND id <> $keep".exec()?
+}
+
+pub fn set_lead(group: str, chat: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE chat_groups SET lead_session = $chat WHERE id = $group".exec()?
+}
+
+priv fn note_of(row: NoteRow) -> ThreadNote {
+    ThreadNote { task_state: row.task_state.clone(), summary: row.summary.clone() ?? "", links: std.json.decode<Vec<AttachedLink>>(row.links_json ?? "[]") ?? [] }
+}
+
+pub fn thread_notes() -> Map<str, ThreadNote> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, ThreadNote> = Map.new()
+    for row in sql"SELECT chat, task_state, summary, links_json FROM chat_thread_meta".query_as<NoteRow>()? { out.insert(row.chat.clone(), note_of(row)) }
+    out
+}
+
+priv fn thread_state(raw: str) -> Option<str> fails { Refused } {
+    if raw == "" { return .None }
+    for s in THREAD_STATES { if s == raw { return .Some(raw.clone()) } }
+    fail refuse("Pick a task state from ${std.text.join([s.clone() for s in THREAD_STATES], ", ")}")
+}
+
+priv fn thread_links(items: Vec<ThreadLinkInput>) -> Vec<AttachedLink> fails { Refused } {
+    let out: Vec<AttachedLink> = []
+    for item in items {
+        if out.len() == 8 { break }
+        let label = nako_agent.text.head_chars(nako_agent.text.squash(item.label), 60)
+        let url = nako_agent.text.trim(item.url)
+        let kind = nako_agent.text.trim(item.kind ?? "link")
+        if kind != "pr" && kind != "preview" && kind != "branch" { kind = "link" }
+        if label == "" || !(url.starts_with("http://") || url.starts_with("https://")) { fail refuse("Each link needs a label and http(s) url") }
+        out.push(AttachedLink { label, url, kind })
+    }
+    out
+}
+
+pub fn set_thread_note(chat: str, change: ThreadMetaUpdate) -> ThreadNote needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let row = sql"SELECT chat, task_state, summary, links_json FROM chat_thread_meta WHERE chat = $chat".query_opt<NoteRow>()?
+    let note = match row { .Some(found) => note_of(found), .None => ThreadNote { task_state: .None, summary: "", links: [] } }
+    match change.task_state { .Set(raw) => { note.task_state = thread_state(raw)? }, .Clear => { note.task_state = .None }, .Unchanged => {} }
+    match change.summary { .Set(raw) => { note.summary = nako_agent.text.head_chars(nako_agent.text.squash(raw), 280) }, .Clear => { note.summary = "" }, .Unchanged => {} }
+    match change.links { .Set(items) => { note.links = thread_links(items)? }, .Clear => { note.links = [] }, .Unchanged => {} }
+    if note.task_state.is_none() && note.summary == "" && note.links.len() == 0 {
+        let _ = sql"DELETE FROM chat_thread_meta WHERE chat = $chat".exec()?
+        return note
+    }
+    let links = std.json.encode(note.links)
+    let _ = sql"INSERT INTO chat_thread_meta(chat, task_state, summary, links_json, updated_at) VALUES($chat, ${note.task_state}, ${note.summary}, $links, ${nako_agent.db.now()}) ON CONFLICT(chat) DO UPDATE SET task_state = excluded.task_state, summary = excluded.summary, links_json = excluded.links_json, updated_at = excluded.updated_at".exec()?
+    note
+}

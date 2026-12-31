@@ -1,0 +1,29 @@
+namespace nako_server
+
+priv service OriginCheck {
+    fn trusted(id: str) fails { nako_gateway.Refused, sql.Error };
+    fn private_reply(message: Inbound) -> bool fails { Refused, nako_gateway.Refused, sql.Error };
+}
+
+pub layer OriginCheck.Saved: OriginCheck needs { sql.Db } {
+    fn trusted(id: str) fails { nako_gateway.Refused, sql.Error } { nako_gateway.assert_trusted_origin(id, .Work)? }
+    fn private_reply(message: Inbound) -> bool fails { Refused, nako_gateway.Refused, sql.Error } {
+        let row = nako_agent.db.get_session(message.session)? ?? fail refuse("No chat with that id")
+        nako_gateway.private_slack_reply(row, .Some("owner"), .Some(message.sender.clone()))?
+    }
+}
+
+priv fn allow_origin(message: Inbound) needs { OriginCheck } fails { Refused, sql.Error } {
+    if message.sender.kind == "thread" {
+        try { OriginCheck.trusted(message.sender.id ?? "")? } catch {
+            nako_gateway.Refused { why } => fail refuse(why),
+            err => fail err,
+        }
+    }
+    try {
+        if !OriginCheck.private_reply(message)? { OriginCheck.trusted(message.session)? }
+    } catch {
+        nako_gateway.Refused { .. } => fail refuse("This chat can't accept that message. Start a new Portal chat instead."),
+        err => fail err,
+    }
+}

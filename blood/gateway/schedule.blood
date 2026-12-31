@@ -1,0 +1,209 @@
+/// Cron expressions and the times they fire. Times are milliseconds since the epoch.
+namespace nako_gateway
+
+/// Allowed values as one bit each.
+pub struct CronExpression {
+    pub minutes: u64, pub hours: u64, pub days: u64, pub months: u64, pub weekdays: u64,
+    pub any_day: bool, pub any_weekday: bool,
+}
+
+priv const MONTH_NAMES: str = "jan feb mar apr may jun jul aug sep oct nov dec"
+priv const DAY_NAMES: str = "sun mon tue wed thu fri sat"
+
+priv fn name_index(names: str, name: str) -> Option<u64> { names.split(" ").find_index({ n => n == name }) }
+
+priv fn cron_value(raw: str, field: u64) -> u64 fails { Refused } {
+    let lower = std.text.lower(raw)
+    if field == 3 && name_index(MONTH_NAMES, lower) is .Some(i) { return i + 1 }
+    if field == 4 && name_index(DAY_NAMES, lower) is .Some(i) { return i }
+    if !is_digits(raw, 1, NO_LIMIT) { fail Refused { why: "\"$raw\" isn't a number" } }
+    std.num.parse_u64(raw) ?? 1_000_000
+}
+
+priv fn cron_step(raw: str) -> Option<u64> {
+    let n = std.num.parse_f64(nako_agent.text.trim(raw)) ?? return .None
+    if n < 1.0 || n > 1_000_000_000.0 || n != n.to_u64().to_f64() { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn cron_field(text: str, field: u64) -> u64 fails { Refused } {
+    let lowest: [u64; 5] = [0, 0, 1, 1, 0]
+    let highest: [u64; 5] = [59, 23, 31, 12, 7]
+    let min = lowest[field]
+    let max = highest[field]
+    let out: u64 = 0
+    for part in text.split(",") {
+        let pieces = part.split("/")
+        let range = pieces[0].clone()
+        let stepped = pieces.len() > 1
+        let step: u64 = 1
+        if stepped { step = cron_step(pieces[1]) ?? fail Refused { why: "Bad step in \"$part\"" } }
+        let lo = min
+        let hi = max
+        if range.contains("-") {
+            let ends = range.split("-")
+            lo = cron_value(ends[0], field)?
+            hi = cron_value(ends[1], field)?
+        } else if range != "*" {
+            lo = cron_value(range, field)?
+            if !stepped { hi = lo }
+        }
+        if lo < min || hi > max || lo > hi { fail Refused { why: "\"$part\" is out of range $min-$max" } }
+        let v = lo
+        while v <= hi {
+            let bit: u64 = if field == 4 && v == 7 { 0 } else { v }
+            out |= 1u64 << bit
+            v += step
+        }
+    }
+    out
+}
+
+/// Parses a standard 5-field expression: minute, hour, day of month, month, day of week.
+pub fn parse_cron(expression: str) -> CronExpression fails { Refused } {
+    let trimmed = nako_agent.text.trim(expression)
+    let text: str = match std.text.lower(trimmed) {
+        "@yearly" | "@annually" => "0 0 1 1 *",
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        _ => trimmed.clone(),
+    }
+    let f = nako_agent.text.words(text)
+    if f.len() != 5 { fail Refused { why: "A cron expression has 5 fields, got \"$expression\"" } }
+    try {
+        CronExpression {
+            minutes: cron_field(f[0], 0)?, hours: cron_field(f[1], 1)?, days: cron_field(f[2], 2)?,
+            months: cron_field(f[3], 3)?, weekdays: cron_field(f[4], 4)?,
+            any_day: f[2].starts_with("*"), any_weekday: f[4].starts_with("*"),
+        }
+    } catch { Refused { why } => fail Refused { why: "Bad cron expression \"$expression\": $why" } }
+}
+
+priv const ZONE_ROOT: str = "/usr/share/zoneinfo"
+
+/// The zone an old name links to: a line `L <zone> <old name>`.
+priv fn zone_link(name: str) -> Option<str> needs { std.sys.Fs } {
+    let links = std.sys.Fs.read_text(std.path.join(ZONE_ROOT, "tzdata.zi")) ?? return .None
+    for line in links.split("\n") {
+        if !line.starts_with("L ") { continue }
+        let parts = line.split(" ")
+        if parts.len() == 3 && parts[2] == name && time.is_valid_zone_name(parts[1]) { return .Some(parts[1].clone()) }
+    }
+    .None
+}
+
+/// A named zone, or the host's own when no name is given. Alias links are followed inside the zone folder.
+pub fn load_zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { Refused } {
+    let bad = Refused { why: "Invalid time zone: $name" }
+    let path: str = "/etc/localtime"
+    if name.len() > 0 {
+        if !time.is_valid_zone_name(name) { fail bad }
+        path = std.path.join(ZONE_ROOT, name)
+    }
+    // Some systems leave old names like US/Pacific out of the folder and only list them as links.
+    if name.len() > 0 && !(std.sys.Fs.exists(path) ?? false) { path = std.path.join(ZONE_ROOT, zone_link(name) ?? fail bad) }
+    let real = std.sys.Fs.resolve(path) ?? fail bad
+    if name.len() > 0 && !real.starts_with("$ZONE_ROOT/") { fail bad }
+    let bytes = std.sys.Fs.read(real) ?? fail bad
+    time.TimeZone.parse(bytes) ?? fail bad
+}
+
+priv struct Parts { month: u64, day: u64, hour: u64, minute: u64, weekday: u64 }
+
+priv fn parts_at(ms: i64, zone: time.TimeZone) -> Parts {
+    let secs = std.i64.div_floor(ms, 1000)
+    let local = secs + zone.offset_at(secs).offset_secs.to_i64()
+    let days = std.i64.div_floor(local, 86_400)
+    let rest = (local - days * 86_400).to_u64()
+    let d = std.time.civil_from_days(days)
+    // 1970-01-01 was a Thursday.
+    let weekday = (days + 4) - std.i64.div_floor(days + 4, 7) * 7
+    Parts { month: d.month.to_u64(), day: d.day.to_u64(), hour: rest / 3600, minute: rest / 60 % 60, weekday: weekday.to_u64() }
+}
+
+priv fn has_bit(set: u64, bit: u64) -> bool { (set >> bit) & 1 == 1 }
+
+priv fn day_matches(c: CronExpression, p: Parts) -> bool {
+    let dom = has_bit(c.days, p.day)
+    let dow = has_bit(c.weekdays, p.weekday)
+    if !c.any_day && !c.any_weekday { dom || dow } else { dom && dow }
+}
+
+pub fn cron_matches(c: CronExpression, ms: i64, zone: time.TimeZone) -> bool {
+    let p = parts_at(ms, zone)
+    has_bit(c.minutes, p.minute) && has_bit(c.hours, p.hour) && has_bit(c.months, p.month) && day_matches(c, p)
+}
+
+/// The first minute strictly after `after` that the expression fires in, within five years.
+pub fn next_cron_time(c: CronExpression, after: i64, zone: time.TimeZone) -> i64 fails { Refused } {
+    let ms = std.i64.div_floor(after, 60_000) * 60_000 + 60_000
+    let limit = after + 5 * 366 * 24 * 3_600_000
+    while ms <= limit {
+        let p = parts_at(ms, zone)
+        let skip: i64 = 1
+        if !has_bit(c.months, p.month) || !day_matches(c, p) {
+            // Stop an hour short of midnight, in case the clocks change today.
+            skip = std.num.max(1, (23 - p.hour).to_i64() * 60 + (60 - p.minute).to_i64() - 60)
+        } else if !has_bit(c.hours, p.hour) {
+            skip = (60 - p.minute).to_i64()
+        } else if has_bit(c.minutes, p.minute) { return ms }
+        ms += skip * 60_000
+    }
+    fail Refused { why: "That cron expression never fires" }
+}
+
+/// `Date.toISOString()` with `+00:00` for the zone.
+pub fn iso_time(ms: i64) -> str {
+    let secs = std.i64.div_floor(ms, 1000)
+    let days = std.i64.div_floor(secs, 86_400)
+    let rest = (secs - days * 86_400).to_u64()
+    let d = std.time.civil_from_days(days)
+    let out: str = ""
+    let date: [(u64, u64); 7] = [(d.year.to_u64(), 4), (d.month.to_u64(), 2), (d.day.to_u64(), 2), (rest / 3600, 2), (rest / 60 % 60, 2), (rest % 60, 2), ((ms - secs * 1000).to_u64(), 3)]
+    let after: [str; 7] = ["-", "-", "T", ":", ":", ".", "+00:00"]
+    for i in 0..7 {
+        let digits = "${date[i].0}"
+        out.push("0".repeat(if digits.len() < date[i].1 { date[i].1 - digits.len() } else { 0 }))
+        out.push(digits)
+        out.push(after[i])
+    }
+    out
+}
+
+/// `Date.parse` for ISO dates: a date alone is UTC, and a time without an offset is in `zone`.
+pub fn parse_time(raw: str, zone: time.TimeZone) -> Option<i64> {
+    let text = nako_agent.text.trim(raw)
+    if !text_matches("[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\\.[0-9]+)?)?(?:Z|z|[+-][0-9]{2}:?[0-9]{2})?)?", text) { return .None }
+    let day: str = text[0..10].clone()
+    if text.len() == 10 { return time_ms("${day}T00:00:00Z") }
+    let clock: str = text[11..16].clone()
+    let rest: str = text[16..text.len()].clone()
+    let seconds: str = ":00"
+    if rest.starts_with(":") {
+        let end = rest.find("Z") ?? rest.find("z") ?? rest.find("+") ?? rest.find("-") ?? rest.len()
+        seconds = rest[0..end].clone()
+        let tail: str = rest[end..rest.len()].clone()
+        rest = move tail
+    }
+    if rest.len() > 0 {
+        if rest.len() == 5 { rest = "${rest[0..3]}:${rest[3..5]}" }
+        return time_ms("${day}T$clock$seconds${std.text.upper(rest)}")
+    }
+    let local = time_ms("${day}T$clock${seconds}Z") ?? return .None
+    let offset = match zone.resolve_local(std.i64.div_floor(local, 1000)) {
+        .Unique(z) => z.offset_secs,
+        .Ambiguous { earlier, .. } => earlier.offset_secs,
+        .Gap { before, .. } => before.offset_secs,
+    }
+    .Some(local - offset.to_i64() * 1000)
+}
+
+/// Blood's own reader only covers 1677 to 2262. The calendar repeats every 400 years, so the year is moved into that range and back.
+priv fn time_ms(rfc: str) -> Option<i64> {
+    if rfc.len() < 4 || !is_digits(rfc[0..4], 4, 4) { return .None }
+    let year = std.num.parse_i64(rfc[0..4]) ?? return .None
+    let cycles = std.i64.div_floor(year - 1700, 400)
+    let t = std.time.parse_rfc3339("${year - cycles * 400}${rfc[4..rfc.len()]}") ?? return .None
+    .Some(std.i64.div_floor(t.ns, 1_000_000) + cycles * 146_097 * 86_400_000)
+}

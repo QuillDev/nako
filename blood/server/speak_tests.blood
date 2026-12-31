@@ -1,0 +1,18 @@
+namespace nako_server
+
+test "code, tags, tables, links and marks aren't read aloud" {
+    let rules = SpeechRules.compile()?
+    assert speakable(rules, "Hi **there**\n```ts\ncode()\n```\nMEDIA:/tmp/a.png\n<signoff>done</signoff>")? == "Hi there"
+    assert speakable(rules, "# Top\n\n- one [two](http://x.y/z) <https://a.b/c>.\n| a | b |\n  2) three\n \u{a0}\nsee https://q.r, ok `x` é")? == "Top\n\none two .\n\nthree\n\nsee , ok x é"
+    assert speakable(rules, "```\nnever closed")? == ""
+}
+
+test "long text is cut between sentences, and a word too long for a piece is cut inside" {
+    assert speech_pieces("One. Two. Three.", 10) == ["One. Two.", "Three."]
+    assert speech_pieces("a bbbbbbbbbbbb", 5) == ["a", "bbbb", "bbbbb", "bbb"]
+    assert speech_pieces("One.\n\nTwo two. Three", 9) == ["One.", "Two two.", "Three"]
+}
+
+test "a clip has the name the TypeScript server gives it" {
+    assert clip_name("elevenlabs", "v1", "m", "Hi \"é\"\n\n\u{2028}😀\u{7f}/\u{1}") == "6d4dd1c33c45fb9c75556dfaee132c43b694aa8f11da95ba3602958c2a05c031"
+}

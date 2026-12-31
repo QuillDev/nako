@@ -1,0 +1,45 @@
+/// Search words for FTS5.
+namespace nako_agent.text
+
+priv fn is_operator(s: str) -> bool { s == "OR" || s == "AND" || s == "NOT" }
+
+/// A query as FTS5 wants it: every word or quoted phrase in quotes, so only uppercase operators between two words count.
+pub fn fts_match(query: str) -> str {
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < query.len() {
+        let rest = query[at..].clone()
+        let from = at + rest.len() - trim_start(rest).len()
+        if from >= query.len() { break }
+        let close = if query.byte(from) == '"' { query.find_from("\"", from + 1) ?? 0 } else { 0 }
+        let end = from
+        if close > from + 1 { end = close + 1 } else {
+            for c in query[from..].chars() {
+                if is_space(c) { break }
+                end += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 }
+            }
+        }
+        words.push(query[from..end].clone())
+        at = end
+    }
+    let out: Vec<str> = []
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        let quoted = word.len() >= 2 && word.starts_with("\"") && word.ends_with("\"")
+        let from: u64 = 0
+        let to = word.len()
+        if quoted { from = 1; to -= 1 } else {
+            while from < to && word.byte(from) == '"' { from += 1 }
+            while to > from && word.byte(to - 1) == '"' { to -= 1 }
+        }
+        let raw = trim(word[from..to])
+        if raw == "" { continue }
+        if !quoted && is_operator(raw) {
+            if out.len() > 0 && i + 1 < words.len() && !is_operator(out[out.len() - 1]) { out.push(raw) }
+            continue
+        }
+        out.push("\"${raw.replace("\"", "\"\"")}\"")
+    }
+    while out.len() > 0 && is_operator(out[out.len() - 1]) { out.truncate(out.len() - 1) }
+    std.text.join(out, " ")
+}

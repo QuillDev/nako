@@ -1,0 +1,255 @@
+/// The `web_search` and `web_extract` tools.
+namespace nako_agent.tools
+
+priv const BROWSER: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+
+priv struct SearchTrouble { why: str }
+
+/// A key from the home's `.env`, or else from the server's own environment.
+priv fn web_setting(root_home: str, name: str) -> str needs { std.sys.Fs, ToolState } {
+    let found = env_var(name)
+    for pair in nako_agent.model.read_env_file(std.sys.Fs.read_text("$root_home/.env") ?? "") { if pair.0 == name { found = pair.1.clone() } }
+    found
+}
+
+/// A page's text as `Response.text()` reads it, without the mark some files start with. One on this machine may also be UTF-16.
+priv fn reply_text(r: LinkReply) -> str {
+    if r.near && r.body.len() > 2 && r.body[0] == 0xff && r.body[1] == 0xfe { return utf16_text(r.body) }
+    let body = std.text.from_utf8_lossy(r.body)
+    if body.starts_with("\u{feff}") { body[3..].clone() } else { body }
+}
+
+priv fn utf16_text(b: Vec<u8>) -> str {
+    let out = ""
+    let half: u32 = 0
+    for i in 1..b.len() / 2 {
+        let c = b[i * 2].to_u32() + b[i * 2 + 1].to_u32() * 256
+        let low = c >= 0xdc00 && c < 0xe000
+        if half != 0 { out.push_scalar(if low { 0x1_0000 + (half - 0xd800) * 0x400 + (c - 0xdc00) } else { 0xfffd }) }
+        let joined = half != 0 && low
+        half = 0
+        if joined { continue }
+        if c >= 0xd800 && c < 0xdc00 { half = c } else { out.push_scalar(if low { 0xfffd } else { c }) }
+    }
+    if half != 0 { out.push_scalar(0xfffd) }
+    out
+}
+
+priv fn ask_search(name: str, ask: LinkAsk, ctx: ToolContext) -> str needs { HostTools } fails { SearchTrouble } {
+    let got = HostTools.open([ask.clone()], ctx.turn)[0].clone()
+    if got.problem != "" { fail SearchTrouble { why: got.problem.clone() } }
+    if got.status < 200 || got.status > 299 { fail SearchTrouble { why: "$name search failed: HTTP ${got.status}" } }
+    reply_text(got)
+}
+
+/// The results in a search service's JSON. `about` names the field with the snippet.
+priv fn json_results(raw: str, name: str, about: str, tagged: bool) -> Vec<std.json.Value> fails { SearchTrouble } {
+    let bad = SearchTrouble { why: "$name search gave an answer that couldn't be read" }
+    let body = std.json.Value.parse(raw) ?? fail bad
+    let list = (if name == "Brave" { body.get("web") ?? .Null } else { body }).get("results") ?? std.json.Value.Null
+    if !list.is_array() && !list.is_null() { fail bad }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let r = list.at(i) ?? std.json.Value.Null
+        let title = arg_opt(r, "title") ?? fail bad
+        let snippet = arg_text(r, about)
+        out.push(if tagged { search_result(arg_text(r, "url"), strip_tags(title), strip_tags(snippet)) } else { search_result(arg_text(r, "url"), title, snippet) })
+    }
+    out
+}
+
+priv fn search_result(url: str, title: str, about: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("url", text(url))
+    o.push("title", text(title))
+    o.push("description", text(about))
+    o.finish()
+}
+
+/// What group 1 of the first match holds.
+priv fn part(pattern: str, body: str, group: u64) -> Option<str> {
+    let m = regex.Matcher.compile("(?i)$pattern", regex.CompileOptions { budget: .Runtime }) ?? return .None
+    (m.captures(body) ?? return .None).text(body, group)
+}
+
+pub fn duckduckgo_results(html: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let split = regex.Matcher.compile(r#"(?i)<div[^>]+class="[^"]*\bresult\b[^"]*""#, regex.CompileOptions { budget: .Runtime }) ?? return out
+    let starts: Vec<regex.Span> = []
+    let at: u64 = 0
+    while split.find_bytes_at(std.bytes.of_str(html), at) is .Some(hit) { starts.push(hit); at = hit.hi }
+    for i in 0..starts.len() {
+        let block = html[starts[i].hi..if i + 1 < starts.len() { starts[i + 1].lo } else { html.len() }].clone()
+        let anchor = r#"<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
+        let url = decode_entities(part(anchor, block, 1) ?? continue)
+        if part("[?&]uddg=([^&]+)", url, 1) is .Some(target) { let plain = ""; std.enc.push_percent_decode_lossy(mut plain, target); url = plain }
+        if url.starts_with("//") { url = "https:$url" }
+        if url.contains("duckduckgo.com/y.js") { continue }
+        let about = part(r#"class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</(a|div|td)>"#, block, 1) ?? ""
+        out.push(search_result(url, strip_tags(part(anchor, block, 2) ?? ""), strip_tags(about)))
+    }
+    out
+}
+
+/// Asks one service. Only that service is sent its key.
+priv fn search_with(provider: str, key: str, query: str, limit: i64, ctx: ToolContext) -> Vec<std.json.Value> needs { HostTools } fails { SearchTrouble } {
+    let q = ""
+    if provider == "searxng" { std.url.encode_form(mut q, query) } else { std.url.encode_component(mut q, query) }
+    let json: Vec<(str, str)> = [("accept", "application/json")]
+    match provider {
+        "brave" => json_results(ask_search("Brave", LinkAsk { url: "https://api.search.brave.com/res/v1/web/search?q=$q&count=$limit", headers: json, keys: [("x-subscription-token", key.clone())] }, ctx)?, "Brave", "description", true)?,
+        "tavily" => {
+            let o = std.json.object()
+            o.push("query", text(query))
+            o.push("max_results", int(limit))
+            json_results(ask_search("Tavily", LinkAsk { url: "https://api.tavily.com/search", keys: [("authorization", "Bearer $key")], body: o.finish().encode() }, ctx)?, "Tavily", "content", false)?
+        }
+        "searxng" => {
+            let at = std.url.resolve(key, "/search?q=$q&format=json") ?? fail SearchTrouble { why: "SEARXNG_URL isn't a valid address" }
+            json_results(ask_search("SearXNG", LinkAsk { url: at.href(), headers: json }, ctx)?, "SearXNG", "content", false)?
+        }
+        _ => duckduckgo_results(ask_search("DuckDuckGo", LinkAsk { url: "https://html.duckduckgo.com/html/?q=$q", headers: [("user-agent", BROWSER.clone())] }, ctx)?),
+    }
+}
+
+/// Tries each service that has a key, and DuckDuckGo last.
+priv fn web_search(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, ToolState, HostTools } {
+    let limit = arg_int(args, "limit")
+    let problems: Vec<str> = []
+    for p in [("brave", "BRAVE_API_KEY"), ("tavily", "TAVILY_API_KEY"), ("searxng", "SEARXNG_URL"), ("duckduckgo", "")] {
+        let key = if p.1 == "" { "" } else { web_setting(ctx.root_home, p.1) }
+        if key == "" && p.1 != "" { continue }
+        let found = try { search_with(p.0, key, arg_text(args, "query"), limit, ctx)? } catch { SearchTrouble { why } => { problems.push("${p.0}: $why"); continue } }
+        let web: buf<std.json.Value> = std.buf.new()
+        for r in found { if web.len().to_i64() < limit { web.push(r.clone()) } }
+        let data = std.json.object()
+        data.push("web", .List { items: move web })
+        let o = std.json.object()
+        o.push("provider", text(p.0))
+        o.push("data", data.finish())
+        return o.finish()
+    }
+    error("Every search provider failed. ${std.text.join(problems, "; ")}")
+}
+
+priv fn page_result(url: str, title: str, content: str, problem: str, saved: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("url", text(url))
+    o.push("title", text(title))
+    o.push("content", text(content))
+    o.push("error", if problem == "" { .Null } else { text(problem) })
+    if saved != "" { o.push("full_text_path", text(saved)) }
+    o.finish()
+}
+
+/// The text of a PDF that was downloaded, or why it has none.
+priv fn pdf_of(body: Vec<u8>, root_home: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let path = "${scratch_dir(root_home)?}/web-${random_name()}.pdf"
+    defer { let _ = (try std.sys.Fs.remove(path)).ok() }
+    std.sys.Fs.write(path, body)?
+    pdf_text(path) ?? .Err("PDF needs pdftotext (poppler-utils)")
+}
+
+priv fn read_page(url: str, got: LinkReply, limit: u64, root_home: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    if got.problem != "" { return page_result(url, "", "", got.problem, "") }
+    if got.status < 200 || got.status > 299 { return page_result(url, "", "", "HTTP ${got.status}", "") }
+    let page = PageText { title: "", markdown: "" }
+    if got.kind.contains("pdf") || std.text.ascii_lower_str(url).ends_with(".pdf") {
+        page.markdown = match pdf_of(got.body, root_home)? { .Ok(body) => body.clone(), .Err(why) => return page_result(url, "", "", why, "") }
+    } else if got.kind == "" || got.kind.contains("html") { page = page_text(reply_text(got), got.url) } else { page.markdown = reply_text(got) }
+    let size = nako_agent.text.units(page.markdown)
+    if size <= limit { return page_result(url, page.title, page.markdown, "", "") }
+    let path = spill(root_home, "web-extract", page.markdown)?
+    page_result(url, page.title, head_tail(page.markdown, limit, "\n[full text ($size chars) saved to $path; page through it with read_file]"), "", path)
+}
+
+/// Whether an address is read here instead of over the network. A web page can't redirect to one.
+priv fn is_local(url: str) -> bool { url.starts_with("data:") || std.text.ascii_lower_str(url).starts_with("file:") }
+
+/// What a `file:` address on this machine holds.
+priv fn open_file(address: str) -> LinkReply needs { std.sys.Fs } {
+    let at = std.url.parse(address) ?? return link_problem("Invalid URL")
+    if at.host != "" && at.host != "localhost" { return link_problem("File URL host must be \"localhost\" or empty on linux") }
+    let raw = std.enc.percent_decode_bytes(std.bytes.of_str(at.path)) ?? return link_problem("DecodingError Failed to decode file url")
+    let path = std.text.from_utf8_lossy(raw)
+    if path.contains("\u{0}") { return link_problem("The path can't hold a null byte") }
+    if stat_of(path) is .Some(st) && st.kind is .Dir { return link_problem("Directories cannot be read like files") }
+    let body = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => return link_problem(match kind {
+            .NotFound => "ENOENT: no such file or directory, open '$path'",
+            .Denied => "EACCES: permission denied, open '$path'",
+            _ => "$kind: $path",
+        })
+    }
+    let last = path[(path.rfind("/") ?? 0) + 1..].clone()
+    let name = std.text.ascii_lower_str(last)
+    let dot = name.rfind(".") ?? 0
+    let kind = match if dot > 0 { name[dot + 1..].clone() } else { "" } { "html" | "htm" | "shtml" | "xhtml" | "xht" | "chm" => "text/html", "pdf" => "application/pdf", _ => "application/octet-stream" }
+    LinkReply { status: 200, url: "file://${at.path}", kind, body, near: true }
+}
+
+/// The type fetch gives a `data:` address. It drops what follows some common types.
+priv fn data_kind(about: str) -> str {
+    let kind = nako_agent.text.trim(about)
+    if kind.starts_with("/") { return "application/octet-stream" }
+    for plain in ["text/plain", "text/html", "text/css", "application/json", "application/octet-stream", "application/wasm"] { if kind.starts_with("$plain;") { return plain.clone() } }
+    kind
+}
+
+/// Base64 in either alphabet. Padding may only be left out after three characters.
+priv fn data_base64(body: str) -> Option<Vec<u8>> {
+    let end = body.len()
+    while end > 0 && body.byte(end - 1) == '=' { end -= 1 }
+    let pads = body.len() - end
+    let fits = match end % 4 { 0 => pads == 0, 2 => pads == 2, 3 => pads < 2, _ => false }
+    if !fits { return .None }
+    for c in body[..end].chars() { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 43 || c == 45 || c == 47 || c == 95) { return .None } }
+    let held = body[..end].clone()
+    let plain = held.replace("-", "+").replace("_", "/")
+    (try std.enc.base64_decode_vec_with(std.bytes.of_str(plain), .StandardNoPad, .Lenient)).ok()
+}
+
+/// What a `data:` address holds.
+priv fn open_data(address: str) -> LinkReply {
+    let bad = link_problem("failed to fetch the data URL")
+    let comma = (try address.find(",")).ok() ?? return bad
+    let about = address[5..comma].clone()
+    let held = ""
+    std.enc.push_percent_decode_lossy(mut held, address[comma + 1..])
+    if !about.ends_with(";base64") { return LinkReply { status: 200, url: address.clone(), kind: data_kind(about), body: data_bytes_of(address[comma + 1..]), near: true } }
+    LinkReply { status: 200, url: address.clone(), kind: data_kind(about[..about.len() - 7]), body: data_base64(held) ?? return bad, near: true }
+}
+
+/// Percent escapes undone, with broken ones kept.
+priv fn data_bytes_of(raw: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(raw)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && b[i + 1] < 128 && b[i + 2] < 128 {
+            let digits = raw[i + 1..i + 3].clone()
+            if (try std.text.from_hex(digits)).ok() is .Some(one) { out.push(one[0]); i += 3; continue }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+priv fn web_extract(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState, HostTools } fails { std.sys.IoError } {
+    let given = args.get("urls") ?? std.json.Value.Null
+    let urls: Vec<str> = []
+    for i in 0..given.len() { urls.push((given.at(i) ?? .Null).as_str() ?? "") }
+    let links: Vec<LinkAsk> = []
+    for url in urls { if !is_local(url) { links.push(LinkAsk { url: url.clone(), headers: [("user-agent", BROWSER.clone()), ("accept", "text/html,application/xhtml+xml,*/*;q=0.8")] }) } }
+    let got = if links.len() == 0 { [] } else { HostTools.open(links, ctx.turn) }
+    let taken: u64 = 0
+    let results: buf<std.json.Value> = std.buf.new()
+    for url in urls {
+        let reply = if url.starts_with("data:") { open_data(url) } else if is_local(url) { open_file(url) } else { taken += 1; got[taken - 1].clone() }
+        results.push(read_page(url, reply, arg_int(args, "char_limit").to_u64(), ctx.root_home)?)
+    }
+    let o = std.json.object()
+    o.push("results", .List { items: move results })
+    o.finish()
+}

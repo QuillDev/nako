@@ -1,0 +1,65 @@
+/// On a phone the chat list slides in from the left, over the page or, on a wide screen, beside it.
+namespace nako_desktop
+
+pub struct Drawer { pub drag: Option<DrawerDrag> = .None, pub offset: f32 = 0.0, slide: ui.motion.Track = ui.motion.Track.rest(0.0), width: f32 = 0.0, shown: bool = false, swipe: i32 = 0, over: bool = true }
+
+/// What the phone says of the last sideways swipe. `serial` counts them and `at` is in milliseconds.
+pub struct PhoneSwipe { pub serial: i32, pub phase: i32, pub dx: f32, pub at: i32 }
+
+pub fn in_drawer(s: State, w: f32) -> bool { s.on_phone && narrow(w) }
+
+/// Whether the chat list takes room beside the page, or all of it.
+pub fn side_docked(s: State, w: f32) -> bool { if narrow(w) { side_shown(s, w) && !s.on_phone } else { side_width(s, w) > 0.0 } }
+
+/// How wide the chat list is drawn.
+pub fn side_room(s: State, w: f32) -> f32 { if in_drawer(s, w) { drawer_width(w) } else if narrow(w) { w } else { side_rest(s, w) } }
+
+pub fn side_id(s: State) -> ui.Id {
+    let all = ui.Id.root().child("all")
+    (if in_drawer(s, s.window_w) { all.child("drawer") } else { all.child("root") }).child("slide").child("side")
+}
+
+/// Follows a swipe. One that starts `on_strip`, a line of tiles, slides that instead of pulling the list out. Returns whether it opened or shut the list.
+pub fn take_swipe(mut s: State, now: PhoneSwipe, on_strip: bool) -> bool {
+    if now.serial == s.drawer.swipe && s.drawer.over { return false }
+    let open = side_shown(s, s.window_w)
+    if now.serial != s.drawer.swipe {
+        let free = s.screen == .Main && s.modal is .None && s.viewer is .None && (open || !on_strip)
+        s.drawer.drag = if free { .Some(DrawerDrag.start(open, side_room(s, s.window_w), now.at)) } else { .None }
+        s.drawer.swipe = now.serial
+    }
+    s.drawer.over = now.phase != 0
+    let .Some(d) = std.mem.replace(mut s.drawer.drag, .None) else { return false }
+    if now.phase == 2 { return false }
+    d.move_to(now.dx, now.at)
+    if now.phase == 1 { return d.stays_open(now.at) != open }
+    s.drawer.drag = .Some(move d)
+    false
+}
+
+/// Moves the list to the finger, or on toward where it rests. Returns whether to draw again.
+pub fn poll_drawer(mut s: State) -> bool needs { std.sys.Clock } {
+    let w = side_room(s, s.window_w)
+    let shown = side_shown(s, s.window_w)
+    let to = if shown { w } else { 0.0 }
+    let now = std.sys.Clock.now()
+    let held: Option<f32> = if s.drawer.drag is .Some(d) && d.engaged { .Some(d.offset) } else { .None }
+    if held is .Some(x) { s.drawer.slide.snap(x) } else if s.drawer.width == 0.0 || (w != s.drawer.width && shown == s.drawer.shown) { s.drawer.slide.snap(to) } else if s.drawer.slide.target() != to { s.drawer.slide.retarget(to, .Spring(ui.motion.GLIDE.enter), now) }
+    s.drawer.width = w
+    s.drawer.shown = shown
+    let was = s.drawer.offset
+    s.drawer.offset = std.num.clamp(s.drawer.slide.sample(now).x, 0.0, w)
+    s.drawer.offset != was || s.drawer.slide.is_active(now)
+}
+
+pub fn draw_drawer(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let w = drawer_width(v.width())
+    if !in_drawer(s, v.width()) || s.drawer.offset <= 0.0 { return }
+    v.row("drawer", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5 * s.drawer.offset / w) }) }) { mut v =>
+        // The list is wider than this while it slides, and keeps to its right edge.
+        v.row("slide", ui.Box { w: .Fixed(s.drawer.offset), h: .Fill, justify: .End }) { mut v => draw_side(s, mut v) }
+        v.rect("close", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
+        if side_shown(s, v.width()) { v.on_click(.ToggleSide) }
+        v.decorative()
+    }
+}

@@ -1,0 +1,48 @@
+/// Brings what an owner's Portal worker found back to the Slack chat that started it. It goes through the database, since another server may run Slack by then.
+namespace nako_gateway
+
+priv const WORKER_RETURN: str = "worker_return:"
+
+/// The Slack session that started this worker, or none when nothing is owed there.
+priv fn slack_parent(data: AccessData, worker: str) -> Option<str> needs { AccessRows, OriginRows } fails { sql.Error, Refused } {
+    let row = OriginRows.session(data, worker)? ?? return .None
+    // A worker that was given a chat to answer in posts there itself.
+    if row.source != "portal" || !nako_agent.db.is_owners(row.account_id) || origin_from(data, row.id)? is .Some(_) { return .None }
+    let chain = handoff_chain(data, row)?
+    let first = OriginRows.first(data, chain[chain.len() - 1])? ?? return .None
+    if (first.sender_type ?? "") != "thread" { return .None }
+    let parent = OriginRows.session(data, first.sender_id ?? return .None)? ?? return .None
+    if parent.source != "slack" { return .None }
+    trusted_from(data, row.id, .Work)?
+    .Some(parent.id.clone())
+}
+
+/// Saves a finished worker's answer for the Slack chat that started it.
+pub fn return_to_slack(worker: str, outcome: str, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if text.len() == 0 { return }
+    let parent = provide { OriginRows.Db, AccessRows.Db } { slack_parent(AccessData {}, worker)? } ?? return
+    nako_agent.db.set_kv("$WORKER_RETURN$worker:${std.sys.Clock.now()}", json_object(["worker", "session", "text"], [json_str(worker), json_str(parent), json_str(findings_text(worker, outcome, text))]).encode())?
+}
+
+/// A turn in the owner's Slack chat that answers with what the worker found. `row` is the chat as the owner's.
+priv fn returned_work(count: u64, row: nako_agent.db.Session, worker: str, text: str) -> SlackNext {
+    let chat: str = (row.chat_id ?? "").clone()
+    let parts = match parse_slack_chat(chat) { .Some(at) => at.base.split(":"), .None => [] }
+    let thread: Option<str> = if parts.len() > 1 { .Some(parts[1].clone()) } else { .None }
+    SlackNext { id: "work-$count", session: row.id.clone(), from: worker.clone(), text: text.clone(), user: (row.user_id ?? "").clone(), chat, thread }
+}
+
+/// Queues saved answers for their chats. Each waits there until its chat is free.
+priv fn take_returns(mut all: SlackTurns) needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let now = std.sys.Clock.now()
+    if !looks_again(all.returns_checked, now, true) { return }
+    all.returns_checked = std.num.max<u64>(now, 1)
+    for kept in nako_agent.db.kv_with_prefix(WORKER_RETURN)? {
+        let saved = parse_json(kept.value) ?? std.json.Value.Null
+        let found = nako_agent.db.live_session(json_text(saved, "session") ?? "")?
+        nako_agent.db.delete_kv(kept.key)?
+        let .Some(row) = found else { std.sys.Stdio.eprintln("workers: the chat a worker answers is gone"); continue }
+        all.count += 1
+        all.queue.push(returned_work(all.count, for_person(row, get_config()?.my_account("slack") ?? ""), json_text(saved, "worker") ?? "", json_text(saved, "text") ?? ""))
+    }
+}

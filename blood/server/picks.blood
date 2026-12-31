@@ -1,0 +1,119 @@
+/// Saved model presets and favorites, one list of each per account.
+namespace nako_server
+
+priv const PICKS_MAX: u64 = 100
+
+@derive(std.Json)
+priv struct ModelRoute {
+    provider: str, model: str,
+    @std.Json(omit_empty: true) effort: Option<str>,
+    @std.Json(omit_empty: true) speed: Option<str>,
+}
+
+@derive(std.Json)
+priv struct SavePreset { id: str, name: str, icon: Option<str>, instructions: Option<str>, pick: ModelRoute }
+
+@derive(std.Json)
+priv struct TunedRoute { provider: str, model: str, effort: str, speed: str }
+
+@derive(std.Json)
+priv struct ModelPreset { id: str, name: str, icon: str, pick: TunedRoute, @std.Json(omit_empty: true) instructions: Option<str> }
+
+@derive(std.Json)
+priv struct ModelPicks { presets: Vec<std.json.Value>, favorites: Vec<std.json.Value> }
+
+priv fn picks_key(kind: str, account: str) -> str {
+    if account == "default" { "portal:model_$kind" } else { "member:$account:portal:model_$kind" }
+}
+
+priv fn saved_picks(kind: str, account: str) -> Vec<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    std.json.decode<Vec<std.json.Value>>(nako_agent.db.get_kv(picks_key(kind, account))? ?? "[]") ?? []
+}
+
+priv fn model_picks(account: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    json_reply(ModelPicks { presets: saved_picks("presets", account)?, favorites: saved_picks("favorites", account)? })
+}
+
+priv fn pick_text(value: str, field: str, most: u64, required: bool) -> str fails { Refused } {
+    if nako_agent.text.count_chars(value) > most || (required && nako_agent.text.is_blank(value)) { fail refuse("A model pick needs a $field") }
+    value.clone()
+}
+
+/// These fields may be left out, but not null.
+pub fn refuse_null(v: std.json.Value, keys: [str], message: str) fails { Refused } {
+    for key in keys { if v.get_view(key) is .Some(.Null) { fail refuse(message) } }
+}
+
+priv fn as_value<T: std.Json>(x: T) -> std.json.Value { std.json.decode<std.json.Value>(std.json.encode(x)) ?? std.json.Value.Null }
+
+/// A member can only save a model that their own providers offer.
+priv fn check_member_pick(site: Site, account: str, pick: ModelRoute) needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused } {
+    if account != "default" { let _ = member_options(site, account, pick.provider, pick.model)? }
+}
+
+priv fn save_preset(req: http.Request, site: Site, account: str) needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let wrong = "A preset needs a name and a model"
+    let given = read_body<SavePreset>(req, wrong)?
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong)
+    refuse_null(raw, ["icon", "instructions"], wrong)?
+    refuse_null(raw.get("pick") ?? .Null, ["effort", "speed"], wrong)?
+    check_member_pick(site, account, given.pick)?
+    let name = nako_agent.text.trim(pick_text(given.name, "name", 40, true)?)
+    let id = pick_text(given.id, "id", 64, true)?
+    let icon = pick_text(given.icon ?? "", "icon", 32, false)?
+    let pick = TunedRoute {
+        provider: pick_text(given.pick.provider, "provider", 200, true)?, model: pick_text(given.pick.model, "model", 200, true)?,
+        effort: pick_text(given.pick.effort ?? "", "effort", 40, false)?, speed: pick_text(given.pick.speed ?? "", "speed", 40, false)?,
+    }
+    let instructions: Option<str> = match given.instructions { .Some(text) => .Some(pick_text(text, "instructions", 16_000, false)?), .None => .None }
+    let preset = as_value(ModelPreset { id: id.clone(), name, icon, pick, instructions })
+    let presets = saved_picks("presets", account)?
+    let at = presets.find_index({ p => text_field(p, "id") == id })
+    if at is .Some(i) { presets[i] = preset } else {
+        if presets.len() >= PICKS_MAX { fail refuse("Keep it to 100 presets") }
+        presets.push(preset)
+    }
+    nako_agent.db.set_kv(picks_key("presets", account), std.json.encode(presets))?
+}
+
+priv fn toggle_favorite(req: http.Request, site: Site, account: str) needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let wrong = "A model pick needs a provider and model"
+    let given = read_body<ModelRoute>(req, wrong)?
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong)
+    refuse_null(raw, ["effort", "speed"], wrong)?
+    let route = ModelRoute { provider: pick_text(given.provider, "provider", 200, true)?, model: pick_text(given.model, "model", 200, true)?, effort: .None, speed: .None }
+    if given.effort is .Some(effort) {
+        route.effort = .Some(pick_text(effort, "effort", 40, false)?)
+        route.speed = .Some(pick_text(given.speed ?? "", "speed", 40, false)?)
+    }
+    let wanted = as_value(route)
+    let saved = saved_picks("favorites", account)?
+    let kept = [f.clone() for f in saved if !same_route(f, wanted)]
+    if kept.len() == saved.len() {
+        if kept.len() >= PICKS_MAX { fail refuse("Keep it to 100 favorites") }
+        check_member_pick(site, account, given)?
+        kept.push(wanted)
+    }
+    nako_agent.db.set_kv(picks_key("favorites", account), std.json.encode(kept))?
+}
+
+priv fn same_route(a: std.json.Value, b: std.json.Value) -> bool {
+    for key in ["provider", "model", "effort", "speed"] {
+        if a.get_view(key).is_some() != b.get_view(key).is_some() || text_field(a, key) != text_field(b, key) { return false }
+    }
+    true
+}
+
+pub fn answer_picks(route: Route, req: http.Request, site: Site, account: str) -> http.Response needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    match route {
+        .SavePreset => save_preset(req, site, account)?,
+        .ToggleFavorite => toggle_favorite(req, site, account)?,
+        .RemovePreset => {
+            let id = path_param(req)
+            let kept = [p.clone() for p in saved_picks("presets", account)? if text_field(p, "id") != id]
+            nako_agent.db.set_kv(picks_key("presets", account), std.json.encode(kept))?
+        }
+        _ => {}
+    }
+    model_picks(account)?
+}

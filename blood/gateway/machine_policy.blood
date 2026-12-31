@@ -1,0 +1,43 @@
+/// Private chats in which Nako uses a computer someone shares. They get that computer's tools and nothing else.
+namespace nako_gateway
+
+pub fn is_machine_chat(chat: str) -> bool { chat.starts_with("machine-") }
+
+/// The system prompt. `first` is what the member's profile adds, or "".
+pub fn machine_instructions(c: Config, first: str) -> str {
+    join_filled([first.clone(), c.prompt("machine.intro"), c.prompt("machine.untrusted"), c.prompt("machine.limits"), c.prompt("machine.scope")], "\n\n")
+}
+
+priv fn machine_profile(c: Config, home: str, user: str, p: Profile) -> str needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    hide_secrets(home, join_filled([
+        c.prompt("safety.fixed"), c.prompt(if p.individual ?? false { "safety.individual_permissions" } else { "safety.default_permissions" }),
+        c.prompt("team.explicit_permissions"), c.prompt("team.allowed_work"), c.prompt("team.blocked_work"), c.prompt("team.consent"),
+        c.prompt("safety.owner_heading"), json_text(c.slack(), "profile_instructions") ?? "",
+        identity_line(c, p, "portal", user, "", false), permission_lines(c, p, user), context_line(c, p), untrusted_line(c, "person.select_work"),
+    ], "\n\n"))?
+}
+
+/// A member's turn on their own shared computer. The tools come from the server, which knows the computer.
+priv fn machine_plan(c: Config, home: str, ask: TurnAsk, who: Teammate, a: WorkAccounts) -> TurnPlan needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    if ask.continues || ask.row <= 0 { fail Refused { why: "Chat unavailable" } }
+    let user = ask.session.account_id.clone()
+    let first: str = match who.profile { .Some(p) => machine_profile(c, home, user, p)?, .None => "" }
+    if who.team_workspace && first == "" { fail Refused { why: "Workspace unavailable" } }
+    TurnPlan {
+        owner: false, adds: [], disabled: [], replaced: [], accounts: a.clone(), account_id: who.account_id.clone(), actor: "portal:$user",
+        preset: if who.team_workspace { .Some(team_preset(c, "portal") ?? fail Refused { why: "Select a shared workspace model" }) } else { .None },
+        instructions: machine_instructions(c, first), layers: [], ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
+    }
+}
+
+/// Whether a private desktop chat may go on. The owner's also may not come from anyone else.
+pub fn machine_chat_open(session: str, account: str) -> bool needs { sql.Db } {
+    try {
+        let s = nako_agent.db.get_session(session)? ?? return false
+        let owner = account == "default"
+        if s.hidden != 0 || s.archived != 0 || s.ended_at.is_some() || s.source != "portal" || (s.chat_type ?? "") != "dm" || s.account_id != account { return false }
+        if (s.user_id ?? "") != (if owner { "owner" } else { "member" }) || !is_machine_chat(s.chat_id ?? "") { return false }
+        if owner { assert_trusted_origin(session, .Work)?; if read_task_origin(session)?.is_some() { return false } }
+        true
+    } catch { _ => false }
+}

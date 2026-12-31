@@ -1,0 +1,25 @@
+namespace nako_agent.model
+
+test "a Sound receipt keeps the continuation separate from the playable file regardless of order" {
+    let reply = std.json.Value.parse(r#"{"content":[{"type":"resource_link","uri":"sediment://state","mimeType":"application/octet-stream","size":320},{"type":"resource_link","uri":"sediment://clip","mimeType":"audio/wav","size":192044},{"type":"text","text":"Task ID: example"}]}"#)?
+    let take = sound_receipt(reply)?
+    assert text_at(take.wav, "uri") == "sediment://clip"
+    assert text_at(take.state, "uri") == "sediment://state"
+}
+
+test "a pending Sound task can be checked but a rejected one cannot be polled or expose its details" {
+    let pending = sound_receipt(std.json.Value.parse(r#"{"structuredContent":{"status":"pending","task_id":"example","poll_after_seconds":14}}"#)?)?
+    assert pending.task == "example" && pending.wait == 14
+    let denied = std.json.Value.parse(r#"{"isError":true,"content":[{"type":"text","text":"moderation_blocked, private detail"}]}"#)?
+    assert (try sound_receipt(denied)) is .Err(NoSound { why }) && why == "Sound blocked this clip."
+}
+
+test "sound follows the saved order, skipping missing providers and falling back to the default" {
+    let choices: Vec<SoundProvider> = [
+        SoundProvider { id: "a", label: "A", backend: .OpenAi },
+        SoundProvider { id: "b", label: "B", backend: .OpenAi },
+    ]
+    assert pick_sound_provider(["gone", "b", "a"], choices)?.id == "b"
+    assert pick_sound_provider([], choices)?.id == "a"
+    assert pick_sound_provider(["gone"], choices)?.id == "a"
+}

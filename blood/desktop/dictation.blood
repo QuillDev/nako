@@ -1,0 +1,341 @@
+/// Dictation: records the microphone, sends it to be transcribed and puts the words in the draft.
+namespace nako_desktop
+
+/// `id` names one recording, so what a cancelled one still sends can be told apart.
+pub enum VoiceAsk {
+    Start { id: u64 }, Finish, Cancel,
+    /// Ends the recording and sends it.
+    Send(SpokenNote),
+    /// Listens for a module's phrase, or for none. It pauses while something is dictated.
+    Listen(Phrase),
+}
+
+/// A message sent while recording. `session` is empty for a new chat, and `text` was typed before.
+pub struct SpokenNote {
+    pub session: str = "", pub id: str = "", pub text: str = "", pub files: Vec<str> = [],
+    pub model: Option<ModelSelection> = .None, pub temporary: bool = false, pub voice: bool = false,
+}
+
+/// The module whose phrase to listen for, or empty, and whether she answers it out loud.
+@derive(std.Eq)
+pub struct Phrase { pub name: str = "", pub greets: bool = false }
+
+pub enum Speaking { Idle, Starting, Recording, Transcribing }
+
+pub struct Dictating {
+    pub id: u64 = 0,
+    pub phase: Speaking = .Idle,
+    pub secs: u64 = 0,
+    /// How loud it is now, from 0 to 1.
+    pub level: f32 = 0.0,
+    /// Whether that is quieter than the last level that differed.
+    pub falling: bool = false,
+    /// Whether to send the message once the words arrive, and the draft it was asked for.
+    pub send: bool = false,
+    pub draft: str = "",
+    /// How much of the sound the server has, and whether it transcribes while recording.
+    pub received: u64 = 0,
+    pub streams: bool = true,
+}
+
+/// What the server made of a recording that is still going on.
+@derive(std.Json)
+pub struct LiveWords { pub transcript: str, pub received: u64 }
+
+@derive(std.Json)
+priv struct Transcript { transcript: str }
+
+pub const RATE: u64 = 16_000
+pub const MOST_BYTES: u64 = 19_200_000
+priv const TICK_NS: u64 = 80_000_000
+priv const TRANSCRIBE_MS: u64 = 120_000
+
+/// Sound is sent on in pieces of 300 ms.
+pub const LIVE_BYTES: u64 = 9600
+
+priv enum Stopped { Finished, Cancelled, Sent(SpokenNote) }
+
+/// Gives soft speech more height without moving the -50 dB floor or the -10 dB peak.
+pub fn loudness(pcm: [u8], from: u64) -> f32 {
+    let n = (pcm.len - from) / 2
+    if n == 0 { return 0.0 }
+    let sum = 0.0
+    for i in 0..n {
+        let raw = pcm[from + i * 2].to_i64() + pcm[from + i * 2 + 1].to_i64() * 256
+        let x = (if raw > 32767 { raw - 65536 } else { raw }).to_f64() / 32768.0
+        sum += x * x
+    }
+    let mean = sum / n.to_f64()
+    if mean <= 0.00001 { return 0.0 }
+    std.f64.sqrt(std.num.min((10.0 * std.f64.log10(mean) + 50.0) / 40.0, 1.0)).to_f32()
+}
+
+/// What the owner asked for while recording, if anything.
+priv fn told_to_stop(asks: std.sync.Channel<VoiceAsk>, mut wanted: Phrase) -> Option<Stopped> {
+    match asks.try_recv() {
+        .Ok(.Listen(phrase)) => { wanted = phrase.clone(); .None },
+        .Ok(ask) => .Some(match ask { .Finish => Stopped.Finished, .Send(note) => Stopped.Sent(note.clone()), _ => Stopped.Cancelled }),
+        .Err(why) => if why is .Closed { .Some(Stopped.Cancelled) } else { .None },
+    }
+}
+
+/// Shows how long and how loud the recording is. `from` is where the sound not shown yet starts.
+priv fn show_sound(id: u64, mut pcm: std.bytes.Bytes, from: u64, news: std.sync.Channel<News>) -> u64 {
+    // Recording past the limit keeps what came before it.
+    if pcm.len() > MOST_BYTES { pcm.truncate(MOST_BYTES) }
+    let _ = news.send(News.Speaking { id, secs: pcm.len() / (RATE * 2), level: loudness(pcm.view_of(), std.num.min(from, pcm.len())) })
+    pcm.len()
+}
+
+/// Records into `pcm` until told to stop, and passes new sound on to `live`.
+priv fn record(id: u64, mut pcm: std.bytes.Bytes, live: std.sync.Shared<std.sync.Mutex<LiveSound>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mut wanted: Phrase) -> Stopped
+    needs { std.sys.Process, std.sys.Clock, nako.native.Audio, nako.native.Mobile } fails { Refused }
+{
+    let mic = try { nako.native.Recording.open(RATE)? } catch {
+        why => fail Refused { message: match why {
+            .Denied => "Allow the microphone for Nako in your device settings",
+            .Unavailable => "Dictation isn't available on this device yet.",
+            .MissingTool(tool) => "Dictation needs $tool, which isn't installed",
+            .Busy => "Could not open microphone",
+        } },
+    }
+    defer mic.close()
+    let told: u64 = 0
+    let from: u64 = 0
+    loop {
+        if told_to_stop(asks, mut wanted) is .Some(how) { return how }
+        let had = pcm.len()
+        if !mic.read(mut pcm, TICK_NS) { fail Refused { message: "The microphone stopped" } }
+        if pcm.len() == had { continue }
+        if pcm.len() <= MOST_BYTES { let new = pcm.view_of()[had..].to_vec(); live.with_mutex { mut l => l.pcm.append_cloned(new) } }
+        let now = std.sys.Clock.now()
+        if !mic.paced() && now - told < TICK_NS { continue }
+        told = now
+        from = mic.meter_from(RATE, pcm.len(), from)
+        from = show_sound(id, mut pcm, from, news)
+    }
+}
+
+pub fn wav_of(pcm: std.bytes.Bytes) -> Vec<u8> {
+    let size = (pcm.len() - pcm.len() % 2).to_u32()
+    let out = std.bytes.Bytes.with_capacity(pcm.len() + 44)
+    out.push_str("RIFF")
+    out.push_u32_le(36 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le(RATE.to_u32() * 2)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    out.push_bytes(pcm.view_of()[0..size.to_u64()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    if pcm.len() < 2 { fail Refused { message: "No speech detected" } }
+    let request = http.ClientRequest.post("${server.url}/api/dictation/transcribe").with_bytes_body(wav_of(pcm))
+        .with_timeout(http.ClientTimeout { headers_ms: TRANSCRIBE_MS, total_ms: TRANSCRIBE_MS, idle_ms: TRANSCRIBE_MS })
+    let typed = try { request.with_header("Content-Type", "audio/wav")? } catch { _ => fail Refused { message: "Can't build the request" } }
+    let said = call(server, move typed)?
+    let heard = try { std.json.decode<Transcript>(said)? } catch { std.json.Bad { .. } => fail Refused { message: "The server sent a bad reply" } }
+    if heard.transcript.trim().len() == 0 { fail Refused { message: "No speech detected" } }
+    heard.transcript.clone()
+}
+
+/// A name for a recording, unlike those this app or another gave.
+pub fn live_name(id: u64) -> str needs { std.sys.Clock } { "live-${(now_secs() * 1000.0).to_u64()}-$id-${std.sys.Clock.now()}" }
+
+/// Sends sound from `at` on and answers the words so far. `how` ends the recording: `done` for its words, `keep` before it is sent.
+pub fn send_live(server: Server, name: str, at: u64, pcm: Vec<u8>, how: str = "") -> LiveWords needs { Wire, std.sys.Clock } fails { Refused } {
+    let request = http.ClientRequest.post("${server.url}/api/dictation/live/${segment(name)}?at=$at${if how.len() > 0 { "&$how=1" } else { "" }}").with_bytes_body(pcm.clone())
+        .with_timeout(http.ClientTimeout { headers_ms: TRANSCRIBE_MS, total_ms: TRANSCRIBE_MS, idle_ms: TRANSCRIBE_MS })
+    let typed = try { request.with_header("Content-Type", "application/octet-stream")? } catch { _ => fail Refused { message: "Can't build the request" } }
+    let said = call(server, move typed)?
+    try { std.json.decode<LiveWords>(said)? } catch { std.json.Bad { .. } => fail Refused { message: "The server sent a bad reply" } }
+}
+
+/// The words at the end of a recording, or those of the whole of it when the server didn't follow along.
+pub fn last_words(server: Server, name: str, streams: bool, received: u64, pcm: std.bytes.Bytes) -> str needs { Wire, std.sys.Clock } fails { Refused } {
+    if streams && received > 0 {
+        let said = try send_live(server, name, received, pcm.view_of()[received..].to_vec(), "done")
+        if move said is .Ok(words) {
+            if words.transcript.trim().len() == 0 { fail Refused { message: "No speech detected" } }
+            return words.transcript.clone()
+        }
+    }
+    transcribe(server, pcm)?
+}
+
+/// The sound of a recording, for the line that sends it on. `over` once it ended.
+priv struct LiveSound { pcm: Vec<u8> = [], over: bool = false }
+
+/// Sends sound on while it is recorded. Answers how much the server has, and whether it follows along.
+priv fn follow_sound(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, id: u64, name: str, live: std.sync.Shared<std.sync.Mutex<LiveSound>>, news: std.sync.Channel<News>) -> (u64, bool)
+    needs { Wire, std.sys.Clock }
+{
+    let received: u64 = 0
+    loop {
+        let (new, over): (Vec<u8>, bool) = live.with_mutex { mut l => (if l.pcm.len() >= received + LIVE_BYTES && !l.over { l.pcm[received..].to_vec() } else { [] }, l.over) }
+        if over { return (received, true) }
+        if new.len() == 0 { std.sys.Clock.sleep(std.time.millis(20)); continue }
+        let said = (try send_live(server, name, received, new)).ok() ?? return (received, false)
+        received = said.received
+        tell(line, server, news, News.Words { id, now: .Some(said) })
+    }
+}
+
+/// `mic` is held while recording or listening, since two windows share the microphone. `modules` is where modules' files are kept.
+pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, modules: str, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, mic: std.sync.Mutex<bool>)
+    needs { nako.native.Mobile, Wire, std.sys.Clock, std.sys.Process, nako.native.Audio, nako_windows.C, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    let wanted = Phrase {}
+    loop {
+        let next: Option<VoiceAsk> = if wanted.name.len() > 0 { await_phrase(line, wanted, std.path.join(modules, wanted.name), asks, news, mic) } else { (try asks.recv()).ok() }
+        let .Some(ask) = next else { return }
+        if ask is .Listen(phrase) { wanted = phrase.clone() }
+        // The microphone stopped by itself before the message was sent.
+        if ask is .Send(note) { tell(line, server_on(line), news, News.NotSpoken { note: note.clone(), error: "The microphone stopped" }) }
+        let .Start { id } = ask else { continue }
+        let server = server_on(line)
+        let pcm = std.bytes.Bytes.new()
+        let item = try {
+            let name = live_name(id)
+            let live = std.sync.Shared.new_mutex(LiveSound {})
+            defer std.sync.Shared.release_mutex(move live)
+            let (ended, received, streams) = scope {
+                let sender = fork { provide { Wire.Direct } { follow_sound(line, server, id, name, live, news) } }
+                let how = mic.with { mut _held => try record(id, mut pcm, live, asks, news, mut wanted) }
+                live.with_mutex { mut l => l.over = true }
+                let (received, streams) = sender.join_ok()
+                (how, received, streams)
+            }
+            let how = match move ended { .Ok(how) => how, .Err(Refused { message, status }) => fail Refused { message, status } }
+            if how is .Cancelled { continue }
+            if how is .Sent(note) {
+                let kept = streams && received > 0 && (try send_live(server, name, received, pcm.view_of()[received..].to_vec(), "keep")).is_ok()
+                News.Recorded { note: note.clone(), wav: wav_of(pcm), live: if kept { name } else { "" } }
+            } else { News.Heard { id, text: last_words(server, name, streams, received, pcm)? } }
+        } catch {
+            Refused { message } => News.NotHeard { id, error: message },
+        }
+        tell(line, server, news, move item)
+    }
+}
+
+pub fn dictation_ready(s: State) -> bool { s.dictation is .Some(d) && d.enabled && d.available }
+
+pub fn dictation_preparing(s: State) -> bool {
+    s.dictation is .Some(d) && (d.status == "downloading" || d.status == "verifying" || d.status == "loading")
+}
+
+pub fn start_dictation(mut s: State) {
+    if !(s.speech.phase is .Idle) || !dictation_ready(s) || dictation_preparing(s) { return }
+    s.error = ""
+    s.speech = Dictating { id: s.speech.id + 1, phase: .Starting }
+    s.voice_asks.push(.Start { id: s.speech.id })
+}
+
+pub fn finish_dictation(mut s: State, send: bool) {
+    if !(s.speech.phase is .Recording) { return }
+    s.speech.phase = .Transcribing
+    s.speech.send = send
+    s.speech.draft = s.draft.clone()
+    s.voice_asks.push(.Finish)
+}
+
+/// Whether the server can turn a recording into the message, so nothing waits for the words here.
+pub fn sends_sound(s: State) -> bool { is_owner(s) && s.replying.len() == 0 && !needs_model(s) }
+
+/// Sends what was recorded, with what was typed before it, and frees the message box.
+pub fn send_recording(mut s: State) needs { std.sys.Clock } {
+    if !(s.speech.phase is .Recording) { return }
+    s.speech = Dictating { id: s.speech.id }
+    let to = answering(s)
+    let note = SpokenNote { session: to.clone(), id: new_send_id(mut s), text: s.draft.trim(), files: std.mem.replace(mut s.attached, []), voice: if to.len() == 0 { is_own(s) } else { s.beside && to == s.own } }
+    set_draft(mut s, "")
+    s.attached_from = 0
+    s.to_end = true
+    if to.len() == 0 {
+        s.loading = true
+        s.opening_spoken = note.id.clone()
+        note.model = std.mem.replace(mut s.new_model, .None)
+        note.temporary = std.mem.replace(mut s.new_temporary, false)
+    }
+    s.outbox.push(Outgoing { session: to, id: note.id.clone(), text: note.text.clone(), at: now_secs(), files: note.files.clone(), spoken: true })
+    s.stale = true
+    s.voice_asks.push(.Send(note))
+}
+
+/// Stops listening, and ignores whatever the recording still sends.
+pub fn cancel_dictation(mut s: State) {
+    if s.speech.phase is .Starting || s.speech.phase is .Recording { s.voice_asks.push(.Cancel) }
+    s.edit.ops.push(.Mark(""))
+    s.speech = Dictating { id: s.speech.id }
+}
+
+/// Shows the words so far in the message box. They aren't part of the draft yet.
+pub fn show_words(mut s: State, now: Option<LiveWords>) {
+    let .Some(said) = now else { s.speech.streams = false; return }
+    s.speech.received = said.received
+    if !(s.speech.phase is .Recording) || said.transcript.len() == 0 { return }
+    s.edit.ops.push(.Mark("${if s.draft.len() > 0 && !s.draft.ends_with(" ") && !s.draft.ends_with("\n") { " " } else { "" }}${said.transcript}"))
+}
+
+/// Adds the words to the draft. Returns whether the message should go out now.
+pub fn take_words(mut s: State, text: str) -> bool {
+    let send = s.speech.send && s.speech.draft == s.draft
+    s.speech = Dictating { id: s.speech.id }
+    set_draft(mut s, "${s.draft}${if s.draft.len() > 0 && !s.draft.ends_with(" ") && !s.draft.ends_with("\n") { " " } else { "" }}${text.trim()}")
+    send
+}
+
+pub fn draw_recording(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.row("recording", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v => recording_row(s, mut v) }
+}
+
+priv fn recording_row(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    icon_button(s, mut v, "cancel", "close", "Cancel dictation", .CancelDictation)
+    dot_in(mut v, "dot", DANGER, 7.0)
+    let rest = s.speech.secs % 60
+    words_in(mut v, "time", "${s.speech.secs / 60}:${if rest < 10 { "0" } else { "" }}$rest", 11.0, SANS_MEDIUM, TEXT)
+    draw_voice_bars(mut v, s.speech.level, s.speech.falling, MUTED)
+}
+
+/// Bars that move with a voice at `level`, from 0 to 1.
+pub fn draw_voice_bars(mut v: ui.View<Msg>, level: f32, falling: bool, rgb: u32) needs { Theme } {
+    v.row("wave", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 2.0, align: .Center }) { mut v =>
+        let heights: [f32; 18] = [4.0, 9.0, 5.0, 16.0, 26.0, 12.0, 21.0, 7.0, 4.0, 5.0, 12.0, 19.0, 28.0, 16.0, 7.0, 14.0, 5.0, 4.0]
+        // Quick to rise and slower to fall.
+        let motion = ui.motion.Spring { duration: if falling { 0.3 } else { 0.1 }, bounce: 0.0 }
+        for i in 0..18u64 {
+            v.rect("bar-$i", ui.Box { w: .Fixed(2.0), h: .Fixed(2.0 + (level * heights[i]).round()), style: v.style(ui.Style { bg: ink(rgb), radius: 1.0, transition: .Curve(motion) }) })
+            v.spring_size()
+        }
+    }
+}
+
+priv fn round_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, bg: Option<ui.Color>, hover: Option<ui.Color>, opacity: f32, move msg: Option<Msg>) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 15.0, bg, hover_bg: hover }) }) { mut v =>
+        if move msg is .Some(m) { v.on_click(m); v.describe(0, label) }
+        if s.speech.phase is .Recording { white_icon(s, mut v, "icon", icon, 15.0) } else { icon_in(s, mut v, "icon", icon, 15.0, opacity) }
+    }
+}
+
+/// The microphone button, or the button that ends a recording.
+pub fn draw_microphone(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !dictation_ready(s) { return }
+    match s.speech.phase {
+        .Recording => round_button(s, mut v, "words", "check", "Transcribe to draft", ink(PRIMARY), lit_button(PRIMARY), 1.0, .Some(Msg.FinishDictation)),
+        .Idle => {
+            let ready = s.linked && s.me.connected && !dictation_preparing(s)
+            round_button(s, mut v, "mic", if dictation_preparing(s) { "loader" } else { "mic" }, "Dictate", .None, if ready { veil(0.06) } else { .None }, if ready { 0.6 } else { 0.35 }, if ready { Option<Msg>.Some(Msg.StartDictation) } else { Option<Msg>.None })
+        },
+        _ => round_button(s, mut v, "busy", "loader", "", ink(SECOND), ink(SECOND), 0.6, Option<Msg>.None),
+    }
+}

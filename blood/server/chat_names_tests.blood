@@ -1,0 +1,53 @@
+/// Which chat a naming belongs to, and that it ends with the chat's first turn however that turn ends.
+namespace nako_server
+
+priv fn example_session(id: str, source: str, chat: str) -> nako_agent.db.Session {
+    nako_agent.db.Session {
+        id: id.clone(), source: source.clone(), user_id: .None, chat_id: .Some(chat.clone()), chat_type: .None, thread_id: .None, display_name: .None, model: .None, provider: .None, system_prompt: .None,
+        parent_session_id: .None, started_at: 0.0, ended_at: .None, end_reason: .None, message_count: 0, tool_call_count: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        reasoning_tokens: 0, cwd: .None, title: .None, last_activity_at: .None, last_activity_description: .None, git_branch: .None, account_id: "default", archived: 0, auto_archived: 0, pinned: 0, hidden: 0,
+        temporary: 0, snoozed_until: .None, woke_at: .None,
+    }
+}
+
+priv fn naming_for(account: str, chat: Option<str>, key: str) -> Naming {
+    let row = nako_agent.db.Session { account_id: account.clone(), chat_id: chat.clone(), ..example_session("first", "portal", "") }
+    Naming { rules: "", key: key.clone(), session: row, said: "hi", routes: [] }
+}
+
+test "deleting a chat stops only its own naming, not one with the same id in another account, and none when it has no id" {
+    let owner = naming_for("default", .Some("topic"), "k1")
+    let bare = naming_for("default", .None, "k3")
+    let names: Vec<Naming> = [owner.clone(), naming_for("default", .Some("plan"), "k2"), bare.clone()]
+    assert drop_names(mut names, .Some(bare.session)).len() == 0
+    assert drop_names(mut names, .Some(naming_for("ann", .Some("topic"), "").session)).len() == 0
+    assert names.len() == 3 && drop_names(mut names, .Some(owner.session)) == ["k1"]
+    assert drop_names(mut names, .None) == ["k2", "k3"] && names.len() == 0
+}
+
+test "a reply in a member's chat never names the owner's chat with the same id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let names: Vec<Naming> = [naming_for("default", .Some("topic"), "")]
+        assert for_reply(mut names, "ann", "topic", "a member's private answer").is_none() && names.len() == 1
+        let n = for_reply(mut names, "default", "topic", "the owner's answer") ?? fail refuse("no chat")
+        let .Ask { job } = continue_name(mut n) else { fail refuse("no naming call") }
+        let .Reply { request, .. } = job.work else { fail refuse("not a model call") }
+        assert request.messages[0].content.plain().contains("the owner's answer")
+    }
+}
+
+test "a chat's first turn that ends because another server took the chat leaves no name waiting for a later reply" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for key in ["", "inflight"] {
+            let names: Vec<Naming> = [naming_for("default", .Some("topic"), key.clone())]
+            let n = for_reply(mut names, "default", "topic", "") ?? fail refuse("no chat")
+            if key != "" {
+                assert continue_name(mut n) is .Wait
+                names.push(n.clone())
+                assert for_reply(mut names, "default", "topic", "later").is_none()
+                n.key = ""
+            }
+            assert continue_name(mut n) is .Done
+        }
+    }
+}

@@ -1,0 +1,140 @@
+namespace nako_gateway
+
+priv const LINK_RULE: str = r#""thread_links":[{"team":"TEAM","user":"UMATE","channel":"C1","source":"C2"}],"#
+
+priv fn link_config(rule: str) -> str { TEST_CONFIG.replace("\"team_preset\"", "$rule\"team_preset\"") }
+
+/// What Slack and the settings say. The defaults give a link.
+priv struct LinkCase {
+    rule: str = LINK_RULE, kind: str = "channel", text: str = "<@UBOT> find thread about blue posters", query: str = "blue posters",
+    human: str = HUMAN, team: str = "TEAM", listed: bool = true, info: str = CHANNEL, source_info: str = CHANNEL, shared: bool = false,
+    here: str = "\"UMATE\",\"UOWNER\"", readers: str = "\"UMATE\",\"UOWNER\"", author: str = "UMATE", said: str = "The BLUE posters are done", extra: str = "",
+    logged_by: str = "UMATE", logged_in: str = "C2", logged_ts: str = "12.123456", later: str = "",
+}
+
+@derive(Copy)
+priv enum LinkSample { Normal, Outside, Restricted, NotListed, Shared, Public, PublicSource, ExtraReader, Left, LoggedByOther, LoggedElsewhere, OtherAuthor, Bot, Edited, LinkCommand, Malformed, Later, Same, NoRule, Changed, NewReader }
+
+priv fn link_sample(scenario: LinkSample) -> LinkCase {
+    let public = CHANNEL.replace("\"is_private\":true", "\"is_private\":false")
+    match scenario {
+        .Normal => LinkCase {},
+        .Outside => LinkCase { team: "TOTHER" },
+        .Restricted => LinkCase { human: HUMAN.replace("\"is_restricted\":false", "\"is_restricted\":true") },
+        .NotListed => LinkCase { listed: false },
+        .Shared => LinkCase { shared: true },
+        .Public => LinkCase { info: public.clone() },
+        .PublicSource => LinkCase { source_info: public },
+        .ExtraReader => LinkCase { here: "\"UMATE\",\"UOWNER\",\"UNEW\"" },
+        .Left => LinkCase { here: "\"UOWNER\"" },
+        .LoggedByOther => LinkCase { logged_by: "UOWNER" },
+        .LoggedElsewhere => LinkCase { logged_in: "C3" },
+        .OtherAuthor => LinkCase { author: "UOWNER" },
+        .Bot => LinkCase { extra: "\"bot_id\":\"B1\"," },
+        .Edited => LinkCase { said: "edited" },
+        .LinkCommand => LinkCase { said: "blue posters !link" },
+        .Malformed => LinkCase { logged_ts: "12" },
+        .Later => LinkCase { logged_ts: "99.000000" },
+        .Same => LinkCase { later: link_config(LINK_RULE) },
+        .NoRule => LinkCase { later: link_config("") },
+        .Changed => LinkCase { later: link_config(LINK_RULE).replace("\"read\"", "\"write\"") },
+        .NewReader => LinkCase { later: link_config(LINK_RULE), here: "\"UMATE\",\"UNEW\"" },
+    }
+}
+
+priv layer SlackWeb.Links(scenario: LinkSample): SlackWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn send(method: str, body: std.json.Value, _as_app: bool) -> SlackReply fails { Refused } {
+        let about = json_text(body, "user") ?? json_text(body, "users") ?? json_text(body, "channel") ?? ""
+        let cursor = json_text(body, "cursor") ?? ""
+        let found = json_get(parse_json(links_table(link_sample(scenario)))?, if cursor.len() > 0 { "$method $about $cursor" } else { "$method $about" })
+        if found.is_null() { fail Refused { why: "unexpected $method $about" } }
+        SlackReply { status: 200, retry_after: 1, body: found }
+    }
+}
+
+priv layer SlackDesk.Links(scenario: LinkSample): SlackDesk {
+    fn ask(ask: SlackAsk) -> SlackAnswer fails { Refused } {
+        let k = link_sample(scenario)
+        let config = if k.later == "" { link_config(k.rule) } else { k.later.clone() }
+        let data = test_access()
+        data.values.insert("config:default", config.clone())
+        if !k.listed { data.values.insert("access:default:slack-users", r#"["UOWNER"]"#) }
+        provide { AccessRows.Memory } {
+            match ask {
+                .MayLink { links, facts, given } => if links_allowed_from(data, test_self(), links, facts, given) ?? false { .Yes } else { .No },
+                .LinkRows { links, phrase } => {
+                    let text = "the blue posters are done"
+                    let found = links.user == k.logged_by && links.source == k.logged_in && text.contains(phrase)
+                    let row = SlackPast { ts: k.logged_ts.clone(), user: k.logged_by.clone(), thread: .Some("10.000000"), bot: "", text, raw: .Null }
+                    .Past { messages: if found { [row] } else { [] }, until: "" }
+                }
+                .IsOwnMessage { links, phrase, m } => if own_message_from(data, test_self(), links, phrase, m) ?? false { .Yes } else { .No },
+                _ => fail Refused { why: "unexpected link question" },
+            }
+        }
+    }
+}
+
+priv fn links_table(k: LinkCase) -> str {
+    "{\"users.info UMATE\":{\"ok\":true,\"user\":{\"id\":\"UMATE\",\"team_id\":\"${k.team}\",${k.human}}},\"conversations.info C1\":{\"ok\":true,\"channel\":{\"id\":\"C1\",\"is_shared\":${k.shared},${k.info}}},\"conversations.info C2\":{\"ok\":true,\"channel\":{\"id\":\"C2\",\"is_shared\":false,${k.source_info}}},\"conversations.members C1\":{\"ok\":true,\"members\":[${k.here}]},\"conversations.members C2\":{\"ok\":true,\"members\":[${k.readers}]},\"conversations.replies C2\":{\"ok\":true,\"messages\":[{\"ts\":\"10.000000\",\"user\":\"UMATE\",\"text\":\"blue posters, the parent\"},{\"ts\":\"12.123456\",\"thread_ts\":\"10.000000\",\"user\":\"${k.author}\",${k.extra}\"text\":\"${k.said}\"},{\"ts\":\"99.000000\",\"thread_ts\":\"10.000000\",\"user\":\"UMATE\",\"text\":\"blue posters, asked later\"}]}}"
+}
+
+/// The links this gives, "none" for an empty list, "no" when the message may not ask and "refused" when the search says no. With `later` it
+/// answers whether a reply holding the link may still go out once the settings are those.
+priv fn links_for(scenario: LinkSample, k: LinkCase = LinkCase {}) -> str fails { Refused } {
+    let input = if scenario is .Normal { k.clone() } else { link_sample(scenario) }
+    let initial = link_config(input.rule)
+    provide { SlackWeb.Links(scenario), SlackDesk.Links(scenario) } {
+        let m = SlackMessage { kind: "message", channel: "C1", channel_type: input.kind.clone(), user: "UMATE", text: input.text.clone(), ts: "71.000000", thread: .None, parent_user: "", files: [] }
+        let f = SlackFacts { user: "UMATE", channel: "C1", person: slack_person(test_self(), "UMATE")?, member: true, channel_type: "channel" }
+        let l = admit_links(read_config(initial)?, test_self(), "TEAM", m, f, slack_words(m, test_self()).body) ?? return "no"
+        if input.later != "" { return if links_current(test_self(), l, true) { "sent" } else { "held" } }
+        try { let found = find_links(test_self(), l, input.query)?; if found.len() == 0 { "none" } else { std.text.join(found, " ") } } catch { Refused { .. } => "refused" }
+    }
+}
+
+priv const LINK: str = "https://slack.com/archives/C2/p12123456?thread_ts=10.000000&cid=C2"
+
+test "someone with a rule gets the link to their own message, whichever case it was written in" {
+    assert links_for(.Normal)? == LINK
+    assert links_for(.Normal, LinkCase { kind: "group", query: " Blue Posters " })? == LINK
+}
+
+test "the tool is there only for a tagged channel message from the person, channel and team the rule names" {
+    for rule in ["", LINK_RULE.replace("UMATE", "UOTHER"), LINK_RULE.replace("\"C1\"", "\"C3\""), LINK_RULE.replace("TEAM", "TOTHER")] { assert links_for(.Normal, LinkCase { rule: rule.clone() })? == "no" }
+    assert links_for(.Normal, LinkCase { text: "find thread about blue posters" })? == "no"
+    for kind in ["im", "mpim", ""] { assert links_for(.Normal, LinkCase { kind: kind.clone() })? == "no" }
+    assert links_for(.Outside)? == "no"
+    assert links_for(.Restricted)? == "no"
+}
+
+test "no link is given unless the current message says the phrase and everyone here can also see the other channel" {
+    for query in ["red posters", "bl"] { assert links_for(.Normal, LinkCase { query: query.clone() })? == "refused" }
+    // Said, but it would match any message.
+    assert links_for(.Normal, LinkCase { text: "<@UBOT> find blue% or %%% posters", query: "%%%" })? == "refused"
+    assert links_for(.NotListed)? == "refused"
+    assert links_for(.Shared)? == "refused"
+    assert links_for(.Public)? == "refused" && links_for(.PublicSource)? == "refused"
+    // A reader of this channel who isn't in the other one, and a sender who left.
+    assert links_for(.ExtraReader)? == "refused"
+    assert links_for(.Left)? == "refused"
+}
+
+test "only the person's own message, as Slack has it now, is linked" {
+    assert links_for(.LoggedByOther)? == "none" && links_for(.LoggedElsewhere)? == "none"
+    // Slack says someone else or an app wrote it, or that it was edited since.
+    assert links_for(.OtherAuthor)? == "none" && links_for(.Bot)? == "none"
+    assert links_for(.Edited)? == "none" && links_for(.LinkCommand)? == "none"
+    // Not an id, and one from after the question.
+    assert links_for(.Malformed)? == "none" && links_for(.Later)? == "none"
+}
+
+test "an answer holding a link is held once the rule or any Slack setting changed" {
+    assert links_for(.Same)? == "sent"
+    assert links_for(.NoRule)? == "held"
+    assert links_for(.Changed)? == "held"
+    assert links_for(.NewReader)? == "held"
+}

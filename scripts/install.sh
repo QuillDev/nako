@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Installs or updates Nako from a published release. Running it again updates in place.
-#   curl -fsSL https://nako.bot/install.sh | bash                  stable
-#   curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly  nightly (every merge to develop)
+# Installs or updates the legacy TypeScript version of Nako from a published release. Running it again updates in place.
+#   curl -fsSL https://raw.githubusercontent.com/QuillDev/nako/develop/scripts/install.sh | bash                  stable
+#   curl -fsSL https://raw.githubusercontent.com/QuillDev/nako/develop/scripts/install.sh | bash -s -- --nightly  nightly (last TypeScript build)
 # --check prints the channel's newest version and changes nothing.
 set -euo pipefail
 
@@ -100,13 +100,24 @@ if [[ ! -f $portal_config ]]; then
 fi
 # Older releases also hold a .venv and __pycache__ in portal/; they say nothing about whether the portal changed.
 portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
+# Ask the stable front to switch backends and move open connections where possible.
+# On 200 it switched; on 500 it kept the old backend. Skip the restart in both cases.
+# If handover is unavailable, fall back to a service restart.
+portal_handover() {
+  local status
+  systemctl --user -q is-active nako-portal.service && [[ -s $portal_data/local-url && -s $portal_data/local-token ]] || return 1
+  status=$(curl -sS --max-time 180 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat "$portal_data/local-token")" \
+    --data-binary "$dest" "$(cat "$portal_data/local-url")/front/handover" 2>/dev/null) || return 1
+  [[ $status == 500 ]] && say "the portal of $version didn't start; the running portal keeps serving until it restarts"
+  [[ $status == 200 || $status == 500 ]]
+}
 refused() {
   ln -sfn "$old" "$root/current"
   die "$version refused the handoff; still on ${old##*/}"
 }
 
-# Services: on Linux each update hands Nako over to the new release beside the running one, so
-# running turns finish where they are. launchd tracks one process, so macOS restarts Nako instead.
+# On Linux the launcher requests a worker handoff so active turns can finish on the old release.
+# On macOS the installer restarts the launchd job instead.
 case $(uname -s) in
   Linux)
     systemctl --user show-environment >/dev/null 2>&1 || { say "installed. run 'nako serve' to start it; rerun this script to update."; exit 0; }
@@ -124,11 +135,11 @@ case $(uname -s) in
     else
       if [[ $old != "$dest" ]]; then
         systemctl --user restart nako-bun.service || refused
-        portal_changed && systemctl --user try-restart nako-portal.service
+        portal_changed && { portal_handover || systemctl --user try-restart nako-portal.service; }
       fi
       if [[ -n $portal_new ]]; then
         systemctl --user start nako-portal.service
-        # A running agent only finds a portal when it starts; a handover above already started a new one.
+        # The gateway selects its Portal connection mode at startup. A release change already requested a handoff.
         [[ $old == "$dest" ]] && systemctl --user restart nako-bun-supervisor.service
       fi
     fi

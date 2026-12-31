@@ -1,0 +1,318 @@
+/// What only the private local API asks for: chats, pull requests, presets and members as an agent's tools see them.
+/// These routes take the main port's own token, never a sign-in.
+namespace nako_server
+
+pub fn is_local_route(route: Route) -> bool { route is .LocalPresets | .LocalEditPresets | .LocalCreate | .LocalOpen | .LocalSay | .LocalAdopt | .LocalPulls | .LocalAttach | .LocalDetach | .LocalLocation | .LocalMembers | .LocalWake | .LocalRing }
+
+priv fn read_object(req: http.Request) -> std.json.Value fails { Refused } {
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    if !raw.is_object() { fail refuse("body is not an object") }
+    raw
+}
+
+/// A whole number from the query, kept between two bounds.
+priv fn bounded(raw: Option<str>, standard: i64, low: i64, high: i64) -> i64 fails { Refused } {
+    let text = raw ?? ""
+    if text == "" { return standard }
+    let bare = nako_agent.text.trim(text)
+    let n = if bare == "" { 0.0 } else { std.num.parse_f64(bare) ?? fail refuse("Invalid integer query parameter") }
+    if !(n > -1.0e15 && n < 1.0e15) || std.f64.floor(n) != n { fail refuse("Invalid integer query parameter") }
+    std.num.max<i64>(low, std.num.min<i64>(n.to_i64(), high))
+}
+
+// Presets
+
+/// A saved or new preset, checked field by field as the TypeScript does.
+priv fn clean_preset(v: std.json.Value) -> ModelPreset fails { Refused } {
+    let name = nako_agent.text.trim(pick_field(v, "name", 40, true)?)
+    let id = pick_field(v, "id", 64, true)?
+    let icon = pick_field(v, "icon", 32, false)?
+    let pick = json_at(v, "pick")
+    if !pick.is_object() { fail refuse("A model pick needs a provider and model") }
+    let tuned = TunedRoute { provider: pick_field(pick, "provider", 200, true)?, model: pick_field(pick, "model", 200, true)?, effort: pick_field(pick, "effort", 40, false)?, speed: pick_field(pick, "speed", 40, false)? }
+    let instructions: Option<str> = .None
+    if v.get_view("instructions").is_some() {
+        let given = json_at(v, "instructions").as_str() ?? fail refuse("A model pick needs a instructions")
+        instructions = .Some(pick_text(given, "instructions", 16_000, false)?)
+    }
+    ModelPreset { id, name, icon, pick: tuned, instructions }
+}
+
+priv fn pick_field(v: std.json.Value, key: str, most: u64, required: bool) -> str fails { Refused } {
+    let found = json_at(v, key)
+    if found.is_null() && !required { return "" }
+    pick_text(found.as_str() ?? fail refuse("A model pick needs a $key"), key, most, required)?
+}
+
+priv fn edit_presets(req: http.Request) needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+    let body = read_object(req)?
+    let action = text_field(body, "action")
+    let presets = saved_picks("presets", "default")?
+    let value = std.json.object().finish()
+    if action == "create" {
+        let id = nako_gateway.random_hex(16) ?? fail Refused { status: 500, message: "The preset couldn't be saved" }
+        value = with_field(with_field(value, "id", nako_agent.tools.text(id)), "pick", json_at(body, "pick"))
+    } else if action == "edit" || action == "remove" {
+        let id = preset_named(text_field(body, "preset"))?.preset ?? ""
+        let old = presets.find({ p => text_field(p, "id") == id }) ?? fail refuse("Unknown or ambiguous preset: ${text_field(body, "preset")}")
+        if action == "remove" {
+            let kept = [p.clone() for p in presets if text_field(p, "id") != id]
+            nako_agent.db.set_kv(picks_key("presets", "default"), std.json.encode(kept))?
+            return
+        }
+        value = as_value(clean_preset(old)?)
+        if json_at(body, "pick") is .Object { keys, values } {
+            let pick = json_at(value, "pick")
+            for i in 0..keys.len() { pick = with_field(pick, keys.get(i), values.get(i).clone()) }
+            value = with_field(value, "pick", pick)
+        }
+    } else { fail refuse("Choose create, edit or remove") }
+    for key in ["name", "icon", "instructions"] { if body.get_view(key) is .Some(given) { value = with_field(value, key, given.clone()) } }
+    let next = clean_preset(value)?
+    let at = presets.find_index({ p => text_field(p, "id") == next.id })
+    if at is .Some(i) { presets[i] = as_value(next) } else {
+        if presets.len() >= PICKS_MAX { fail refuse("Keep it to 100 presets") }
+        presets.push(as_value(next))
+    }
+    nako_agent.db.set_kv(picks_key("presets", "default"), std.json.encode(presets))?
+}
+
+priv fn with_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value { nako_agent.mcp.put(v, key, .Some(value.clone())) }
+
+// Chats
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct LocalSpawn { text: str, preset: str, title: Option<str>, cwd: Option<str>, yolo: Option<bool>, archived: Option<bool>, from: Option<str> }
+
+/// A folder that exists, from what the caller typed.
+priv fn work_folder(given: str, user_home: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let wrong = "Working directory does not exist"
+    let path = if given == "~" || given.starts_with("~/") { "$user_home${given[1..]}" } else { given.clone() }
+    if !path.starts_with("/") { path = "${std.sys.Fs.read_link("/proc/self/cwd") ?? fail refuse(wrong)}/$path" }
+    let whole = std.path.normalize(path)
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(whole)) ?? fail refuse(wrong)
+    if !(st.kind is .Dir) { fail refuse(wrong) }
+    whole
+}
+
+priv fn local_create(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let wrong = "Invalid request body"
+    let body = read_body<LocalSpawn>(req, wrong)?
+    refuse_null(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong), ["yolo", "archived"], wrong)?
+    if nako_agent.text.is_blank(body.text) { fail refuse("Write something first") }
+    if !Gateway.online() { fail offline() }
+    let model = preset_named(body.preset)?
+    let cwd: Option<str> = match some_text(body.cwd) { .Some(given) => .Some(work_folder(given, site.user_home)?), .None => .None }
+    let new = NewChat { title: some_text(body.title), from: some_text(body.from), model: .Some(model), cwd, archived: body.archived ?? false, yolo: body.yolo ?? false }
+    let (session, sent) = create_chat(realm, body.text, [], new, site)?
+    json_reply(CreatedDelivery { session, sent: delivery_fields(sent) })
+}
+
+@derive(std.Json)
+priv struct LocalLine { role: str, text: str }
+
+@derive(std.Json)
+priv struct LocalTool { name: Option<str>, context: str, result: str }
+
+@derive(std.Json)
+priv struct LocalThread {
+    session: str, title: str, running: bool, status: Option<str>, requests: Vec<PortalRequest>, gateway: bool, last_active: Option<f64>, messages: Vec<LocalLine>,
+    @std.Json(omit_empty: true) tools: Option<Vec<LocalTool>>,
+}
+
+priv fn local_open(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, Gateway } fails { sql.Error, Refused } {
+    let id = session_param(req)?
+    let last = bounded(query_value(req, "last"), 4, 1, 50)?
+    let tools = bounded(query_value(req, "tools"), 0, 0, 50)?
+    if !Gateway.online() { fail offline() }
+    if owner_session(id)?.is_none() { fail refuse("No such chat") }
+    let live = nako_agent.db.live_session(id)? ?? fail refuse("No such chat")
+    if owner_session(live.id)?.is_none() || live.source == "tool" || live.temporary != 0 { fail refuse("No such chat") }
+    let now = nako_agent.transcript.read_status(live, last, tools)?
+    let messages: Vec<LocalLine> = []
+    let calls: Vec<LocalTool> = []
+    for m in now.messages {
+        if m.role == "tool" { calls.push(LocalTool { name: m.name.clone(), context: m.context.clone() ?? "", result: nako_agent.text.head_chars(m.result ?? "", 600) }) }
+        else if !nako_agent.text.is_blank(m.text ?? "") { messages.push(LocalLine { role: m.role.clone(), text: m.text.clone() ?? "" }) }
+    }
+    // The live state is kept under the id that was asked for, as in the TypeScript.
+    json_reply(realm.with_mutex { mut r =>
+        r.hub.titled(id, now.title)
+        LocalThread {
+            session: id.clone(), title: now.title.clone(), running: r.hub.running.contains(id), status: r.hub.status.lookup(id), requests: r.hub.requests_for(id), gateway: true,
+            last_active: now.last_active, messages: messages.clone(), tools: if tools > 0 { .Some(calls.clone()) } else { .None },
+        }
+    })
+}
+
+/// A message from a script or another thread, and which thread that is.
+pub fn read_brief(req: http.Request) -> (str, Option<str>) fails { Refused } {
+    let body = read_object(req)?
+    let text = match json_at(body, "text") { .Str { value } => value.clone(), .Null => "", .Bool { value } => if value { "true" } else { "" }, other => if other.as_f64() == .Some(0.0) { "" } else { other.encode() } }
+    if nako_agent.text.is_blank(text) { fail refuse("Write something first") }
+    (text, some_text(json_at(body, "from").as_str()))
+}
+
+@derive(std.Json)
+priv struct Adopted { session: str }
+
+/// Moves a chat from the command line into the Portal.
+priv fn local_adopt(id: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let row = owner_session(id)? ?? fail refuse("No chat with that id")
+    if row.source == "portal" { fail refuse("That chat is already in the portal") }
+    if row.source != "cli" { fail refuse("Only a local chat can move into the portal") }
+    try { nako_gateway.assert_trusted_origin(row.id, .Work)? } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }
+    if row.archived != 0 { fail refuse("That chat is archived") }
+    let chat = std.text.to_hex(std.sys.Random.bytes(8)?)
+    let _ = sql"UPDATE sessions SET source = 'portal', chat_id = $chat WHERE id = ${row.id}".exec()?
+    changed(realm)
+    json_reply(Adopted { session: row.id.clone() })
+}
+
+// Pull requests
+
+@derive(sql.Row, std.Json)
+priv struct SessionPull { session: str, repo: str, number: i64, url: str, title: str, branch: str, base: str, state: str, linked_at: f64 }
+
+@derive(std.Json)
+priv struct Detached { removed: bool, session: str, pr: str }
+
+pub struct PullRef { pub repo: str, pub number: i64 }
+
+priv fn pull_groups(source: str, text: str) -> Option<(str, str)> {
+    let m = regex.compile_pcre(source) ?? return .None
+    let g = m.captures_at(text, 0) ?? return .None
+    if g.len() < 3 { return .None }
+    let one = g[1] ?? return .None
+    let two = g[2] ?? return .None
+    .Some((text[one.lo..one.hi].clone(), text[two.lo..two.hi].clone()))
+}
+
+priv const PULL_NUMBER: str = "PR number must be a positive integer"
+
+priv fn pull_number(raw: str) -> i64 fails { Refused } {
+    let digits = nako_agent.text.trim(raw)
+    for i in 0..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { fail refuse(PULL_NUMBER) } }
+    let n = std.num.parse_i64(digits) ?? fail refuse(PULL_NUMBER)
+    if n <= 0 || n > 9_007_199_254_740_991 { fail refuse(PULL_NUMBER) }
+    n
+}
+
+priv fn checked_repo(repo: str) -> str fails { Refused } {
+    let good = match (try regex.compile_pcre(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+\z")) { .Ok(m) => m.captures_at(repo, 0) is .Some(_), .Err(_) => false }
+    let name = repo.split("/")
+    if !good || name[name.len() - 1] == "." || name[name.len() - 1].contains("..") { fail refuse("Invalid repo ${std.json.encode(repo)}; expected 'owner/repo'") }
+    repo.clone()
+}
+
+/// A pull request from `owner/repo#123` or a link.
+priv fn pull_from_text(raw: str) -> PullRef fails { Refused } {
+    let text = nako_agent.text.trim(raw)
+    let found = pull_groups(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", text) ?? pull_groups(r"\A([\w.-]+/[\w.-]+)#(\d+)\z", text) ?? fail refuse("PR must be 'owner/repo#123' or a GitHub pull request URL")
+    PullRef { repo: checked_repo(found.0)?, number: pull_number(found.1)? }
+}
+
+/// A pull request from `repo` and `number`, `pr`, or `url`, in that order.
+pub fn read_pull(v: std.json.Value) -> PullRef fails { Refused } {
+    if !v.is_object() { return pull_from_text(v.as_str() ?? "")? }
+    let repo = nako_agent.text.trim(text_field(v, "repo"))
+    let number = json_at(v, "number")
+    if repo != "" && !number.is_null() {
+        let good = checked_repo(repo)?
+        if number is .Str { value } { return PullRef { repo: good, number: pull_number(value)? } }
+        let n = if number is .Bool { .. } { 0.0 } else { number.as_f64() ?? 0.0 }
+        if !(n > 0.0 && n <= 9007199254740991.0) || std.f64.floor(n) != n { fail refuse(PULL_NUMBER) }
+        return PullRef { repo: good, number: n.to_i64() }
+    }
+    let pr = nako_agent.text.trim(text_field(v, "pr"))
+    if pr != "" { return pull_from_text(pr)? }
+    let url = nako_agent.text.trim(text_field(v, "url"))
+    if url == "" { fail refuse("Provide repo + number, pr ('owner/repo#123'), or a GitHub PR url") }
+    pull_from_text(url)?
+}
+
+/// The session that continues a chat now, which is the name its pull requests are given.
+priv fn pull_owner(session: str, chat: Option<str>) -> str needs { sql.Db } fails { sql.Error } {
+    match chat { .Some(c) => session_of(c)? ?? c.clone(), .None => session.clone() }
+}
+
+priv fn named_pull(p: SessionPull, session: str) -> SessionPull {
+    SessionPull { session: session.clone(), repo: p.repo.clone(), number: p.number, url: p.url.clone(), title: p.title.clone(), branch: p.branch.clone(), base: p.base.clone(), state: p.state.clone(), linked_at: p.linked_at }
+}
+
+priv fn local_pulls(session: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let chat = chat_of(session)?
+    let key = chat.clone() ?? session.clone()
+    let name = pull_owner(session, chat)?
+    let out: Vec<SessionPull> = []
+    for row in sql"SELECT session, repo, number, url, title, branch, base, state, linked_at FROM session_prs WHERE session IN ($key, $session) ORDER BY linked_at DESC".query_as<SessionPull>()? {
+        if !out.any({ p => p.repo == row.repo && p.number == row.number }) { out.push(named_pull(row, name)) }
+    }
+    json_reply(out)
+}
+
+priv fn pull_words(body: std.json.Value, key: str, most: u64) -> str { nako_agent.text.head_chars(nako_agent.text.trim(text_field(body, key)), most) }
+
+priv fn local_attach(session: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    let pull = read_pull(body)?
+    if !body.is_object() { fail refuse("body is not an object") }
+    let chat = chat_of(session)?
+    let key = chat.clone() ?? session.clone()
+    let url = "https://github.com/${pull.repo}/pull/${pull.number}"
+    let title = pull_words(body, "title", 200)
+    let branch = pull_words(body, "branch", 160)
+    let base = pull_words(body, "base", 160)
+    let state = std.text.lower(nako_agent.text.trim(text_field(body, "state")))
+    if state != "merged" && state != "closed" { state = "open" }
+    let now = nako_agent.db.now()
+    // An empty field keeps what was known.
+    let _ = sql"INSERT INTO session_prs (session, repo, number, url, title, branch, base, state, linked_at) VALUES ($key, ${pull.repo}, ${pull.number}, $url, $title, $branch, $base, $state, $now) ON CONFLICT (session, repo, number) DO UPDATE SET url = excluded.url, title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE session_prs.title END, branch = CASE WHEN excluded.branch <> '' THEN excluded.branch ELSE session_prs.branch END, base = CASE WHEN excluded.base <> '' THEN excluded.base ELSE session_prs.base END, state = excluded.state, linked_at = excluded.linked_at".exec()?
+    let row = sql"SELECT session, repo, number, url, title, branch, base, state, linked_at FROM session_prs WHERE session = $key AND repo = ${pull.repo} AND number = ${pull.number}".query_opt<SessionPull>()? ?? fail Refused { status: 500, message: "The pull request couldn't be saved" }
+    realm.with_mutex { mut r => r.hub.broadcast(Frame.PrsChanged) }
+    json_reply(named_pull(row, pull_owner(session, chat)?))
+}
+
+priv fn local_detach(session: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db } fails { sql.Error, Refused } {
+    let repo = checked_repo("${param_at(req, 1)}/${param_at(req, 2)}")?
+    let number = pull_number(param_at(req, 3))?
+    let key = chat_of(session)? ?? session.clone()
+    let removed = sql"DELETE FROM session_prs WHERE session IN ($key, $session) AND repo = $repo AND number = $number".exec()? > 0
+    if removed { realm.with_mutex { mut r => r.hub.broadcast(Frame.PrsChanged) } }
+    json_reply(Detached { removed, session: session.clone(), pr: "$repo#$number" })
+}
+
+// Members and alarms
+
+@derive(std.Json)
+priv struct LocalMember { account_id: str, name: str, role: str }
+
+/// Answers the private API's own routes. The caller has shown the main port's token.
+pub fn answer_local(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    match route {
+        .LocalPresets => json_reply(saved_picks("presets", "default")?),
+        .LocalEditPresets => { edit_presets(req)?; json_reply(saved_picks("presets", "default")?) }
+        .LocalCreate => local_create(req, realm, site)?,
+        .LocalOpen => local_open(req, realm)?,
+        .LocalSay => {
+            let (text, from) = read_brief(req)?
+            let id = session_param(req)?
+            if !Gateway.online() { fail offline() }
+            json_reply(send_to_chat(realm, id, text, [], .None, from)?)
+        }
+        .LocalAdopt => {
+            if !Gateway.online() { fail offline() }
+            local_adopt(session_param(req)?, realm)?
+        }
+        .LocalPulls => local_pulls(session_param(req)?)?,
+        .LocalAttach => local_attach(session_param(req)?, req, realm)?,
+        .LocalDetach => local_detach(session_param(req)?, req, realm)?,
+        .LocalMembers => json_reply([LocalMember { account_id: m.account_id.clone(), name: m.name.clone(), role: m.role.clone() } for m in PortalStore.members()? if m.status == "active"]),
+        _ => json_reply(wake_status(realm)?),
+    }
+}

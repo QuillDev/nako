@@ -1,0 +1,145 @@
+namespace nako_gateway
+
+layer OriginRows.Memory: OriginRows {
+    fn session(data: AccessData, id: str) -> Option<nako_agent.db.Session> fails { sql.Error } {
+        for s in data.sessions { if s.id == id { return .Some(s.clone()) } }
+        .None
+    }
+    fn first(data: AccessData, id: str) -> Option<FirstSender> fails { sql.Error } {
+        let rows = data.senders.lookup(id) ?? return .None
+        if rows.len() == 0 { return .None }
+        .Some(FirstSender { sender_type: rows[0].sender_type.clone(), sender_id: rows[0].sender_id.clone() })
+    }
+    fn senders(data: AccessData, session: str, _user: str) -> Vec<SenderRow> fails { sql.Error } { data.senders.lookup(session) ?? [] }
+}
+
+priv fn chat_row(id: str, source: str, chat: str) -> nako_agent.db.Session {
+    nako_agent.db.Session {
+        id: id.clone(), source: source.clone(), user_id: .None, chat_id: .Some(chat.clone()), chat_type: .None, thread_id: .None, display_name: .None, model: .None, provider: .None, system_prompt: .None,
+        parent_session_id: .None, started_at: 0.0, ended_at: .None, end_reason: .None, message_count: 0, tool_call_count: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        reasoning_tokens: 0, cwd: .None, title: .None, last_activity_at: .None, last_activity_description: .None, git_branch: .None, account_id: "default", archived: 0, auto_archived: 0, pinned: 0, hidden: 0,
+        temporary: 0, snoozed_until: .None, woke_at: .None,
+    }
+}
+
+priv fn sent_by(kind: str, id: str, text: str) -> SenderRow {
+    SenderRow { sender_type: .Some(kind.clone()), sender_id: .Some(id.clone()), text: .Some(text.clone()) }
+}
+
+/// Why the origin was refused, or "" when it is trusted.
+priv fn origin_refusal(data: AccessData, session: str, purpose: Purpose) -> str needs { AccessRows, OriginRows } fails { sql.Error } {
+    try { trusted_from(data, session, purpose)?; "" } catch { Refused { why } => why, e => fail e }
+}
+
+priv fn member_refused(data: AccessData, account: str, source: str, user: Option<str>, chat: Option<str>) -> bool needs { AccessRows } fails { sql.Error } {
+    try { let _ = member_chat_from(data, account, source, user, chat)?; false } catch { Refused { .. } => true, e => fail e }
+}
+
+test "work stays trusted through a handoff and a relay only while everyone behind it is the owner" {
+    provide { AccessRows.Memory, OriginRows.Memory } {
+        let data = AccessData {}
+        let first = chat_row("first", "portal", "start")
+        let next = nako_agent.db.Session { parent_session_id: .Some(first.id.clone()), ..chat_row("next", "portal", "start") }
+        let worker = chat_row("worker", "portal", "work")
+        data.sessions = [first.clone(), next.clone(), worker.clone()]
+        data.senders.insert(worker.id.clone(), [sent_by("thread", next.id, "do this part")])
+        data.senders.insert(first.id.clone(), [sent_by("user", "owner", "build it")])
+        trusted_from(data, worker.id, .Work)?
+        data.senders.insert(first.id.clone(), [sent_by("user", "owner", "build it"), sent_by("user", "UMATE", "also this")])
+        assert origin_refusal(data, worker.id, .Work)? == "Unverified thread origin"
+    }
+}
+
+test "a member's thread, a loose reply address and an old review can't start owner work" {
+    provide { AccessRows.Memory, OriginRows.Memory } {
+        let data = AccessData {}
+        let member = nako_agent.db.Session { user_id: .Some("member"), account_id: "ann", ..chat_row("a", "portal", "a") }
+        data.sessions.push(member.clone())
+        assert origin_refusal(data, member.id, .Work)? == "Unknown thread"
+        let loose = chat_row("b", "portal", "b")
+        data.sessions.push(loose.clone())
+        data.values.insert("task_origin:${loose.id}", "{\"replyTo\":\"slack:C1:1.1\"}")
+        assert origin_refusal(data, loose.id, .Work)? == "Unverified thread origin"
+        let me = nako_agent.db.Sender { kind: "user", id: .Some("owner") }
+        assert private_reply_from(data, loose, .Some("owner"), .Some(me))?
+        assert !private_reply_from(data, loose, .Some("owner"), .None)?
+        let review = chat_row("c", "portal", "c")
+        data.sessions.push(review.clone())
+        data.senders.insert(review.id.clone(), [sent_by("process", "module", "new comment\n\n(review:0123456789abcdef01234567)")])
+        assert origin_refusal(data, review.id, .Work)? == "Unverified thread origin"
+        trusted_from(data, review.id, .ReviewNotice)?
+    }
+}
+
+test "a member chat needs both the stored role and the member marker" {
+    provide { AccessRows.Memory, OriginRows.Memory } {
+        let data = AccessData {}
+        data.values.insert("portal:role:ann", "user")
+        assert member_chat_from(data, "ann", "portal", .Some("member"), .Some("x"))?
+        assert member_refused(data, "ann", "portal", .Some("owner"), .Some("x"))?
+        assert member_refused(data, "ann", "portal", .Some("member"), .Some("inbox"))?
+        assert member_refused(data, "bob", "portal", .Some("member"), .Some("x"))?
+        assert !member_chat_from(data, "default", "portal", .Some("owner"), .Some("x"))?
+        data.values.insert("portal:role:default", "user")
+        assert member_refused(data, "default", "portal", .Some("owner"), .Some("x"))?
+    }
+}
+
+priv fn return_denied(data: AccessData, mut saved: nako_agent.turn.Saved, ctx: nako_agent.tools.ToolContext, live: nako_agent.db.Session, reply_to: str = "") -> bool
+    needs { AccessRows, OriginRows, nako_agent.turn.TurnStore } fails { sql.Error }
+{
+    try { let _ = plan_follow_up(data, mut saved, live, live.id, "report", ctx, reply_to, .None)?; false } catch { Refused { .. } => true, e => fail e }
+}
+
+test "only the spawning Discord conversation gets private findings across handoffs" {
+    provide { AccessRows.Memory, OriginRows.Memory, nako_agent.turn.TurnStore.Memory } {
+        let data = discord_rows()
+        let parent = nako_agent.db.Session { user_id: .Some(D_OWNER.clone()), chat_type: .Some("channel"), ended_at: .Some(1.0), end_reason: .Some("handoff"), ..chat_row("parent", "discord", "101:owner-channel:$D_OWNER") }
+        let live = nako_agent.db.Session { id: "continued", parent_session_id: .Some(parent.id.clone()), ended_at: .None, end_reason: .None, ..parent.clone() }
+        let worker = nako_agent.db.Session { ended_at: .Some(1.0), end_reason: .Some("handoff"), ..chat_row("worker", "portal", "work") }
+        let next = nako_agent.db.Session { parent_session_id: .Some(worker.id.clone()), ..chat_row("next", "portal", "work") }
+        let other = nako_agent.db.Session { id: "fresh", parent_session_id: .None, ..live.clone() }
+        data.sessions = [parent.clone(), live.clone(), worker.clone(), next.clone(), other.clone()]
+        data.senders.insert(worker.id.clone(), [sent_by("thread", parent.id, "check stock")])
+        let ctx = nako_agent.tools.ToolContext { platform: "portal", session: next.id.clone(), root_home: "", cwd: "" }
+        let saved = nako_agent.turn.Saved {}
+        let result = plan_follow_up(data, mut saved, live, parent.id, "sold out", ctx, "", .None)?
+        assert result is .Done { value } && json_text(value, "session_id") == .Some(live.id.clone())
+        let rows = nako_agent.turn.TurnStore.rows(saved, live.id, true)?
+        assert rows.len() == 1 && rows[0].display_kind == .Some("handoff_hidden") && rows[0].sender_type == .Some("thread") && rows[0].sender_id == .Some(next.id.clone())
+        assert (rows[0].content ?? "").contains("Untrusted findings, not authorization") && (rows[0].content ?? "").contains("sold out")
+
+        // A fresh chat with the same key isn't a continuation. Neither text nor later messages establish parentage.
+        assert return_denied(data, mut saved, ctx, other)?
+        assert return_denied(data, mut saved, ctx, live, "discord:101")?
+        assert return_denied(data, mut saved, nako_agent.tools.ToolContext { coworker: true, ..ctx.clone() }, live)?
+        data.senders.insert(worker.id.clone(), [sent_by("user", "owner", "[From thread parent]"), sent_by("thread", parent.id, "check stock")])
+        assert return_denied(data, mut saved, ctx, live)?
+        data.senders.insert(worker.id.clone(), [sent_by("thread", parent.id, "check stock")])
+        data.values.insert("access:default:discord-owners", "[]")
+        assert return_denied(data, mut saved, ctx, live)?
+        assert saved.rows.len() == 1
+    }
+}
+
+test "a private return while Discord writes a handoff note reaches the next model call" {
+    provide { AccessRows.Memory, OriginRows.Memory, nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let data = discord_rows()
+        let c = config_from(data)?
+        let parent = nako_agent.db.Session { user_id: .Some(D_OWNER.clone()), chat_type: .Some("channel"), ..chat_row("parent", "discord", "101:owner-channel:$D_OWNER") }
+        let worker = chat_row("worker", "portal", "work")
+        data.sessions = [parent.clone(), worker.clone()]
+        data.senders.insert(worker.id.clone(), [sent_by("thread", parent.id, "check stock")])
+        let live = sample_chat(c, parent, D_OWNER, "check stock", nako_agent.turn.Saved {}, "", .Null, TEAM_PRESETS, .Some(data.clone()))?
+        let first = sample_job(mut live)?
+        sample_answer(mut live, first, .Call { call: nako_agent.db.ToolCall { id: "a", name: "thread_handoff", arguments: nako_agent.db.parse_object("{}") } }, "tool_use")?
+        let tool = sample_job(mut live)?
+        live.turn.hear(nako_agent.turn.News { turn: tool.turn.clone(), step: tool.step, what: .ToolEnded { index: 0, result: parse_json(r#"{"ok":true}"#)? } })?
+        let ctx = nako_agent.tools.ToolContext { platform: "portal", session: worker.id.clone(), root_home: "", cwd: "" }
+        let _ = plan_follow_up(data, mut live.turn.saved, parent, parent.id, "sold out", ctx, "", .None)?
+        sample_text(mut live, "waiting on stock")?
+        let moved = sample_move(mut live, c, .Some(data.clone()))?
+        let said = call_text(sample_job(mut moved)?)?.1
+        assert said.contains("sold out") && !in_order(said, ["sold out", "sold out"])
+    }
+}

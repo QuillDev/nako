@@ -1,6 +1,6 @@
-# Installs or updates Nako on Windows from a published release. Running it again updates in place.
-#   iex (irm https://nako.bot/install.ps1)                                    stable
-#   & ([scriptblock]::Create((irm https://nako.bot/install.ps1))) -Nightly    nightly (every merge to develop)
+# Installs or updates the legacy TypeScript version of Nako on Windows from a published release. Running it again updates in place.
+#   iex (irm https://raw.githubusercontent.com/QuillDev/nako/develop/scripts/install.ps1)                                    stable
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/QuillDev/nako/develop/scripts/install.ps1))) -Nightly    nightly (last TypeScript build)
 # -Check prints the channel's newest version and changes nothing.
 param([switch]$Nightly, [switch]$Stable, [switch]$Check)
 $ErrorActionPreference = "Stop"
@@ -162,7 +162,6 @@ New-Item -ItemType Directory -Path $Logs -Force | Out-Null
 $Ps = (Get-Process -Id $PID).Path
 $Launchers = @{
   "supervisor" = "& `"$Bun`" `"$Current\agent\bin\nako-bun.ts`" serve --portal-dir `"$HOME\.nako\nako-portal`" --port 8650 *>> `"$Logs\supervisor.log`""
-  # The portal runs on Bun alone, whatever server.json's "front" says.
   "portal" = "& `"$Bun`" `"$Current\portal\server\serve.ts`" `"$PortalConfig`" *>> `"$Logs\portal.log`""
   "update" = "& `"$Ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Current\scripts\install.ps1`" *>> `"$Logs\update.log`""
 }
@@ -201,7 +200,7 @@ if (-not $Old) {
 }
 if ($Old -and $PortalNew) {
   Start-ScheduledTask -TaskName "nako-portal"
-  # A running agent only finds a portal when it starts; an update above already restarted it.
+  # Restart to pick up the new Portal configuration unless the update already restarted the gateway.
   if ($Old -eq $Dest) { Stop-ScheduledTask -TaskName "nako-supervisor"; Start-ScheduledTask -TaskName "nako-supervisor" }
 }
 

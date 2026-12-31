@@ -1,0 +1,223 @@
+/// The owner's provider logins as they sit in the home: keys in .env, the ChatGPT login in auth.json, custom keys in the vault.
+/// Only renew.blood ever replaces a login. A renewal in a copied home would sign the real one out.
+namespace nako_agent.model
+
+/// `refresh` renews the ChatGPT login kept in `home`. Both are empty for API keys.
+pub struct Login { pub key: str, pub account: str = "", pub expires_ms: i64 = 0, pub refresh: str = "", pub home: str = "",
+    /// Which ChatGPT login of the home this is, or "" for the one in use. `user` and `email` are whose it is.
+    pub id: str = "", pub user: str = "", pub email: str = "" }
+
+/// NAME=value lines, as the TypeScript reads .env.
+pub fn read_env_file(content: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in content.split("\n") {
+        let line = nako_agent.text.trim(raw)
+        let at = (try line.find("=")).ok() ?? 0
+        if line.starts_with("#") || at == 0 { continue }
+        let key = nako_agent.text.trim(line[..at])
+        if key.starts_with("export ") { key = nako_agent.text.trim(key[7..]) }
+        let value = nako_agent.text.trim(line[at + 1..])
+        for q in ["\"", "'"] { if value.len() >= 2 && value.starts_with(q) && value.ends_with(q) { value = value[1..value.len() - 1].clone(); break } }
+        if key != "" { out.push((key, value)) }
+    }
+    out
+}
+
+/// A variable from the home's .env, else this process's own.
+priv fn setting(home: str, names: Vec<str>) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let file = read_env_file(std.sys.Fs.read_text("$home/.env") ?? "")
+    for name in names {
+        let found: Option<str> = .None
+        for pair in file { if pair.0 == name { found = .Some(pair.1.clone()) } }
+        if found.is_none() { for entry in nako_agent.tools.ToolState.env() { if entry.starts_with("$name=") { found = .Some(entry[name.len() + 1..].clone()) } } }
+        let value = nako_agent.text.trim(found ?? "")
+        if value != "" { return value }
+    }
+    ""
+}
+
+/// The claims inside a login token. They are only read, never trusted.
+pub fn claims(token: str) -> std.json.Value {
+    let parts = token.split(".")
+    if parts.len() < 2 { return .Null }
+    let body = parts[1].clone()
+    while body.ends_with("=") { body = body[..body.len() - 1].clone() }
+    let raw = std.enc.base64_decode_vec(body, .UrlNoPad) ?? return .Null
+    std.json.Value.parse(std.text.from_utf8_lossy(raw)) ?? .Null
+}
+
+priv fn codex_login(home: str) -> Option<Login> needs { std.sys.Fs } {
+    codex_login_in(std.json.Value.parse(std.sys.Fs.read_text("$home/auth.json") ?? "") ?? std.json.Value.Null, home)
+}
+
+priv fn codex_login_in(auth: std.json.Value, home: str) -> Option<Login> {
+    let none = std.json.Value.Null
+    let tokens = ((auth.get("providers") ?? none).get("openai-codex") ?? none).get("tokens") ?? none
+    let token = nako_agent.text.trim(nako_agent.tools.arg_text(tokens, "access_token"))
+    let pool = (auth.get("credential_pool") ?? none).get("openai-codex") ?? none
+    let refresh = nako_agent.text.trim(nako_agent.tools.arg_text(tokens, "refresh_token"))
+    let listed = false
+    for i in 0..pool.len() {
+        let row = pool.at(i) ?? none
+        let key = nako_agent.text.trim(nako_agent.tools.arg_text(row, "access_token"))
+        if listed || key == "" { continue }
+        listed = true
+        if token == "" { token = key.clone(); refresh = "" }
+        if key == token && refresh == "" { refresh = nako_agent.text.trim(nako_agent.tools.arg_text(row, "refresh_token")) }
+    }
+    if token == "" { return .None }
+    .Some(codex_made(token, refresh, home, ""))
+}
+
+priv fn codex_made(token: str, refresh: str, home: str, id: str) -> Login {
+    let said = claims(token)
+    let auth = section(said, "https://api.openai.com/auth")
+    let email = first_of([text_at(section(said, "https://api.openai.com/profile"), "email"), text_at(said, "email")])
+    Login { key: token.clone(), account: text_at(auth, "chatgpt_account_id"), expires_ms: nako_agent.tools.arg_int(said, "exp") * 1000, refresh: refresh.clone(), home: home.clone(), id: id.clone(), user: text_at(auth, "chatgpt_user_id"), email }
+}
+
+/// Every ChatGPT login in auth.json, the one in use first.
+priv fn all_codex_in(auth: std.json.Value, home: str) -> Vec<Login> fails { BadSignIns } {
+    let active = text_at(section(section(section(auth, "providers"), "openai-codex"), "tokens"), "access_token")
+    let out: Vec<Login> = []
+    for first in [true, false] {
+        for l in codex_logins(auth)? {
+            let token = text_at(l.row, "access_token")
+            if (token == active) == first && !nako_agent.text.is_blank(token) { out.push(codex_made(nako_agent.text.trim(token), nako_agent.text.trim(text_at(l.row, "refresh_token")), home, l.account.id)) }
+        }
+    }
+    out
+}
+
+/// The login with this ID, or the one in use for "".
+priv fn codex_at(auth: std.json.Value, home: str, id: str) -> Option<Login> {
+    if id == "" { return codex_login_in(auth, home) }
+    let all = all_codex_in(auth, home) ?? return .None
+    match all.find({ l => l.id == id }) { .Some(l) => .Some(l.clone()), .None => .None }
+}
+
+priv fn saved_codex(home: str, id: str) -> Option<Login> needs { std.sys.Fs } {
+    codex_at(std.json.Value.parse(std.sys.Fs.read_text("$home/auth.json") ?? "") ?? std.json.Value.Null, home, id)
+}
+
+/// The account a Claude folder is signed in to, or "".
+priv fn claude_account(dir: str) -> str needs { std.sys.Fs } {
+    let account = (std.json.Value.parse(std.sys.Fs.read_text("$dir/.claude.json") ?? "") ?? std.json.Value.Null).get("oauthAccount") ?? std.json.Value.Null
+    let id = nako_agent.tools.arg_text(account, "accountUuid")
+    if id == "" { return "" }
+    "[${std.json.encode(id)},${match nako_agent.tools.arg_opt(account, "organizationUuid") { .Some(org) => std.json.encode(org), .None => "null" }}]"
+}
+
+/// The folders holding Claude logins: Nako's own copies, then those the settings name. One account counts once.
+priv fn claude_folders(home: str, config: std.json.Value) -> Vec<str> needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let root = "$home/claude-logins"
+    let own: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] { if e.kind is .Dir { own.push("$root/${e.name}") } }
+    let dirs = own.clone()
+    let off: Vec<str> = []
+    let rows = config.clone()
+    for key in ["plugins", "entries", "claude-subscription-directsdk-experimental", "settings", "accounts"] { rows = rows.get(key) ?? std.json.Value.Null }
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? std.json.Value.Null
+        let path = nako_agent.tools.arg_text(row, "config_dir")
+        if path.starts_with("~/") { path = "${setting("", ["HOME"])}/${path[2..]}" }
+        if !path.starts_with("/") { continue }
+        let copy = "$root/${std.path.file_name(path) ?? ""}"
+        let dir = if (std.path.file_name(std.path.parent(path) ?? "") ?? "") == "claude-logins" && own.contains(copy) { copy } else { path }
+        let enabled = row.get("enabled") ?? std.json.Value.Null
+        if enabled is .Bool { value } && !value { off.push(dir) } else if !dirs.contains(dir) { dirs.push(dir) }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for dir in dirs {
+        if off.contains(dir) || !(std.sys.Fs.exists("$dir/.credentials.json") ?? false) { continue }
+        let account = claude_account(dir)
+        if seen.insert(if account == "" { dir.clone() } else { account }) { out.push(dir.clone()) }
+    }
+    out
+}
+
+/// Every Claude login, the longest valid first. Claude Code renews them itself, so an expired one still counts.
+pub fn claude_logins(home: str, config: std.json.Value) -> Vec<ClaudeLogin> needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    for name in ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"] {
+        let token = setting(home, [name.clone()])
+        if token != "" { return [ClaudeLogin { source: "env:CLAUDE_CODE_OAUTH_TOKEN", token }] }
+    }
+    folder_logins(home, config)
+}
+
+/// The Claude logins kept in folders, the longest valid first.
+priv fn folder_logins(home: str, config: std.json.Value) -> Vec<ClaudeLogin> needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let found: Vec<(i64, ClaudeLogin)> = []
+    for dir in claude_folders(home, config) {
+        let source = "$dir/.credentials.json"
+        let login = (std.json.Value.parse(std.sys.Fs.read_text(source) ?? "") ?? std.json.Value.Null).get("claudeAiOauth") ?? std.json.Value.Null
+        if !nako_agent.text.is_blank(nako_agent.tools.arg_text(login, "accessToken")) { found.push((nako_agent.tools.arg_int(login, "expiresAt"), ClaudeLogin { source })) }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<ClaudeLogin> = []
+    for f in found { out.push(f.1.clone()) }
+    out
+}
+
+/// What names a provider's saved model list: the account, else the key.
+pub fn login_identity(home: str, config: std.json.Value, provider: str) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    // Antigravity signs in by itself, so its command stands for the login.
+    if provider == "antigravity" { return nako_agent.tools.which("agy") }
+    if provider != "claude-subscription" {
+        return match find_login(home, provider) { .Some(l) => if l.account != "" { l.account.clone() } else { l.key.clone() }, .None => "" }
+    }
+    let logins = claude_logins(home, config)
+    if logins.len() == 0 { return "" }
+    if logins[0].token != "" { return logins[0].token.clone() }
+    folder_identity(logins[0].source)
+}
+
+/// The account a Claude login file belongs to, else its token.
+priv fn folder_identity(source: str) -> str needs { std.sys.Fs } {
+    let account = claude_account(std.path.parent(source) ?? "")
+    if account != "" { return account }
+    nako_agent.tools.arg_text((std.json.Value.parse(std.sys.Fs.read_text(source) ?? "") ?? std.json.Value.Null).get("claudeAiOauth") ?? std.json.Value.Null, "accessToken")
+}
+
+/// What a provider's API key is called, in the order they are tried.
+priv fn key_names(provider: str) -> Vec<str> {
+    match provider {
+        "anthropic" => ["ANTHROPIC_API_KEY"], "openai" => ["OPENAI_API_KEY"], "openrouter" => ["OPENROUTER_API_KEY"],
+        "fireworks" => ["FIREWORKS_API_KEY"], "gemini" => ["GEMINI_API_KEY", "GOOGLE_API_KEY"], _ => [],
+    }
+}
+
+/// An API key or the ChatGPT login. Claude logins have claude_logins.
+pub fn find_login(home: str, provider: str) -> Option<Login> needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    if provider == "openai-codex" { return codex_login(home) }
+    let key = setting(home, key_names(provider))
+    if key == "" { .None } else { .Some(Login { key }) }
+}
+
+pub struct CustomProvider { pub slug: str, pub label: str, pub icon: str, pub base_url: str, pub key_id: str, pub models: Vec<str> }
+
+pub fn custom_providers(config: std.json.Value) -> Vec<CustomProvider> {
+    let out: Vec<CustomProvider> = []
+    let all = config.get("custom_providers") ?? std.json.Value.Null
+    for i in 0..all.len() {
+        let one = all.at(i) ?? std.json.Value.Null
+        let models: Vec<str> = []
+        let given = one.get("models") ?? std.json.Value.Null
+        for j in 0..given.len() { models.push((given.at(j) ?? std.json.Value.Null).as_str() ?? "") }
+        out.push(CustomProvider { slug: nako_agent.tools.arg_text(one, "slug"), label: nako_agent.tools.arg_text(one, "label"), icon: nako_agent.tools.arg_text(one, "icon"), base_url: nako_agent.tools.arg_text(one, "base_url"), key_id: nako_agent.tools.arg_text(one, "key_id"), models })
+    }
+    out
+}
+
+/// The vault name of a custom provider's key. It is bound to the address, so editing the address never sends the old key there.
+priv fn custom_key_name(p: CustomProvider) -> str {
+    let bound: Vec<str> = [p.slug.clone(), p.base_url.clone(), p.key_id.clone()]
+    "PROVIDER_${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(bound))))[..32]}"
+}
+
+/// A custom provider's key.
+pub fn custom_key(home: str, p: CustomProvider) -> str needs { std.sys.Fs, std.sys.Clock } fails { nako_agent.vault.BadToken } {
+    if p.key_id == "" { return "" }
+    nako_agent.vault.read_secret(home, custom_key_name(p))? ?? ""
+}

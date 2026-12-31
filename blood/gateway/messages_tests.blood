@@ -1,0 +1,66 @@
+namespace nako_gateway
+
+test "a target names its platform, chat and thread, and a thread that is not a message id is refused" {
+    assert message_target(" slack:C1:17.1 ", "", "")? == MessageTarget { platform: "slack", chat: .Some("C1"), thread: .Some("17.1") }
+    assert message_target("slack:C1", "", "")? == MessageTarget { platform: "slack", chat: .Some("C1") }
+    assert message_target("discord", "", "")? == MessageTarget { platform: "discord" } && message_target("portal:", "", "")? == MessageTarget { platform: "portal" }
+    assert message_target("origin", "slack", "C1:17.1:owner-channel:UOWNER")? == MessageTarget { platform: "slack", chat: .Some("C1"), thread: .Some("17.1") }
+    assert message_target("origin", "discord", "101:owner:99999999999999999")? == MessageTarget { platform: "discord", chat: .Some("101") }
+    assert message_target("origin", "portal", "abc")? == MessageTarget { platform: "portal", chat: .Some("abc") }
+    for bad in ["slack:C1:guest:dm:UMATE", "slack:C1:soon"] { assert (try message_target(bad, "", "")) is .Err(_) }
+    assert (try message_target("origin", "slack", "D1:guest:dm:UMATE")) is .Err(_)
+}
+
+layer PortalRows.Memory: PortalRows {
+    fn session(data: PortalData, id: str) -> Option<nako_agent.db.Session> { data.sessions.find({ s => s.id == id }) }
+    fn live(data: PortalData, id: str) -> Option<nako_agent.db.Session> { data.sessions.find({ s => s.id == id }) }
+    fn chat(data: PortalData, chat: str) -> Option<nako_agent.db.Session> {
+        data.sessions.find({ s => s.source == "portal" && s.account_id == "default" && s.user_id != .Some("member") && s.ended_at is .None && s.chat_id == .Some(chat.clone()) })
+    }
+    fn create(mut data: PortalData, new: nako_agent.db.NewSession) -> nako_agent.db.Session fails { Refused } {
+        let chat = new.chat_id ?? fail Refused { why: "missing chat" }
+        let row = nako_agent.db.Session { user_id: new.user_id.clone(), account_id: new.account_id.clone(), title: new.title.clone(), ..nako_agent.db.made_session("session-${data.sessions.len()}", new.source, chat) }
+        data.sessions.push(row.clone())
+        row
+    }
+    fn append(mut data: PortalData, m: nako_agent.db.NewMessage) { data.messages.push(m.clone()) }
+    fn in_inbox(data: PortalData, text: str) -> bool {
+        for s in data.sessions {
+            if s.source != "portal" || s.account_id != "default" || s.chat_id != .Some("inbox") { continue }
+            if data.messages.any({ m => m.session_id == s.id && m.role == "assistant" && m.content == .Some(text.clone()) }) { return true }
+        }
+        false
+    }
+}
+
+/// The refusal for a target, or the chat it reached.
+priv fn try_post(mut data: PortalData, target: str) -> str needs { PortalRows, std.sys.Random } fails { sql.Error } {
+    try { post_portal_from(mut data, target, "hello")?.chat } catch { Refused { why } => why, e => fail e }
+}
+
+test "posts reach only the owner's own open Portal chats" {
+    provide { PortalRows.Memory, std.sys.Random.Fixed } {
+        let data = PortalData { sessions: [
+            nako_agent.db.Session { user_id: .Some("owner"), ..nako_agent.db.made_session("mine-id", "portal", "mine") },
+            nako_agent.db.Session { account_id: "ann", user_id: .Some("member"), ..nako_agent.db.made_session("their-id", "portal", "theirs") },
+            nako_agent.db.Session { user_id: .Some("UOWNER"), ..nako_agent.db.made_session("slack-id", "slack", "D1:owner:UOWNER") },
+            nako_agent.db.made_session("machine-id", "portal", "machine-7"),
+        ] }
+        assert try_post(mut data, "mine-id")? == "mine" && try_post(mut data, "mine")? == "mine"
+        for bad in ["their-id", "theirs", "slack-id", "machine-7", "nowhere"] { assert try_post(mut data, bad)?.starts_with("Portal thread not found") }
+        assert data.sessions.len() == 4 && data.messages.len() == 2
+        data.sessions.push(nako_agent.db.made_session("parent-id", "portal", "parent"))
+        assert post_portal_from(mut data, "parent-id", "worker update")?.chat == "parent" && post_portal_from(mut data, "parent", "scheduled update")?.session == "parent-id"
+        let told: Vec<str> = []
+        for m in data.messages { if m.session_id == "parent-id" { told.push((m.content ?? "").clone()) } }
+        assert told == ["worker update", "scheduled update"] && data.sessions.len() == 5
+        assert try_post(mut data, "inbox")? == "inbox" && try_post(mut data, "")? == "inbox"
+        assert data.messages[4].session_id == data.messages[5].session_id
+        let fresh = post_portal_from(mut data, "new", "\n Poster proof\nmore")?
+        assert fresh.chat.len() == 16 && (PortalRows.session(data, fresh.session)? ?? fail Refused { why: "no chat" }).title == .Some("Poster proof")
+        data.sessions[0].ended_at = .Some(5.0)
+        data.sessions[0].end_reason = .Some("closed")
+        assert try_post(mut data, "mine-id")?.starts_with("Portal thread not found") && try_post(mut data, "mine")?.starts_with("Portal thread not found")
+        assert data.sessions.len() == 7 && data.messages.len() == 7
+    }
+}

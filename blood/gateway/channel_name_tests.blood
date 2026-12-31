@@ -1,0 +1,66 @@
+namespace nako_gateway
+
+priv enum RoomReply { Channel, Dm, Missing, Limited }
+priv fn room_id(r: RoomReply) -> u64 { match r { .Channel => 1, .Dm => 2, .Missing => 3, .Limited => 4 } }
+
+priv layer SlackWeb.Names(room: u64, limited: bool): SlackWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn put_file(_url: str, _data: Vec<u8>) fails { Refused } {}
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn send(method: str, _body: std.json.Value, _as_app: bool) -> SlackReply fails { Refused } {
+        let raw = if method == "users.info" {
+            if limited { return SlackReply { status: 429, retry_after: 1, body: .Null } }
+            r#"{"ok":true,"user":{"id":"UMATE","name":"mira","real_name":"Mira Lee","is_bot":false,"deleted":false,"profile":{"display_name":"Mira"}}}"#
+        } else { match room {
+            1 => r#"{"ok":true,"channel":{"id":"C1","name":"deploys","is_im":false}}"#,
+            2 => r#"{"ok":true,"channel":{"id":"D1","is_im":true,"user":"UMATE"}}"#,
+            3 => r#"{"ok":false,"error":"channel_not_found"}"#,
+            _ => return SlackReply { status: 429, retry_after: 1, body: .Null },
+        } }
+        SlackReply { status: 200, retry_after: 0, body: parse_json(raw)? }
+    }
+}
+
+priv fn slack_named(room: RoomReply, limited: bool, met: str) -> str {
+    let people: Map<str, str> = Map.new()
+    if met != "" { people.insert("UMATE", met.clone()) }
+    provide { SlackWeb.Names(room_id(room), limited) } {
+        try { match slack_channel_name(if room is .Dm { "D1" } else { "C1" }, people)? { .Some(n) => n.name.clone(), .None => "none" } } catch { Refused { .. } => "failed" }
+    }
+}
+
+test "a Slack channel goes by its name and a DM by the person, and a failed lookup gives none" {
+    assert slack_named(.Channel, false, "") == "#deploys"
+    assert slack_named(.Dm, false, "") == "Mira"
+    assert slack_named(.Dm, true, "Mira L") == "Mira L"
+    assert slack_named(.Dm, true, "") == "none"
+    assert slack_named(.Missing, false, "") == "none"
+    assert slack_named(.Limited, false, "") == "failed"
+}
+
+priv layer NameLookup.Canned(room: u64, limited: u64, wait: u64): NameLookup {
+    fn read(_channel: str, attempt: u64) -> DiscordReply fails { Refused } {
+        if attempt < limited { return DiscordReply { status: 429, retry_after: wait, body: .Null } }
+        let raw = match room {
+            1 => r#"{"id":"101","type":0,"name":"lunch"}"#,
+            2 => r#"{"id":"101","type":1,"name":null,"recipients":[{"id":"202","username":"sky"}]}"#,
+            _ => return DiscordReply { status: 404, retry_after: 0, body: .Null },
+        }
+        DiscordReply { status: 200, retry_after: 0, body: parse_json(raw)? }
+    }
+}
+
+priv fn discord_named(room: RoomReply, limited: u64, over: bool) -> str {
+    provide { std.sys.Clock.Fixed, NameLookup.Canned(room_id(room), limited, if over { 1 } else { 0 }) } {
+        try { match lookup_name("101", { => over })? { .Some(n) => n.name.clone(), .None => "none" } } catch { Refused { why } => why }
+    }
+}
+
+test "a Discord name waits out a rate limit up to five tries, and stops when Nako does" {
+    assert discord_named(.Channel, 0, false) == "#lunch"
+    assert discord_named(.Dm, 0, false) == "sky"
+    assert discord_named(.Channel, 4, false) == "#lunch"
+    assert discord_named(.Channel, 5, false) == "Discord stayed rate limited"
+    assert discord_named(.Channel, 1, true) == "Nako is stopping"
+    assert discord_named(.Missing, 0, false) == "Discord answered HTTP 404"
+}

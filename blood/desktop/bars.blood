@@ -1,0 +1,55 @@
+/// Which pages get scroll bars, and how scrolling a draft differs from scrolling a page.
+namespace nako_desktop
+
+/// The pages that have one.
+priv fn barred(s: State) -> Vec<ui.Id> {
+    let root = ui.Id.root().child("all").child("root")
+    let out: Vec<ui.Id> = []
+    if s.tab == "live" { out.push(live_scroll_id()); out.push(live_board_id()) } else if s.tab == "requests" || s.tab == "desktops" { out.push(root.child("page").child("scroll-${s.tab}")) } else if s.tab.len() > 0 { out.push(root.child("settings").child("body").child("page-${s.tab}")) } else {
+        out.push(transcript_id())
+        out.push(mini_id())
+        out.push(threads_id())
+    }
+    out.push(draft_id(s))
+    if s.viewer is .Some(_) { out.push(dive_scroll_id()) }
+    out
+}
+
+/// Where a page is now. The message box scrolls by whole lines and keeps its own place.
+priv fn bar_now(s: State, scene: ui.Scene<Msg>, id: ui.Id) -> Option<nako.ui.Bar> {
+    let rect = scene.rect_of(id)?
+    if id != draft_id(s) { return .Some(nako.ui.Bar { id, rect, at: scene.eph.scroll_at(id, scene.now_ns).x, most: scene.scroll_range_for(id.bits)?.most }) }
+    // A reply's box can be scrolled partly out of its page.
+    if s.replying.len() > 0 {
+        let page = scene.rect_of(ui.Id.root().child("all").child("root").child("page").child("scroll-requests"))?
+        if rect.y < page.y || rect.y + rect.h > page.y + page.h { return .None }
+    }
+    let hidden = s.edit.spans.len() - std.num.min(s.edit.spans.len(), s.edit.lines.len())
+    // The bar keeps 3 points further in than the text's edge.
+    let inner = ui.Rect.new(rect.x + EDIT_PAD, rect.y + EDIT_PAD, rect.w - 2.0 * EDIT_PAD - 3.0, rect.h - 2.0 * EDIT_PAD)
+    .Some(nako.ui.Bar { id, rect: inner, at: s.edit.top.to_f32() * EDIT_LINE, most: hidden.to_f32() * EDIT_LINE })
+}
+
+pub fn run_bars(mut s: State, mut scene: ui.Scene<Msg>) -> bool needs { std.sys.Clock } {
+    let pages: Vec<nako.ui.Bar> = []
+    for id in barred(s) { if bar_now(s, scene, id) is .Some(b) { pages.push(b) } }
+    let draft = draft_id(s)
+    let top = s.edit.top
+    let line = top
+    let changed = s.bars.update(move pages, std.sys.Clock.now()) { id, to, most =>
+        if id == draft { line = (to / EDIT_LINE).round().to_u64(); return .None }
+        if scene.eph.scroll_by(id, to - scene.scroll_of(id), most, scene.now_ns) { .Some(to) } else { .None }
+    }
+    if line != top { s.edit.ops.push(.TopLine(line)); return true }
+    changed
+}
+
+pub fn draw_bars(s: State, mut v: ui.View<Msg>, over: bool) needs { Theme } {
+    for b in s.bars.items {
+        if (b.id == dive_scroll_id()) != over { continue }
+        let listed = b.id == mini_id() || b.id == threads_id()
+        let fill = if listed || b.id == draft_id(s) { CARD } else { BG }
+        let look = nako.ui.BarLook { ink: edge_on(fill, 0.08), hover: edge_on(fill, 0.14), overlay: over, inset: if listed { -1.0 } else { 0.0 } }
+        s.bars.draw(mut v, b, look, { op => Msg.Bar(op) })
+    }
+}

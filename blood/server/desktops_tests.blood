@@ -1,0 +1,25 @@
+namespace nako_server
+
+test "a desktop's saved settings keep every line that isn't changed" {
+    let text = "KIND=wayland\nEXTRA=a=b\nnot a pair\nLAST_USED=5\n"
+    assert change_pairs(text, [("LAST_USED", "9"), ("DESK_ID", "x")]) == "KIND=wayland\nEXTRA=a=b\nnot a pair\nLAST_USED=9\nDESK_ID=x\n"
+    let pairs = read_pairs("A=1\n B_2=x=y \n1BAD=x\nlower=x\nA=2\n")
+    assert pairs.lookup("A") == .Some("2") && pairs.lookup("B_2") == .Some("x=y")
+    assert !pairs.contains("1BAD") && !pairs.contains("lower")
+}
+
+test "a desktop name can't lead out of the desktops folder" {
+    for good in ["a", "web-1", "0"] { assert is_desktop_name(good) }
+    for bad in ["", "-a", "..", "a/b", "A", "a b", "a.b"] { assert !is_desktop_name(bad) }
+    assert is_desktop_name("a".repeat(31)) && !is_desktop_name("a".repeat(32))
+}
+
+test "a picture is shrunk to fit and never enlarged" {
+    assert fit_inside(960, 540, 480) == (480u32, 270u32)
+    assert fit_inside(200, 700, 480) == (137u32, 480u32)
+    assert fit_inside(100, 50, 480) == (100u32, 50u32)
+}
+
+test "control records carry their arguments in Waymote's order" {
+    assert std.text.to_hex(control_record(2, true, 0x110, 0, 7)) == "02020100100100000000000007000000"
+}

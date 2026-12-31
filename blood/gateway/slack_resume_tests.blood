@@ -1,0 +1,133 @@
+namespace nako_gateway
+
+priv fn resume_record(c: Config, live: Run<SlackLive>, record: std.json.Value) -> Option<Run<SlackLive>>
+    needs { nako_agent.turn.TurnStore, std.sys.Clock } fails { Refused, sql.Error }
+{
+    let row = live.with.plan.ask.session.clone()
+    if live.with.plan.shared.is_some() { row.user_id = .None }
+    let next = saved_work(1, row, record, "TEAM", "UBOT")? ?? return .None
+    let owner = next.route == ""
+    let ask = if owner { TurnAsk { session: for_person(row, next.user), requester: next.user.clone(), text: "", row: 0, event: .None } } else {
+        let origin = read_request_origin(next.route)?
+        let parent = for_person(row, next.user)
+        parent.id = json_text(origin.json, "session") ?? return .None
+        findings_ask(next, parent, row.id)?
+    }
+    let plan = sample_plan(sample_access(c), c, ask, speakers_of(live))?
+    if plan.owner != owner { return .None }
+    let state = live.turn.saved.clone()
+    let rows = nako_agent.turn.TurnStore.rows(state, row.id, true)?
+    if restart_message(row.id, rows, !owner) is .Some(m) { let _ = nako_agent.turn.TurnStore.append(mut state, m)? }
+    let launch = Launch { task: next.id.clone(), row, plan, sent: live.with.sent.clone(), route: next.route.clone(), worker: next.worker, offer: .None, started_by: "resume" }
+    .Some(sample_start(c, launch, state)?)
+}
+
+priv fn record_of_turn(live: Run<SlackLive>) -> std.json.Value fails { Refused } {
+    let p = live.with.plan.clone()
+    parse_json(restart_record(p.ask.session, p.ask.requester, live.with.sent.thread, live.with.sent.channel_type, restart_route(live)))?
+}
+
+test "work saved before a restart runs only as the person, chat and bot it was saved for, and never as the owner" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        for shared in [false, true] {
+            let live = sample_run(c, "UMATE", "pull november", shared)?
+            let _ = sample_job(mut live)?
+            live.turn.stop_for_restart()?
+            let good = record_of_turn(live)?
+            let route = parse_json(json_text(good, "continuation") ?? "")?
+            let other = "other"
+            let bad: Vec<std.json.Value> = [json_without(good, ["continuation"]), json_with(json_without(good, ["continuation"]), "userId", json_str("UOWNER"))]
+            bad.truncate(if shared { 1 } else { 2 })
+            bad.push(json_with(good, "userId", json_str("UTWO")))
+            bad.push(json_with(good, "userId", json_str("UOWNER")))
+            bad.push(json_with(good, "chatId", json_str("C1:99.1:shared")))
+            for r in [
+                json_with(route, "user", json_str("UTWO")), json_with(route, "user", json_str("UOWNER")),
+                json_with(json_with(route, "session", json_str(other)), "chat", json_str("C1:99.1:shared")),
+                json_with(route, "external", json_object(["id", "bot", "workspace"], [json_str("18.1"), json_str("UELSE"), json_str("TEAM")])),
+                json_with(route, "external", json_object(["id", "bot", "workspace"], [json_str("18.1"), json_str("UBOT"), json_str("TELSE")])),
+            ] { bad.push(json_with(good, "continuation", json_str(r.encode()))) }
+            for record in bad {
+                let resumed = try { resume_record(c, live, record)? } catch { Refused { .. } => .None, e => fail e }
+                assert resumed.is_none()
+            }
+            let more = resume_record(c, live, good)? ?? fail Refused { why: "work lost" }
+            let job = sample_job(mut more)?
+            assert call_text(job)?.1.contains("earlier blocks for UMATE only") == shared && call_text(job)?.1.contains("ALEX-GRANT") && job.context.coworker
+            sample_answer(mut more, job, .Text { text: "done" }, "stop")?
+            assert sample_done(mut more)?.text == "done"
+        }
+    }
+}
+
+test "work waiting at a restart is kept once, hidden, and one turn goes on with it and the turn that was cut off" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        let live = sample_run(c, "UMATE", "pull november", false)?
+        let _ = sample_job(mut live)?
+        let route = restart_route(live)
+        let row = live.with.plan.ask.session.clone()
+        let waiting = SlackNext { id: "work-2", session: row.id.clone(), user: "UMATE", route: route.clone(), chat: row.chat_id.clone() ?? "", from: "worker", text: "Seven boxes." }
+        live.turn.stop_for_restart()?
+        let held = record_of_turn(live)?
+        let msg = waiting_message(row, waiting) ?? fail Refused { why: "no findings" }
+        let kept = nako_agent.turn.TurnStore.append(mut live.turn.saved, msg)?
+        assert kept.display_kind == .Some(nako_agent.turn.HANDOFF_HIDDEN.clone()) && !takes_record(.Some(held.encode()), "UMATE", route)
+        let resumed = saved_work(3, row, held, "TEAM", "UBOT")? ?? fail Refused { why: "work lost" }
+        assert waiting_message(row, resumed).is_none()
+        let more = resume_record(c, live, held)? ?? fail Refused { why: "work lost" }
+        let text = call_text(sample_job(mut more)?)?.1
+        assert in_order(text, ["pull november", "Seven boxes."]) && text.split("Seven boxes.").len() == 2
+    }
+}
+
+priv fn keep_shared(held: Option<str>, row: nako_agent.db.Session, user: str, sent: SentMessage) -> str {
+    let route: str = if user == "UOWNER" { "" } else { message_route(for_person(row, user), 1, .Some(work_event(user, "C1")), sent) }
+    if takes_record(held, user, route) { restart_record(row, user, .Some("17.1"), .None, route) } else { held.clone() ?? "" }
+}
+
+priv fn kept_for(record: str) -> (str, str) fails { Refused } {
+    let saved = parse_json(record)?
+    let from: str = match json_text(saved, "continuation") { .Some(route) => read_request_origin(route)?.user.clone(), .None => "" }
+    (json_text(saved, "userId") ?? "", from)
+}
+
+test "waiting work in a shared thread never runs with an earlier person's access, and the owner's never replaces a teammate's" {
+    let row = sample_row("UMATE", "C1:17.1:shared", "thread")
+    let sent = SentMessage { id: "18.1", workspace: .Some("TEAM"), bot: .Some("UBOT"), thread: .Some("17.1"), channel_type: .Some("channel"), text: "hi" }
+    let mate = keep_shared(.None, row, "UMATE", sent)
+    let later = keep_shared(.Some(mate), row, "UOWNER", sent)
+    assert kept_for(later)? == ("UMATE", "UMATE")
+    assert kept_for(keep_shared(.Some(later), row, "UTWO", sent))? == ("UTWO", "UTWO")
+    let owner = keep_shared(.None, row, "UOWNER", sent)
+    assert kept_for(owner)? == ("UOWNER", "")
+    assert kept_for(keep_shared(.Some(owner), row, "UMATE", sent))? == ("UMATE", "UMATE")
+}
+
+test "a command that ended right before a stop is told once after the restart, with the access of whoever started it" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = sample_shared()?
+        for user in ["UMATE", "UOWNER"] {
+            let live = sample_run(c, user, "start the job", false)?
+            sample_text(mut live, "Started it.")?
+            assert sample_done(mut live)?.text == "Started it."
+            let row = live.with.plan.ask.session.clone()
+            let note = nako_agent.tools.JobNotice { session: row.id.clone(), job: "proc_1", platform: "slack", chat_id: row.chat_id.clone() ?? "", turn: live.turn.options.key.clone(), text: "The crate ended." }
+            let route = restart_route(live)
+            let message = if route == "" { owner_job_message(row, note) } else {
+                let all = SlackTurns {}
+                queue_job_end(mut all, note, JobPlace { route: route.clone(), event: live.with.plan.ask.event.clone() })?
+                waiting_message(row, all.queue[0]) ?? fail Refused { why: "no job notice" }
+            }
+            let _ = nako_agent.turn.TurnStore.append(mut live.turn.saved, message)?
+            let saved = record_of_turn(live)?
+            assert json_text(saved, "userId") == .Some(user.clone()) && json_text(saved, "continuation").is_some() == (user == "UMATE")
+            let more = resume_record(c, live, saved)? ?? fail Refused { why: "no restart" }
+            let job = sample_job(mut more)?
+            assert job.context.coworker == (user == "UMATE") && call_text(job)?.1.split("The crate ended.").len() == 2
+            sample_answer(mut more, job, .Text { text: "Told." }, "stop")?
+            assert sample_done(mut more)?.text == "Told."
+        }
+    }
+}

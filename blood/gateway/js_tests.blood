@@ -1,0 +1,7 @@
+namespace nako_gateway
+
+test "JSON text matches JSON.stringify for order, numbers and escapes" {
+    let raw = r#"{"b":1.0,"10":1e3,"2":"x","b":-0,"s":"\u0001\b\f\"\\\/\u007f","n":[1e21,1.5e-7,0.000001,123456789012345680000,0.1,-2.50],"e":{}}"#
+    let want = r#"{"2":"x","10":1000,"b":0,"s":"\u0001\b\f\"\\/","n":[1e+21,1.5e-7,0.000001,123456789012345680000,0.1,-2.5],"e":{}}"#
+    assert parse_json(raw)?.encode() == want
+}

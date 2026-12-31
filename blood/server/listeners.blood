@@ -1,0 +1,46 @@
+/// Ports systemd holds open for this server, so that a connection made during a restart waits instead of being refused.
+namespace nako_server
+
+/// systemd passes its sockets from this descriptor on.
+priv const FIRST_PASSED: i32 = 3
+
+/// How many sockets were passed to the process `pid`. A child inherits the settings but not the sockets, so the process id must match.
+pub fn passed_sockets(for_pid: str, count: str, pid: u64) -> u64 {
+    if (std.num.parse_u64(for_pid) ?? 0) != pid { return 0 }
+    std.num.parse_u64(count) ?? 0
+}
+
+/// How many sockets systemd passed to this process.
+pub fn held_sockets() -> u64 needs { std.sys.Env, std.sys.Process } { passed_sockets(std.sys.Env.var("LISTEN_PID") ?? "", std.sys.Env.var("LISTEN_FDS") ?? "", std.sys.Process.pid().to_u64()) }
+
+/// The descriptor of the socket systemd holds for `port`, or none.
+pub fn held_socket(held: u64, port: u16) -> Option<i32> needs { std.sys.Net } {
+    for i in 0..held {
+        let raw = FIRST_PASSED + i.to_i32()
+        let fd = std.os.from_raw(raw)
+        let found = std.sys.Net.local_port(fd) ?? 0
+        let _ = std.os.into_raw(move fd)
+        if found == port { return .Some(raw) }
+    }
+    .None
+}
+
+/// Keep the kernel-assigned loopback port bound until its HTTP server takes the listener.
+priv fn reserve_listener() -> (u16, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd)?
+    (port, std.os.into_raw(move fd))
+}
+
+/// Prefer the reserved listener, then a socket passed by systemd. Otherwise bind the configured port.
+pub fn bind_or_take(held: u64, move config: http.ServerConfig, reserved: Option<i32> = .None) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = if reserved.is_some() { reserved } else { held_socket(held, config.port) }
+    if listener is .Some(raw) {
+        let fd = std.os.from_raw(raw)
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) { std.sys.Net.close_quiet(move fd); fail err }
+        let addr = http.BoundAddr.Tcp { addr: config.addr, port: config.port }
+        return http.BoundServer.from_listener(move fd, addr, move config)
+    }
+    http.BoundServer.bind(move config)?
+}

@@ -1,0 +1,297 @@
+/// Turns markdown replies into Slack messages, and splits text and attachments for the chat platforms.
+namespace nako_gateway
+
+pub const SLACK_LIMIT: u64 = 3900
+/// Shown in a shared chat when a turn fails, without the error itself.
+pub const TURN_FAILED_NOTE: str = "something went wrong on my end, try again in a minute."
+
+/// Replaces every match of `pattern`. `with` gets the whole match, then each group.
+/// JavaScript's `.` stops at a carriage return and this engine's doesn't, so patterns spell out `[^\n\r]`.
+pub fn replace_matches(text: str, pattern: str, opts: regex.PcreOptions, with: Vec<str> -> str from { with }) -> str {
+    let m = regex.compile_pcre_with(pattern, opts) ?? return text.clone()
+    let out: str = ""
+    let at: u64 = 0
+    while at <= text.len() {
+        let .Some(caps) = m.captures_at(text, at) else { break }
+        let .Some(whole) = caps[0] else { break }
+        if whole.hi == whole.lo { break }
+        let groups: Vec<str> = []
+        for c in caps { match c { .Some(s) => groups.push(text[s.lo..s.hi].clone()), .None => groups.push("") } }
+        out.push(text[at..whole.lo])
+        out.push(with(groups))
+        at = whole.hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Models write "@Name (U…)", "@U…" or "<@U…> (Name)". Slack only notifies people for `<@U…>`.
+pub fn slack_mentions(text: str, names: Map<str, str>) -> str {
+    let o = regex.PcreOptions {}
+    // Starts only at a word's first letter: trying every letter of a very long word runs out of regex steps.
+    let a = replace_matches(text, r"(?:@|(?<![A-Za-z0-9_.-]))[A-Za-z0-9_.-]+ \((?:<@)?([UW][A-Z0-9]{8,})>?\)", o, { g => "<@${g[1]}>" })
+    let b = replace_matches(a, r"(?<!<)@([UW][A-Z0-9]{8,})(?![A-Za-z0-9_])", o, { g => "<@${g[1]}>" })
+    replace_matches(b, r"<@([UW][A-Z0-9]{8,})> \(@?([^()\n]+)\)", o, { g =>
+        let known = names.lookup(g[1]) ?? ""
+        if known.len() > 0 && std.text.lower(known) == std.text.lower(nako_agent.text.trim(g[2])) { "<@${g[1]}>" } else { g[0].clone() }
+    })
+}
+
+priv fn keep(mut kept: Vec<str>, value: str) -> str {
+    kept.push(value.clone())
+    "\u{0}${kept.len() - 1}\u{0}"
+}
+
+/// Slack's own markup: `<url|label>`, `*bold*`, `_italic_`, `~strike~`, and no headers. Code and `<...>` tokens stay as they are.
+pub fn slack_mrkdwn(source: str) -> str {
+    let o = regex.PcreOptions {}
+    let kept: Vec<str> = []
+    let text = replace_matches(source, r"```(?:[^\n]*\n)?[\s\S]*?```", o, { g => keep(mut kept, replace_matches(g[0], r"^```[^\s`]+[ \t]*(\r?\n)", regex.PcreOptions {}, { h => "```${h[1]}" })) })
+    text = replace_matches(text, r"`[^`\n]+`", o, { g => keep(mut kept, g[0]) })
+    text = replace_matches(text, r"(?<!!)\[([^\]]+)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)", o, { g =>
+        let url = g[2].clone()
+        if url.len() > 1 && url.starts_with("<") && url.ends_with(">") { url = url[1..url.len() - 1].clone() }
+        keep(mut kept, "<$url|${g[1]}>")
+    })
+    text = replace_matches(text, r"<(?:[@#!]|(?:https?|mailto|tel):)[^>\n]+>", o, { g => keep(mut kept, g[0]) })
+    text = replace_matches(text, r"(?<![^\n\r])#{1,6}\s+([^\n\r]+)(?![^\n\r])", o, { g =>
+        keep(mut kept, "*${replace_matches(nako_agent.text.trim(g[1]), r"\*\*([^\n\r]+?)\*\*", regex.PcreOptions {}, { h => h[1].clone() })}*")
+    })
+    text = replace_matches(text, r"\*\*\*([^\n\r]+?)\*\*\*", o, { g => keep(mut kept, "*_${g[1]}_*") })
+    text = replace_matches(text, r"\*\*([^\n\r]+?)\*\*", o, { g =>
+        // Slack misses a closing `*` right after punctuation; a zero-width space before it fixes that.
+        let gap = if is_word(g[1].byte(g[1].len() - 1)) { "" } else { "\u{200b}" }
+        keep(mut kept, "*${g[1]}$gap*")
+    })
+    text = replace_matches(text, r"(?<!\*)\*(\S(?:[^*\n]*?\S)?)\*(?!\*)", o, { g => keep(mut kept, "_${g[1]}_") })
+    text = replace_matches(text, r"~~([^\n\r]+?)~~", o, { g => keep(mut kept, "~${g[1]}~") })
+    let i = kept.len()
+    while i > 0 {
+        i -= 1
+        let mark = "\u{0}$i\u{0}"
+        if (try text.find(mark)).ok() is .Some(at) { text = "${text[0..at]}${kept[i]}${text[at + mark.len()..text.len()]}" }
+    }
+    text
+}
+
+/// Pieces of at most `limit` UTF-16 units, cut at a line break, else a space.
+pub fn chunk_text(text: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = text.clone()
+    while nako_agent.text.units(rest) > limit {
+        let window = nako_agent.text.head(rest, limit)
+        let cut = window.len()
+        for mark in ["\n", " "] {
+            if (try std.text.rfind(window, mark)).ok() is .Some(at) && nako_agent.text.units(window[0..at]) * 2 >= limit { cut = at; break }
+        }
+        out.push(nako_agent.text.trim_end(rest[0..cut]))
+        let tail: str = rest[cut..rest.len()].clone()
+        rest = if tail.starts_with("\n") { tail[1..tail.len()].clone() } else { tail }
+    }
+    if !nako_agent.text.is_blank(rest) || out.len() == 0 { out.push(rest) }
+    out
+}
+
+pub fn unquote_media_path(value: str) -> str {
+    let t = nako_agent.text.trim(value)
+    let n = t.len()
+    if n > 1 && (t.byte(0) == '`' || t.byte(0) == '"' || t.byte(0) == '\'') && t.byte(n - 1) == t.byte(0) { return nako_agent.text.trim(t[1..n - 1]) }
+    t
+}
+
+pub struct MediaText { pub text: str, pub media: Vec<str> }
+
+/// Takes `MEDIA:/path` lines that name a real file out of the text.
+pub fn extract_media_lines(text: str) -> MediaText needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    let media: Vec<str> = []
+    for line in text.split("\n") {
+        let t = nako_agent.text.trim(line)
+        if t.starts_with("MEDIA:") {
+            let path = unquote_media_path(t[6..t.len()])
+            if path.len() > 0 {
+                let real = std.sys.Fs.resolve(path) ?? path.clone()
+                let is_file = match (try std.sys.Fs.stat(real)).ok() { .Some(st) => st.kind is .File, .None => false }
+                if is_file { media.push(path.clone()); continue }
+            }
+        }
+        kept.push(line.clone())
+    }
+    MediaText { text: nako_agent.text.trim(std.text.join(kept, "\n")), media }
+}
+
+priv enum Align { Unset, Left, Center, Right }
+
+priv struct Table { raw: str, align: Vec<Align>, rows: Vec<Vec<str>> }
+
+priv enum Segment { Prose { text: str }, Grid { table: Table } }
+
+priv fn split_cells(line: str) -> Vec<str> {
+    let t = nako_agent.text.trim(line)
+    if t.starts_with("|") { let rest: str = t[1..t.len()].clone(); t = move rest }
+    if t.ends_with("|") && !t.ends_with("\\|") { let rest: str = t[0..t.len() - 1].clone(); t = move rest }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..t.len() {
+        if t.byte(i) == '|' && (i == 0 || t.byte(i - 1) != '\\') { out.push(t[from..i].clone()); from = i + 1 }
+    }
+    out.push(t[from..t.len()].clone())
+    out
+}
+
+priv fn table_cells(line: str) -> Vec<str> {
+    let o = regex.PcreOptions {}
+    let out: Vec<str> = []
+    for raw in split_cells(line) {
+        let cell = nako_agent.text.trim(raw).replace("\\|", "|")
+        cell = replace_matches(cell, r"\*\*([^\n\r]+?)\*\*", o, { g => g[1].clone() })
+        cell = replace_matches(cell, r"`([^`]+)`", o, { g => g[1].clone() })
+        cell = replace_matches(cell, r"\[([^\]]+)\]\([^)]*\)", o, { g => g[1].clone() })
+        out.push(cell)
+    }
+    out
+}
+
+priv fn is_delimiter(line: str) -> bool {
+    line.contains("-") && text_matches(r"\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?", nako_agent.text.trim(line))
+}
+
+/// Splits markdown into prose and tables, leaving code fences alone.
+priv fn segments(text: str) -> Vec<Segment> {
+    let lines = text.split("\n")
+    let out: Vec<Segment> = []
+    let prose: Vec<str> = []
+    let fenced = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if nako_agent.text.trim_start(line).starts_with("```") { fenced = !fenced }
+        let header: Vec<str> = []
+        let align: Vec<Align> = []
+        if !fenced && line.contains("|") && i + 1 < lines.len() && is_delimiter(lines[i + 1]) {
+            header = table_cells(line)
+            for d in table_cells(lines[i + 1]) {
+                align.push(if d.ends_with(":") { if d.starts_with(":") { .Center } else { .Right } } else if d.starts_with(":") { .Left } else { .Unset })
+            }
+        }
+        if header.len() == 0 || align.len() != header.len() { prose.push(line); i += 1; continue }
+        let end = i + 2
+        while end < lines.len() && lines[end].contains("|") && !nako_agent.text.is_blank(lines[end]) { end += 1 }
+        let rows: Vec<Vec<str>> = [header.clone()]
+        for r in i + 2..end {
+            let cells = table_cells(lines[r])
+            let row: Vec<str> = []
+            for c in 0..header.len() { row.push(cells.get_cloned(c) ?? "") }
+            rows.push(row)
+        }
+        if prose.len() > 0 { out.push(.Prose { text: std.text.join(prose, "\n") }) }
+        prose = []
+        out.push(.Grid { table: Table { raw: std.text.join(lines.slice(i, end), "\n"), align, rows } })
+        i = end
+    }
+    if prose.len() > 0 { out.push(.Prose { text: std.text.join(prose, "\n") }) }
+    out
+}
+
+/// Whether every filled body cell in a column is a number.
+priv fn is_numeric(rows: Vec<Vec<str>>, column: u64) -> bool {
+    let any = false
+    for r in 1..rows.len() {
+        let cell = rows[r][column].clone()
+        if cell.len() == 0 { continue }
+        if !text_matches(r"[(+-]?[$€£¥]?[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)?(?:\.[0-9]+)?%?\)?", cell) { return false }
+        any = true
+    }
+    any
+}
+
+priv fn table_block(t: Table) -> std.json.Value {
+    let columns: Vec<std.json.Value> = []
+    for c in 0..t.align.len() {
+        let side = match t.align[c] { .Left => "left", .Center => "center", .Right => "right", .Unset => if is_numeric(t.rows, c) { "right" } else { "left" } }
+        columns.push(json_object(["align"], [json_str(side)]))
+    }
+    let rows: Vec<std.json.Value> = []
+    for row in t.rows {
+        let cells: Vec<std.json.Value> = []
+        for text in row {
+            // Slack rejects an empty raw_text cell; an empty rich_text one is fine.
+            if text.len() > 0 { cells.push(json_object(["type", "text"], [json_str("raw_text"), json_str(text)])) } else {
+                cells.push(json_object(["type", "elements"], [json_str("rich_text"), json_list([json_object(["type", "elements"], [json_str("rich_text_section"), json_list([])])])]))
+            }
+        }
+        rows.push(json_list(cells))
+    }
+    json_object(["type", "column_settings", "rows"], [json_str("table"), json_list(columns), json_list(rows)])
+}
+
+/// One Slack message. `blocks` is empty for plain text.
+pub struct SlackPost { pub text: str, pub blocks: Vec<std.json.Value> }
+
+priv fn flush_post(mut posts: Vec<SlackPost>, mut blocks: Vec<std.json.Value>, mut fallback: Vec<str>) {
+    if blocks.len() > 0 { posts.push(SlackPost { text: nako_agent.text.head(std.text.join(fallback, "\n"), SLACK_LIMIT), blocks: blocks.clone() }) }
+    blocks.clear()
+    fallback.clear()
+}
+
+/// The messages that post `text`. Tables become Slack tables, or code blocks past Slack's limits.
+pub fn slack_posts(text: str) -> Vec<SlackPost> {
+    let parts = segments(text)
+    let posts: Vec<SlackPost> = []
+    let has_table = false
+    for p in parts { if p is .Grid(_) { has_table = true } }
+    if !has_table {
+        for chunk in chunk_text(slack_mrkdwn(text), SLACK_LIMIT) { posts.push(SlackPost { text: chunk.clone(), blocks: [] }) }
+        return posts
+    }
+    let blocks: Vec<std.json.Value> = []
+    let fallback: Vec<str> = []
+    let cell_chars: u64 = 0
+    for part in parts {
+        let prose: str = ""
+        match part {
+            .Prose { text: words } => prose = words.clone(),
+            .Grid { table } => {
+                let chars: u64 = 0
+                for row in table.rows { for cell in row { chars += nako_agent.text.units(cell) } }
+                if table.rows.len() > 100 || table.align.len() > 20 || chars > 10_000 { prose = "```\n${table.raw}\n```" } else {
+                    if cell_chars + chars > 10_000 || blocks.len() >= 50 { flush_post(mut posts, mut blocks, mut fallback); cell_chars = 0 }
+                    blocks.push(table_block(table))
+                    fallback.push(table.raw.clone())
+                    cell_chars += chars
+                }
+            }
+        }
+        let mrkdwn = nako_agent.text.trim(slack_mrkdwn(prose))
+        if mrkdwn.len() == 0 { continue }
+        for chunk in chunk_text(mrkdwn, 3000) {
+            if blocks.len() >= 50 { flush_post(mut posts, mut blocks, mut fallback); cell_chars = 0 }
+            blocks.push(json_object(["type", "text"], [json_str("section"), json_object(["type", "text"], [json_str("mrkdwn"), json_str(chunk)])]))
+            fallback.push(chunk.clone())
+        }
+    }
+    flush_post(mut posts, mut blocks, mut fallback)
+    posts
+}
+
+/// Whether the text says one of the names as a word of its own, in any case.
+pub fn says_name(text: str, names: Vec<str>) -> bool {
+    let low = std.text.lower(text)
+    for name in names {
+        let want = std.text.lower(name)
+        let from: u64 = 0
+        while want.len() > 0 && (try low.find_from(want, from)).ok() is .Some(at) {
+            let end = at + want.len()
+            let clear_left = at == 0 || !is_word_char(std.text.decode_char(low, low.floor_char_boundary(at - 1)).c)
+            if clear_left && (end == low.len() || !is_word_char(std.text.decode_char(low, end).c)) { return true }
+            from = end
+        }
+    }
+    false
+}
+
+/// `[\p{L}\p{N}_]`
+priv fn is_word_char(c: std.text.Char) -> bool {
+    if c < 128 { return is_word(c.to_u8()) }
+    text_matches(r"[\p{L}\p{N}]", std.text.from_scalar(c))
+}

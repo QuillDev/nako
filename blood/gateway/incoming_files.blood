@@ -1,0 +1,231 @@
+/// Files people send Nako in Slack and Discord. Workers download them, and the database thread saves them with the message.
+namespace nako_gateway
+
+pub struct FetchedFile { pub kind: str, pub data: Vec<u8> }
+
+/// `image` is the picture as the model sees it.
+pub struct IncomingFile { pub name: str, pub kind: str, pub data: Vec<u8>, pub image: Option<nako_agent.tools.FittedImage> = .None }
+
+/// `missed` counts files that came with the message but couldn't be read.
+pub struct Incoming { pub files: Vec<IncomingFile> = [], pub missed: u64 = 0 }
+
+/// What the chat workers do with files on this machine. Preparing an image can take a while.
+pub shareable service ChatImages {
+    fn fit(data: Vec<u8>, teammate: bool) -> Option<nako_agent.tools.FittedImage>;
+    /// Saves a file Nako asked for and answers its path.
+    fn keep(name: str, data: Vec<u8>) -> str fails { Refused };
+}
+
+pub layer ChatImages.Magick(home: str): ChatImages needs { std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState } {
+    fn fit(data: Vec<u8>, teammate: bool) -> Option<nako_agent.tools.FittedImage> {
+        if teammate { nako_agent.tools.remake_image(data, home) } else { nako_agent.tools.fit_image(data, nako_agent.tools.sniff_image(data), home) }
+    }
+    fn keep(name: str, data: Vec<u8>) -> str fails { Refused } {
+        // A new name each time, so a file never replaces another one.
+        let path = "$home/attachments/slack/${new_uuid()?[0..8]}-${plain_name(name)}"
+        try { ensure_private_dir("$home/attachments")?; ensure_private_dir("$home/attachments/slack")?; write_new(path, data)? } catch { _ => fail Refused { why: "The file couldn't be saved" } }
+        path
+    }
+}
+
+/// Reads no images, for tests and tools that never get one.
+pub layer ChatImages.Never: ChatImages {
+    fn fit(_data: Vec<u8>, _teammate: bool) -> Option<nako_agent.tools.FittedImage> { .None }
+    fn keep(_name: str, _data: Vec<u8>) -> str fails { Refused } { fail Refused { why: "Nothing is saved here" } }
+}
+
+pub const SLACK_FILES: str = "https://files.slack.com/"
+pub const DISCORD_FILES: str = "https://cdn.discordapp.com/"
+priv const TEAM_FILES: u64 = 10
+priv const TEAM_BYTES: u64 = 26_214_400
+priv const TEAM_MS: u64 = 30_000
+priv const OWNER_BYTES: u64 = 1_073_741_824
+priv const OWNER_MS: u64 = 600_000
+priv const OWNER_IMAGE: u64 = 10_485_760
+
+/// Whether an address stays under the proxy it is asked through. A dot segment could reach another service there, with the token.
+pub fn is_plain_path(rest: str) -> bool {
+    if says(r"[\x00-\x20\x7f\\]", rest) { return false }
+    let bare: str = before(rest, "#").clone()
+    let path: str = before(bare, "?").clone()
+    !std.text.lower(path).replace("%2e", ".").replace("%2f", "/").replace("%5c", "/").split("/").any({ p => p == "." || p == ".." })
+}
+
+/// The address without the slash it ends in.
+priv fn before_slash(origin: str) -> str { origin[..origin.len() - 1].clone() }
+
+/// Downloads a file of `origin` from `proxy`, which is that origin itself or its proxy on this machine. A redirect counts as a failure, since it could carry the token elsewhere.
+priv fn fetch_file(secure: nako_agent.model.Secure, proxy: str, origin: str, url: str, token: str, most: u64, ms: u64) -> FetchedFile needs { ChatWire } fails { Refused } {
+    if !url.starts_with(origin) || !is_plain_path(url[origin.len()..]) || !may_carry(secure, proxy, before_slash(origin)) { fail Refused { why: "File download unavailable" } }
+    try {
+        let req = http.ClientRequest.get("$proxy/${url[origin.len()..]}").with_max_response_bytes(most).with_timeout(http.ClientTimeout { total_ms: ms })
+        if token != "" { req = req.with_bearer(token)? }
+        let res = ChatWire.ask(req)?
+        if res.status != 200 { fail Refused { why: "File download failed: HTTP ${res.status}" } }
+        FetchedFile { kind: std.text.lower(res.header("content-type") ?? ""), data: res.body.clone() }
+    } catch {
+        Refused { why } => fail Refused { why },
+        // The error can hold the request, so it isn't reported.
+        _ => fail Refused { why: "Couldn't download a file" },
+    }
+}
+
+priv fn looks_like_picture(name: str, kind: str) -> bool { kind.starts_with("image/") || says(r"\.(?:png|jpe?g|gif|webp|bmp)\z", name) }
+
+/// The last part of the name the owner's file has.
+priv fn plain_name(name: str) -> str {
+    let parts = name.split("/")
+    let last = replace_matches(parts[parts.len() - 1], r"[\x00-\x1f\x7f]", regex.PcreOptions {}, { _ => "_" })
+    if last == "" || last == "." || last == ".." { return "file" }
+    // Longer names don't fit in a folder.
+    if last.len() > 200 { nako_agent.text.head(last, 60) } else { last }
+}
+
+/// A teammate's file name, safe to show the model and to use as a path.
+pub fn team_file_name(name: str) -> str {
+    let plain = replace_matches(name, "[^a-zA-Z0-9_. -]", regex.PcreOptions {}, { _ => "_" })
+    let safe = nako_agent.text.trim(nako_agent.text.head(replace_matches(plain, r"\A[. -]+", regex.PcreOptions {}, { _ => "_" }), 120))
+    if safe == "" { "file" } else { safe }
+}
+
+/// None for a teammate's file that is empty, or is called an image and isn't a usable one.
+priv fn ready_file(name: str, kind: str, data: Vec<u8>, owner: bool) -> Option<IncomingFile> needs { ChatImages } {
+    let picture = nako_agent.tools.sniff_image(data) != ""
+    if owner {
+        let image: Option<nako_agent.tools.FittedImage> = if picture && looks_like_picture(name, kind) && data.len() <= OWNER_IMAGE { ChatImages.fit(data, false) } else { .None }
+        return .Some(IncomingFile { name: plain_name(name), kind: kind.clone(), data: data.clone(), image })
+    }
+    if data.len() == 0 || (!picture && looks_like_picture(name, kind)) { return .None }
+    let image: Option<nako_agent.tools.FittedImage> = .None
+    if picture { image = .Some(ChatImages.fit(data, true) ?? return .None) }
+    .Some(IncomingFile { name: team_file_name(name), kind: kind.clone(), data: data.clone(), image })
+}
+
+/// Whether Slack's address is for exactly this workspace's file.
+pub fn is_team_file_url(url: str, team: str, id: str) -> bool {
+    let start = "${SLACK_FILES}files-pri/$team-$id/download/"
+    if team == "" || !url.starts_with(start) { return false }
+    let name = url[start.len()..].clone()
+    let dots = std.text.lower(name).replace("%2e", ".")
+    text_matches(r"[A-Za-z0-9._~!$&'()*+,;=:@%-]+", name) && !says("%(?:2f|5c|25|00)", name) && dots != "." && dots != ".."
+}
+
+/// A teammate's own file, exactly as Slack described it.
+priv fn team_slack_file(me: SlackSelf, user: str, f: std.json.Value, left: u64, ms: u64) -> Option<IncomingFile> needs { SlackWeb, ChatImages } {
+    let id = json_text(f, "id") ?? return .None
+    let name = json_text(f, "name") ?? return .None
+    let url = json_text(f, "url_private_download") ?? return .None
+    let size = json_get(f, "size").as_u64() ?? return .None
+    let mode = json_text(f, "mode") ?? ""
+    if !text_matches("F[A-Z0-9]+", id) || json_text(f, "user") != Option<str>.Some(user.clone()) || !is_false(f, "is_external") || (mode != "hosted" && mode != "snippet") { return .None }
+    if json_has(f, "user_team") && json_text(f, "user_team") != Option<str>.Some(me.team.clone()) { return .None }
+    if size == 0 || size > left || !is_team_file_url(url, me.team, id) { return .None }
+    let got = SlackWeb.get_file(url, size, ms) ?? return .None
+    if got.data.len() != size || got.kind.starts_with("text/html") { return .None }
+    ready_file(name, json_text(f, "mimetype") ?? "", got.data, false)
+}
+
+priv fn owner_slack_file(f: std.json.Value) -> Option<IncomingFile> needs { SlackWeb, ChatImages } {
+    let kind = json_text(f, "mimetype") ?? ""
+    let got = SlackWeb.get_file(json_text(f, "url_private_download") ?? return .None, OWNER_BYTES, OWNER_MS) ?? return .None
+    // Slack answers a bad token with its sign-in page.
+    if got.kind.starts_with("text/html") && kind != "text/html" { return .None }
+    ready_file(json_text(f, "name") ?? "file", kind, got.data, true)
+}
+
+/// Whether the owner's message has a file Slack itself holds.
+priv fn has_slack_file(m: SlackMessage) -> bool { m.files.any({ f => (json_text(f, "url_private_download") ?? "").starts_with(SLACK_FILES) }) }
+
+/// Downloads what came with a Slack message. The caller has just confirmed the sender.
+priv fn take_slack_files(me: SlackSelf, p: SlackPlan) -> Incoming needs { SlackWeb, ChatImages, std.sys.Clock } {
+    let out = Incoming {}
+    let team = !p.owner
+    if team && (p.event.workspace is .None || p.m.files.len() > TEAM_FILES) { return Incoming { missed: p.m.files.len() } }
+    let left = TEAM_BYTES
+    let began = std.sys.Clock.now()
+    for f in p.m.files {
+        let spent = (std.sys.Clock.now() - began) / 1_000_000
+        let got: Option<IncomingFile> = if !team { owner_slack_file(f) } else if spent >= TEAM_MS { .None } else { team_slack_file(me, p.m.user, f, left, TEAM_MS - spent) }
+        let .Some(file) = got else { out.missed += 1; continue }
+        if team { left -= file.data.len() }
+        out.files.push(file.clone())
+    }
+    out
+}
+
+/// Downloads what came with a Discord message. Discord's addresses need no token, so none is sent.
+priv fn take_discord_files(p: DiscordPlan) -> Incoming needs { DiscordWeb, ChatImages } {
+    let list = json_get(p.m.raw, "attachments")
+    if !p.owner && list.len() > TEAM_FILES { return Incoming { missed: list.len() } }
+    let out = Incoming {}
+    let left = if p.owner { OWNER_BYTES } else { TEAM_BYTES }
+    for i in 0..list.len() {
+        let .Some(view) = list.at_view(i) else { continue }
+        let f: std.json.Value = view.to_owned()
+        let got: Option<FetchedFile> = if left == 0 { .None } else { try DiscordWeb.get_file(json_text(f, "url") ?? "", left, if p.owner { OWNER_MS } else { TEAM_MS }) }
+        let file: Option<IncomingFile> = match got { .Some(g) => ready_file(json_text(f, "filename") ?? "file", json_text(f, "content_type") ?? "", g.data, p.owner), .None => .None }
+        let .Some(one) = file else { out.missed += 1; continue }
+        if !p.owner { left -= one.data.len() }
+        out.files.push(one.clone())
+    }
+    out
+}
+
+/// A message's files once saved. `dirs` are removed when the turn ends, and `inputs` can go to the owner with a request for help.
+priv struct SavedFiles { text: str, images: Option<str>, paths: Vec<str> = [], dirs: Vec<str> = [], inputs: Option<str> = .None }
+
+priv fn write_new(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? } }
+
+/// Removes a turn's temporary uploads, and their folder once it is empty.
+priv fn drop_uploads(dirs: Vec<str>) needs { std.sys.Fs } {
+    for dir in dirs {
+        let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+        let root = dir[..dir.len() - 37].clone()
+        if (try std.sys.Fs.list(root)).ok() is .Some(rest) && rest.len() == 0 { let _ = (try std.sys.Fs.remove_tree(root)).ok() }
+    }
+}
+
+/// Saves a message's files and names each one in its text. A teammate's Slack files last only for the turn.
+priv fn save_incoming(home: str, session: str, text: str, given: Incoming, owner: bool, temporary: bool) -> SavedFiles needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let lines: Vec<str> = [text.clone()]
+    let images: Vec<std.json.Value> = []
+    let inputs: Vec<std.json.Value> = []
+    let out = SavedFiles { text: "", images: .None }
+    errdefer drop_uploads(out.dirs)
+    if temporary && !text_matches("[a-zA-Z0-9_-]{1,120}", session) { fail Refused { why: "Invalid chat" } }
+    try {
+        for f in given.files {
+            let id = new_uuid()?
+            let path = "$home/attachments/${id[0..8]}-${f.name}"
+            if temporary {
+                ensure_private_dir("$home/team-uploads")?
+                ensure_private_dir("$home/team-uploads/$session")?
+                let dir = "$home/team-uploads/$session/$id"
+                std.sys.Fs.create_dir_mode(dir, 0o700)?
+                out.dirs.push(dir.clone())
+                path = "$dir/${f.name}"
+                lines.push("[uploaded: /inputs/$id/${f.name}]")
+            } else {
+                ensure_private_dir("$home/attachments")?
+                lines.push(if looks_like_picture(f.name, f.kind) { "[Image attached at: $path]" } else { "[attached: $path]" })
+            }
+            write_new(path, f.data)?
+            out.paths.push(path)
+            if f.image is .Some(image) { images.push(json_object(["type", "mimeType", "base64"], [json_str("image"), json_str(image.mime), json_str(image.data)])) }
+            else if !owner { inputs.push(json_object(["name", "data"], [json_str(f.name), json_str(std.enc.base64_str(f.data, .Standard))])) }
+        }
+    } catch { Refused { why } => fail Refused { why }, _ => fail Refused { why: "The files couldn't be saved" } }
+    // Never let a turn answer as if it had seen a file it didn't get.
+    if given.missed > 0 { lines.push("[${given.missed} attached file(s) couldn't be read here. Say so if they matter.]") }
+    out.text = std.text.join(lines, "\n")
+    // An empty list says a path in the text isn't an older message's attachment.
+    if images.len() > 0 || out.text.contains("[Image attached at:") { out.images = .Some(json_list(images).encode()) }
+    if inputs.len() > 0 { out.inputs = .Some(json_list(inputs).encode()) }
+    out
+}

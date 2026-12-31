@@ -1,0 +1,165 @@
+/// MCP servers as the settings describe them, and how their tools and results look to the model.
+namespace nako_agent.mcp
+
+@derive(std.Eq)
+pub struct ServerConfig {
+    pub name: str,
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub env: Vec<(str, str)> = [],
+    pub url: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub enabled: bool = true,
+    /// Some(false) names another kind of sign-in. None signs in only when tokens are saved.
+    pub oauth: Option<bool> = .None,
+    /// The sign-in settings as saved, in JSON.
+    pub auth: str = "",
+    pub timeout_ms: u64 = 120_000,
+    pub connect_ms: u64 = 30_000,
+    pub deferred: bool = true,
+    pub tools: Vec<str> = [],
+    pub disabled_tools: Vec<str> = [],
+    /// Set only by the ERP module, never read from `mcp_servers`. Every request then signs in as the application.
+    pub app: Option<AppLogin> = .None,
+}
+
+/// A server a module looks after. It takes the place of the `mcp_servers` entry with its name, and without `server` there is none.
+pub struct Managed { pub name: str, pub server: Option<ServerConfig> }
+
+/// The name of the ERP's shared server, which an older setting can change.
+pub fn erp_server_name(config: std.json.Value) -> str {
+    let name = nako_agent.tools.arg_text(part(part(part(config, "modules"), "drive_sync"), "settings"), "erp_server")
+    for c in std.bytes.of_str(name) { if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return "erp" } }
+    if name == "" { "erp" } else { name }
+}
+
+/// The server the ERP module looks after. None until the module has settings, whether or not it is on.
+pub fn managed_name(config: std.json.Value) -> Option<str> { if part(part(config, "modules"), "erp").is_object() { .Some(erp_server_name(config)) } else { .None } }
+
+/// Names a scheduled job may pick servers by.
+pub fn known_servers(config: std.json.Value) -> Vec<str> {
+    let mine = managed_name(config) ?? ""
+    let out = [s.name.clone() for s in read_servers(config) if s.name != mine]
+    let erp = part(part(config, "modules"), "erp")
+    if mine != "" && nako_agent.tools.arg_bool(erp, "enabled") && (part(part(erp, "settings"), "mcp_enabled").as_bool() ?? true) { out.push(mine) }
+    out
+}
+
+priv fn pairs(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys.get(i).clone(), values.get(i).as_str() ?? "")) } }
+    out
+}
+
+priv fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if (v.at(i) ?? std.json.Value.Null).as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+
+priv fn millis(v: std.json.Value, key: str, standard: u64) -> u64 {
+    match part(v, key).as_f64() { .Some(s) if s > 0.0 => (s * 1000.0).to_u64(), _ => standard }
+}
+
+pub fn read_servers(config: std.json.Value) -> Vec<ServerConfig> {
+    let out: Vec<ServerConfig> = []
+    if part(config, "mcp_servers") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values.get(i).clone()
+            let auth = part(v, "auth")
+            let kind = auth.as_str() ?? nako_agent.tools.arg_text(auth, "type")
+            out.push(ServerConfig {
+                name: keys.get(i).clone(), command: nako_agent.tools.arg_text(v, "command"), args: strings(part(v, "args")), env: pairs(part(v, "env")),
+                url: nako_agent.tools.arg_text(v, "url"), headers: pairs(part(v, "headers")), enabled: part(v, "enabled").as_bool() ?? true,
+                oauth: if auth.is_null() { .None } else { .Some(kind == "oauth") }, auth: if auth.is_object() { auth.encode() } else { "" },
+                timeout_ms: millis(v, "timeout", 120_000), connect_ms: millis(v, "connect_timeout", 30_000), deferred: part(v, "deferred").as_bool() ?? true,
+                tools: strings(part(v, "tools")), disabled_tools: strings(part(v, "disabled_tools")),
+            })
+        }
+    }
+    out
+}
+
+/// Replaces `${NAME}` with its value in `env`, or nothing when it has none. The last entry for a name wins.
+pub fn fill_in(value: str, env: Vec<(str, str)>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < value.len() {
+        if value[at..].starts_with("$${") {
+            let end = std.text.skip_bytes(value, at + 2, { c => std.text.is_ascii_alnum(c) || c == '_' })
+            let digit = value[at + 2..].len() > 0 && std.bytes.of_str(value)[at + 2] >= '0' && std.bytes.of_str(value)[at + 2] <= '9'
+            if end > at + 2 && !digit && value[end..].starts_with("}") {
+                let found = ""
+                for pair in env { if pair.0 == value[at + 2..end] { found = pair.1.clone() } }
+                out.push(found)
+                at = end + 1
+                continue
+            }
+        }
+        // Up to the next `$$`, so letters of several bytes stay whole.
+        let next = std.text.skip_bytes(value, at + 1, { c => c != '$' })
+        out.push(value[at..next])
+        at = next
+    }
+    out
+}
+
+/// One underscore for each UTF-16 unit that isn't a letter, digit or underscore, as the TypeScript names them.
+priv fn clean_name(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '_') { out.push_byte(b) }
+        else if b >= 0xF0 { out.push("__") }
+        else if b < 0x80 || b >= 0xC0 { out.push("_") }
+    }
+    out
+}
+
+pub fn tool_name(server: str, tool: str) -> str { "mcp__${clean_name(server)}__${clean_name(tool)}" }
+
+pub fn tool_allowed(c: ServerConfig, tool: str) -> bool { (c.tools.len() == 0 || c.tools.contains(tool)) && !c.disabled_tools.contains(tool) }
+
+priv fn text_part(s: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", nako_agent.tools.text("text"))
+    o.push("text", nako_agent.tools.text(s))
+    o.finish()
+}
+
+/// A tool's answer as the model reads it.
+pub fn read_result(result: std.json.Value) -> std.json.Value {
+    let blocks = part(result, "content")
+    let parts: buf<std.json.Value> = std.buf.new()
+    let words: Vec<str> = []
+    let images = false
+    for i in 0..blocks.len() {
+        let b = blocks.at(i) ?? std.json.Value.Null
+        let said: Option<str> = .None
+        match nako_agent.tools.arg_text(b, "type") {
+            "text" => said = nako_agent.tools.arg_opt(b, "text"),
+            "image" => if nako_agent.tools.arg_text(b, "data") != "" {
+                let o = std.json.object()
+                o.push("type", nako_agent.tools.text("image"))
+                o.push("mimeType", nako_agent.tools.text(nako_agent.tools.arg_opt(b, "mimeType") ?? "image/png"))
+                o.push("base64", nako_agent.tools.text(nako_agent.tools.arg_text(b, "data")))
+                parts.push(o.finish())
+                images = true
+            },
+            "resource" => { let r = part(b, "resource"); if r.is_object() { said = .Some(nako_agent.tools.arg_opt(r, "text") ?? "[resource ${nako_agent.tools.arg_text(r, "uri")}]") } }
+            "resource_link" => said = .Some("[resource link ${b.encode()}]"),
+            _ => {}
+        }
+        if said is .Some(s) { words.push(s.clone()); parts.push(text_part(s)) }
+    }
+    let all = std.text.join(words, "\n")
+    if nako_agent.tools.arg_bool(result, "isError") { return nako_agent.tools.error(if all == "" { "MCP tool reported an error" } else { all }) }
+    if images {
+        let o = std.json.object()
+        o.push("content", .List { items: move parts })
+        return o.finish()
+    }
+    if all == "" && (try result.get("structuredContent")).ok() is .Some(v) { return v.clone() }
+    nako_agent.tools.text(all)
+}

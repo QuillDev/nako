@@ -1,0 +1,62 @@
+/// computer_use: hands an action to the machine's cua-driver and answers with what it said and its picture.
+namespace nako_agent.tools
+
+priv const NO_DRIVER: str = "cua-driver is not installed on this host (set CUA_DRIVER_PATH or put it on PATH)"
+
+/// `CUA_DRIVER_PATH`, then PATH, then the newest one in a tools folder.
+priv fn find_driver(root_home: str) -> str needs { std.sys.Fs, ToolState } {
+    let set = env_var("CUA_DRIVER_PATH")
+    if set != "" { return if stat_of(set).is_some() { set } else { "" } }
+    let found = which("cua-driver")
+    if found != "" { return found }
+    for root in ["$root_home/tools", expand_path("~/.nako/tools", "/"), expand_path("~/.hermes/tools", "/")] {
+        let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(root) ?? [] if e.name.starts_with("cua-driver")]
+        names.sort()
+        names.reverse()
+        for name in names { let program = "$root/$name/cua-driver"; if stat_of(program).is_some() { return program } }
+    }
+    ""
+}
+
+priv struct DriverSaid { code: u64, out: str, err: str }
+
+priv fn run_driver(program: str, words: Vec<str>, seconds: u64) -> DriverSaid needs { std.sys.Process, ToolState } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for w in words { std.sys.arg(mut cmd, w) }
+    cmd.env = .Some(ToolState.env())
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let ran = std.sys.Process.run_status(cmd)?
+    let code: u64 = match ran.status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), _ => 137 }
+    DriverSaid { code, out: nako_agent.text.trim(ran.stdout), err: nako_agent.text.trim(ran.stderr) }
+}
+
+/// Its text without the line about usage data.
+priv fn driver_words(said: DriverSaid) -> str {
+    let kept: Vec<str> = []
+    for line in (if said.out != "" { said.out } else { said.err }).split("\n") { if !line.starts_with("Cua Driver sends content-free") { kept.push(line.clone()) } }
+    std.text.join(kept, "\n")
+}
+
+priv fn computer_use(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, ToolState } fails { std.sys.IoError } {
+    let program = find_driver(ctx.root_home)
+    if program == "" { return error(NO_DRIVER) }
+    let action = arg_text(args, "action")
+    let given = args.get("args") ?? std.json.object().finish()
+    if action == "list_tools" || action == "describe" {
+        let words: Vec<str> = if action == "describe" { ["describe", if given.get_view("tool").is_some() { as_words(given, "tool") } else { "" }] } else { ["list-tools"] }
+        let said = run_driver(program, words, 30)?
+        if said.code != 0 { return error(if said.err != "" { said.err } else { said.out }) }
+        return fields([(if action == "describe" { "description" } else { "tools" }, text(said.out))])
+    }
+    let tool = match action { "screenshot" => "get_desktop_state", "type" => "type_text", "key" => "press_key", "move" => "move_cursor", _ => action.clone() }
+    let shot = "${scratch_dir(ctx.root_home)?}/cua-${random_name()}.png"
+    defer { let _ = (try std.sys.Fs.remove(shot)).ok() }
+    let said = run_driver(program, ["call", tool, given.encode(), "--screenshot-out-file", shot.clone()], 120)?
+    let words = driver_words(said)
+    if said.code != 0 { return error(if words != "" { words } else { "cua-driver exited ${said.code}" }) }
+    if !std.sys.Fs.exists(shot)? { return fields([("result", text(words))]) }
+    let parts: buf<std.json.Value> = std.buf.new()
+    parts.push(fields([("type", text("text")), ("text", text(words))]))
+    parts.push(fields([("type", text("image")), ("mimeType", text("image/png")), ("base64", text(std.enc.base64_str(std.sys.Fs.read(shot)?, .Standard)))]))
+    fields([("content", .List { items: move parts })])
+}

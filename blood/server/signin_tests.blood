@@ -1,0 +1,83 @@
+/// Sign-in outcomes. The passkey answer below was signed by Node's crypto with a throwaway key.
+namespace nako_server
+
+priv const COSE: str = "pQECAyYgASFYIESBZqglLym8Is6LXOPLCngObr6tU2Bqp6DiBrDCFj68Ilgg_mp29TDHrVvMnEMl6e9RJ-LiY_Mgjil9UTsVYqDuV4I"
+priv const CLIENT: str = "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3YyIsIm9yaWdpbiI6Imh0dHBzOi8vcG9ydGFsLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9"
+priv const AUTH: str = "k1_S7zcrpHIgW6ZFzpPM5hL895QbeCBsbe4d4sdGLZsFAAAACQ"
+priv const SIGNATURE: str = "MEQCIGTwNKpwDOGMo0RwxbAycdqdJcA9xKKYD9hlWqPZbULxAiAnD6nCesI-kWuNwkUNsOd3A6z36lJbYjCxr0RTSRp9AA"
+
+priv fn sign_in(origin: str, fill: u8, signature: str, stored: i64) -> str {
+    let given = Assertion { client_data: unb64url(CLIENT) ?? [], auth_data: unb64url(AUTH) ?? [], signature: unb64url(signature) ?? [] }
+    let challenge: Vec<u8> = [fill for _ in 0..32]
+    let want = Expected { challenge, origin: origin.clone(), host: "portal.test" }
+    try {
+        check_client_data(given.client_data, "webauthn.get", want)?
+        let data = check_auth(auth_header(given.auth_data)?, given.auth_data, want.host)?
+        // The fixture's EC2 key, with the two 32-byte coordinates returned by the CBOR reader.
+        let cose = unb64url(COSE)?
+        let point: Vec<u8> = [4]
+        point.push_bytes(cose[10..42])
+        point.push_bytes(cose[45..77])
+        "count ${verify_signed(given, data, .Ec { point }, stored)?}"
+    } catch { Refused { message, .. } => message }
+}
+
+test "a passkey signs in only for this site, this attempt, its own signature and a rising count" {
+    assert sign_in("https://portal.test", 7, SIGNATURE, 8) == "count 9"
+    assert sign_in("https://other.test", 7, SIGNATURE, 8) == "origin mismatch"
+    assert sign_in("https://portal.test", 8, SIGNATURE, 8) == "challenge mismatch"
+    assert sign_in("https://portal.test", 7, "MAYCAQECAQE", 8) == "bad signature"
+    assert sign_in("https://portal.test", 7, SIGNATURE, 9) == "signature counter went backwards"
+}
+
+test "a setup link adds one passkey, and removing the passkey ends its sign-ins" {
+    let new = NewPasskey { account: "default", key: Registered { id: [1], cose_key: [2], sign_count: 0 }, label: "laptop" }
+    let link = Option<f64>.Some(100.0)
+    assert passkey_decision(new, setup_for("default", link, 101.0), false) == .Refused
+    assert passkey_decision(new, setup_for("default", link, 50.0), false) == .Yes
+    let again = NewPasskey { account: "default", key: Registered { id: [3], cose_key: [2], sign_count: 0 }, label: "phone" }
+    assert passkey_decision(again, setup_for("default", .None, 50.0), false) == .Refused
+    let login = LoginRow { credential_id: new.key.id.clone(), expires_at: 90.0 }
+    assert login_credential(.Some(login), 60.0) == .Some([1]) && login_credential(.None, 60.0).is_none()
+}
+
+test "a site gets a stable ID and header-safe name only while the account is allowed" {
+    let raw = """
+        [{"host":"a.example.test","accounts":["member"]},{"host":"b.example.test","accounts":["default"]}]
+        """
+    let portal = "portal.example.test"
+    let member = Caller { account: Account { account_id: "member", role: "admin", name: "猫🦊\r\nX: !", person: "member" }, credential: [1], login: "login" }
+    let a = registered_site(raw, "a.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
+    let b = registered_site(raw, "b.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
+    let headers = site_identity(a, member) ?? []
+    assert headers.contains(("X-Nako-Account-Id", "member")) && headers.contains(("X-Nako-Name", "54yr8J-mig0KWDogIQ"))
+    let unnamed = Caller { account: Account { name: "", ..member.account.clone() }, ..member.clone() }
+    let again = site_identity(a, unnamed) ?? []
+    assert again.contains(("X-Nako-Account-Id", "member")) && again.contains(("X-Nako-Name", "bWVtYmVy"))
+    assert (try site_identity(a, Caller { login: "", ..member.clone() })).is_err()
+    assert (try site_identity(b, member)).is_err()
+    assert (try site_identity(SiteAccess { host: a.host.clone(), accounts: ["other"] }, member)).is_err()
+    let unsafe_id = "member\r\nX: !"
+    let invalid = Caller { account: Account { account_id: unsafe_id.clone(), ..member.account.clone() }, ..member.clone() }
+    assert (try site_identity(SiteAccess { host: a.host.clone(), accounts: [unsafe_id] }, invalid)).is_err()
+    assert (try registered_site(raw, "a.example.test.invalid", portal)).is_err()
+    assert (try registered_site("", "a.example.test", portal)).is_err()
+    assert site_path("//other.example.test/") == "/"
+    assert site_path("/\\other.example.test/") == "/"
+    assert site_path("/folder/?a=1") == "/folder/?a=1"
+}
+
+test "only the initiating browser on the right site can exchange a code, once, for a time-limited site login" {
+    let s = SiteSessions {}
+    for key in ["wrong browser", "wrong site", "old", "valid"] { issue_site_code(mut s, key, "a.example.test", "login", "proof", 10.0) }
+    assert redeem_site_code(mut s, "wrong browser", "a.example.test", "another", 11.0).is_none()
+    assert redeem_site_code(mut s, "wrong site", "b.example.test", "proof", 11.0).is_none()
+    assert redeem_site_code(mut s, "old", "a.example.test", "proof", 400.0).is_none()
+    let login = redeem_site_code(mut s, "valid", "a.example.test", "proof", 11.0) ?? ""
+    assert login == "login"
+    assert redeem_site_code(mut s, "valid", "a.example.test", "proof", 12.0).is_none()
+    open_site_session(mut s, "key", "a.example.test", login, 11.0)
+    assert find_site_session(s, "key", "a.example.test", 12.0) == .Some("login")
+    assert find_site_session(s, "key", "b.example.test", 12.0).is_none()
+    assert find_site_session(s, "key", "a.example.test", 86411.0).is_none()
+}

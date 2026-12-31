@@ -1,0 +1,137 @@
+/// OpenAI Sound through Codex's app server. No model turn, shell or API key.
+namespace nako_agent.model
+
+priv const NO_PLUGIN: str = "Couldn't reach OpenAI Sound. Check the ChatGPT login and enable Sound (audiogen) in Codex."
+priv const UNCONFIRMED: str = "Couldn't confirm the Sound result. Don't submit another take."
+
+/// Notifications can arrive before the reply. Keep all provider messages, IDs and download URLs out of the chat.
+priv fn sound_rpc(mut child: std.sys.IoChild, mut pipe: nako_agent.tools.Pipe, id: i64, method: str, params: std.json.Value, cancel: std.tasks.CancelToken) -> std.json.Value needs { std.tasks.Tasks } fails { NoSound } {
+    let request = obj([("id", nako_agent.tools.int(id)), ("method", t(method)), ("params", params.clone())])
+    pipe.queue("${request.encode()}\n")
+    let why = if id <= 3 { NO_PLUGIN } else { UNCONFIRMED }
+    while !pipe.ended && !cancel.is_cancelled() {
+        pipe.move_bytes(mut child, 100_000_000)
+        while pipe.take_line() is .Some(line) {
+            let row = std.json.Value.parse(line) ?? continue
+            if count(row, "id") != id || row.get_view("method").is_some() { continue }
+            return row.get("result") ?? fail NoSound { why }
+        }
+    }
+    fail NoSound { why: if cancel.is_cancelled() { "Sound was interrupted or timed out. Don't resubmit." } else { why } }
+}
+
+priv fn sound_thread(mut child: std.sys.IoChild, mut pipe: nako_agent.tools.Pipe, cancel: std.tasks.CancelToken) -> str needs { std.tasks.Tasks } fails { NoSound } {
+    let hello = obj([("clientInfo", obj([("name", t("nako")), ("version", t("1"))])), ("capabilities", obj([("experimentalApi", .Bool { value: true })]))])
+    let _ = sound_rpc(mut child, mut pipe, 1, "initialize", hello, cancel)?
+    pipe.queue("{\"method\":\"initialized\"}\n")
+    let login = sound_rpc(mut child, mut pipe, 2, "account/read", obj([("refreshToken", .Bool { value: false })]), cancel)?
+    if text_at(at(login, "account"), "type") != "chatgpt" { fail NoSound { why: "Sign in to Codex with ChatGPT to use Sound. API keys aren't supported." } }
+    let start = obj([("ephemeral", .Bool { value: true }), ("sandbox", t("read-only")), ("approvalPolicy", t("never")), ("modelProvider", t("openai"))])
+    let reply = sound_rpc(mut child, mut pipe, 3, "thread/start", start, cancel)?
+    nako_agent.tools.arg_opt(at(reply, "thread"), "id") ?? fail NoSound { why: NO_PLUGIN }
+}
+
+priv struct Take { wav: std.json.Value = .Null, state: std.json.Value = .Null, task: str = "", wait: i64 = 0 }
+
+priv fn sound_receipt(reply: std.json.Value) -> Take fails { NoSound } {
+    let take = Take {}
+    let blocks = at(reply, "content")
+    let receipt = at(reply, "structuredContent")
+    let note = ""
+    for i in 0..blocks.len() {
+        let block = blocks.at(i) ?? continue
+        if text_at(block, "type") == "resource_link" && text_at(block, "uri").starts_with("sediment://") {
+            match text_at(block, "mimeType") {
+                "audio/wav" => take.wav = block.clone(),
+                "application/octet-stream" => take.state = block.clone(),
+                _ => {}
+            }
+        }
+        let text = text_at(block, "text")
+        note.push("$text\n")
+        if receipt.is_null() { receipt = std.json.Value.parse(text) ?? .Null }
+    }
+    if note.contains("moderation_blocked") || receipt.encode().contains("moderation_blocked") { fail NoSound { why: "Sound blocked this clip." } }
+    if nako_agent.tools.arg_bool(reply, "isError") { fail NoSound { why: "Sound couldn't complete this clip. Don't retry or switch providers." } }
+    take.task = text_at(receipt, "task_id")
+    if take.task == "" { take.task = first_group(r"Task ID: ([a-z0-9_]+)", note) }
+    if !take.wav.is_null() || !take.state.is_null() { return take }
+    if take.task == "" { fail NoSound { why: UNCONFIRMED } }
+    let status = nako_agent.tools.arg_opt(receipt, "status") ?? first_group(r"\b(pending|unknown)\b", std.text.lower(note))
+    take.wait = match status {
+        "pending" => {
+            let delay = count_opt(receipt, "poll_after_seconds") ?? count_opt(receipt, "retry_after_seconds") ?? std.num.parse_i64(first_group(r"([0-9]+) seconds", note)) ?? 10
+            std.num.max(1, delay)
+        }
+        "unknown" => 0,
+        _ => fail NoSound { why: UNCONFIRMED },
+    }
+    take
+}
+
+priv fn ask_sound(mut child: std.sys.IoChild, mut pipe: nako_agent.tools.Pipe, thread: str, id: i64, tool: str, args: std.json.Value, cancel: std.tasks.CancelToken) -> Take needs { std.tasks.Tasks } fails { NoSound } {
+    let params = obj([("threadId", t(thread)), ("server", t("codex_apps")), ("tool", t("sound.$tool")), ("arguments", args.clone())])
+    sound_receipt(sound_rpc(mut child, mut pipe, id, "mcpServer/tool/call", params, cancel)?)?
+}
+
+/// Submit only once. A slow render or a missing file is looked up by receipt, never replaced.
+priv fn openai_sound(prompt: str, seconds: std.json.Value, cancel: std.tasks.CancelToken) -> Clip
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { NoSound, std.sys.IoError }
+{
+    let codex = nako_agent.tools.which("codex")
+    if codex == "" { fail NoSound { why: NO_PLUGIN } }
+    let cmd = std.sys.command(codex)
+    for arg in ["app-server", "--stdio"] { std.sys.arg(mut cmd, arg) }
+    let env = nako_agent.tools.ToolState.env()
+    env.retain { e => e.starts_with("HOME=") || e.starts_with("PATH=") || e.starts_with("CODEX_HOME=") }
+    cmd.env = .Some(env)
+    cmd.cwd = "/"
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let pipe = nako_agent.tools.Pipe.new()
+    let thread = sound_thread(mut child, mut pipe, cancel)?
+    let id: i64 = 4
+    let request = obj([("seconds", seconds.clone()), ("caption", obj([("description", t(prompt))]))])
+    let take = ask_sound(mut child, mut pipe, thread, id, "generate_audio", request, cancel)?
+    while take.wav.is_null() && take.state.is_null() {
+        if take.wait == 0 && id > 4 { fail NoSound { why: UNCONFIRMED } }
+        let until = std.sys.Clock.now() + std.num.min(960, take.wait).to_u64() * 1_000_000_000
+        while std.sys.Clock.now() < until && !cancel.is_cancelled() { std.sys.Clock.sleep(std.time.millis(100)) }
+        id += 1
+        take = ask_sound(mut child, mut pipe, thread, id, "get_audio_result", obj([("task_id", t(take.task))]), cancel)?
+    }
+    let clip = Clip { model: "sound", wav: sound_file(take.wav, true, cancel), state: sound_file(take.state, false, cancel) }
+    if take.task != "" && (clip.wav.is_empty() || clip.state.is_empty()) {
+        let recovered = ask_sound(mut child, mut pipe, thread, id + 1, "get_audio_result", obj([("task_id", t(take.task))]), cancel) ?? return clip
+        if clip.wav.is_empty() { clip.wav = sound_file(recovered.wav, true, cancel) }
+        if clip.state.is_empty() { clip.state = sound_file(recovered.state, false, cancel) }
+    }
+    clip
+}
+
+/// Only accept Sound's signed file links. No redirects, provider headers or diagnostic URLs.
+priv fn sound_file(link: std.json.Value, wav: bool, cancel: std.tasks.CancelToken) -> Vec<u8>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let size = count(link, "size")
+    if size <= 0 || size > (if wav { 116_000_000 } else { 10_485_760 }) { return [] }
+    let url = text_at(at(link, "_meta"), "openai/downloadUrl")
+    if !like(r"^https://sdmnt[a-z0-9]+\.oaiusercontent\.com/", url) { return [] }
+    try {
+        let q = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 120_000, idle_ms: 60_000 })
+        let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { max_body_bytes: .Some(size.to_u64()) }, cancel)?
+        defer http.HttpStream.close(move s)
+        if s.status() != 200 { return [] }
+        let body: Vec<u8> = []
+        while s.next_chunk_with_cancel(cancel)? is .Some(piece) {
+            if body.len() + piece.len() > size.to_u64() { return [] }
+            body.append_copy(piece)
+        }
+        if body.len() != size.to_u64() || (wav && (body.len() <= 44 || !body.view_of().starts_with(b"RIFF") || !body.view_of()[8..].starts_with(b"WAVE"))) { return [] }
+        body
+    } catch { http.ClientError.Request { .. } => [], http.ClientError.Response { .. } => [] }
+}

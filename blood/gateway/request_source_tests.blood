@@ -1,0 +1,12 @@
+namespace nako_gateway
+
+test "an instruction shows only the exchange from the request's own thread, without files or secrets" {
+    let o = read_request_origin(r#"{"source":"slack","chat":"D1:guest:dm:UA","user":"UA","account":"default","generation":null,"message":1,"thread":"7.0","external":{"id":"8.0","workspace":"TEAM","bot":"UBOT"}}"#)?
+    let rows: Vec<ExchangeRow> = [
+        ExchangeRow { asked: .Some("5.0"), answered: .Some("6.0"), thread: .Some("7.0"), text: .Some("see MEDIA:/tmp/a.png"), reply: .Some("SECRET:KEY") },
+        ExchangeRow { asked: .Some("3.0"), answered: .Some("4.0"), thread: .Some("9.0"), text: .Some("another thread"), reply: .None },
+        ExchangeRow { asked: .Some("1.0"), answered: .Some("2.0"), thread: .Some("7.0"), text: .Some("blue posters?"), reply: .Some("yes, two sizes") },
+    ]
+    assert exchange_lines(o, rows, { _ => .Ok(false) })? == ["Requester: blue posters?", "Assistant: yes, two sizes"]
+    assert exchange_lines(o, rows, { id => .Ok(id == "2.0") })?.len() == 0
+}

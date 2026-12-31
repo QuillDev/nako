@@ -1,0 +1,25 @@
+/// Other hosts use the same byte source and controls. Android renders video directly into a TextureView.
+namespace nako_desktop
+
+pub shareable service MovieHost {
+    fn open(key: u64, size: u64, path: str) -> bool;
+    fn order(code: i32, value: i64);
+    fn poll() -> nako.platform.Playback;
+}
+
+pub layer MovieHost.Desktop: MovieHost needs { nako_macos.C } {
+    fn open(key: u64, size: u64, path: str) -> bool { nako_macos.open_movie(key, size, if is_audio(path) { path[(path.rfind(".") ?? 0) + 1..] } else { "mp4" }) }
+    fn order(code: i32, value: i64) { nako_macos.order(code, value) }
+    fn poll() -> nako.platform.Playback { nako_macos.poll() }
+}
+
+priv fn control_movie(h: Held, what: MediaAsk) needs { MovieHost, nako.native.Playback } {
+    if h.id == 0 { return }
+    match what {
+        .Play(on) => if h.host { MovieHost.order(1, if on { 1 } else { 0 }) } else { nako.native.set_playing(h.id, on) },
+        .Seek { at, exact } => if h.host { MovieHost.order(2, at) } else { nako.native.seek(h.id, at, exact) },
+        .Rate(rate) => if h.host { MovieHost.order(3, rate.to_i64()) } else { nako.native.rate(h.id, rate.to_i32()) },
+        .Loud { at, muted } => if h.host { MovieHost.order(4, if muted { 0 } else { at.to_i64() }) } else { nako.native.volume(h.id, at.to_i32(), muted) },
+        _ => (),
+    }
+}

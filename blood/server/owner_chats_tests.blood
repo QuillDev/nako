@@ -1,0 +1,24 @@
+/// Which older chats become the owner's.
+namespace nako_server
+
+priv fn old_thread(id: str, chat: str, kind: str, who: str) -> OldThread {
+    OldThread { id: id.clone(), source: "portal", account_id: "default", user_id: .None, chat_id: .Some(chat.clone()), parent_session_id: .None, sender_type: .Some(kind.clone()), sender_id: .Some(who.clone()) }
+}
+
+test "the owner gets the chats they began and what those started, whole, and nobody else's" {
+    let all: Vec<OldThread> = [
+        old_thread("mine", "a", "user", "owner"), old_thread("child", "b", "thread", "mine"),
+        // Handed off, then given Slack work: still one chat.
+        OldThread { parent_session_id: .Some("mine"), ..old_thread("later", "a", "agent", "mine") },
+        old_thread("for-slack", "c", "user", "owner"), old_thread("slack-child", "d", "thread", "for-slack"),
+        OldThread { source: "slack", ..old_thread("slack", "C1", "user", "UMATE") }, old_thread("from-slack", "e", "thread", "slack"),
+        old_thread("inbox", "inbox", "user", "owner"), old_thread("lost", "f", "thread", "gone"), old_thread("loop", "g", "thread", "loop"),
+        OldThread { account_id: "ann", user_id: .Some("member"), ..old_thread("anns", "h", "user", "member") },
+        old_thread("dive", "skydive-1", "agent", "dive"),
+    ]
+    let replies: Map<str, str> = Map.new()
+    replies.insert("later", "slack:C1:1.1")
+    replies.insert("for-slack", "slack:C1:2.1")
+    replies.insert("child", "portal:a")
+    assert owners_threads(all, replies) == ["mine", "child", "later", "dive"]
+}

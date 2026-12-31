@@ -1,0 +1,24 @@
+/// The desktop app on Android. `build.sh` makes the APK; `host/` connects the window, and `src/` the activity around it.
+Package {
+    name: "nako_android"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "nako_desktop", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "nako_phone", allow_ffi: true }
+        Dep { name: "nako_linux", allow_ffi: true }
+        Dep { name: "nako_macos", allow_ffi: true }
+        Dep { name: "nako.platform", allow_ffi: true }
+        Dep { name: "nako.native", allow_ffi: true }
+        Dep { name: "nako_windows", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "android_host", allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["nako_android_*", "nako_linux_asset", "nako_phone_*", "ui_android_*", "ui_text_android_vm", "JNI_OnLoad", "Java_bot_nako_blood_Phone_*", "@indirect",
+            "pthread_*", "ANativeWindow_fromSurface", "ANativeWindow_release", "setenv", "pipe", "dup2", "read", "_exit", "__android_log_*",
+            "uname", "syscall", "getaddrinfo", "freeaddrinfo", "dlopen", "dlsym", "dlclose", "posix_spawn_file_actions_addchdir_np"]
+        common: Link { libs: ["nako_native", "android", "log", "dl"], lib_dirs: ["dist/lib"] }
+    }
+}

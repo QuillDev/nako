@@ -1,0 +1,31 @@
+namespace nako_server
+
+test "a chat shows files its replies delivered and pictures a person attached, not examples or typed paths" {
+    let rules = MediaRules.compile()?
+    let reply = "Done.\nMEDIA:/x/two words.pdf\nMEDIA:`/x/quoted.docx`\n```\nMEDIA:/x/fenced.txt\n```\nlike `MEDIA:/x/inline.txt` and /x/plain.txt"
+    assert shows_file(rules, "assistant", reply, "/x/two words.pdf") && shows_file(rules, "assistant", reply, "/x/quoted.docx")
+    for path in ["/x/fenced.txt", "/x/inline.txt", "/x/plain.txt", "/x/two"] { assert !shows_file(rules, "assistant", reply, path) }
+    let asked = "MEDIA:/x/typed.pdf\n[Image attached at: /x/pic.png]\n[Image attached at: /x/notes.txt]"
+    assert shows_file(rules, "user", asked, "/x/pic.png")
+    assert !shows_file(rules, "user", asked, "/x/typed.pdf") && !shows_file(rules, "user", asked, "/x/notes.txt")
+}
+
+test "an upload marker counts only on its own line, outside code" {
+    let text = "```\n[attached: /h/attachments/aaaaaaaa-example.txt]\n```\n[attached: /h/attachments/1234abcd-trip notes.txt]\r\nsee [attached: /h/attachments/bbbbbbbb-b.txt]"
+    assert names_upload(text, "/h/attachments/1234abcd-trip notes.txt")
+    assert !names_upload(text, "/h/attachments/aaaaaaaa-example.txt") && !names_upload(text, "/h/attachments/bbbbbbbb-b.txt")
+}
+
+test "a teammate's file must be named on a line of its own, and exports have one exact shape" {
+    let rules = MediaRules.compile()?
+    let id = "0a1b2c3d-1111-4222-8333-444455556666"
+    let path = "/team-exports/chat-1/$id/report.csv"
+    assert has_media_line(rules, "Done\r\nMEDIA:$path\r\nbye", path)
+    assert !has_media_line(rules, "see MEDIA:$path", path) && !has_media_line(rules, "```\nMEDIA:$path\n```", path) && !has_media_line(rules, "MEDIA:${path}x", path)
+    assert is_team_export(path) && !is_team_export("/team-exports/chat-1/$id/../x") && !is_team_export("/team-exports/chat-1/$id/.env") && !is_team_export("$path/more")
+}
+
+test "moving pictures get no still preview" {
+    assert is_moving(b"GIF89a".to_vec()) && is_moving(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02".to_vec())
+    assert is_moving(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00acTL\x00\x00\x00\x00".to_vec()) && !is_moving(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00IDAT\x00\x00\x00\x00".to_vec())
+}

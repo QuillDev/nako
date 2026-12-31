@@ -1,0 +1,25 @@
+/// The browser app's files, from the `web` folder beside the program. Anyone may load them. They hold nothing private.
+namespace nako_server
+
+/// The folder the app is in, or "" when this server has none.
+pub fn web_folder() -> str needs { std.sys.Fs } {
+    let program = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
+    let folder = (try std.path.parent(program)).ok() ?? ""
+    if folder != "" && is_there("$folder/web/index.html") { "$folder/web" } else { "" }
+}
+
+/// The app's file a path names. None for the API's paths, and for anything but plain names, so no path leads out of the folder.
+pub fn web_file(path: str) -> Option<str> {
+    if path == "/" { return .Some("index.html") }
+    if path == "/api" || path.starts_with("/api/") || path == "/ws" { return .None }
+    if nako_gateway.text_matches("/(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9]+)+", path) { .Some(path[1..].clone()) } else { .None }
+}
+
+/// Answers a request no route matched, or none when it isn't for the app.
+pub fn web_reply(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, folder: str) -> Option<http.Outcome> needs { std.sys.Fs } {
+    if folder == "" || !(req.method() is .Get | .Head) { return .None }
+    let name = web_file(std.bytes.to_str(req.path()) ?? "") ?? return .None
+    let kind = if name.ends_with(".wasm") { "application/wasm" } else { guess_type(name) ?? "application/octet-stream" }
+    let shown = if kind == "text/html" { "text/html; charset=utf-8" } else { kind }
+    (try send_path(req, request_id, "$folder/$name", shown, [("Cache-Control", "no-cache")], .None, realm)).ok()
+}

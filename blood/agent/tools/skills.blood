@@ -1,0 +1,146 @@
+/// skills_list, skill_view and skill_manage.
+namespace nako_agent.tools
+
+priv fn skills_list(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let category = arg_text(args, "category")
+    let out: buf<std.json.Value> = std.buf.new()
+    for s in nako_agent.skills.list_skills(ctx.root_home)? {
+        if category != "" && (s.category ?? "") != category { continue }
+        let o = std.json.object()
+        o.push("name", text(s.name))
+        o.push("description", text(s.description))
+        o.push("category", match s.category { .Some(c) => text(c), .None => .Null })
+        out.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("skills", .List { items: move out })
+    o.finish()
+}
+
+priv fn skill_view(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, nako_agent.skills.Refused } {
+    let path = arg_text(args, "file_path")
+    let page = nako_agent.skills.view_skill(ctx.root_home, arg_text(args, "name"), path)?
+    let o = std.json.object()
+    o.push("name", text(page.skill.name))
+    o.push("description", text(page.skill.description))
+    o.push("category", match page.skill.category { .Some(c) => text(c), .None => .Null })
+    o.push("path", text(arg_opt(args, "file_path") ?? "SKILL.md"))
+    o.push("dir", text(page.skill.dir))
+    o.push("content", text(page.content))
+    o.push("linked_files", text_list(page.linked))
+    o.finish()
+}
+
+/// A skill as it was before this call touched it. `copy` is empty when it didn't exist.
+priv struct Before { name: str, dir: str, copy: str }
+
+/// Copies a folder with its modes, times and links.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Process } fails { std.sys.IoError, nako_agent.skills.Refused } {
+    let ran = std.sys.Process.run_status(std.sys.argv_command(["cp", "-a", "--", from.clone(), to.clone()]))?
+    if !(ran.status is .Code { code } && code == 0) { fail nako_agent.skills.Refused { why: "Couldn't copy $from" } }
+}
+
+priv fn replace_text(file: str, op: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError, nako_agent.skills.Refused } {
+    let old = arg_text(op, "old_string")
+    let current = nako_agent.skills.read_lossy(file)?
+    let count = current.split(old).len() - 1
+    if count == 0 { fail nako_agent.skills.Refused { why: "old_string not found in $file" } }
+    if count > 1 && !arg_bool(op, "replace_all") { fail nako_agent.skills.Refused { why: "old_string matched $count times in $file; expected 1" } }
+    save_text(file, current.replace(old, arg_text(op, "new_string")))?
+}
+
+priv fn support_file(dir: str, op: std.json.Value) -> str fails { nako_agent.skills.Refused } {
+    nako_agent.skills.inside(dir, arg_text(op, "file_path")) ?? fail nako_agent.skills.Refused { why: "Invalid supporting file path" }
+}
+
+priv fn apply_op(root_home: str, op: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError, nako_agent.skills.Refused } {
+    let name = arg_text(op, "name")
+    let action = arg_text(op, "action")
+    if action == "create" {
+        if !matches(r"^[a-z0-9][a-z0-9_-]{0,63}$", name) { fail nako_agent.skills.Refused { why: "Invalid skill name \"$name\"" } }
+        if nako_agent.skills.find_skill(root_home, name)?.is_some() { fail nako_agent.skills.Refused { why: "Skill \"$name\" already exists" } }
+        let root = "$root_home/skills"
+        if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 0o700)? }
+        let category = arg_text(op, "category")
+        let dir = std.path.normalize(if category == "" { "$root/$name" } else { "$root/$category/$name" })
+        std.sys.Fs.make_dir_all(dir)?
+        save_text("$dir/SKILL.md", arg_text(op, "content"))?
+        return
+    }
+    let skill = nako_agent.skills.need_skill(root_home, name)?
+    if action == "patch" {
+        if arg_opt(op, "old_string").is_none() { save_text("${skill.dir}/SKILL.md", arg_text(op, "content"))?; return }
+        let path = arg_text(op, "file_path")
+        let file = if path == "" { "${skill.dir}/SKILL.md" } else { nako_agent.skills.inside(skill.dir, path) ?? fail nako_agent.skills.Refused { why: "Invalid file path" } }
+        if stat_of(file).is_none() { fail nako_agent.skills.Refused { why: "${if path == "" { "SKILL.md" } else { path }} not found in skill \"$name\"" } }
+        replace_text(file, op)?
+    } else if action == "write_file" {
+        let file = support_file(skill.dir, op)?
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? skill.dir.clone())?
+        save_text(file, arg_text(op, "file_content"))?
+    } else if action == "remove_file" {
+        let file = support_file(skill.dir, op)?
+        if stat_of(file).is_some() { std.sys.Fs.remove(file)? }
+    } else { std.sys.Fs.remove_tree(skill.dir)? }
+}
+
+/// Puts every touched skill back as it was.
+priv fn undo(root_home: str, held: Vec<Before>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, nako_agent.skills.Refused } {
+    for b in held {
+        if nako_agent.skills.find_skill(root_home, b.name)? is .Some(now) { std.sys.Fs.remove_tree(now.dir)? }
+        if b.copy == "" { continue }
+        if stat_of(b.dir).is_some() { std.sys.Fs.remove_tree(b.dir)? }
+        copy_tree(b.copy, b.dir)?
+    }
+}
+
+priv fn skill_manage(args: std.json.Value, ctx: ToolContext) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, nako_agent.skills.Refused }
+{
+    let ops = args.get("operations") ?? std.json.Value.Null
+    let backup = "${scratch_dir(ctx.root_home)?}/skills-${random_name()}"
+    std.sys.Fs.create_dir_mode(backup, 0o700)?
+    let held: Vec<Before> = []
+    let problem = ""
+    for i in 0..ops.len() {
+        let op = ops.at(i) ?? std.json.Value.Null
+        let name = arg_text(op, "name")
+        try {
+            if !held.any({ b => b.name == name }) {
+                match nako_agent.skills.find_skill(ctx.root_home, name)? {
+                    .Some(skill) => { let copy = "$backup/${held.len()}"; copy_tree(skill.dir, copy)?; held.push(Before { name: name.clone(), dir: skill.dir.clone(), copy }) }
+                    .None => held.push(Before { name: name.clone(), dir: "", copy: "" }),
+                }
+            }
+            apply_op(ctx.root_home, op)?
+        } catch {
+            nako_agent.skills.Refused { why } => problem = why.clone(),
+            std.sys.IoError { kind, path } => problem = "$kind: $path",
+        }
+        if problem != "" { problem = "Operation ${i + 1} (${arg_text(op, "action")} $name) failed: $problem"; break }
+    }
+    if problem != "" {
+        // The copies stay when putting them back fails, so nothing is lost.
+        try { undo(ctx.root_home, held)? } catch { _ => return error("$problem. Putting the skills back failed too; copies are in $backup.") }
+    }
+    std.sys.Fs.remove_tree(backup)?
+    if problem != "" { return error("$problem. No changes were kept.") }
+    let names: Vec<str> = []
+    for b in held { names.push(b.name.clone()) }
+    let o = std.json.object()
+    o.push("success", yes_no(true))
+    o.push("applied", int(ops.len().to_i64()))
+    o.push("skills", text_list(names))
+    o.finish()
+}
+
+/// The skill a disk-wide find is looking for, or "".
+pub fn searched_skill(command: str) -> str {
+    let m = regex.Matcher.compile(r#"(?:^|[;&(\n]\s*)find\s+(?:/|~|\$HOME|"\$HOME")\s+(?:-xdev\s+)?-(?:i?path|wholename)\s+['"]?([^\s'";)]+)"#, regex.CompileOptions { budget: .Runtime }) ?? return ""
+    let part = regex.Matcher.compile(r"(?:^|[/*])([\w.-]+)/(?:SKILL\.md$|(?:scripts|templates|assets|references)/)", regex.CompileOptions { budget: .Runtime }) ?? return ""
+    for found in m.captures_all(command) {
+        let path = found.text(command, 1) ?? ""
+        if part.captures(path) is .Some(named) { return (named.text(path, 1) ?? "").clone() }
+    }
+    ""
+}

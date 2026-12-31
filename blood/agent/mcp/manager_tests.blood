@@ -1,0 +1,27 @@
+namespace nako_agent.mcp
+
+priv fn saved(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? .Null }
+
+test "a login replaced in an ordinary answer is saved only over the one that was sent" {
+    let one = saved(r#"{"access_token":"one","refresh_token":"r1","token_type":"Bearer","scope":"all"}"#)
+    let two = rotated_tokens(one, "one", "two", .Some(60.0), 100.0) ?? .Null
+    assert nako_agent.tools.arg_text(two, "access_token") == "two" && nako_agent.tools.arg_text(two, "refresh_token") == "two" && nako_agent.tools.arg_text(two, "scope") == "all"
+    assert part(two, "expires_at").as_f64() == .Some(160.0)
+    assert rotated_tokens(two, "one", "three", .None, 100.0).is_none()
+    assert rotated_tokens(.Null, "one", "three", .None, 100.0).is_none()
+}
+
+test "login changes wait for a busy login or server and stop at shutdown" {
+    assert login_turn(false, false, [], "erp") == .Free && login_turn(false, false, ["mail"], "erp") == .Free
+    // Its server is busy with it, or someone holds it by name alone.
+    assert login_turn(false, true, [], "erp") == .Taken && login_turn(false, false, ["mail", "erp"], "erp") == .Taken
+    assert login_turn(true, false, [], "erp") == .Over && login_turn(true, true, ["erp"], "erp") == .Over
+}
+
+test "a refused token is renewed even when it has no end, and a planned renewal waits for its time" {
+    let endless = saved(r#"{"access_token":"one","refresh_token":"r1","expires_in":0}"#)
+    assert !needs_renewal(endless, false, 100.0) && needs_renewal(endless, true, 100.0)
+    let ending = saved(r#"{"access_token":"one","refresh_token":"r1","expires_at":200}"#)
+    assert !needs_renewal(ending, false, 139.0) && needs_renewal(ending, false, 140.0)
+    assert !needs_renewal(saved(r#"{"access_token":"one"}"#), true, 100.0)
+}

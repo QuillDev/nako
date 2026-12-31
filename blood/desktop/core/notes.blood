@@ -1,0 +1,128 @@
+/// What a module's figure shows about the owner's chats: how many run or wait, and what just happened.
+namespace nako_desktop
+
+/// Something that happened in a chat. `asks` marks one that waits for the owner.
+@derive(std.Eq)
+pub struct ChatNews { pub session: str, pub title: str, pub body: str, pub asks: bool }
+
+@derive(Copy, std.Eq)
+pub struct Tally { pub needs: u64 = 0, pub look: u64 = 0, pub working: u64 = 0 }
+
+/// What a chat's light says.
+@derive(Copy, std.Eq)
+pub enum Light { Needs, Look, Working }
+
+/// A chat's light, if it has one. `seen` is the chat being looked at.
+priv fn light_on(c: Chat, seen: str) -> Option<Light> {
+    let status = c.status ?? ""
+    let group = c.group_status ?? ""
+    if status == "needs you" || status == "failed" || group == "needs_you" { return .Some(.Needs) }
+    if status == "working" || group == "working" { return .Some(.Working) }
+    if (c.finished || (c.notifications && c.unread)) && c.id != seen { return .Some(.Look) }
+    .None
+}
+
+/// The chats with a light, as places in `chats`: what waits for the owner first, then what finished, then what runs. `own` is the figure's own chat.
+pub fn lit_chats(chats: Vec<Chat>, own: str, seen: str) -> Vec<(u64, Light)> {
+    let out: Vec<(u64, Light)> = []
+    for want in [Light.Needs, Light.Look, Light.Working] {
+        for i in 0..chats.len() { if chats[i].id != own && light_on(chats[i], seen) == .Some(want) { out.push((i, want)) } }
+    }
+    out
+}
+
+pub fn tally_of(chats: Vec<Chat>, own: str, seen: str) -> Tally {
+    let t = Tally {}
+    for (_, light) in lit_chats(chats, own, seen) { match light { .Needs => t.needs += 1, .Look => t.look += 1, .Working => t.working += 1 } }
+    t
+}
+
+/// Adds news behind what is showing. A chat has one place, and one that waits for the owner goes next.
+pub fn add_news(mut queue: Vec<ChatNews>, news: ChatNews) {
+    if queue.len() > 0 && queue[0].session == news.session { queue[0] = news.clone(); return }
+    queue.retain { n => n.session != news.session }
+    let at = queue.len()
+    if news.asks { at = std.num.min(at, 1); while at < queue.len() && queue[at].asks { at += 1 } }
+    let _ = try queue.insert(at, news.clone())
+}
+
+/// Whether the owner still hasn't dealt with it.
+pub fn is_news(chats: Vec<Chat>, news: ChatNews) -> bool {
+    for c in chats { if c.id == news.session { return c.finished || (c.status ?? "") == "needs you" } }
+    true
+}
+
+/// How far the bubble's tail reaches out of it, and how far down it is.
+pub const TAIL: f32 = 8.0
+pub const TAIL_Y: f32 = 30.0
+/// How far down the picture the counts end, just above the figure's head, and where a bubble starts, beside it.
+priv const OVER_HEAD: f32 = 58.0
+priv const BESIDE_HEAD: f32 = 72.0
+
+/// Whether the middle of her picture is on the screen `(x, y, w, h)`. That leaves out the taskbar, which her feet may cover.
+priv fn is_on(at: Corner, screen: (f32, f32, f32, f32)) -> bool {
+    let (sx, sy, sw, sh) = screen
+    let middle = at.x.to_f32() + PICTURE / 2.0
+    let waist = at.y.to_f32() + PICTURE / 2.0
+    middle >= sx && middle < sx + sw && waist >= sy && waist < sy + sh
+}
+
+/// Over her, for a window that is still on another screen. From there it finds its place on hers. Beside her could be off every
+/// screen, where Windows doesn't put it.
+priv fn over_her(at: Corner, w: f32, h: f32) -> Corner { Corner { x: (at.x.to_f32() + (PICTURE - w) / 2.0).to_i64(), y: (at.y.to_f32() + (PICTURE - h) / 2.0).to_i64() } }
+
+/// Puts the counts, `w` by `h`, above the figure's head.
+pub fn place_tally(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) -> Corner {
+    if !is_on(at, screen) { return over_her(at, w, h) }
+    let px = std.num.max(std.num.min(at.x.to_f32() + (PICTURE - w) / 2.0, screen.0 + screen.2 - w), screen.0)
+    let py = std.num.max(at.y.to_f32() + OVER_HEAD - h, screen.1)
+    Corner { x: px.to_i64(), y: py.to_i64() }
+}
+
+/// Puts a bubble, `w` by `h` with its tail, beside the figure's head. Also returns whether the tail is on its right.
+pub fn place_bubble(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) -> (Corner, bool) {
+    let middle = at.x.to_f32() + PICTURE / 2.0
+    let left = middle - REACH + TAIL - w
+    let right = middle + REACH - TAIL
+    let py = at.y.to_f32() + BESIDE_HEAD
+    if !is_on(at, screen) { return (over_her(at, w, h), true) }
+    let (sx, sy, sw, sh) = screen
+    let on_left = left >= sx || right + w > sx + sw
+    let px = std.num.max(std.num.min(if on_left { left } else { right }, sx + sw - w), sx)
+    (Corner { x: px.to_i64(), y: std.num.max(std.num.min(py, sy + sh - h), sy).to_i64() }, on_left)
+}
+
+priv fn chat_with(id: str, status: str, finished: bool, group: str = "") -> Chat {
+    Chat { id: id.clone(), title: id.clone(), started_at: 0.0, status: if status.len() > 0 { .Some(status.clone()) } else { .None }, finished, group: .None, group_status: if group.len() > 0 { .Some(group.clone()) } else { .None }, spawned_from: .None }
+}
+
+test "chats are counted as running, to look at or waiting, without her own and the one being read" {
+    let chats: Vec<Chat> = [chat_with("a", "working", false), chat_with("b", "working", false), chat_with("c", "done", true), chat_with("d", "done", false), chat_with("e", "needs you", false), chat_with("f", "failed", true), chat_with("g", "", false, "working"), chat_with("own", "working", false), chat_with("open", "done", true)]
+    assert tally_of(chats, "own", "open") == Tally { needs: 2, look: 1, working: 3 }
+    assert tally_of(chats, "own", "").look == 2
+    assert std.text.join([chats[i].id.clone() for (i, _) in lit_chats(chats, "own", "open")], "") == "efcabg"
+}
+
+test "what waits for the owner goes next, and a chat's newer news replaces its older" {
+    let queue: Vec<ChatNews> = []
+    for (id, body, asks) in [("a", "1", false), ("b", "2", false), ("c", "3", true), ("d", "4", true), ("b", "5", false), ("a", "6", false)] { add_news(mut queue, ChatNews { session: id.clone(), title: "", body: body.clone(), asks }) }
+    assert std.text.join([n.body.clone() for n in queue], "") == "6345"
+}
+
+test "the counts are over her head and a bubble is beside it, both on her screen" {
+    let screen: (f32, f32, f32, f32) = (0.0, 0.0, 1920.0, 1040.0)
+    let counts = place_tally(Corner { x: 700, y: 480 }, screen, 80.0, 26.0)
+    assert counts.x == 940 && counts.y == 512
+    assert place_tally(Corner { x: 700, y: -60 }, screen, 80.0, 26.0).y == 0
+    assert place_tally(Corner { x: 2600, y: 480 }, screen, 80.0, 26.0).x == 2840
+    let (beside, right) = place_bubble(Corner { x: 1360, y: 480 }, screen, 288.0, 90.0)
+    assert right && beside.x + 288 < 1640 - 90 && beside.y == 552
+    let (flipped, on_right) = place_bubble(Corner { x: -100, y: 480 }, screen, 288.0, 90.0)
+    assert !on_right && flipped.x > 180 + 90
+    // At the left edge with her feet over the taskbar.
+    let (edge, edge_right) = place_bubble(Corner { x: -190, y: 530 }, screen, 288.0, 138.0)
+    assert !edge_right && edge.x > 90 + 90 && edge.y == 602
+    // On a screen to the left, seen from this one.
+    let (away, _) = place_bubble(Corner { x: -1900, y: 480 }, screen, 288.0, 90.0)
+    assert away.x == -1764 && away.y == 715
+}

@@ -1,0 +1,21 @@
+/// The pieces search finds, checked on made-up documents.
+namespace nako_server
+
+test "a document's pieces name their heading, link to it, and leave pictures out" {
+    let headings: Map<str, str> = Map.new()
+    headings.insert("plan now", "h.1")
+    let at = ChunkPlace { file: "F", link: "L", tab: "t.0", headings }
+    let got = chunk_markdown(ChunkRules.compile()?, "intro\n\n# Plan *now*\n- one\n[img]: <data:image/png;base64,AAAA>\n```\n# code\n```", at)
+    assert got.len() == 2 && got[0].location == "Section: Top" && got[0].link == "https://docs.google.com/document/d/F/edit?tab=t.0"
+    assert got[1] == DocChunk { location: "Heading: Plan now", link: "https://docs.google.com/document/d/F/edit?tab=t.0#heading=h.1", content: "# Plan *now*\n\n- one\n\n```\n# code\n```" }
+}
+
+test "every group of sheet rows starts with the first row and shows formulas" {
+    let formulas: Map<str, str> = Map.new()
+    formulas.insert("B2", "=1+1")
+    let rows: Vec<Vec<str>> = [["name", "sum"], ["a", "2"]]
+    for i in 3..29 { rows.push(["r$i", ""]) }
+    let got = chunk_sheet([SheetTab { id: "7", title: "Costs", rows, formulas }], "F")
+    assert got.len() == 2 && got[0].content.starts_with("R1: name | sum\nR2: a | 2 [=1+1]\n") && got[0].location == "Tab: Costs, Rows 1-26"
+    assert got[1].content == "R1: name | sum\nR27: r27 | \nR28: r28 | " && got[1].link == "https://docs.google.com/spreadsheets/d/F/edit#gid=7&range=A27:B28"
+}

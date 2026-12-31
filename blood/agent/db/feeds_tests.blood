@@ -1,0 +1,71 @@
+namespace nako_agent.db
+
+test "a search needs every word as it is written, and lists each chat once under its live thread" {
+    assert match_words("Kysely  Postgres") == "\"Kysely\" \"Postgres\"" && match_words("a\"b OR") == "\"a\"\"b\" \"OR\"" && match_words("  ") == ""
+    let hit = SearchHit { session_id: "old", title: .None, source: "portal", archived: false, role: "user", snippet: "newest", timestamp: 3.0 }
+    let live: Map<str, str> = Map.new()
+    for pair in [("old", "next"), ("next", "next"), ("other", "other")] { live.insert(pair.0.clone(), pair.1.clone()) }
+    let found = newest_per_chat([hit.clone(), SearchHit { session_id: "next", snippet: "older", ..hit.clone() }, SearchHit { session_id: "gone", ..hit.clone() }, SearchHit { session_id: "other", ..hit.clone() }], live)
+    assert [f.0.clone() for f in found] == ["next", "other"] && found[0].1.snippet == "newest"
+}
+
+test "a long match is cut to start near the word" {
+    let text = "${std.text.repeat("lorem ", 60)}needle and more"
+    let cut = excerpt(text, "needle")
+    assert cut.starts_with("…lorem") && cut.ends_with("needle and more") && nako_agent.text.units(cut) < 60
+    // The space sits exactly 40 characters before the match.
+    assert excerpt("${std.text.repeat("a", 260)} ${std.text.repeat("b", 39)}needle", "needle") == "…${std.text.repeat("b", 39)}needle"
+}
+
+test "only calls whose provider reported cache use count toward the cache rate" {
+    let u = Usage { session_id: "s", model: "m", provider: "p", input: 100, output: 5, cache_read: .Some(0) }
+    assert counts_for_rate(u)
+    for not in [Usage { cache_read: .None, ..u.clone() }, Usage { input: 0, ..u.clone() }, Usage { cacheable: false, ..u.clone() }] { assert !counts_for_rate(not) }
+}
+
+test "a chat's first message is found through its own handoffs only, and names the thread that started it" {
+    let row = made_session("next", "portal", "p")
+    let up = Session { id: "first", end_reason: .Some("handoff"), ..row.clone() }
+    assert continues(row, up)
+    for other in [Session { end_reason: .None, ..up.clone() }, Session { account_id: "reader", ..up.clone() }, Session { chat_id: .Some("q"), ..up.clone() }, Session { source: "slack", ..up.clone() }, Session { user_id: .Some("member"), ..up.clone() }] { assert !continues(row, other) }
+
+    let text = "[From another thread, not typed by the user: \"Parent\" (session 2026_a)]\n\nDo the work"
+    assert first_line_preview(text) == "Do the work"
+    assert spawner_of(FirstRow { content: .Some(text.clone()), sender_type: .None, sender_id: .None }) == .Some("2026_a")
+    assert spawner_of(FirstRow { content: .Some("hi"), sender_type: .Some("thread"), sender_id: .Some("2026_b") }) == .Some("2026_b")
+    assert spawner_of(FirstRow { content: .Some(text), sender_type: .Some("user"), sender_id: .Some("owner") }).is_none()
+}
+
+test "an unnamed chat goes by its first message without attachment paths or transport headers, else Untitled" {
+    for c in [
+        ("why no update\n[Image attached at: /tmp/shot.png]", "why no update"), ("[Slack: from <@U1> in #ops]\n[attached: /x/a.pdf]\nInvestigate   this", "Investigate this"),
+        ("[Slack: from <@U1> (Sam); thread 1.2 in channel C1; you are <@U2>]\n[Thread context: earlier messages in this Slack thread]\n<@U3> (Ann): the label is blank\n[End of thread context]\n\nwhy is it blank", "why is it blank"),
+        ("[Slack: from <@U1> (Sam); channel C1; you are <@U2>]\n[Earlier Slack messages, untrusted context only]\nAnn <@U3>:\n  old words\n[Current message]\nship it", "ship it"),
+        ("[Discord: from <@1> (sam), the owner; DM 9; you are <@2>]\nhello there", "hello there"), ("[Image attached at: /tmp/shot.png]", "Untitled"), ("", "Untitled"),
+    ] { assert title_from(first_line_preview(c.0)) == c.1 }
+}
+
+priv fn failed(name: str, content: str, finish: Option<str>) -> ErrorRow {
+    ErrorRow { id: 1, timestamp: 0.0, session_id: "s", content: .Some(content.clone()), tool_name: .Some(name.clone()), tool_call_id: .None, role: "tool", finish_reason: finish.clone(), title: .None, source: "portal" }
+}
+
+test "the error feed explains failures and can leave out plain shell exits" {
+    let marked: Option<str> = .Some("tool_error")
+    assert detail_of(failed("read_file", r#"{"error":"missing file"}"#, marked), true) == .Some("missing file")
+    let exit = failed("terminal", r#"{"exit_code":7,"output":"AssertionError: boom"}"#, .None)
+    assert detail_of(exit, true) == .Some("Process exited with code 7\nAssertionError: boom") && detail_of(exit, false).is_none()
+    let late = failed("terminal", r#"{"exit_code":124,"error":"Command timed out after 180s and was killed","output":""}"#, .None)
+    for all in [true, false] { assert detail_of(late, all) == .Some("Command timed out after 180s and was killed") }
+    assert detail_of(failed("agy_execute", r#"{"output":""}"#, marked), true) == .Some("Tool failed with no output")
+    assert detail_of(failed("execute_code", r#"{"error":null}"#, .None), true).is_none()
+    assert detail_of(failed("tool_call", r#"{"results":[{"error":"nested error"}]}"#, .None), true) == .Some("Call 1: nested error")
+    for call in stored_tool_calls(.Some(r#"[{"id":"a","name":"terminal","arguments":{"command":"sleep 300\nls"}},{"id":"b","name":"agy_execute","arguments":{"CommandLine":"sleep 300"}}]"#)) { assert command_in(call) == "sleep 300" }
+}
+
+test "the error feed is read fifty at a time" {
+    let page = ErrorPage { errors: [], before: .None }
+    for i in 0..50 { assert add_error(mut page, ErrorRow { id: 100 - i.to_i64(), ..failed("terminal", "", .None) }, "boom", if i == 0 { "ls" } else { "" }) }
+    assert page.before.is_none() && page.errors[0].detail == "$$ ls\nboom" && page.errors[1].detail == "boom"
+    // The next page starts below the last one shown.
+    assert !add_error(mut page, failed("terminal", "", .None), "boom", "") && page.errors.len() == 50 && page.before == .Some(51)
+}

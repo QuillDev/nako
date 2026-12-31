@@ -1,0 +1,32 @@
+namespace nako_gateway
+
+test "messages wait for the next Nako, and none reaches two" {
+    let line = FrontLine.new(1000)
+    // Nobody listens before the first and between the two.
+    let sent: Vec<Vec<str>> = [["a", "b"], ["c"]]
+    for texts in sent {
+        for t in texts { take_discord(mut line, .Event { event: json_object(["content"], [json_str(t)]), edit: false }) }
+        let cursor = FrontCursor {}
+        let seen: Vec<str> = []
+        for i in 0..3 {
+            let said = parse_json(line.reply(.Some(cursor.took)))?
+            let confirm = receive_front(mut cursor, said, { _ => }, { item =>
+                if front_discord_item(item) is .Event { event, .. } { seen.push(json_text(event, "content") ?? "") }
+            })
+            assert confirm == (i == 0)
+            if i == 0 { assert seen.len() == 0 }
+        }
+        assert seen == texts
+    }
+}
+
+test "a message Nako fetched but never confirmed is given out again" {
+    let l = FrontLine.new(1000)
+    take_slack(mut l, .Event { team: "T", event: json_str("one") })
+    let first = parse_json(l.reply(.Some(0)))?
+    assert json_get(first, "items") == parse_json(r#"[{"team":"T","event":"one"}]"#)?
+    // The one that fetched it is gone. The next begins from nothing.
+    assert parse_json(l.reply(.Some(0)))? == first
+    let last = json_get(first, "last").as_i64() ?? 0
+    assert json_get(parse_json(l.reply(.Some(last.to_u64())))?, "items").len() == 0
+}

@@ -1,0 +1,65 @@
+/// Every prompt's wording. `prompts.<group>.<name>` in the settings replaces a shipped one.
+namespace nako_agent.prompts
+
+/// Calls `each` with the start, the end and the name of every `{name}` in `body`.
+priv fn placeholders(body: str) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    let from: u64 = 0
+    while (try body.find_from("{", from)).ok() is .Some(at) {
+        let end = at + 1
+        while end < body.len() && (std.text.is_ascii_alnum(body.byte(end)) || body.byte(end) == '_') { end += 1 }
+        from = at + 1
+        if end > at + 1 && end < body.len() && body.byte(end) == '}' { out.push((at, end + 1, body[at + 1..end].clone())); from = end + 1 }
+    }
+    out
+}
+
+/// The placeholders the shipped wording fills in that `body` leaves out, like someone's permissions.
+priv fn missing(body: str, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in placeholders(base) { let whole = "{${p.2}}"; if !body.contains(whole) && !out.contains(whole) { out.push(whole) } }
+    out
+}
+
+/// Fills `{name}` from `values`. Wording that is blank or lost a placeholder falls back to the shipped one.
+pub fn prompt(config: std.json.Value, path: str, values: Vec<(str, str)> = []) -> str {
+    let base = shipped(path) ?? ""
+    let dot = (try path.find(".")).ok() ?? path.len()
+    let body = base.clone()
+    if config.get_view("prompts") is .Some(groups) && groups.get_view(path[..dot]) is .Some(group) && dot < path.len() && group.get_view(path[dot + 1..]) is .Some(one) && one.as_str() is .Some(custom) {
+        if nako_agent.text.trim(custom) != "" && missing(custom, base).len() == 0 { body = custom.clone() }
+    }
+    let out = ""
+    let done: u64 = 0
+    for p in placeholders(body) {
+        for v in values { if v.0 == p.2 { out.push(body[done..p.0]); out.push(v.1); done = p.1; break } }
+    }
+    out.push(body[done..])
+    out
+}
+
+/// Just the owner's wording out of the settings, for work that goes on without them.
+pub fn own_prompts(config: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if config.get_view("prompts") is .Some(own) { o.push("prompts", own.to_owned()) }
+    o.finish()
+}
+
+/// Why a configured prompt can't be used, or "" when they all can.
+pub fn prompt_error(config: std.json.Value) -> str {
+    let groups = config.get("prompts") ?? return ""
+    if groups is .Object { keys: group_names, values: entries } {
+        for i in 0..group_names.len() {
+            if entries.get(i) is .Object { keys, values } {
+                for j in 0..keys.len() {
+                    let path = "${group_names.get(i)}.${keys.get(j)}"
+                    let .Some(base) = shipped(path) else { return "No prompt named $path" }
+                    let custom = values.get(j).as_str() ?? ""
+                    let lost = if nako_agent.text.trim(custom) == "" { [] } else { missing(custom, base) }
+                    if lost.len() > 0 { return "prompts.$path must keep ${std.text.join(lost, ", ")}" }
+                }
+            }
+        }
+    }
+    ""
+}

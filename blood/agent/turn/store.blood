@@ -1,0 +1,32 @@
+/// What a turn reads and saves. The state is handed in, so a test can keep it as plain data.
+namespace nako_agent.turn
+
+/// What a turn has saved, when nothing else keeps it. Empty beside a real database.
+pub struct Saved { pub halted: Vec<str> = [], pub rows: Vec<nako_agent.db.Message> = [], pub keys: Map<str, str> = Map.new(), pub used: Vec<nako_agent.db.Usage> = [] }
+
+pub service TurnStore {
+    fn rows(s: Saved, session: str, active_only: bool) -> Vec<nako_agent.db.Message> fails { sql.Error };
+    fn append(mut s: Saved, m: nako_agent.db.NewMessage) -> nako_agent.db.Message fails { sql.Error };
+    fn compact(mut s: Saved, session: str, plan: Plan, summary: str) fails { sql.Error };
+    fn key(s: Saved, key: str) -> Option<str> fails { sql.Error };
+    fn set_key(mut s: Saved, key: str, value: str) fails { sql.Error };
+    fn drop_key(mut s: Saved, key: str) fails { sql.Error };
+    fn count(mut s: Saved, u: nako_agent.db.Usage) fails { sql.Error };
+    fn recall(s: Saved, mut routes: Vec<nako_agent.model.Route>, session: str) fails { sql.Error };
+    fn note(mut s: Saved, note: nako_agent.model.ClaudeNote) fails { sql.Error };
+    /// Tells the turn's running tools and model call to end.
+    fn halt(mut s: Saved, turn: str);
+}
+
+pub layer TurnStore.Db: TurnStore needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } {
+    fn rows(_s: Saved, session: str, active_only: bool) -> Vec<nako_agent.db.Message> fails { sql.Error } { nako_agent.db.get_messages(session, active_only)? }
+    fn append(mut _s: Saved, m: nako_agent.db.NewMessage) -> nako_agent.db.Message fails { sql.Error } { nako_agent.db.append_message(m)? }
+    fn compact(mut _s: Saved, session: str, plan: Plan, summary: str) fails { sql.Error } { nako_agent.db.mark_messages_compacted(session, plan.through, summary, plan.keep, plan.folded)? }
+    fn key(_s: Saved, key: str) -> Option<str> fails { sql.Error } { nako_agent.db.get_kv(key)? }
+    fn set_key(mut _s: Saved, key: str, value: str) fails { sql.Error } { nako_agent.db.set_kv(key, value)? }
+    fn drop_key(mut _s: Saved, key: str) fails { sql.Error } { nako_agent.db.delete_kv(key)? }
+    fn count(mut _s: Saved, u: nako_agent.db.Usage) fails { sql.Error } { nako_agent.db.record_usage(u)? }
+    fn recall(_s: Saved, mut routes: Vec<nako_agent.model.Route>, session: str) fails { sql.Error } { nako_agent.model.recall_claude(mut routes, session)? }
+    fn note(mut _s: Saved, note: nako_agent.model.ClaudeNote) fails { sql.Error } { nako_agent.model.save_claude_note(note)? }
+    fn halt(mut _s: Saved, turn: str) { nako_agent.tools.ToolState.stop(turn) }
+}

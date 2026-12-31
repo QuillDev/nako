@@ -1,0 +1,26 @@
+namespace nako_sqlite
+
+test "duplicate keys and foreign keys stay distinct from other constraint errors" {
+    assert error_of(2067, -1) is .UniqueViolation && error_of(1555, -1) is .UniqueViolation
+    assert error_of(787, -1) is .ForeignKeyViolation && error_of(1299, -1) is .Constraint
+    assert error_of(25, -1) is .Usage
+    assert error_of(1, 7) is .Syntax { at: 7 }
+}
+
+test "only the open transaction may use its connection, and stale ids stay invalid" {
+    let connection = Conn { db: 1, tx: 2, last_tx: 2 }
+    enter(connection, .In(2))?
+    assert (try enter(connection, .In(1))) is .Err(.Transaction)
+    assert (try enter(connection, .Auto)) is .Err(.Busy)
+    connection.tx = 0
+    enter(connection, .Auto)?
+    assert (try enter(connection, .In(2))) is .Err(.Transaction)
+    assert (try enter(connection, .In(0))) is .Err(.Transaction)
+}
+
+test "scratch searches attach files read-only even with URI punctuation and distinguish deadlines from SQL errors" {
+    assert read_uri("/data/a%20b?mode=rw#file") == "file:/data/a%2520b%3fmode=rw%23file?mode=ro"
+    let bad = query_failure(1, std.bytes.of_str("no such column: nope"))
+    assert !bad.late && bad.why == "no such column: nope"
+    assert query_failure(9, std.bytes.of_str("interrupted")).late
+}

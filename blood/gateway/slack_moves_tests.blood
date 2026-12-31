@@ -1,0 +1,28 @@
+namespace nako_gateway
+
+test "a chat moves to a fresh thread with the same access, and its answer still goes to the message that started it" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = read_config(TEST_CONFIG)?
+        for user in ["UMATE", "UOWNER"] {
+            let live = sample_run(c, user, "count orders", false)?
+            let first = sample_job(mut live)?
+            sample_answer(mut live, first, .Call { call: nako_agent.db.ToolCall { id: "a", name: "thread_handoff", arguments: nako_agent.db.parse_object("{}") } }, "tool_use")?
+            let tool = sample_job(mut live)?
+            assert tool.work is .Tool { .. } && !tool.context.disabled.contains("thread_handoff")
+            live.turn.hear(nako_agent.turn.News { turn: tool.turn.clone(), step: tool.step, what: .ToolEnded { index: 0, result: parse_json(r#"{"ok":true}"#)? } })?
+            sample_text(mut live, "NOTE")?
+            let moved = sample_move(mut live, c)?
+            let second = sample_job(mut moved)?
+            let said = call_text(second)?.1
+            assert second.context.session != first.context.session && second.context.disabled == first.context.disabled && second.context.coworker == first.context.coworker
+            assert said.contains("NOTE")
+            assert said.contains("count orders")
+            assert second.context.chat_id == first.context.chat_id
+            let ask = moved.with.plan.ask.clone()
+            assert ask.row == 0 && ask.text == "" && ask.continues == (user == "UMATE")
+            sample_answer(mut moved, second, .Text { text: "42" }, "stop")?
+            let done = sample_done(mut moved)?
+            assert done.id == "t1" && done.text == "42" && done.session == second.context.session && done.back is .None
+        }
+    }
+}

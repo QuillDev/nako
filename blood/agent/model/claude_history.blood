@@ -1,0 +1,52 @@
+/// A chat as the frames Claude Code reads on its input.
+namespace nako_agent.model
+
+priv const TOOL_PREFIX: str = "mcp__nako__"
+
+priv fn is_result(block: std.json.Value) -> bool { nako_agent.tools.arg_text(block, "type") == "tool_result" }
+
+/// Marks the first, previous and newest user messages for the cache, all before Claude Code's own reminders.
+priv fn mark_cache(mut messages: Vec<WireMessage>, ttl: str) {
+    let mark = if ttl == "1h" { obj([("type", t("ephemeral")), ("ttl", t("1h"))]) } else { cache() }
+    let newest = messages.len() - 1
+    let marked: Vec<u64> = [newest]
+    let first = true
+    for i in 0..messages.len() { if first && messages[i].role == "user" { first = false; if !marked.contains(i) { marked.push(i) } } }
+    let i = newest
+    while i > 0 { i -= 1; if messages[i].role == "user" { if !marked.contains(i) { marked.push(i) }; break } }
+    // Claude Code writes its reminder into a trailing tool result, so the next round no longer matches the
+    // cached block. A text block after it takes the reminder instead.
+    let last = messages[newest].blocks.len() - 1
+    let padded = is_result(messages[newest].blocks[last])
+    for n in marked {
+        if messages[n].role != "user" { continue }
+        let at = messages[n].blocks.len() - 1
+        messages[n].blocks[at] = with_field(messages[n].blocks[at], "cache_control", mark)
+    }
+    if padded { messages[newest].blocks.push(obj([("type", t("text")), ("text", t("\u{200b}"))])) }
+}
+
+priv fn prefixed(block: std.json.Value) -> std.json.Value {
+    let name = nako_agent.tools.arg_text(block, "name")
+    if nako_agent.tools.arg_text(block, "type") != "tool_use" || name.starts_with(TOOL_PREFIX) { return block.clone() }
+    let o = std.json.object()
+    if block is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) == "name" { o.push("name", t("$TOOL_PREFIX$name")) } else { o.push(keys.get(i), values.get(i)) } } }
+    o.finish()
+}
+
+/// Claude Code must confirm a `history` frame before it gets the next one.
+priv struct ClaudeFrame { line: str, history: bool }
+
+priv fn claude_frames(messages: Vec<WireMessage>) -> Vec<ClaudeFrame> {
+    let out: Vec<ClaudeFrame> = []
+    for i in 0..messages.len() {
+        let blocks: Vec<std.json.Value> = []
+        for b in messages[i].blocks { blocks.push(prefixed(b)) }
+        let role = messages[i].role.clone()
+        let history = role == "user" && i + 1 < messages.len()
+        let frame = obj([("type", t(role)), ("message", obj([("role", t(role)), ("content", list(blocks))]))])
+        if history { frame = with_field(frame, "shouldQuery", .Bool { value: false }) }
+        out.push(ClaudeFrame { line: "${frame.encode()}\n", history })
+    }
+    out
+}

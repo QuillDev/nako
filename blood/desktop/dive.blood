@@ -1,0 +1,756 @@
+/// Skydive in the desktop viewer: the chat beside the screen, and what it draws over the screen.
+namespace nako_desktop
+
+/// What Dive is doing. Rows with a session are other chats it started.
+@derive(std.Json)
+pub struct DiveActivity { pub label: str, pub session: Option<str> }
+
+@derive(std.Json)
+pub struct DivePoint { pub x: f64, pub y: f64 }
+
+/// A line through `points`, or a label at `x` and `y`.
+@derive(std.Json)
+pub struct DiveMark { pub kind: str, pub color: str, pub width: f64 = 0.0, pub size: f64 = 0.0, pub x: f64 = 0.0, pub y: f64 = 0.0, pub text: str = "", pub points: Vec<DivePoint> = [] }
+
+@derive(std.Json)
+pub struct DiveMarks { pub width: f64, pub height: f64, pub items: Vec<DiveMark> }
+
+@derive(std.Json)
+pub struct DiveCursor { pub driver: str, pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+@derive(std.Json)
+pub struct DiveStatus {
+    pub active: bool,
+    pub nako: bool = false,
+    pub takeover: bool = false,
+    @std.Json(rename: "waitingInput") pub waiting_input: bool = false,
+    pub session: Option<str>,
+    @std.Json(rename: "chatSeq") pub chat_seq: i64 = 0,
+    pub message: str,
+    /// Sound to play. Empty means the call is connected and nothing is being said.
+    pub audio: Option<str> = .None,
+    pub activity: Vec<DiveActivity> = [],
+    pub annotations: Option<DiveMarks>,
+    pub cursor: Option<DiveCursor>,
+}
+
+@derive(Copy)
+pub struct CallState { pub muted: bool = false, pub started: bool = false, pub ready: bool = false }
+
+pub struct Dive {
+    pub status: Option<DiveStatus> = .None,
+    /// Whether the computer on show may dive, and whether the box asks Nako instead.
+    pub local: bool = false,
+    pub private: bool = false,
+    pub input: str = "",
+    /// A sent message the server hasn't taken yet, by number.
+    pub waiting: bool = false,
+    pub sent: u64 = 0,
+    pub call: Option<CallState> = .None,
+    pub error: str = "",
+    /// Where the chat's bottom was at the last look, and whether to stay there.
+    pub bottom: f32 = 0.0,
+    pub follow: bool = true,
+}
+
+pub enum DiveOp { Type(str), Send, Stop, Cancel, Voice, Private(bool), OpenChat(str), Leave, Escape }
+
+pub enum DiveSpeaker { Owner, Nako, Handoff }
+
+/// One message of the chat beside the screen, in lines.
+pub struct DiveLine { pub key: str, pub by: DiveSpeaker, pub text: str, pub time: str, pub lines: Vec<str>, pub wide: f32 }
+
+/// Labels Dive wrote under each other, as one piece of glass over the screen. `at` is where its picture goes, shadow included.
+pub struct Glass { pub at: ui.Rect, pub size: f32, pub tall: f32, pub dot: f32, pub lines: Vec<GlassLine>, pub dots: Vec<GlassDot>, pub dark: bool, pub art: ui.ImageId }
+pub struct GlassLine { pub x: f32, pub y: f32, pub text: str }
+pub struct GlassDot { pub x: f32, pub y: f32, pub rgb: u32 }
+
+pub fn dive_live(d: Dive) -> bool { d.call is .Some(_) || d.waiting || (d.status is .Some(st) && st.active) }
+priv fn taken_over(d: Dive) -> bool { d.status is .Some(st) && st.active && st.takeover }
+pub fn nako_drives(d: Dive) -> bool { taken_over(d) || (dive_live(d) && d.private) }
+
+/// The chat the viewer shows, or empty.
+pub fn dive_session(s: State) -> str { if s.viewer is .Some(w) && w.dive.status is .Some(st) { (st.session ?? "").clone() } else { "" } }
+
+priv fn read_dive(s: State, session: str) -> Ask {
+    let since: Option<i64> = if s.minis.lookup(session) is .Some(m) { m.page.refresh_from } else { .None }
+    Ask.OpenMini { session: session.clone(), since }
+}
+
+/// Reads the chat beside the screen again, if there is one.
+pub fn refresh_dive(s: State) -> Vec<Ask> { let id = dive_session(s); if id.len() > 0 { [read_dive(s, id)] } else { [] } }
+
+pub fn take_dive(mut s: State, move seen: Seen) -> Vec<Ask> {
+    let was = dive_session(s)
+    let .Some(had) = s.viewer else { return [] }
+    let w = had.clone()
+    let seq = if w.dive.status is .Some(st) { st.chat_seq } else { 0 }
+    let first = w.dive.status is .None
+    w.dive.local = seen.local
+    w.dive.call = seen.call
+    if w.machine { if !seen.local { w.dive.private = true } } else if first && seen.status is .Some(st) && st.nako { w.dive.private = true }
+    if seen.error.len() > 0 { w.dive.error = seen.error.clone() }
+    let next: str = ""
+    let now_seq: i64 = 0
+    if seen.status is .Some(status) {
+        next = (status.session ?? "").clone()
+        now_seq = status.chat_seq
+        if w.dive.waiting && seen.said >= w.dive.sent {
+            w.dive.waiting = false
+            if status.active { w.dive.input = "" }
+        }
+        w.dive.status = .Some(status.clone())
+    } else { w.dive = Dive {} }
+    if next != was { w.dive.follow = true; s.stale = true }
+    s.viewer = .Some(w)
+    if next.len() > 0 && (next != was || now_seq != seq) { return [read_dive(s, next)] }
+    if next != was && s.open.len() > 0 { [refresh(s)] } else { [] }
+}
+
+/// Numbers a command and queues it.
+priv fn say_dive(mut s: State, mut d: Dive, command: str) {
+    d.sent += 1
+    s.view_asks.push(.Say { n: d.sent, command: command.clone() })
+}
+
+pub fn stop_dive(mut s: State) {
+    let .Some(had) = s.viewer else { return }
+    let w = had.clone()
+    say_dive(mut s, mut w.dive, STOP)
+    w.dive.call = .None
+    w.dive.waiting = false
+    w.dive.error = ""
+    s.viewer = .Some(w)
+}
+
+pub fn act_dive(mut s: State, move op: DiveOp) -> Vec<Ask> {
+    let .Some(had) = s.viewer else { return [] }
+    let w = had.clone()
+    let d = had.dive.clone()
+    match move op {
+        .Type(text) => if !d.waiting { d.input = move text },
+        .Send => {
+            let connecting = d.call is .Some(c) && !c.ready
+            if d.input.trim().len() == 0 || d.waiting || d.status is .None || connecting { return [] }
+            d.error = ""
+            let kind: str = if d.private { "nako" } else { "direct" }
+            let command = "{\"kind\":\"$kind\",\"text\":${std.json.encode<str>(d.input)}}"
+            say_dive(mut s, mut d, command)
+            d.waiting = true
+        },
+        .Stop => { stop_dive(mut s); return [] },
+        .Cancel => if dive_live(d) { say_dive(mut s, mut d, CANCEL) },
+        .Voice => if d.call is .Some(c) { d.call = .Some(CallState { muted: !c.muted, ..c }); s.view_asks.push(.Mute) } else {
+            let idle = d.status is .Some(st) && !st.active
+            if d.private || d.waiting || !idle { return [] }
+            d.error = ""
+            d.call = .Some(CallState {})
+            s.view_asks.push(.Call)
+        },
+        .Private(on) => if !dive_live(d) && (on || !w.machine || d.local) { d.private = on },
+        .OpenChat(id) => { s.link = .Some("${s.origin}/#/c/$id"); return [] },
+        .Leave => return [],
+        .Escape => { if dive_live(d) && w.signing_in.len() == 0 { stop_dive(mut s); return [] }; return close_viewer(mut s) },
+    }
+    w.dive = d
+    s.viewer = .Some(w)
+    []
+}
+
+pub fn dive_field_id(s: State) -> ui.Id {
+    let chat = viewer_id().child("chat")
+    if s.viewer is .Some(w) && dive_live(w.dive) { chat.child("active").child("box").child("field") } else { chat.child("idle").child("card").child("field") }
+}
+
+// Before drawing
+
+/// Breaks the chat beside the screen into lines. Returns whether anything changed.
+pub fn lay_dive(mut s: State, mut w: Widths, sh: ui.Window, window: ui.Size) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let .Some(open) = s.viewer else { return false }
+    let id = dive_session(s)
+    let at = viewer_layout(s, open, window)
+    let room = (if at.beside { at.chat_w - 17.0 } else { at.screen.w - 26.0 }) - 8.0
+    let page: Page = if s.minis.lookup(id) is .Some(m) { m.page.clone() } else { empty_page() }
+    let out: Vec<DiveLine> = []
+    if id.len() > 0 {
+        for b in blocks_of(s, page, []) {
+            if b.text.trim().len() == 0 || b.key.starts_with("q-") || b.key.starts_with("out-") { continue }
+            let by = match b.body { .User { .. } => DiveSpeaker.Owner, .Reply { .. } => DiveSpeaker.Nako, .Dive => DiveSpeaker.Handoff, _ => continue }
+            let most = if by is .Owner { std.num.min(room, 320.0) - 28.0 } else { room }
+            let lines = lines_in(mut w, sh, b.text, most, 13.0, SANS)
+            let wide: f32 = 0.0
+            for line in lines { wide = std.num.max(wide, width_of(mut w, sh, line, 13.0, SANS)) }
+            out.push(DiveLine { key: b.key.clone(), by, text: b.text.clone(), time: b.time.clone(), lines, wide: std.num.min(wide + 0.5, most) })
+        }
+    }
+    s.dive_renamed = saved_as([(l.key.clone(), l.text.clone()) for l in s.dive_lines], [(l.key.clone(), l.text.clone()) for l in out])
+    s.dive_lines = out
+    true
+}
+
+pub fn dive_scroll_id() -> ui.Id { viewer_id().child("chat").child("messages") }
+
+/// Keeps the chat beside the screen at its newest message until the user scrolls up. Returns whether it moved.
+pub fn follow_dive(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let .Some(had) = s.viewer else { return false }
+    let w = had.clone()
+    let id = dive_scroll_id()
+    let .Some(range) = scene.scroll_range_for(id.bits) else { if w.dive.follow { scene.hold_end(id) }; return false }
+    let at = scene.scroll_of(id)
+    if at < w.dive.bottom - 2.0 { w.dive.follow = false }
+    if at >= range.most - 2.0 { w.dive.follow = true }
+    let column = id.child("column")
+    if w.dive.follow { scene.hold_end(id) } else { scene.hold_place(id, column, [(column.child(was), column.child(now)) for (was, now) in s.dive_renamed]) }
+    let moved = w.dive.follow && at < range.most
+    w.dive.bottom = range.most
+    s.viewer = .Some(w)
+    moved
+}
+
+priv fn marks_of(d: Dive) -> Option<DiveMarks> {
+    if taken_over(d) { return .None }
+    if d.status is .Some(st) && st.active && st.annotations is .Some(a) && a.items.len() > 0 && a.width > 0.0 && a.height > 0.0 { .Some(a.clone()) } else { .None }
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> { if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) } else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) } else { .None } }
+
+/// `#rrggbb`, whose last two digits may be an opacity. Anything else is cyan.
+priv fn mark_rgb(raw: str) -> u32 {
+    let hex = raw.trim()
+    if !hex.starts_with("#") || (hex.len() != 7 && hex.len() != 9) { return 0x26e0f2 }
+    let out: u32 = 0
+    for i in 1..7u64 { out = out * 16 + (hex_digit(hex.byte(i)) ?? return 0x26e0f2) }
+    out
+}
+
+pub fn drop_glass(mut s: State) {
+    for g in s.glass { s.dropped.push(g.art) }
+    s.glass = []
+}
+
+/// How far apart the points of the blurred picture are, and how far the blur reaches.
+priv const BLUR_STEP: f32 = 4.0
+priv const BLUR_REACH: u64 = 9
+priv const BLUR_SIGMA: f32 = 14.0
+
+/// The screen behind a label, blurred: one color for every `BLUR_STEP` points.
+priv struct Blurred { across: u64, down: u64, rgb: Vec<f32> }
+
+priv fn blurred(px: Pixels, shot: ui.Size, x: f32, y: f32, w: f32, h: f32) -> Blurred {
+    let across = std.f32.ceil(w / BLUR_STEP).to_u64() + 2
+    let down = std.f32.ceil(h / BLUR_STEP).to_u64() + 2
+    let taller = down + 2 * BLUR_REACH
+    let weight: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..2 * BLUR_REACH + 1 { let d = (i.to_f32() - BLUR_REACH.to_f32()) * BLUR_STEP; let k = std.f32.exp(-d * d / (2.0 * BLUR_SIGMA * BLUR_SIGMA)); weight.push(k); sum += k }
+    let rows: Vec<f32> = []
+    let pw = px.w.to_u64()
+    let ph = px.h.to_u64()
+    for r in 0..taller {
+        let sy = (y + (r.to_f32() - BLUR_REACH.to_f32()) * BLUR_STEP) / shot.h * ph.to_f32()
+        let py = std.num.clamp(sy, 0.0, ph.to_f32() - 1.0).to_u64()
+        for c in 0..across {
+            let sums: [f32; 3] = [0.0, 0.0, 0.0]
+            for k in 0..weight.len() {
+                let sx = (x + (c.to_f32() + k.to_f32() - BLUR_REACH.to_f32()) * BLUR_STEP) / shot.w * pw.to_f32()
+                let at = (py * pw + std.num.clamp(sx, 0.0, pw.to_f32() - 1.0).to_u64()) * 4
+                for n in 0..3u64 { sums[n] += px.rgba[at + n].to_f32() * weight[k] }
+            }
+            for n in 0..3u64 { rows.push(sums[n] / sum) }
+        }
+    }
+    let rgb: Vec<f32> = []
+    for r in 0..down {
+        for c in 0..across {
+            for n in 0..3u64 {
+                let total: f32 = 0.0
+                for k in 0..weight.len() { total += rows[((r + k) * across + c) * 3 + n] * weight[k] }
+                rgb.push(total / sum)
+            }
+        }
+    }
+    Blurred { across, down, rgb }
+}
+
+priv fn mix_to(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Whether the screen behind a label is dark, from fifteen spots of it.
+priv fn is_dark(px: Pixels, shot: ui.Size, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let sum: f32 = 0.0
+    for r in 0..3u64 {
+        for c in 0..5u64 {
+            let sx = std.num.clamp((x + w * (c.to_f32() + 0.5) / 5.0) / shot.w, 0.0, 1.0) * (px.w - 1).to_f32()
+            let sy = std.num.clamp((y + h * (r.to_f32() + 0.5) / 3.0) / shot.h, 0.0, 1.0) * (px.h - 1).to_f32()
+            let at = (sy.round().to_u64() * px.w.to_u64() + sx.round().to_u64()) * 4
+            sum += (0.2126 * px.rgba[at].to_f32() + 0.7152 * px.rgba[at + 1].to_f32() + 0.0722 * px.rgba[at + 2].to_f32()) / 255.0
+        }
+    }
+    sum / 15.0 < 0.5
+}
+
+/// One label, laid out where Dive put it.
+priv struct LabelRow { lines: Vec<str>, rgb: u32, size: f32, tall: f32, pad_x: f32, pad_y: f32, dot: f32, gap: f32, x: f32, y: f32, w: f32, h: f32 }
+
+/// Dive writes several lines as one label under another.
+priv fn continues(r: LabelRow, above: LabelRow) -> bool {
+    (r.x - above.x).abs() <= above.size && (r.size - above.size).abs() <= above.size * 0.2 && r.y >= above.y + above.tall * 0.5 && r.y <= above.y + above.h + above.size * 0.5
+}
+
+/// The right edge and bottom of one line of a stack, from the stack's top left corner.
+priv struct GlassStep { w: f32, end: f32 }
+
+priv fn label_steps(rows: Vec<LabelRow>, smallest: f32) -> Vec<GlassStep> {
+    let wide = [r.w for r in rows]
+    let n = wide.len()
+    // A line shorter than both its neighbors would leave a notch.
+    for i in 1..std.num.max(n, 2) - 1 {
+        let before: f32 = 0.0
+        let after: f32 = 0.0
+        for k in 0..i { before = std.num.max(before, wide[k]) }
+        for k in i + 1..n { after = std.num.max(after, wide[k]) }
+        wide[i] = std.num.max(wide[i], std.num.min(before, after))
+    }
+    // A step too small to round looks like a mistake, so the shorter line takes the longer one's width.
+    let i: u64 = 1
+    while i < n {
+        let step = (wide[i] - wide[i - 1]).abs()
+        if step > 0.0 && step < smallest {
+            let most = std.num.max(wide[i], wide[i - 1])
+            wide[i] = most
+            wide[i - 1] = most
+            i = 1
+        } else { i += 1 }
+    }
+    let out: Vec<GlassStep> = []
+    for k in 0..n {
+        // The longer line keeps its whole box.
+        let end = if k + 1 < n && wide[k + 1] > wide[k] { rows[k + 1].y } else { rows[k].y + rows[k].h }
+        out.push(GlassStep { w: wide[k], end: end - rows[0].y })
+    }
+    out
+}
+
+/// A corner of the outline: the middle of its round part, which way the corner lies from there, and whether the glass fills it.
+priv struct Bend { x: f32, y: f32, r: f32, dx: f32, dy: f32, full: bool }
+priv struct Outline { bends: Vec<Bend>, steps: Vec<GlassStep> }
+
+priv fn outline_of(move steps: Vec<GlassStep>, radius: f32) -> Outline {
+    let points: Vec<(f32, f32)> = [(0.0, 0.0), (steps[0].w, 0.0)]
+    for i in 1..steps.len() {
+        if (steps[i].w - steps[i - 1].w).abs() < 0.5 { continue }
+        points.push((steps[i - 1].w, steps[i - 1].end))
+        points.push((steps[i].w, steps[i - 1].end))
+    }
+    let last = steps[steps.len() - 1].clone()
+    points.push((last.w, last.end))
+    points.push((0.0, last.end))
+    let n = points.len()
+    let bends: Vec<Bend> = []
+    for i in 0..n {
+        let at = points[i].clone()
+        let a = points[(i + n - 1) % n].clone()
+        let b = points[(i + 1) % n].clone()
+        let into = (a.0 - at.0).abs() + (a.1 - at.1).abs()
+        let away = (b.0 - at.0).abs() + (b.1 - at.1).abs()
+        let r = std.num.min(radius, std.num.min(into, away) / 2.0)
+        let sx = sign_of(a.0 - at.0) + sign_of(b.0 - at.0)
+        let sy = sign_of(a.1 - at.1) + sign_of(b.1 - at.1)
+        let turn = (at.0 - a.0) * (b.1 - at.1) - (at.1 - a.1) * (b.0 - at.0)
+        bends.push(Bend { x: at.0 + sx * r, y: at.1 + sy * r, r, dx: -sx, dy: -sy, full: turn > 0.0 })
+    }
+    Outline { bends, steps }
+}
+
+priv fn sign_of(n: f32) -> f32 { if n > 0.01 { 1.0 } else if n < -0.01 { -1.0 } else { 0.0 } }
+
+/// How far a point is outside the outline, below zero inside it.
+priv fn outside(o: view Outline, x: f32, y: f32) -> f32 {
+    let most = o.steps[0].w
+    for s in o.steps { if y >= s.end { most = s.w } else { most = s.w; break } }
+    let inside = x >= 0.0 && x <= most && y >= 0.0 && y <= o.steps[o.steps.len() - 1].end
+    let near: f32 = 1.0e9
+    let n = o.bends.len()
+    for i in 0..n {
+        let b = o.bends[i]
+        let px = (x - b.x) * b.dx
+        let py = (y - b.y) * b.dy
+        if px >= 0.0 && py >= 0.0 {
+            let far = std.f32.sqrt(px * px + py * py)
+            near = std.num.min(near, (far - b.r).abs())
+            if px <= b.r && py <= b.r { inside = (far <= b.r) == b.full }
+        }
+        // The straight edge from this corner's end to the next one's start.
+        let c = o.bends[(i + 1) % n]
+        let ex = b.x + b.dx * b.r
+        let ey = b.y + b.dy * b.r
+        let level = (ey - (c.y + c.dy * c.r)).abs() < 0.01
+        let gx = if level { std.num.max(std.num.max(std.num.min(b.x, c.x) - x, x - std.num.max(b.x, c.x)), 0.0) } else { (x - ex).abs() }
+        let gy = if level { (y - ey).abs() } else { std.num.max(std.num.max(std.num.min(b.y, c.y) - y, y - std.num.max(b.y, c.y)), 0.0) }
+        near = std.num.min(near, std.f32.sqrt(gx * gx + gy * gy))
+    }
+    if inside { -near } else { near }
+}
+
+/// The shadow is seven rings around the glass, the last this far out, and all of them this far down.
+priv const RINGS: u64 = 7
+priv const RING_FROM: f32 = 6.0
+priv const RING_STEP: f32 = 2.2
+priv const SHADOW_DOWN: f32 = 6.0
+priv const SHADOW_REACH: f32 = 26.0
+
+/// Draws a stack's glass at two pixels a point: the blurred screen, a tint, a thin edge and a shadow around it.
+/// The glass's corner is `x` and `y` points into the picture.
+priv fn glass_art(b: Blurred, o: view Outline, size: ui.Size, x: f32, y: f32, dark: bool) -> Pixels {
+    let pw = std.f32.ceil(size.w * 2.0).to_u64()
+    let ph = std.f32.ceil(size.h * 2.0).to_u64()
+    let h = o.steps[o.steps.len() - 1].end
+    let tone: [f32; 3] = if dark { [16.0, 20.0, 30.0] } else { [255.0, 255.0, 255.0] }
+    let shade: [f32; 3] = if dark { [0.0, 0.0, 0.0] } else { [15.0, 23.0, 42.0] }
+    let over: f32 = if dark { 150.0 / 255.0 } else { 117.0 / 255.0 }
+    let rgba: Vec<u8> = []
+    for row in 0..ph {
+        let py = (row.to_f32() + 0.5) / 2.0 - y
+        for col in 0..pw {
+            let px = (col.to_f32() + 0.5) / 2.0 - x
+            let far = outside(o, px, py)
+            let cover = std.num.clamp(0.5 - far * 2.0, 0.0, 1.0)
+            let dim: f32 = 0.0
+            if cover < 1.0 {
+                let from = outside(o, px, py - SHADOW_DOWN)
+                let rings: f32 = 0.0
+                for i in 0..RINGS { rings += std.num.clamp((RING_FROM + RING_STEP * i.to_f32() - from) * 2.0 + 0.5, 0.0, 1.0) }
+                // Pictures are blended by light, where the Rust app's rings of 0.028 look this much stronger.
+                dim = (1.0 - std.f32.exp(-0.0284 * 2.2 * rings)) * (1.0 - cover)
+            }
+            let all = cover + dim
+            if all <= 0.0 { for _ in 0..4u64 { rgba.push(0) }; continue }
+            if cover <= 0.0 {
+                for n in 0..3u64 { rgba.push(shade[n].to_u8()) }
+                rgba.push((all * 255.0 + 0.5).to_u8())
+                continue
+            }
+            let gx = std.num.clamp(px / BLUR_STEP, 0.0, (b.across - 1).to_f32() - 0.001)
+            let gy = std.num.clamp(py / BLUR_STEP, 0.0, (b.down - 1).to_f32() - 0.001)
+            let ix = gx.to_u64()
+            let iy = gy.to_u64()
+            let edge = std.num.clamp((1.0 + far) * 2.0 + 0.5, 0.0, 1.0)
+            let t = std.num.clamp(py / h, 0.0, 1.0)
+            let strong = if dark { mix_to(0.32, 0.12, t) } else { mix_to(0.82, 41.0 / 255.0, t) }
+            // The edge fades from clear white to faint navy, each counting for as much as it shows.
+            let navy = if dark { 0.0 } else { t * 41.0 / 255.0 / strong }
+            let rim: [f32; 3] = [mix_to(255.0, 15.0, navy), mix_to(255.0, 23.0, navy), mix_to(255.0, 42.0, navy)]
+            for n in 0..3u64 {
+                let top = mix_to(b.rgb[(iy * b.across + ix) * 3 + n], b.rgb[(iy * b.across + ix + 1) * 3 + n], gx - ix.to_f32())
+                let low = mix_to(b.rgb[((iy + 1) * b.across + ix) * 3 + n], b.rgb[((iy + 1) * b.across + ix + 1) * 3 + n], gx - ix.to_f32())
+                let glass = mix_to(mix_to(mix_to(top, low, gy - iy.to_f32()), tone[n], over), rim[n], strong * edge)
+                rgba.push(((glass * cover + shade[n] * dim) / all + 0.5).to_u8())
+            }
+            rgba.push((all * 255.0 + 0.5).to_u8())
+        }
+    }
+    Pixels { path: "", w: pw.to_u32(), h: ph.to_u32(), rgba }
+}
+
+/// A dot that would vanish into the glass is grey instead.
+priv fn dot_rgb(rgb: u32, dark: bool) -> u32 {
+    let light: f32 = 0.0
+    for (shift, part) in [(16u32, 0.2126f32), (8u32, 0.7152f32), (0u32, 0.0722f32)] {
+        let c = ((rgb >> shift) & 255).to_f32() / 255.0
+        light += part * if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+    }
+    if dark && light < 0.04 { 0xe2e8f0 } else if !dark && light > 0.85 { 0x64748b } else { rgb }
+}
+
+/// Places the labels and draws the glass behind them.
+pub fn make_glass(mut s: State, mut w: Widths, mut sh: ui.Window, window: ui.Size) -> bool needs { ui.WindowHost } {
+    let had = s.glass.len() > 0
+    drop_glass(mut s)
+    let .Some(open) = s.viewer else { return had }
+    let .Some(marks) = marks_of(open.dive) else { return had }
+    let .Some(px) = s.screen_px else { return had }
+    let shot = viewer_layout(s, open, window).shot
+    let sx = shot.w / marks.width.to_f32()
+    let sy = shot.h / marks.height.to_f32()
+    let stacks: Vec<Vec<LabelRow>> = []
+    for m in marks.items {
+        if m.kind != "label" || m.text.trim().len() == 0 { continue }
+        let size = std.num.clamp(m.size.to_f32() * std.num.min(sx, sy), 11.0, 22.0)
+        let tall = std.f32.ceil(size * 1.32)
+        let pad_x = std.num.clamp(size * 0.72, 9.0, 16.0)
+        let pad_y = std.num.clamp(size * 0.48, 5.0, 10.0)
+        let dot = std.num.clamp(size * 0.55, 6.0, 9.0)
+        let gap = std.num.clamp(size * 0.58, 6.0, 10.0)
+        let around = pad_x + dot + gap + std.num.clamp(size * 0.92, 11.0, 20.0)
+        let most = std.num.min(std.num.max(shot.w * 0.46, 140.0), std.num.max(shot.w - 8.0, 1.0))
+        // Text measures a little wider here than in the Rust app, which would break lines too early.
+        let lines = lines_in(mut w, sh, m.text, std.num.max(most - around, 24.0) * 1.02, size, SANS_MEDIUM)
+        lines.truncate(6)
+        let wide: f32 = 0.0
+        for line in lines { wide = std.num.max(wide, width_of(mut w, sh, line, size, SANS_MEDIUM)) }
+        let h = lines.len().to_f32() * tall + 2.0 * pad_y
+        let row = LabelRow { lines, rgb: mark_rgb(m.color), size, tall, pad_x, pad_y, dot, gap, x: m.x.to_f32() * sx - pad_x, y: m.y.to_f32() * sy, w: std.f32.ceil(wide) + around, h }
+        let home = stacks.len()
+        for i in 0..stacks.len() { if continues(row, stacks[i][stacks[i].len() - 1]) { home = i } }
+        if home == stacks.len() { stacks.push([row]); continue }
+        // Below the text above, which may have wrapped.
+        let above = stacks[home][stacks[home].len() - 1].clone()
+        row.y = std.num.max(row.y, above.y + above.h - 2.0 * above.pad_y)
+        stacks[home].push(row)
+    }
+    for rows in stacks {
+        let first = rows[0].clone()
+        let radius = std.num.clamp(first.size * 0.8, 9.0, 14.0)
+        let o = outline_of(label_steps(rows, 2.0 * radius), radius)
+        let full_w: f32 = 0.0
+        for step in o.steps { full_w = std.num.max(full_w, step.w) }
+        let full_h = o.steps[o.steps.len() - 1].end
+        let x = std.num.clamp(first.x, 4.0, std.num.max(shot.w - full_w - 4.0, 4.0))
+        let y = std.num.clamp(first.y, 4.0, std.num.max(shot.h - full_h - 4.0, 4.0))
+        let dark = is_dark(px, shot, x, y, full_w, full_h)
+        let left = std.num.max(x - SHADOW_REACH, 0.0)
+        let top = std.num.max(y - SHADOW_REACH, 0.0)
+        let size = ui.Size { w: std.num.min(x + full_w + SHADOW_REACH, shot.w) - left, h: std.num.min(y + full_h + SHADOW_REACH, shot.h) - top }
+        let art = glass_art(blurred(px, shot, x, y, full_w, full_h), o, size, x - left, y - top, dark)
+        let lines: Vec<GlassLine> = []
+        let dots: Vec<GlassDot> = []
+        for i in 0..rows.len() {
+            let r = rows[i].clone()
+            let from = y + r.y - first.y + r.pad_y
+            // Another color starts another point.
+            if i == 0 || r.rgb != rows[i - 1].rgb { dots.push(GlassDot { x: x + first.pad_x, y: from + (r.tall - r.dot) / 2.0, rgb: dot_rgb(r.rgb, dark) }) }
+            for n in 0..r.lines.len() { lines.push(GlassLine { x: x + first.pad_x + first.dot + first.gap, y: from + n.to_f32() * r.tall, text: r.lines[n].clone() }) }
+        }
+        let id = sh.upload_image(art.rgba, art.w.to_u64(), art.h.to_u64())
+        s.glass.push(Glass { at: ui.Rect { x: left, y: top, w: art.w.to_f32() / 2.0, h: art.h.to_f32() / 2.0 }, size: first.size, tall: first.tall, dot: first.dot, lines, dots, dark, art: id })
+    }
+    true
+}
+
+// Drawing
+
+/// Puts `body` at a place over the screen.
+@inline
+priv fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) { v.col(key, ui.Box { w: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) } }
+
+priv const MOST_STROKES: u64 = 200
+
+pub fn draw_marks(s: State, mut v: ui.View<Msg>, d: Dive, shot: ui.Size) needs { Theme } {
+    let .Some(marks) = marks_of(d) else { return }
+    let sx = shot.w / marks.width.to_f32()
+    let sy = shot.h / marks.height.to_f32()
+    for i in 0..marks.items.len() {
+        let m = marks.items[i].clone()
+        if m.kind != "stroke" || m.points.len() == 0 { continue }
+        if m.points.len() == 1 { m.points.push(DivePoint { x: m.points[0].x + 0.01, y: m.points[0].y }) }
+        let st = ui.canvas.StrokeStyle { width: std.num.clamp(m.width.to_f32() * std.num.min(sx, sy) * 0.82, 1.5, 64.0), ink: ui.Color.from_rgb(mark_rgb(m.color), 0.985), caps: ui.CAP_ROUND }
+        let from: u64 = 0
+        while from + 1 < m.points.len() {
+            let to = std.num.min(from + MOST_STROKES, m.points.len() - 1)
+            v.canvas_static("stroke-$i-$from", shot) { mut c => for k in from..to { c.line(ui.canvas.Pt.new(m.points[k].x.to_f32() * sx, m.points[k].y.to_f32() * sy), ui.canvas.Pt.new(m.points[k + 1].x.to_f32() * sx, m.points[k + 1].y.to_f32() * sy), st) } }
+            from = to
+        }
+    }
+    for i in 0..s.glass.len() {
+        let g = s.glass[i].clone()
+        placed(mut v, "label-$i", g.at.x, g.at.y) { mut v => v.image("art", ui.Size { w: g.at.w, h: g.at.h }, g.art) }
+        for n in 0..g.dots.len() {
+            placed(mut v, "label-$i-dot-$n", g.dots[n].x, g.dots[n].y) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(g.dot), h: .Fixed(g.dot), style: v.style(ui.Style { radius: g.dot / 2.0, bg: .Some(ui.Color.from_rgb(g.dots[n].rgb, 0.98)), border_w: 1.0, border: .Some(ui.Color.from_rgb(if g.dark { 0xffffff } else { 0x0f172a }, if g.dark { 0.22 } else { 0.25 })) }) })
+            }
+        }
+        for n in 0..g.lines.len() {
+            placed(mut v, "label-$i-line-$n", g.lines[n].x, g.lines[n].y) { mut v =>
+                v.row("line", ui.Box { w: .Hug, h: .Fixed(g.tall), align: .Center }) { mut v => v.text("text", g.lines[n].text, v.style(ui.Style { color: .Some(ui.Color.from_rgb(if g.dark { 0xffffff } else { 0x1d2537 }, if g.dark { 0.96 } else { 1.0 })), font: ui.Font.sized(g.size, SANS_MEDIUM) })) }
+            }
+        }
+    }
+}
+
+pub fn draw_dive_cursor(s: State, mut v: ui.View<Msg>, d: Dive, shot: ui.Size) needs { Theme } {
+    let .Some(st) = d.status else { return }
+    let .Some(c) = st.cursor else { return }
+    if !st.active || c.width <= 0.0 || c.height <= 0.0 { return }
+    let x = std.num.clamp(c.x.to_f32() * shot.w / c.width.to_f32(), 0.0, std.num.max(shot.w - 2.0, 0.0))
+    let y = std.num.clamp(c.y.to_f32() * shot.h / c.height.to_f32(), 0.0, std.num.max(shot.h - 2.0, 0.0))
+    let nako = c.driver == "nako"
+    placed(mut v, "cursor", x, y) { mut v => icon_in(s, mut v, "icon", if nako { "cursor_nako" } else { "cursor_skydive" }, 18.0, 1.0) }
+    // The name flips to the other side near the right and bottom edges.
+    placed(mut v, "cursor-name", std.num.max(x + if x + 74.0 > shot.w { -58.0 } else { 15.0 }, 0.0), std.num.max(y + if y + 34.0 > shot.h { -18.0 } else { 14.0 }, 0.0)) { mut v =>
+        v.row("flag", ui.Box { w: .Hug, h: .Fixed(19.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.from_rgb(if nako { PRIMARY } else { 0x10b981 }, 1.0)), shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: 0.35 }) }) { mut v =>
+            v.text("text", if nako { "Nako" } else { "Skydive" }, v.style(ui.Style { color: .Some(ui.Color.from_rgb(if nako { 0xffffff } else { 0x071812 }, 1.0)), font: ui.Font.sized(11.0, SANS_BOLD) }))
+        }
+    }
+}
+
+/// A small button with an outline, or without one when `edged` is off.
+pub fn small_outline(s: State, mut v: ui.View<Msg>, key: str, icon: str, size: f32, label: str, enabled: bool, move msg: Msg, edged: bool = true, on: u32 = BG, opacity: f32 = 1.0) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, border_w: if edged { 1.0 } else { 0.0 }, border: if edged { edge_on(on, 0.08) } else { .None }, hover_bg: if enabled { edge_on(on, 0.06) } else { .None }, opacity: if enabled { 1.0 } else { 0.5 }, pad: ui.Insets.xy(11.0, 0.0) }) }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        if icon.len() > 0 { icon_in(s, mut v, "icon", icon, size, opacity) }
+        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+priv fn face(s: State, mut v: ui.View<Msg>, size: f32) needs { Theme } {
+    v.stack("face", ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { radius: size / 2.0, clip_children: true }) }) { mut v => v.image("nako", ui.Size { w: size, h: size }, s.icons.lookup("nako") ?? ui.ImageId.none()) }
+}
+
+priv fn draw_dive_head(s: State, mut v: ui.View<Msg>, d: Dive, stacked: bool) needs { Theme } {
+    let live = dive_live(d)
+    let paused = taken_over(d)
+    let nako = nako_drives(d)
+    let (title, side): (str, str) = if nako { ("Nako is driving", if paused { "Dive paused" } else { "Private chat" }) }
+        else if live { ("Skydive is driving", if d.call is .Some(c) { if c.muted { "Mic muted" } else { "Mic live" } } else { "Sharing screen" }) }
+        else if d.private { ("Ask Nako", "Private chat") } else { ("You’re in control", "Dive off") }
+    v.row("head", ui.Box { h: .Fixed(41.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 9.0 } }) { mut v =>
+        if nako { face(s, mut v, if stacked { 26.0 } else { 28.0 }) } else if live { icon_in(s, mut v, "icon", "mouse_pointer", 17.0, 0.6) } else if d.private { face(s, mut v, 24.0) } else { icon_in(s, mut v, "icon", "monitor", 17.0, 0.6) }
+        flat(mut v, "title", title, 13.0, SANS_MEDIUM, TEXT, 20.0)
+        v.row("side", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            if paused { icon_in(s, mut v, "pause", "pause", 13.0, 0.6) } else if live { dot_in(mut v, "dot", if nako { PRIMARY } else if d.call is .Some(c) && c.muted { MUTED } else { SUCCESS }, 7.0) }
+            words_in(mut v, "text", side, 11.0, SANS, MUTED)
+        }
+        if d.status is .Some(st) && st.session is .Some(id) && id.len() > 0 {
+            v.row("open", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 13.0, hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.Dive(.OpenChat(id.clone())))
+                v.describe(0, "Open full chat")
+                icon_in(s, mut v, "icon", "external", 16.0, 1.0)
+            }
+        }
+    }
+    v.rect("under", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
+}
+
+priv fn draw_dive_line(s: State, mut v: ui.View<Msg>, l: DiveLine) needs { Theme } {
+    match l.by {
+        .Owner => v.col(l.key, ui.Box { gap: 3.0, align: .End }) { mut v =>
+            v.col("bubble", ui.Box { w: .Fixed(l.wide + 28.0), style: v.style(ui.Style { bg: ink(BUBBLE), radius: 18.0, pad: ui.Insets.xy(14.0, 10.0) }) }) { mut v => for i in 0..l.lines.len() { flat(mut v, "line-$i", l.lines[i], 13.0, SANS, TEXT, 20.0) } }
+            if l.time.len() > 0 { v.row("foot", ui.Box { w: .Hug, h: .Fixed(12.0), align: .Center }) { mut v => words_in(mut v, "time", l.time, 11.0, SANS, FAINT) } }
+        },
+        .Nako => v.col(l.key, ui.Box {}) { mut v => for i in 0..l.lines.len() { flat(mut v, "line-$i", l.lines[i], 13.0, SANS, TEXT, 20.0) } },
+        .Handoff => v.col(l.key, ui.Box {}) { mut v => draw_dive(s, mut v, Block { key: l.key.clone(), body: .Dive, text: l.text.clone(), time: l.time.clone() }) },
+    }
+}
+
+priv const SHARES: str = "Starting Dive shares your screen with OpenAI for control. A call also shares your mic."
+
+priv fn draw_dive_messages(s: State, mut v: ui.View<Msg>, d: Dive, stacked: bool, room: f32) needs { Theme } {
+    if s.dive_lines.len() == 0 && !dive_live(d) {
+        v.col("none", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 10.0 } }) { mut v => block(mut v, "hint", if d.private { "Start a private chat with access to this computer." } else { SHARES }, 11.0, MUTED, 12.0, room - 8.0) }
+        return
+    }
+    v.scroll("messages", ui.Box { h: .Fill }) { mut v =>
+        v.col("column", ui.Box { gap: if stacked { 13.0 } else { 15.0 }, pad: ui.Insets { left: 4.0, top: 14.0, right: 4.0, bottom: 10.0 } }) { mut v => for l in s.dive_lines { draw_dive_line(s, mut v, l) } }
+    }
+}
+
+priv fn dive_field(mut v: ui.View<Msg>, d: Dive, hint: str) needs { Theme } {
+    v.field("field", hint, d.input, ui.FieldSpec { h: .Fixed(34.0), style: v.style(ui.Style { bg: ink(CARD), color: ink(if d.input.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS), pad: ui.Insets.xy(14.0, 6.0) }) }) { move text => Msg.Dive(.Type(move text)) }
+    v.on_key(.Enter, ui.Mods {}, .Dive(.Send))
+    v.on_key(.Escape, ui.Mods {}, .Dive(.Leave))
+}
+
+/// The card shown before Dive starts.
+priv fn draw_dive_idle(s: State, mut v: ui.View<Msg>, w: Viewer, room: f32) needs { Theme } {
+    let d = w.dive.clone()
+    v.col("idle", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let hint: str = if d.error.len() > 0 { d.error.clone() } else if s.dive_lines.len() == 0 { "" } else if d.private { "Private chat with access to this computer." } else { SHARES }
+        if hint.len() > 0 { v.col("said", ui.Box { pad: ui.Insets.xy(4.0, 0.0) }) { mut v => block(mut v, "text", hint, 11.0, if d.error.len() > 0 { DANGER } else { MUTED }, 12.0, room - 8.0) } }
+        v.col("card", ui.Box { gap: 8.0, style: v.style(ui.Style { radius: 18.0, bg: ink(CARD), border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 8.0) }) }) { mut v =>
+            dive_field(mut v, d, if d.private { "Ask Nako to do something" } else { "What should Skydive do?" })
+            v.row("does", ui.Box { h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+                if !d.private && (!w.machine || d.local) { small_outline(s, mut v, "call", "mic", 14.0, "Call", !d.waiting, .Dive(.Voice), true, CARD, 0.6) }
+                if w.machine && d.local { small_outline(s, mut v, "mode", "", 0.0, if d.private { "Dive" } else { "Ask Nako" }, true, .Dive(.Private(!d.private)), false, CARD) }
+                v.spacer("apart", .Fill, .Fixed(1.0))
+                let ready = !d.waiting && d.input.trim().len() > 0
+                v.row("start", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, bg: button_ink(PRIMARY, CARD, ready), hover_bg: if ready { lit_button(PRIMARY) } else { .None }, pressed_bg: if ready { held_button(PRIMARY) } else { .None }, pad: ui.Insets.xy(11.0, 0.0) }) }) { mut v =>
+                    if ready { v.on_click(.Dive(.Send)) }
+                    v.text("text", if d.private { "Ask Nako" } else { "Start Dive" }, v.style(ui.Style { color: button_ink(0xffffff, CARD, ready), font: ui.Font.sized(11.0, SANS_MEDIUM) }))
+                    v.image_styled("icon", ui.Size { w: 14.0, h: 14.0 }, s.icons.lookup("white arrow_right") ?? ui.ImageId.none(), v.style(ui.Style { opacity: if ready { 1.0 } else { dim(0.4) } }))
+                }
+            }
+        }
+    }
+}
+
+/// Whether Dive's status only repeats the start of the reply already in the chat.
+priv fn repeats_reply(s: State, message: str) -> bool {
+    if !message.starts_with("Nako: ") { return false }
+    let said = cut(message, "Nako: ".len(), message.len())
+    let last: str = ""
+    for l in s.dive_lines { if l.by is .Nako { last = l.text.clone() } }
+    let first = first_line(last.trim())
+    first == said || (said.len() >= 200 && first.starts_with(said))
+}
+
+priv fn draw_dive_doing(s: State, mut v: ui.View<Msg>, d: Dive) needs { Theme } {
+    let st = d.status.clone() ?? DiveStatus { active: false, message: "", session: .None, annotations: .None, cursor: .None }
+    v.row("status", ui.Box { h: .Fixed(26.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        if d.error.len() > 0 { flat(mut v, "error", d.error, 11.0, SANS, DANGER, 13.0); return }
+        let nako = nako_drives(d)
+        let muted = d.call is .Some(c) && c.muted
+        if nako {
+            let page: Page = if s.minis.lookup(st.session ?? "") is .Some(m) { m.page.clone() } else { empty_page() }
+            let busy = page.running || d.waiting || taken_over(d)
+            v.row("now", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                if st.active && st.waiting_input { dot_in(mut v, "dot", WARNING, 7.0); words_in(mut v, "text", "Waiting for you", 11.0, SANS, MUTED); return }
+                if !busy { words_in(mut v, "text", "Ready", 11.0, SANS, MUTED); return }
+                v.row("dots", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v => for i in 0..3u64 { dot_in(mut v, "dot-$i", MUTED, 4.0) } }
+                words_in(mut v, "text", if d.call is .None { "Working" } else if muted { "Mic muted · Working" } else { "Mic live · Working" }, 11.0, SANS, MUTED)
+            }
+        } else {
+            let doing: str = ""
+            let thread: Option<DiveActivity> = .None
+            for a in st.activity { if a.session is .None { if doing.len() == 0 { doing = a.label.clone() } } else if thread is .None { thread = .Some(a.clone()) } }
+            let connecting = d.call is .Some(c) && !c.ready
+            let now: str = if connecting { "Connecting…" } else if st.active && doing.len() > 0 { doing } else if st.message.len() > 0 && !st.message.starts_with("Sharing") && !repeats_reply(s, st.message) { st.message.clone() } else if muted { "Mic muted" } else { "Working" }
+            v.row("now", ui.Box { gap: 5.0, align: .Center }) { mut v => icon_in(s, mut v, "icon", "mouse_pointer", 13.0, 0.6); flat(mut v, "text", now, 11.0, SANS, MUTED, 13.0) }
+            if d.call is .Some(c) { draw_mute(s, mut v, c) }
+            if st.active && thread is .Some(a) {
+                v.row("thread", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { radius: 8.0, hover_bg: veil(0.06) }) }) { mut v =>
+                    v.on_click(.Dive(.OpenChat(a.session ?? "")))
+                    v.describe(0, "Open chat ${a.label}")
+                    face(s, mut v, 18.0)
+                    short_in(mut v, "label", a.label, 130.0)
+                    icon_in(s, mut v, "icon", "external", 12.0, 0.6)
+                }
+            }
+            return
+        }
+        if d.call is .Some(c) { draw_mute(s, mut v, c) }
+        small_outline(s, mut v, "cancel", "stop_red", 9.0, "Cancel task", true, .Dive(.Cancel), false)
+    }
+}
+
+priv fn draw_mute(s: State, mut v: ui.View<Msg>, c: CallState) needs { Theme } { small_outline(s, mut v, "mute", if c.muted { "mic" } else { "mic_green" }, 13.0, if c.muted { "Unmute" } else { "Mute" }, c.started, .Dive(.Voice), true, BG, if c.muted { 0.6 } else { 1.0 }) }
+
+/// The message box while Dive or Nako drives.
+priv fn draw_dive_active(s: State, mut v: ui.View<Msg>, w: Viewer, stacked: bool) needs { Theme } {
+    let d = w.dive.clone()
+    let asked = d.status is .Some(st) && st.active && st.waiting_input
+    let hint = if asked { "Reply to Nako" } else if nako_drives(d) { "Message Nako" } else if w.signing_in.len() > 0 { "Answer Nako" } else { "Message Skydive" }
+    v.col("active", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        draw_dive_doing(s, mut v, d)
+        let tall: f32 = if stacked { 44.0 } else { 46.0 }
+        v.row("box", ui.Box { h: .Fixed(tall), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: tall / 2.0, bg: ink(CARD), border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 } }) }) { mut v =>
+            dive_field(mut v, d, hint)
+            let connecting = d.call is .Some(c) && !c.ready
+            let ready = !connecting && !d.waiting && d.input.trim().len() > 0
+            v.row("send", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 12.0, bg: button_ink(PRIMARY, CARD, ready), hover_bg: if ready { lit_button(PRIMARY) } else { .None }, pressed_bg: if ready { held_button(PRIMARY) } else { .None } }) }) { mut v =>
+                if ready { v.on_click(.Dive(.Send)) }
+                v.describe(0, "Send message")
+                v.image_styled("icon", ui.Size { w: 16.0, h: 16.0 }, s.icons.lookup("white arrow_up") ?? ui.ImageId.none(), v.style(ui.Style { opacity: if ready { 1.0 } else { dim(0.4) } }))
+            }
+        }
+    }
+}
+
+pub fn draw_dive_chat(s: State, mut v: ui.View<Msg>, w: Viewer, wide: f32, tall: f32, stacked: bool) needs { Theme } {
+    let room = wide - if stacked { 26.0 } else { 17.0 }
+    let pad = if stacked { ui.Insets { left: 13.0, top: 12.0, right: 13.0, bottom: 14.0 } } else { ui.Insets { left: 17.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+    v.col("chat", ui.Box { w: .Fixed(wide), h: .Fixed(tall), pad }) { mut v =>
+        if !stacked { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, tall), fill: veil(0.08) ?? ui.Color.clear() }) }
+        draw_dive_head(s, mut v, w.dive, stacked)
+        draw_dive_messages(s, mut v, w.dive, stacked, room)
+        if dive_live(w.dive) { draw_dive_active(s, mut v, w, stacked) } else { draw_dive_idle(s, mut v, w, room) }
+    }
+}

@@ -1,0 +1,26 @@
+/// Only standalone windows draw their own frame.
+namespace nako_desktop
+
+pub fn drags_window(s: State, mut v: ui.View<Msg>) {
+    if !s.in_tab && !s.on_phone && !s.beside { nako.ui.drag_window(mut v, s.grabbed, { op => Msg.Frame(op) }) }
+}
+
+pub fn draw_captions(s: State, mut v: ui.View<Msg>, below: f32 = 0.0) needs { Theme } {
+    if s.in_tab || s.on_phone || s.beside { return }
+    let look = nako.ui.Captions {
+        ink: ink(MUTED), hover: veil(0.06), close_hover: ink(0xe81123)
+        close: s.icons.lookup("window_close") ?? ui.ImageId.none(), opacity: dim(0.6), below
+    }
+    nako.ui.captions(mut v, look, { op => Msg.Frame(op) })
+}
+
+/// The titlebar of a screen without one of its own.
+pub fn draw_titlebar(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.row("titlebar", ui.Box { h: .Fixed(40.0), align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v => draw_captions(s, mut v) }
+    drags_window(s, mut v)
+}
+
+pub fn draw_edges(s: State, mut v: ui.View<Msg>) {
+    if s.beside { return }
+    nako.ui.window_edges(mut v, s.window, { op => Msg.Frame(op) })
+}

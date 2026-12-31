@@ -1,0 +1,10 @@
+/// The installed Mac bundle. Source builds and other platforms don't update through it.
+Package {
+    name: "nako_macos"
+    version: "0.1.0"
+    deps: [Dep { name: "nako.native", allow_ffi: true }, Dep { name: "nako.platform", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["nako_macos_*", "_availability_version_check", "__isPlatformVersionAtLeast"]
+        macos: Link { c_sources: ["bundle.m", "movie.m"], c_flags: ["-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["Foundation", "Security", "AVFoundation", "CoreVideo", "CoreMedia", "UniformTypeIdentifiers"] }
+    }
+}

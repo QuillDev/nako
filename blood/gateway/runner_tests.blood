@@ -1,0 +1,23 @@
+namespace nako_gateway
+
+priv fn ended(status: str, text: str = "", error: str = "", down: bool = false) -> RunEnd {
+    read_end("k", "s", nako_agent.turn.TurnResult { status: status.clone(), text: text.clone(), rounds: 1, used: nako_agent.model.TokenUse {}, error: error.clone(), provider_down: down })
+}
+
+test "a finished turn's chat hears the answer, or a plain reason it failed" {
+    let good = ended("completed", "Report ready")
+    assert good.outcome == "success" && good.text == "Report ready"
+    let stopped = ended("interrupted", "Half a rep")
+    assert stopped.outcome == "cancelled" && stopped.text == "Half a rep"
+    let broken = ended("error", "", "no such model")
+    assert broken.outcome == "failure" && broken.text == "The turn failed: no such model"
+    assert ended("max-turns").text == "The turn failed: Reached the tool-round limit"
+    let down = ended("error", "", "HTTP 503", true)
+    assert down.outcome == "failure" && down.text == nako_agent.turn.PROVIDER_DOWN
+}
+
+test "a message starts a turn in a free chat, and in a busy one joins, waits or is refused by who sent it" {
+    for standing in [Standing.Same, Standing.Other, Standing.Alone, Standing.Barred] { assert next_step(false, standing) == NextStep.Start }
+    assert next_step(true, .Same) == NextStep.Join && next_step(true, .Other) == NextStep.Next
+    assert next_step(true, .Alone) == NextStep.Later && next_step(true, .Barred) == NextStep.Refuse
+}

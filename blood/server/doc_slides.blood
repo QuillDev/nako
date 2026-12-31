@@ -1,0 +1,435 @@
+/// The text of PDFs and slide decks. Ported from docs/extract.ts.
+namespace nako_server
+
+priv const NO_PDF_TEXT: str = "(PDF text extraction unavailable or scanned image-only PDF)"
+priv const TITLE_UNITS: u64 = 140
+/// A deck's parts are unpacked in memory, so one that claims more than this is left out.
+priv const PART_BYTES: u64 = 67_108_864
+
+pub struct SlideNote { pub index: i64, pub title: str, pub notes: str }
+
+pub struct SlideText { pub markdown: str, pub slides: Vec<SlideNote> }
+
+priv fn deck_text(blocks: Vec<str>, slides: Vec<SlideNote>) -> SlideText { SlideText { markdown: if blocks.len() == 0 { "" } else { "${std.text.join(blocks, "\n\n---\n\n")}\n" }, slides: slides.clone() } }
+
+// PDFs
+
+/// A folder of its own for a program's files. The caller removes it.
+priv fn extract_folder(env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let base = "/tmp"
+    for e in env { if e.starts_with("TMPDIR=") && e.len() > 7 { base = e[7..].clone() } }
+    let folder = "$base/nako-docs-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    folder
+}
+
+/// Each page with text and its number. A PDF nothing can read answers one page that says so.
+pub fn DocStore.pdf_pages(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, pdf: Vec<u8>) -> Vec<(i64, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    if pdf.len() == 0 { return [] }
+    let folder = extract_folder(s.env)?
+    defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+    std.sys.Fs.write("$folder/input.pdf", pdf)?
+    let out: Vec<(i64, str)> = []
+    let ran: Option<Ran> = try run_program(["pdftotext", "$folder/input.pdf", "-"], s.env, "", 60, FILE_BYTES, realm)
+    if ran is .Some(r) { if r.code == "0" {
+        let n: i64 = 0
+        for page in std.text.from_utf8_lossy(r.out).split("\u{c}") { n += 1; let text = nako_agent.text.trim(page); if text != "" { out.push((n, text)) } }
+    } }
+    if out.len() > 0 { return out }
+    let drawn: Option<Ran> = try run_program(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=txtwrite", "-sOutputFile=$folder/p%04d.txt", "$folder/input.pdf"], s.env, "", 60, 1_048_576, realm)
+    if drawn is .Some(r) { if r.code == "0" {
+        for (n, name) in numbered_files(folder, "p", ".txt")? { let text = nako_agent.text.trim(std.text.from_utf8_lossy(std.sys.Fs.read("$folder/$name")?)); if text != "" { out.push((n, text)) } }
+    } }
+    if out.len() == 0 { out.push((1, NO_PDF_TEXT.clone())) }
+    out
+}
+
+priv fn whole_order(a: i64, b: i64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Files named `start`, a number and `end`, in the order of their numbers.
+priv fn numbered_files(folder: str, start: str, end: str) -> Vec<(i64, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(folder)? {
+        if !e.name.starts_with(start) || !e.name.ends_with(end) || e.name.len() <= start.len() + end.len() { continue }
+        let n = (try std.num.parse_i64(e.name[start.len()..e.name.len() - end.len()])).ok() ?? -1
+        if n >= 0 { out.push((n, e.name.clone())) }
+    }
+    out.sort_by { a, b => whole_order(a.0, b.0) }
+    out
+}
+
+/// A picture of every page, by Ghostscript.
+pub fn DocStore.pdf_pictures(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, pdf: Vec<u8>) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, BadCommand, std.sys.IoError } {
+    let folder = extract_folder(s.env)?
+    defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+    std.sys.Fs.write("$folder/deck.pdf", pdf)?
+    let ran = run_program(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=png16m", "-r150", "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4", "-sOutputFile=$folder/slide-%04d.png", "$folder/deck.pdf"], s.env, "", 180, 1_048_576, realm)?
+    if ran.code != "0" { fail StoreFault { why: "Ghostscript render failed (exit ${ran.code}): ${nako_agent.text.trim(ran.err)}" } }
+    let out: Vec<Vec<u8>> = []
+    for (_, name) in numbered_files(folder, "slide-", ".png")? { out.push(std.sys.Fs.read("$folder/$name")?) }
+    if out.len() == 0 { fail StoreFault { why: "Ghostscript produced no slide images" } }
+    out
+}
+
+/// A deck exported as PDF, one section for each page.
+pub fn pdf_slides(pages: Vec<(i64, str)>) -> SlideText {
+    if pages.len() == 1 && pages[0].1 == NO_PDF_TEXT { return SlideText { markdown: "## Slide 1\n\n$NO_PDF_TEXT\n", slides: [] } }
+    let blocks: Vec<str> = []
+    let slides: Vec<SlideNote> = []
+    for (n, text) in pages {
+        let lines: Vec<str> = []
+        for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+            let line = nako_agent.text.trim(raw)
+            if line != "" || (lines.len() > 0 && lines[lines.len() - 1] != "") { lines.push(line) }
+        }
+        if lines.len() == 0 { continue }
+        let title = if nako_agent.text.units(lines[0]) <= TITLE_UNITS { lines[0].clone() } else { "" }
+        let from: u64 = if title == "" { 0 } else { 1 }
+        let body = nako_agent.text.trim(std.text.join([lines[i].clone() for i in from..lines.len()], "\n"))
+        let heading = if title == "" { "## Slide $n" } else { "## Slide $n: $title" }
+        blocks.push(if body == "" { heading } else { "$heading\n\n$body" })
+        slides.push(SlideNote { index: n, title, notes: "" })
+    }
+    deck_text(blocks, slides)
+}
+
+// Zip archives
+
+priv fn little(zip: Vec<u8>, at: u64, wide: u64) -> Option<u64> {
+    if at + wide > zip.len() { return .None }
+    let n: u64 = 0
+    for i in 0..wide { n += zip[at + i].to_u64() << (8 * i) }
+    .Some(n)
+}
+
+/// The archive's readable XML parts by name. Damaged ones are left out.
+priv fn zip_parts(zip: Vec<u8>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if zip.len() < 22 { return out }
+    let end = zip.len() - 22
+    let last = end - std.num.min<u64>(end, 65_535)
+    while little(zip, end, 4) != .Some(0x06054b50u64) { if end == last { return out }; end -= 1 }
+    let many = little(zip, end + 10, 2) ?? 0
+    let at = little(zip, end + 16, 4) ?? 0
+    for _ in 0..many {
+        if little(zip, at, 4) != .Some(0x02014b50u64) { break }
+        let way = little(zip, at + 10, 2) ?? 0
+        let small = little(zip, at + 20, 4) ?? 0
+        let named = little(zip, at + 28, 2) ?? 0
+        let from = little(zip, at + 42, 4) ?? 0
+        if at + 46 + named > zip.len() { break }
+        let name = std.text.from_utf8_lossy(zip.view_of()[at + 46..at + 46 + named])
+        at += 46 + named + (little(zip, at + 30, 2) ?? 0) + (little(zip, at + 32, 2) ?? 0)
+        if !(name.ends_with(".xml") || name.ends_with(".rels")) || little(zip, from, 4) != .Some(0x04034b50u64) { continue }
+        from += 30 + (little(zip, from + 26, 2) ?? 0) + (little(zip, from + 28, 2) ?? 0)
+        if from + small > zip.len() { continue }
+        let packed = zip.view_of()[from..from + small]
+        if way == 0 { out.insert(name, std.text.from_utf8_lossy(packed)) }
+        else if way == 8 { if (try std.compress.deflate.inflate_raw(packed, PART_BYTES)).ok() is .Some(body) { out.insert(name, std.text.from_utf8_lossy(body)) } }
+    }
+    out
+}
+
+// XML
+
+/// One element. `kids` are places in the list that holds them all, and the first element there is the root.
+priv struct XmlNode { name: str, attrs: Vec<(str, str)>, kids: Vec<u64>, text: str }
+
+priv struct XmlDoc { nodes: Vec<XmlNode> }
+
+priv fn local_name(s: str) -> str { match (try s.find(":")).ok() { .Some(i) => s[i + 1..].clone(), .None => s.clone() } }
+
+priv fn hex_scalar(s: str) -> Option<u32> {
+    let n: u32 = 0
+    for c in std.text.lower(s).chars() {
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        if n > 0x10ffff { return .None }
+        n = n * 16 + digit
+    }
+    if s == "" || n > 0x10ffff { .None } else { .Some(n) }
+}
+
+priv fn xml_text(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let out = ""
+    let at: u64 = 0
+    while (try raw.find_from("&", at)).ok() is .Some(i) {
+        out.push(raw[at..i])
+        let end = raw.find_from(";", i) ?? raw.len()
+        let name = if end < raw.len() && end - i <= 12 { raw[i + 1..end].clone() } else { "" }
+        let code: Option<u32> = if name.starts_with("#x") { hex_scalar(name[2..]) } else if name.starts_with("#") { (try std.num.parse_u32(name[1..])).ok() } else { .None }
+        let plain = match name { "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", _ => "" }
+        if plain != "" { out.push(plain) } else if code is .Some(c) { out.push_scalar(c) } else { out.push("&"); at = i + 1; continue }
+        at = end + 1
+    }
+    out.push(raw[at..])
+    out
+}
+
+priv fn read_xml(xml: str) -> XmlDoc {
+    let d = XmlDoc { nodes: [] }
+    let open: Vec<u64> = []
+    let at: u64 = 0
+    while at < xml.len() {
+        let start = xml.find_from("<", at) ?? xml.len()
+        if start > at && open.len() > 0 { let top = open[open.len() - 1]; d.nodes[top].text = "${d.nodes[top].text}${xml_text(xml[at..start].clone())}" }
+        if start == xml.len() { break }
+        let rest = xml[start..]
+        let ends = if rest.starts_with("<!--") { "-->" } else if rest.starts_with("<![CDATA[") { "]]>" } else if rest.starts_with("<?") { "?>" } else { ">" }
+        let end = tag_end(xml, start, ends) ?? break
+        at = end + ends.len()
+        if ends == "]]>" { if open.len() > 0 { let top = open[open.len() - 1]; d.nodes[top].text = "${d.nodes[top].text}${xml[start + 9..end]}" }; continue }
+        if ends != ">" || rest.starts_with("<!") { continue }
+        if rest.starts_with("</") { if open.len() > 0 { open.truncate(open.len() - 1) }; continue }
+        let closed = xml.byte(end - 1) == '/'
+        let body = xml[start + 1..if closed { end - 1 } else { end }].clone()
+        let cut = std.text.skip_bytes(body, 0, { c => c != ' ' && c != '\n' && c != '\t' && c != '\r' })
+        let id = d.nodes.len()
+        d.nodes.push(XmlNode { name: local_name(body[..cut].clone()), attrs: read_attrs(body[cut..].clone()), kids: [], text: "" })
+        if open.len() > 0 { d.nodes[open[open.len() - 1]].kids.push(id) }
+        if !closed { open.push(id) }
+    }
+    d
+}
+
+/// Where a tag ends. A ">" inside a quoted value doesn't end one.
+priv fn tag_end(xml: str, from: u64, ends: str) -> Option<u64> {
+    if ends != ">" { return (try xml.find_from(ends, from)).ok() }
+    let quote: u8 = 0
+    for i in from..xml.len() {
+        let c = xml.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_attrs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while (try raw.find_from("=", at)).ok() is .Some(i) {
+        let name = nako_agent.text.trim(raw[at..i])
+        let from = std.text.skip_bytes(raw, i + 1, { c => c == ' ' || c == '\n' || c == '\t' || c == '\r' })
+        if from >= raw.len() { break }
+        // A value without quotes may start with any character.
+        if raw.byte(from) != '"' && raw.byte(from) != '\'' { break }
+        let quote = raw[from..from + 1].clone()
+        let to = raw.find_from(quote, from + 1) ?? break
+        let value = raw[from + 1..to].clone()
+        out.push((name, xml_text(value)))
+        at = to + 1
+    }
+    out
+}
+
+/// An attribute by its whole name, else by the part after its prefix.
+priv fn XmlDoc.attr(d: XmlDoc, id: u64, name: str) -> str {
+    for (k, v) in d.nodes[id].attrs { if k == name { return v.clone() } }
+    for (k, v) in d.nodes[id].attrs { if local_name(k) == name { return v.clone() } }
+    ""
+}
+
+priv fn XmlDoc.kid(d: XmlDoc, id: u64, name: str) -> Option<u64> { for k in d.nodes[id].kids { if d.nodes[k].name == name { return .Some(k) } }; .None }
+
+/// Every element under this one with that name, in the order they are written.
+priv fn XmlDoc.all(d: XmlDoc, id: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in d.nodes[id].kids { if d.nodes[k].name == name { out.push(k) }; out.append_move(d.all(k, name)) }
+    out
+}
+
+priv fn XmlDoc.first(d: XmlDoc, id: u64, name: str) -> Option<u64> { let found = d.all(id, name); if found.len() > 0 { .Some(found[0]) } else { .None } }
+
+// PowerPoint
+
+/// `target` as a relationship in `folder` means it.
+priv fn part_path(folder: str, target: str) -> str {
+    let out: Vec<str> = []
+    for part in (if target.starts_with("/") { target.clone() } else { "$folder/$target" }).split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { if out.len() > 0 { out.truncate(out.len() - 1) }; continue }
+        out.push(part.clone())
+    }
+    std.text.join(out, "/")
+}
+
+priv fn deck_slides(parts: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let deck = read_xml(parts.lookup("ppt/presentation.xml") ?? "")
+    let rels = read_xml(parts.lookup("ppt/_rels/presentation.xml.rels") ?? "")
+    if deck.nodes.len() > 0 && rels.nodes.len() > 0 {
+        for s in deck.all(0, "sldId") {
+            let id = deck.attr(s, "r:id")
+            for r in rels.all(0, "Relationship") {
+                let path = part_path("ppt", rels.attr(r, "Target"))
+                if id != "" && rels.attr(r, "Id") == id && parts.contains(path) { out.push(path) }
+            }
+        }
+    }
+    if out.len() > 0 { return out }
+    let found: Vec<(i64, str)> = []
+    for name in parts.keys() {
+        if !name.starts_with("ppt/slides/slide") || !name.ends_with(".xml") { continue }
+        if (try std.num.parse_i64(name[16..name.len() - 4])).ok() is .Some(n) { found.push((n, name.clone())) }
+    }
+    found.sort_by { a, b => whole_order(a.0, b.0) }
+    [name.clone() for (_, name) in found]
+}
+
+priv struct SlideLine { text: str, bullet: bool }
+
+/// `kind` is the placeholder's, and `table` its Markdown when the item is one.
+priv struct SlideItem { y: i64, x: i64, kind: str, lines: Vec<SlideLine>, table: str }
+
+priv fn XmlDoc.paragraph(d: XmlDoc, p: u64) -> str {
+    let out = ""
+    for k in d.nodes[p].kids {
+        let name = d.nodes[k].name.clone()
+        if name == "br" { out.push("\n") } else if name == "r" || name == "fld" { if d.kid(k, "t") is .Some(t) { out.push(d.nodes[t].text) } }
+    }
+    nako_agent.text.trim(out)
+}
+
+priv fn XmlDoc.shape_lines(d: XmlDoc, shape: u64) -> Vec<SlideLine> {
+    let out: Vec<SlideLine> = []
+    for p in d.all(shape, "p") {
+        let text = d.paragraph(p)
+        if text == "" { continue }
+        let bullet = false
+        let level: u64 = 0
+        if d.kid(p, "pPr") is .Some(how) {
+            bullet = d.kid(how, "buNone").is_none() && (d.kid(how, "buChar").is_some() || d.kid(how, "buAutoNum").is_some())
+            level = std.num.min<u64>((try std.num.parse_u64(d.attr(how, "lvl"))).ok() ?? 0, 20)
+        }
+        let words = std.text.join([nako_agent.text.trim(l) for l in text.split("\n") if !nako_agent.text.is_blank(l)], " ")
+        out.push(SlideLine { text: if bullet { "${"  ".repeat(level)}- $words" } else { text }, bullet })
+    }
+    out
+}
+
+priv fn XmlDoc.table(d: XmlDoc, table: u64) -> str {
+    let rows: Vec<Vec<str>> = []
+    let wide: u64 = 0
+    for r in d.nodes[table].kids {
+        if d.nodes[r].name != "tr" { continue }
+        let cells: Vec<str> = []
+        for c in d.nodes[r].kids {
+            if d.nodes[c].name != "tc" { continue }
+            let words = [d.paragraph(p).replace("\n", " ") for p in d.all(c, "p") if d.paragraph(p) != ""]
+            cells.push(nako_agent.text.trim(std.text.join(words, " ")).replace("|", "\\|"))
+        }
+        if cells.any({ c => c != "" }) { wide = std.num.max<u64>(wide, cells.len()); rows.push(cells) }
+    }
+    if rows.len() == 0 { return "" }
+    let lines: Vec<str> = []
+    for i in 0..rows.len() {
+        let cells = rows[i].clone()
+        while cells.len() < wide { cells.push("") }
+        lines.push("| ${std.text.join(cells, " | ")} |")
+        if i == 0 { lines.push("| ${std.text.join(["---" for _ in 0..wide], " | ")} |") }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Where an element sits, down and then across.
+priv fn XmlDoc.place(d: XmlDoc, id: u64) -> (i64, i64) {
+    for above in ["spPr", "", "grpSpPr"] {
+        let from = if above == "" { id } else { d.kid(id, above) ?? continue }
+        let frame = d.kid(from, "xfrm") ?? continue
+        let off = d.kid(frame, "off") ?? continue
+        return ((try std.num.parse_i64(d.attr(off, "y"))).ok() ?? 0, (try std.num.parse_i64(d.attr(off, "x"))).ok() ?? 0)
+    }
+    (0, 0)
+}
+
+priv fn XmlDoc.slide_items(d: XmlDoc, id: u64, down: i64, across: i64) -> Vec<SlideItem> {
+    let out: Vec<SlideItem> = []
+    for k in d.nodes[id].kids {
+        let (dy, dx) = d.place(k)
+        let (y, x) = (down + dy, across + dx)
+        match d.nodes[k].name.clone() {
+            "grpSp" => out.append_move(d.slide_items(k, y, x)),
+            "sp" => {
+                let kind = match d.first(k, "ph") { .Some(ph) => d.attr(ph, "type"), .None => "" }
+                let lines = if kind == "sldNum" { [] } else { d.shape_lines(k) }
+                if lines.len() > 0 { out.push(SlideItem { y, x, kind, lines, table: "" }) }
+            }
+            "graphicFrame" => for t in d.all(k, "tbl") { let table = d.table(t); if table != "" { out.push(SlideItem { y, x, kind: "", lines: [], table }) } },
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn slide_notes(parts: Map<str, str>, slide: str) -> str {
+    let folder = std.path.parent(slide) ?? ""
+    let names = slide.split("/")
+    let rels = read_xml(parts.lookup("$folder/_rels/${names[names.len() - 1]}.rels") ?? "")
+    let out: Vec<str> = []
+    if rels.nodes.len() == 0 { return "" }
+    for r in rels.all(0, "Relationship") {
+        if !rels.attr(r, "Type").ends_with("/notesSlide") { continue }
+        let page = read_xml(parts.lookup(part_path(folder, rels.attr(r, "Target"))) ?? "")
+        if page.nodes.len() == 0 { continue }
+        for shape in page.all(0, "sp") {
+            let kind = match page.first(shape, "ph") { .Some(ph) => page.attr(ph, "type"), .None => "" }
+            if kind != "sldNum" { for l in page.shape_lines(shape) { out.push(l.text.clone()) } }
+        }
+    }
+    nako_agent.text.trim(std.text.join(out, "\n\n"))
+}
+
+/// The title, and which item it came from.
+priv fn slide_title(items: Vec<SlideItem>) -> (str, Option<u64>) {
+    for named in [true, false] {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            if it.lines.len() == 0 || (named && it.kind != "title" && it.kind != "ctrTitle") || (!named && it.lines[0].bullet) { continue }
+            let line = nako_agent.text.trim(it.lines[0].text.split("\n")[0])
+            if line != "" && (named || nako_agent.text.units(line) <= TITLE_UNITS) { return (line, .Some(i)) }
+        }
+    }
+    ("", .None)
+}
+
+/// Bullets that follow each other stay together. `titled` leaves out the line that became the title.
+priv fn item_text(lines: Vec<SlideLine>, titled: bool) -> str {
+    let out = ""
+    let after = false
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if titled && i == 0 {
+            let cut = l.text.find("\n") ?? continue
+            l.text = nako_agent.text.trim(l.text[cut..])
+            if l.text == "" { continue }
+        }
+        if out != "" { out.push(if after && l.bullet { "\n" } else { "\n\n" }) }
+        out.push(l.text)
+        after = l.bullet
+    }
+    out
+}
+
+pub fn pptx_slides(deck: Vec<u8>) -> SlideText {
+    let parts = zip_parts(deck)
+    let blocks: Vec<str> = []
+    let slides: Vec<SlideNote> = []
+    let n: i64 = 0
+    for path in deck_slides(parts) {
+        n += 1
+        let page = read_xml(parts.lookup(path) ?? "")
+        if page.nodes.len() == 0 { continue }
+        let items: Vec<SlideItem> = match page.first(0, "spTree") { .Some(tree) => page.slide_items(tree, 0, 0), .None => [] }
+        items.sort_by { a, b => if a.y != b.y { whole_order(a.y, b.y) } else { whole_order(a.x, b.x) } }
+        let (title, from) = slide_title(items)
+        let body: Vec<str> = [if title == "" { "## Slide $n" } else { "## Slide $n: $title" }]
+        for i in 0..items.len() {
+            let text = if items[i].table != "" { items[i].table.clone() } else { item_text(items[i].lines, from == .Some(i)) }
+            if text != "" { body.push(text) }
+        }
+        let notes = slide_notes(parts, path)
+        if notes != "" { body.push("*Speaker notes:*\n\n$notes") }
+        blocks.push(std.text.join(body, "\n\n"))
+        slides.push(SlideNote { index: n, title, notes })
+    }
+    deck_text(blocks, slides)
+}

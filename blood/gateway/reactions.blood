@@ -1,0 +1,190 @@
+/// Reactions on Slack and Discord, and people's own edits and deletes on Slack. Every reaction by someone with access is logged. A thumb on one of the bot's messages is also a vote.
+namespace nako_gateway
+
+pub struct SlackReaction { pub added: bool, pub user: str, pub emoji: str, pub item: str, pub channel: str, pub ts: str, pub author: str }
+
+/// `text` is None when the message was deleted.
+pub struct SlackChange { pub user: str, pub channel: str, pub ts: str, pub thread: Option<str>, pub text: Option<str> }
+
+priv fn slack_reaction(v: std.json.Value) -> Option<SlackReaction> {
+    let kind = json_text(v, "type") ?? ""
+    if (kind != "reaction_added" && kind != "reaction_removed") || !typed_by_person(v) || !text_or_missing(v, "item_user") { return .None }
+    let item = json_get(v, "item")
+    .Some(SlackReaction {
+        added: kind == "reaction_added", user: json_text(v, "user") ?? return .None, emoji: json_text(v, "reaction") ?? return .None,
+        item: json_text(item, "type") ?? return .None, channel: json_text(item, "channel") ?? return .None, ts: json_text(item, "ts") ?? return .None,
+        author: json_text(v, "item_user") ?? "",
+    })
+}
+
+priv fn is_slack_part(v: std.json.Value, key: str) -> bool {
+    if !json_has(v, key) { return true }
+    let part = json_get(v, key)
+    json_text(part, "ts") is .Some(_) && text_or_missing(part, "text") && text_or_missing(part, "user") && text_or_missing(part, "thread_ts")
+}
+
+priv fn slack_change(me: SlackSelf, v: std.json.Value) -> Option<SlackChange> {
+    let subtype = json_text(v, "subtype") ?? ""
+    let edited = subtype == "message_changed"
+    if (json_text(v, "type") ?? "") != "message" || (!edited && subtype != "message_deleted") || posted_by_app(v) { return .None }
+    if !text_or_missing(v, "deleted_ts") || !is_slack_part(v, "message") || !is_slack_part(v, "previous_message") { return .None }
+    let author = json_get(v, if edited { "message" } else { "previous_message" })
+    let user = json_text(author, "user") ?? return .None
+    if user.len() == 0 || !is_from_person(me, author) { return .None }
+    let ts = json_text(author, "ts") ?? return .None
+    if !edited { ts = json_text(v, "deleted_ts") ?? ts }
+    .Some(SlackChange {
+        user, ts, channel: json_text(v, "channel") ?? return .None, thread: if edited { json_text(author, "thread_ts") } else { .None },
+        text: if edited { .Some(json_text(author, "text") ?? "") } else { .None },
+    })
+}
+
+/// Whether it is worth asking Slack who this is.
+priv fn may_be_logged(s: SlackState, user: str, event: std.json.Value) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    if has_google_answer(event) || mentions_link(event)? { return false }
+    let who = slack_identity(get_config()?, s.me, user, "")?
+    !(who is .Nobody) && !(who is .Draft)
+}
+
+priv fn log_reaction(mut s: SlackState, r: SlackReaction, person: Option<SlackPerson>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if !slack_admits(get_config()?, s.me, r.user, person)? { return false }
+    if person is .Some(p) { learn_name(mut s, r.user, p)? }
+    log_event(LogEvent { platform: "slack", kind: if r.added { "reaction_added" } else { "reaction_removed" }, channel: r.channel.clone(), target_id: .Some(r.ts.clone()), user_id: .Some(r.user.clone()), detail: .Some(r.emoji.clone()) })?
+    let vote = vote_of(r.emoji)
+    if vote == 0 || r.item != "message" || s.me.bot_user.len() == 0 || r.author != s.me.bot_user { return false }
+    if !r.added { retract_vote(slack_ballot(s, r, .None))? }
+    r.added
+}
+
+priv fn slack_ballot(s: SlackState, r: SlackReaction, text: Option<str>) -> Ballot {
+    Ballot { platform: "slack", channel: r.channel.clone(), message: r.ts.clone(), voter: r.user.clone(), voter_name: s.names.lookup(r.user), vote: vote_of(r.emoji), text: text.clone() }
+}
+
+priv fn save_slack_vote(s: SlackState, r: SlackReaction, text: Option<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if text is .Some(t) && mentions_link(json_str(t))? { return }
+    cast_vote(slack_ballot(s, r, text))?
+}
+
+priv fn log_change(mut s: SlackState, c: SlackChange, person: Option<SlackPerson>) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if !slack_admits(get_config()?, s.me, c.user, person)? { return }
+    if person is .Some(p) { learn_name(mut s, c.user, p)? }
+    log_event(LogEvent { platform: "slack", kind: if c.text is .Some(_) { "edited" } else { "deleted" }, channel: c.channel.clone(), message_id: .Some(c.ts.clone()), thread_id: c.thread.clone(), user_id: .Some(c.user.clone()), text: c.text.clone() })?
+}
+
+priv enum VotedText { Hidden, Unknown, Said { text: str } }
+
+/// The text of one message, top-level or in a thread.
+priv fn voted_text(channel: str, ts: str) -> VotedText needs { SlackWeb } {
+    let body = json_object(["channel", "ts", "limit", "inclusive"], [json_str(channel), json_str(ts), json_str("1"), json_str("true")])
+    let r = (try SlackWeb.send("conversations.replies", body, false)).ok() ?? return .Unknown
+    let list = json_get(r.body, "messages")
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let m: std.json.Value = item.to_owned()
+        if (json_text(m, "ts") ?? "") != ts { continue }
+        if has_google_answer(m) { return .Hidden }
+        return if text_or_missing(m, "text") { .Said { text: json_text(m, "text") ?? "" } } else { .Unknown }
+    }
+    .Unknown
+}
+
+/// Handles a reaction, an edit or a delete. False when the event is something else.
+priv fn handle_slack_change(me: SlackSelf, event: std.json.Value) -> bool needs { SlackWeb, SlackDesk } fails { Refused } {
+    let reaction = slack_reaction(event)
+    let change = slack_change(me, event)
+    let user: str = match reaction { .Some(r) => r.user.clone(), .None => match change { .Some(c) => c.user.clone(), .None => return false } }
+    if !(SlackDesk.ask(.MayLog { user: user.clone(), event: event.clone() })? is .Yes) { return true }
+    let person = slack_person(me, user)?
+    if change is .Some(c) { let _ = SlackDesk.ask(.Changed { change: c.clone(), person: person.clone() })? }
+    let .Some(r) = reaction else { return true }
+    if !(SlackDesk.ask(.Reacted { reaction: r.clone(), person })? is .Yes) { return true }
+    match voted_text(r.channel, r.ts) {
+        .Hidden => {}
+        .Unknown => { let _ = SlackDesk.ask(.Voted { reaction: r.clone(), text: .None })? }
+        .Said { text } => { let _ = SlackDesk.ask(.Voted { reaction: r.clone(), text: .Some(text.clone()) })? }
+    }
+    true
+}
+
+/// `name` is empty when Discord didn't say who this is. `raw` keeps only the fields named here.
+pub struct DiscordReaction { pub added: bool, pub user: str, pub name: str, pub channel: str, pub message: str, pub author: str, pub emoji: str, pub raw: str }
+
+/// None when it is malformed or not from a person.
+priv fn discord_reaction(added: bool, v: std.json.Value) -> Option<DiscordReaction> {
+    let user = json_text(v, "user_id") ?? return .None
+    let channel = json_text(v, "channel_id") ?? return .None
+    let message = json_text(v, "message_id") ?? return .None
+    let emoji = json_get(v, "emoji")
+    if !is_digits(user, 1, 20) || !is_digits(channel, 1, 20) || !text_or_missing(v, "message_author_id") || !emoji.is_object() { return .None }
+    if !json_get(emoji, "name").is_null() && !json_get(emoji, "name").is_str() { return .None }
+    let name: str = ""
+    let raw = keep_keys(v, ["user_id", "channel_id", "message_id", "message_author_id"])
+    raw = json_with(raw, "emoji", keep_keys(emoji, ["name"]))
+    if json_has(v, "member") {
+        let member = json_get(v, "member")
+        if !member.is_object() { return .None }
+        let kept = json_object([], [])
+        if json_has(member, "user") {
+            let who = json_get(member, "user")
+            name = json_text(who, "username") ?? return .None
+            if name.len() == 0 || !flag_or_missing(who, "bot") || !flag_or_missing(who, "system") { return .None }
+            if (json_text(who, "id") ?? "") != user || json_flag(who, "bot") || json_flag(who, "system") { return .None }
+            kept = json_with(kept, "user", keep_keys(who, ["id", "username", "bot", "system"]))
+        }
+        raw = json_with(raw, "member", kept)
+    }
+    .Some(DiscordReaction { added, user, name, channel, message, author: json_text(v, "message_author_id") ?? "", emoji: json_text(emoji, "name") ?? "", raw: raw.encode() })
+}
+
+priv fn voter_token(s: DiscordState, user: str) -> Option<str> needs { sql.Db } fails { sql.Error, Refused } {
+    if user == s.bot { .None } else { discord_access(get_config()?, s.my_account, user)?.token }
+}
+
+/// True when the message's text is still needed to save a vote.
+priv fn log_discord_reaction(s: DiscordState, r: DiscordReaction, token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if voter_token(s, r.user)? != Option<str>.Some(token.clone()) { return false }
+    log_event(LogEvent { platform: "discord", kind: if r.added { "reaction_added" } else { "reaction_removed" }, channel: r.channel.clone(), target_id: .Some(r.message.clone()), user_id: .Some(r.user.clone()), user_name: discord_voter(r), detail: .Some(r.emoji.clone()), raw: .Some(r.raw.clone()) })?
+    if vote_of(r.emoji) == 0 { return false }
+    if !r.added { retract_vote(discord_ballot(r, .None))? }
+    r.added && r.author == s.bot
+}
+
+priv fn discord_voter(r: DiscordReaction) -> Option<str> { if r.name.len() > 0 { .Some(r.name.clone()) } else { .None } }
+
+priv fn discord_ballot(r: DiscordReaction, text: Option<str>) -> Ballot {
+    Ballot { platform: "discord", channel: r.channel.clone(), message: r.message.clone(), voter: r.user.clone(), voter_name: discord_voter(r), vote: vote_of(r.emoji), text: text.clone() }
+}
+
+priv fn save_discord_vote(s: DiscordState, r: DiscordReaction, token: str, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if contains_link_code(json_str(text))? || voter_token(s, r.user)? != Option<str>.Some(token.clone()) { return }
+    cast_vote(discord_ballot(r, .Some(text.clone())))?
+}
+
+/// Reads from Discord, waiting out rate limits.
+priv fn discord_read(path: str) -> std.json.Value needs { DiscordWeb, std.sys.Clock } fails { Refused } {
+    for _ in 0..5 {
+        let r = DiscordWeb.send("GET", path, "")?
+        if r.status == 429 { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(r.retry_after, 60_000).to_i64())); continue }
+        if r.status < 200 || r.status >= 300 { fail Refused { why: "Discord answered HTTP ${r.status}" } }
+        return r.body.clone()
+    }
+    fail Refused { why: "Discord stayed rate limited" }
+}
+
+/// Takes a reaction or a deleted message. `kind` is Discord's own name for the event.
+pub fn handle_discord_change(kind: str, event: std.json.Value) needs { DiscordWeb, DiscordDesk, std.sys.Clock } fails { Refused } {
+    if kind == "MESSAGE_DELETE" { let _ = DiscordDesk.ask(.Deleted { event: event.clone() })?; return }
+    let r = discord_reaction(kind == "MESSAGE_REACTION_ADD", event) ?? return
+    let .Voter { token } = DiscordDesk.ask(.MayReact { user: r.user.clone() })? else { return }
+    if r.name.len() == 0 { let _ = discord_account(r.user)? }
+    if !(DiscordDesk.ask(.Reacted { reaction: r.clone(), token: token.clone() })? is .Yes) { return }
+    let text = json_text(discord_read("/channels/${r.channel}/messages/${r.message}")?, "content") ?? return
+    let _ = DiscordDesk.ask(.Voted { reaction: r, token: token.clone(), text })?
+}
+
+priv fn log_discord_delete(v: std.json.Value) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = json_text(v, "id") ?? return
+    let channel = json_text(v, "channel_id") ?? return
+    if !is_digits(channel, 1, 20) { return }
+    log_event(LogEvent { platform: "discord", kind: "deleted", channel, message_id: .Some(id), raw: .Some(keep_keys(v, ["id", "channel_id"]).encode()) })?
+}

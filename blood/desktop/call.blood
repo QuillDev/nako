@@ -1,0 +1,42 @@
+/// The sound of a Dive call: queue a few sounds without letting the call fall behind.
+namespace nako_desktop
+
+/// `id` names one call, so what an ended one still sends can be told apart.
+pub enum CallAsk { Start { id: u64 }, Play(Vec<u8>), End }
+pub enum Heard { Sound { id: u64, pcm: Vec<u8> }, Lost { id: u64, error: str } }
+
+priv const MIC_NS: u64 = 20_000_000
+/// Sounds that may wait behind the one playing. More are dropped, so the call never lags behind.
+priv const MOST_WAITING: u64 = 3
+
+priv fn run_call(id: u64, asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process, nako.native.Mobile, nako.native.Talk } fails { Refused } {
+    let stream = try { nako.native.Duplex.open()? } catch {
+        why => fail Refused { message: match why {
+            .Unavailable => "Calls aren't available on this device yet.",
+            .Denied => "Allow the microphone for Nako in System Settings, under Privacy & Security.",
+            .Input => "Could not start microphone input.",
+            .Output => "Could not start speaker output.",
+        } },
+    }
+    defer stream.close()
+    let waiting: Vec<Vec<u8>> = []
+    loop {
+        loop {
+            match asks.try_recv() {
+                .Ok(.Play(sound)) => if waiting.len() < MOST_WAITING && sound.len() > 0 { waiting.push(sound.clone()) },
+                .Ok(.Start { .. }) => (),
+                .Ok(.End) => return,
+                .Err(why) => if why is .Closed { return } else { break },
+            }
+        }
+        let sound = stream.exchange(mut waiting, MIC_NS) ?? fail Refused { message: "Check your microphone and speakers." }
+        if sound.len() > 0 { let _ = heard.send(Heard.Sound { id, pcm: sound }) }
+    }
+}
+
+pub fn answer_calls(asks: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) needs { std.sys.Process, nako.native.Mobile, nako.native.Talk } {
+    while (try asks.recv()).ok() is .Some(ask) {
+        let .Start { id } = ask else { continue }
+        let _ = try { run_call(id, asks, heard)? } catch { Refused { message } => { let _ = heard.send(Heard.Lost { id, error: message }) } }
+    }
+}

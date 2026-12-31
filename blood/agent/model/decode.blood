@@ -1,0 +1,234 @@
+/// Turns each provider's stream into the same events.
+namespace nako_agent.model
+
+priv struct OpenCall { key: str, id: str, name: str, args: str, kind: str = "", signature: str = "" }
+
+pub struct Decoder {
+    provider: str,
+    wire: Wire,
+    open: Vec<OpenCall> = [],
+    emitted: Vec<str> = [],
+    usage: Option<TokenUse> = .None,
+    reason: str = "",
+    called: bool = false,
+}
+
+pub fn Decoder.new(provider: str, wire: Wire) -> Decoder { Decoder { provider: provider.clone(), wire: wire.clone() } }
+
+priv fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+priv fn field(v: std.json.Value, key: str) -> str { nako_agent.tools.arg_text(v, key) }
+priv fn count(v: std.json.Value, key: str) -> i64 { nako_agent.tools.arg_int(v, key) }
+priv fn count_opt(v: std.json.Value, key: str) -> Option<i64> { match v.get_view(key) { .Some(n) => n.as_i64(), .None => .None } }
+
+priv fn find_open(calls: Vec<OpenCall>, key: str) -> Option<u64> { calls.find_index({ c => c.key == key }) }
+
+priv fn call_of(id: str, name: str, args: str) -> StreamEvent {
+    .Call { call: nako_agent.db.ToolCall { id: id.clone(), name: name.clone(), arguments: nako_agent.db.parse_object(args) } }
+}
+
+/// Events for one message of the stream.
+pub fn Decoder.read(mut d: Decoder, data: str, event: str) -> Vec<StreamEvent> fails { ModelError } {
+    let parsed = try { std.json.Value.parse(data)? } catch {
+        std.json.Bad { .. } => {
+            // The OpenAI and Gemini streams have always ended here; the others skip what they can't read.
+            if d.wire == .Chat || d.wire == .Gemini { fail ModelError { kind: .Other, message: "The model sent a reply that isn't JSON" } }
+            std.json.object().finish()
+        }
+    }
+    match d.wire {
+        .Chat => read_chat(mut d, parsed)?,
+        .Responses | .Codex => read_responses(mut d, parsed, data, event)?,
+        .Anthropic => read_anthropic(mut d, parsed, data)?,
+        .Gemini => read_gemini(mut d, parsed)?,
+    }
+}
+
+priv fn stream_error(d: Decoder, error: std.json.Value) -> ModelError {
+    let code = count(error, "code")
+    http_error(d.provider, if code == 0 { 500 } else { code }, field(error, "message"), .None)
+}
+
+priv fn read_chat(mut d: Decoder, v: std.json.Value) -> Vec<StreamEvent> fails { ModelError } {
+    let out: Vec<StreamEvent> = []
+    if v.get_view("error") is .Some(e) && !e.is_null() { fail stream_error(d, e.to_owned()) }
+    let u = at(v, "usage")
+    if u.is_object() {
+        d.usage = .Some(TokenUse {
+            input: count(u, "prompt_tokens"), output: count(u, "completion_tokens"),
+            cache_read: count_opt(at(u, "prompt_tokens_details"), "cached_tokens"),
+            reasoning: .Some(count(at(u, "completion_tokens_details"), "reasoning_tokens")),
+        })
+    }
+    let choice = at(v, "choices").at(0) ?? return out
+    let reason = field(choice, "finish_reason")
+    if reason != "" { d.reason = reason }
+    let delta = at(choice, "delta")
+    let thought = field(delta, "reasoning_content")
+    if thought == "" { thought = field(delta, "reasoning") }
+    if thought != "" { out.push(.Reasoning { text: thought }) }
+    let text = field(delta, "content")
+    if text != "" { out.push(.Text { text }) }
+    let calls = at(delta, "tool_calls")
+    for i in 0..calls.len() {
+        let c = calls.at(i) ?? std.json.Value.Null
+        let key = "${count_opt(c, "index") ?? i.to_i64()}"
+        let f = at(c, "function")
+        match find_open(d.open, key) {
+            .Some(n) => d.open[n].args.push(field(f, "arguments")),
+            .None => d.open.push(OpenCall { key, id: field(c, "id"), name: field(f, "name"), args: field(f, "arguments") }),
+        }
+    }
+    out
+}
+
+priv fn response_call(mut d: Decoder, item: std.json.Value) -> Option<StreamEvent> {
+    if field(item, "type") != "function_call" { return .None }
+    let key = field(item, "id")
+    if key == "" { key = field(item, "call_id") }
+    if d.emitted.contains(key) { return .None }
+    d.emitted.push(key.clone())
+    let id = field(item, "call_id")
+    let name = field(item, "name")
+    let args = field(item, "arguments")
+    if find_open(d.open, key) is .Some(n) {
+        if id == "" { id = d.open[n].id.clone() }
+        if name == "" { name = d.open[n].name.clone() }
+        if args == "" { args = d.open[n].args.clone() }
+    }
+    d.reason = "tool_calls"
+    .Some(call_of(if id == "" { key } else { id }, name, args))
+}
+
+priv fn read_responses(mut d: Decoder, v: std.json.Value, raw: str, event: str) -> Vec<StreamEvent> fails { ModelError } {
+    let kind = nako_agent.tools.arg_opt(v, "type") ?? event.clone()
+    let out: Vec<StreamEvent> = []
+    let delta = field(v, "delta")
+    if kind == "response.output_text.delta" { if delta != "" { out.push(.Text { text: delta }) } }
+    else if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" { if delta != "" { out.push(.Reasoning { text: delta }) } }
+    else if kind == "response.output_item.added" {
+        let item = at(v, "item")
+        if field(item, "type") == "function_call" {
+            let id = field(item, "id")
+            d.open.push(OpenCall { key: if id == "" { field(item, "call_id") } else { id }, id: field(item, "call_id"), name: field(item, "name"), args: "" })
+        }
+    } else if kind == "response.function_call_arguments.delta" {
+        if find_open(d.open, field(v, "item_id")) is .Some(n) { d.open[n].args.push(delta) }
+    } else if kind == "response.output_item.done" {
+        if response_call(mut d, at(v, "item")) is .Some(call) { out.push(call.clone()) }
+    } else if kind == "response.completed" || kind == "response.incomplete" {
+        let response = at(v, "response")
+        let items = at(response, "output")
+        for i in 0..items.len() { if response_call(mut d, items.at(i) ?? std.json.Value.Null) is .Some(call) { out.push(call.clone()) } }
+        if kind == "response.incomplete" { d.reason = "length" } else if d.reason == "" { d.reason = "stop" }
+        let u = at(response, "usage")
+        d.usage = .Some(TokenUse {
+            input: count(u, "input_tokens"), output: count(u, "output_tokens"),
+            cache_read: count_opt(at(u, "input_tokens_details"), "cached_tokens"),
+            reasoning: .Some(count(at(u, "output_tokens_details"), "reasoning_tokens")),
+        })
+    } else if kind == "response.failed" || kind == "error" {
+        let e = at(at(v, "response"), "error")
+        if e.is_null() { e = at(v, "error") }
+        if e.is_null() { e = v.clone() }
+        let code = field(e, "code")
+        let status: i64 = if code == "rate_limit_exceeded" { 429 } else if code == "" || code.contains("server") { 500 } else { 400 }
+        // The code is kept with the message, because a full context is only named there.
+        let failed = http_error(d.provider, status, nako_agent.tools.arg_opt(e, "message") ?? raw.clone(), .None)
+        fail failed
+    }
+    out
+}
+
+priv fn read_anthropic(mut d: Decoder, v: std.json.Value, raw: str) -> Vec<StreamEvent> fails { ModelError } {
+    let kind = field(v, "type")
+    let out: Vec<StreamEvent> = []
+    let key = "${count(v, "index")}"
+    if kind == "message_stop" { if d.reason == "" { d.reason = "stop" } }
+    else if kind == "message_start" {
+        let u = at(at(v, "message"), "usage")
+        let read = count(u, "cache_read_input_tokens")
+        let write = count(u, "cache_creation_input_tokens")
+        // Counted like the others: input is every prompt token, cached or not.
+        d.usage = .Some(TokenUse { input: count(u, "input_tokens") + read + write, output: count(u, "output_tokens"), cache_read: .Some(read), cache_write: .Some(write) })
+        out.push(.Accepted)
+    } else if kind == "content_block_start" {
+        let b = at(v, "content_block")
+        let what = field(b, "type")
+        d.open.retain { c => c.key != key }
+        d.open.push(OpenCall { key, id: field(b, "id"), name: field(b, "name"), args: "", kind: what.clone() })
+        if what == "tool_use" { out.push(.BlockStart { kind: "tool", name: field(b, "name") }) }
+        else if what == "text" { out.push(.BlockStart { kind: "text", name: "" }) }
+        else if what.contains("thinking") { out.push(.BlockStart { kind: "thinking", name: "" }) }
+    } else if kind == "content_block_delta" {
+        let delta = at(v, "delta")
+        let what = field(delta, "type")
+        let text = field(delta, "text")
+        let thought = field(delta, "thinking")
+        if what == "text_delta" { if text != "" { out.push(.Text { text }) } }
+        else if what == "thinking_delta" { if thought != "" { out.push(.Reasoning { text: thought }) } }
+        else if find_open(d.open, key) is .Some(n) {
+            if what == "signature_delta" { d.open[n].signature.push(field(delta, "signature")) }
+            if what == "input_json_delta" { d.open[n].args.push(field(delta, "partial_json")) }
+        }
+    } else if kind == "content_block_stop" {
+        if find_open(d.open, key) is .Some(n) {
+            let b = d.open[n].clone()
+            if b.kind == "tool_use" || b.kind == "text" || b.kind.contains("thinking") { out.push(.BlockEnd) }
+            if b.kind == "tool_use" { out.push(call_of(b.id, b.name, b.args)) }
+            else if b.kind == "thinking" && b.signature != "" { out.push(.Signature { signature: b.signature.clone() }) }
+        }
+    } else if kind == "message_delta" {
+        let reason = field(at(v, "delta"), "stop_reason")
+        if reason != "" { d.reason = reason }
+        if count_opt(at(v, "usage"), "output_tokens") is .Some(n) {
+            let u = d.usage.clone() ?? TokenUse {}
+            u.output = n
+            d.usage = .Some(u)
+        }
+    } else if kind == "error" {
+        let e = at(v, "error")
+        let what = field(e, "type")
+        let status: i64 = if what == "overloaded_error" { 529 } else if what == "rate_limit_error" { 429 } else { 500 }
+        fail http_error(d.provider, status, nako_agent.tools.arg_opt(e, "message") ?? raw.clone(), .None)
+    }
+    out
+}
+
+priv fn read_gemini(mut d: Decoder, v: std.json.Value) -> Vec<StreamEvent> fails { ModelError } {
+    if v.get_view("error") is .Some(e) && !e.is_null() { fail stream_error(d, e.to_owned()) }
+    let out: Vec<StreamEvent> = []
+    let u = at(v, "usageMetadata")
+    if u.is_object() {
+        let thoughts = count(u, "thoughtsTokenCount")
+        d.usage = .Some(TokenUse { input: count(u, "promptTokenCount"), output: count(u, "candidatesTokenCount") + thoughts, cache_read: .Some(count(u, "cachedContentTokenCount")), reasoning: .Some(thoughts) })
+    }
+    let candidate = at(v, "candidates").at(0) ?? return out
+    let parts = at(at(candidate, "content"), "parts")
+    for i in 0..parts.len() {
+        let p = parts.at(i) ?? std.json.Value.Null
+        let text = field(p, "text")
+        let f = at(p, "functionCall")
+        if f.is_object() {
+            d.called = true
+            let id = field(f, "id")
+            if id == "" { id = "call_${d.emitted.len()}" }
+            d.emitted.push(id.clone())
+            let args = at(f, "args")
+            out.push(.Call { call: nako_agent.db.ToolCall { id, name: field(f, "name"), arguments: if args.is_object() { args } else { std.json.object().finish() }, signature: field(p, "thoughtSignature") } })
+        } else if text != "" { out.push(if nako_agent.tools.arg_bool(p, "thought") { .Reasoning { text } } else { .Text { text } }) }
+    }
+    let reason = field(candidate, "finishReason")
+    if reason != "" { d.reason = reason }
+    out
+}
+
+/// What is left to say when the stream ends.
+pub fn Decoder.finish(d: Decoder) -> Vec<StreamEvent> {
+    let out: Vec<StreamEvent> = []
+    if d.wire == .Chat { for c in d.open { out.push(call_of(c.id, c.name, c.args)) } }
+    let usage = d.usage.clone()
+    if usage.is_none() && d.wire == .Anthropic { usage = .Some(TokenUse {}) }
+    if usage is .Some(u) { out.push(.Usage { usage: u.clone() }) }
+    out.push(.Done { reason: if d.wire != .Gemini { d.reason.clone() } else if d.called { "tool_calls" } else { std.text.ascii_lower_str(d.reason) } })
+    out
+}

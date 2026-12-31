@@ -1,0 +1,100 @@
+namespace nako_gateway
+
+priv fn said_attempt(text: str) -> ReplyAttempt { ReplyAttempt { text: text.clone(), started: true, used_tool: false, error: .None } }
+
+priv fn failed_attempt(kind: nako_agent.model.FailureKind, started: bool) -> ReplyAttempt {
+    ReplyAttempt { text: "", started, used_tool: false, error: .Some(nako_agent.model.ModelError { kind: kind.clone(), message: "no", status: 503 }) }
+}
+
+priv fn sample_work() -> ReplyWork {
+    let route = nako_agent.model.Route { provider: "openai", model: "one", wire: .Chat, base_url: "http://127.0.0.1:1", key: "" }
+    let draft = ReplyDraft { id: "r1", source: "slack", session: "s", attempt: 1.0, instructions: "rules", prompt: "data", preset: .None, settings: "", scope: "" }
+    ReplyWork { draft, model: nako_agent.model.TurnModel { routes: [route.clone(), nako_agent.model.Route { model: "two", ..route }] } }
+}
+
+/// A new message from UMATE in `chat`, ready to start.
+priv fn next_plan(id: str, chat: str) -> SlackPlan fails { Refused } {
+    let m = slack_message(test_self(), parse_json(r#"{"type":"message","channel_type":"channel","ts":"9.1","thread_ts":"7.0","user":"UMATE","channel":"C1","text":"<@UBOT> and staging?"}"#)?) ?? fail Refused { why: "no message" }
+    SlackPlan { id: id.clone(), m, chat: chat.clone(), kind: "thread", said: "and staging?", text: "and staging?", owner: false, command: false, direct: true, sheets: false, joins: "", facts: mate_facts(), event: work_event("UMATE", "C1") }
+}
+
+priv fn mate_facts() -> SlackFacts { SlackFacts { user: "UMATE", channel: "C1", person: .Some(SlackPerson { internal: true, name: "", email: "" }), member: true, channel_type: "channel" } }
+
+priv fn scripted_reply(w: ReplyWork, answers: Vec<ReplyAttempt>, allowed: bool = true) -> Option<str> {
+    model_attempts(w.model.routes, { _ => allowed }, { _, i => answers[i].clone() }, { _ => false }, { _ => false }).text
+}
+
+test "a reply falls back before output starts, and a tool call or a cut-off answer gives none" {
+    let w = sample_work()
+    let r = reply_call(w)
+    assert r.tools.len() == 0 && r.system == "rules" && r.max_tokens == .Some(2048)
+    assert scripted_reply(w, [failed_attempt(.Http, false), said_attempt("done")]) == .Some("done")
+    assert scripted_reply(w, [failed_attempt(.Http, true)]) is .None
+    assert scripted_reply(w, [ReplyAttempt { used_tool: true, ..said_attempt("x") }]) is .None
+    assert scripted_reply(w, [], false) is .None
+}
+
+test "a timeout during a model call discards partial output" {
+    let w = sample_work()
+    let answer = model_attempts(w.model.routes, { _ => true }, { _, _ => said_attempt("half") }, { completed => completed > 0 }, { _ => false })
+    assert answer.text is .None
+}
+
+test "stopping replies on one platform prevents the next model call but leaves another platform running" {
+    let stopped: Vec<str> = [SLACK_REPLIES.clone()]
+    let w = sample_work()
+    let paid = ReplyAttempt { used: [nako_agent.model.TokenUse { input: 7, output: 1 }], ..said_attempt("done") }
+    let slack = model_attempts(w.model.routes, { _ => true }, { _, _ => paid.clone() }, { _ => stopped.contains(SLACK_REPLIES) }, { _ => false })
+    assert slack.text is .None && slack.used.len() == 0
+    let discord = model_attempts(w.model.routes, { _ => true }, { _, _ => paid.clone() }, { _ => stopped.contains(DISCORD_REPLIES) }, { _ => false })
+    assert discord.text == .Some("done") && discord.used.len() == 1
+}
+
+test "returned findings are written up and posted once in the thread that asked" {
+    let row = returned_request()?
+    let d = mate_draft(row)?
+    let w = writing_with(d, sample_work().model) ?? fail Refused { why: "no route" }
+    let text = scripted_reply(w, [said_attempt("Your poster is ready.")])
+    let done = finished_draft("/srv/nako", d, composing(row, d), text, draft_allowed(d, row, read_config(TEST_CONFIG)?)?, .Some([])) ?? fail Refused { why: "ignored" }
+    let job = pending_post(done)?
+    assert destination(job) == "C1/7.0: Your poster is ready."
+    assert after_post(done, job.pending, .Sent) == "sent" && !still_due(OwnerRequestRow { delivery: .Some("sent"), ..done }, job.pending)
+}
+
+test "findings for someone who was blocked, or that no team model can write up, are never posted" {
+    let row = returned_request()?
+    let c = read_config(TEST_CONFIG)?
+    let model = team_routes(c, "slack", nako_agent.model.TurnModel { routes: [sample_route("openrouter", "team-model")] })
+    assert writing_with(mate_draft(row)?, model) is .None
+    let data = test_access()
+    data.values.insert("access:default:slack-blocked", r#"["UMATE"]"#)
+    provide { AccessRows.Memory } {
+        let o = read_request_origin(row.origin)?
+        let rights: Option<ReplyRights> = try platform_rights(data, c, request_session(o), o, .Some(work_event("UMATE", "C1")))
+        assert rights is .None
+    }
+}
+
+test "a reply waits for a running turn, and a new message waits for the reply" {
+    let state = SlackState.new(test_self(), "BSELF")
+    let chat = mate_chat(read_config(TEST_CONFIG)?, "C1")
+    let running = run_for(next_plan("t0", chat)?)
+    running.started = true
+    state.runs.insert("t0", running)
+    assert is_busy(state, chat)
+    let _ = state.runs.remove("t0")
+    assert !is_busy(state, chat)
+    state.writing.insert(chat.clone())
+    state.waiting.push(SlackWait { plan: next_plan("t1", chat)?, recent: "", seen: false })
+    assert next_waiting(mut state).len() == 0
+    let _ = state.writing.remove(chat)
+    let waiting = next_waiting(mut state)
+    assert waiting.len() == 1 && waiting[0].plan.id == "t1" && is_busy(state, chat)
+}
+
+test "a provider that fails on its side is asked again when no other model is left" {
+    let result = model_attempts(sample_work().model.routes, { _ => true }, { route, i =>
+        if i < 2 { failed_attempt(.Http, false) } else { said_attempt(route.model) }
+    }, { _ => false }, { _ => false })
+    assert result.text == .Some("two")
+}

@@ -1,0 +1,18 @@
+namespace nako_server
+
+test "a desktop is driven by its own chat, and never by a teammate once it holds the owner's Nakopass" {
+    assert (try require_desktops(.Null)).is_err()
+    require_desktops(std.json.Value.parse(r#"{"modules":{"desktops":{"enabled":true}}}"#)?)?
+    let d = desktop_from_env("reports", "KIND=wayland\nCDP_PORT=5\nOWNER_SESSION=mine\n", "", "") ?? fail refuse("missing desktop")
+    assert desktop_from_env("other", "", "", "").is_none()
+    let owner = nako_agent.tools.ToolContext { session: "mine", root_home: "/home", cwd: "/", platform: "slack", chat_id: "C1:1" }
+    let mate = nako_agent.tools.ToolContext { coworker: true, ..owner.clone() }
+    let next = nako_agent.tools.ToolContext { session: "next", ..owner.clone() }
+    assert !needs_desktop_owner(d, owner, true) && !needs_desktop_owner(d, mate, true)
+    assert needs_desktop_owner(d, next, true) && !needs_desktop_owner(d, next, false)
+    assert (try check_desktop_owner(d, next, "mine", false)).is_err()
+    check_desktop_owner(d, next, "next", false)?
+    check_desktop_vault(d.name, mate.coworker, false)?
+    check_desktop_vault(d.name, owner.coworker, true)?
+    assert (try check_desktop_vault(d.name, mate.coworker, true)).is_err()
+}

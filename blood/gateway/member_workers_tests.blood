@@ -1,0 +1,43 @@
+namespace nako_gateway
+
+priv fn ann_chat() -> nako_agent.db.Session {
+    nako_agent.db.Session { account_id: "ann", ..tool_session("one", "portal", "thread", "member") }
+}
+
+priv fn check_worker(data: AccessData, row: nako_agent.db.Session, o: RequestOrigin) -> nako_agent.db.Session needs { AccessRows } fails { sql.Error, Refused } {
+    let live = request_recipient(row, o, member_from(data, o.account)?, AccessRows.get(data, "portal:credential-generation:ann")?)
+    worker_parent(data, config_from(data)?, o, live)?
+}
+
+test "a member's worker acts only for the chat that opened it, and only while that chat keeps its access" {
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        let c = config_from(data)?
+        let mine = ann_chat()
+        let scope = portal_scope(c, "ann", true, WorkAccounts.none()) ?? fail bad_origin()
+        data.values.insert("portal:role:ann", "user")
+        data.values.insert("portal:work-scope:one", scope.clone())
+        let raw = parse_json(r#"{"source":"portal","chat":"thread","user":"member","account":"ann","generation":null,"message":1,"external":null,"thread":null,"session":"one"}"#)?
+        let o = read_request_origin(json_with(raw, "profile", json_str(scope)).encode())?
+        let parent = check_worker(data, mine, o)?
+        let args = parse_json(r#"{"brief":"count them"}"#)?
+        assert worker_brief(args)? == "count them"
+        let made = worker_session(o, parent, "worker:123", args)
+        assert made.hidden && made.archived && made.account_id == "ann" && made.user_id == .Some("member")
+        let worker = nako_agent.db.Session { hidden: 1, account_id: made.account_id.clone(), user_id: made.user_id.clone(), ..chat_row("w", made.source, made.chat_id ?? "") }
+        assert worker_chat(worker, o) == .Some("worker:123") && worker_belongs_to(parent, "one")
+        assert !worker_belongs_to(parent, "two") && worker_chat(mine, o) is .None
+        assert worker_chat(nako_agent.db.Session { account_id: "other", ..worker.clone() }, o) is .None
+        for bad in [r#"{"brief":" /stop"}"#, r#"{"brief":"x","reply_to":"slack:C1:1.0"}"#] {
+            let invalid = parse_json(bad)?
+            assert (try worker_brief(invalid)) is .Err(Refused { why }) && why.starts_with("Use a text brief")
+        }
+        for (key, value) in [("portal:role:ann", "former"), ("portal:credential-generation:ann", "new"), ("portal:work-scope:one", "another"), ("portal:work:ann:github", "3b589d2d-d601-4d78-a48b-1a07af6750b6"), ("config:default", json_with(c.root, "slack", json_without(c.slack(), ["default_profile"])).encode())] {
+            let changed = data.clone()
+            changed.values.insert(key.clone(), value.clone())
+            assert (try { check_worker(changed, mine, o)?.id } catch { Refused { why } => why, e => fail e }) == "Chat unavailable"
+            assert check_worker(data, mine, o)?.id == "one"
+        }
+        assert (try { check_worker(data, nako_agent.db.Session { ended_at: .Some(5.0), ..mine }, o)?.id } catch { Refused { why } => why, e => fail e }) == "Chat unavailable"
+    }
+}

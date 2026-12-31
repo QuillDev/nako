@@ -1,0 +1,225 @@
+/// Updating this app: finding a newer build, checking who signed it, and putting it in place.
+namespace nako_desktop
+
+/// Where newer Blood builds are listed. Empty until some are published, which leaves the updater off.
+/// `NAKO_BLOOD_UPDATE_URL` names another list, and `NAKO_BLOOD_UPDATE_KEY` another key.
+priv const UPDATE_LIST: str = ""
+/// `release/android.sh` publishes the phone's builds here.
+priv const PHONE_LIST: str = "https://github.com/QuillDev/nako/releases/download/blood-android-nightly/latest.json"
+/// `release/windows.sh` publishes the Windows app here.
+priv const WINDOWS_LIST: str = "https://github.com/QuillDev/nako/releases/download/blood-windows-nightly/latest.json"
+priv const MAC_LIST: str = "https://github.com/QuillDev/nako/releases/download/blood-macos-nightly/latest.json"
+/// Whose builds are trusted: the key in `release/pubkey.txt`.
+priv const UPDATE_KEY: str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU1N0MwMzQzQUJENkM5MDAKUldRQXlkYXJRd044VmRKRFFxQk5teUpjL1VjMXlzTE9XM095c1ZQa1Q3bjNUR3loVUVjL21MT0oK"
+/// The Rust app's builds are signed with the same key, so ours have a name of their own, in the list and in the archive.
+priv const PLATFORM: str = "blood-linux-x64"
+priv const PHONE_PLATFORM: str = "blood-android-arm64"
+priv const WINDOWS_PLATFORM: str = "blood-windows-x64"
+priv const MAC_PLATFORM: str = "blood-macos-arm64"
+priv const WINDOWS_PROGRAM: str = "Nako.exe"
+priv const PROGRAM: str = "nako-desktop-blood"
+priv const MOST_UPDATE: u64 = 268_435_456
+priv const FIRST_CHECK_NS: u64 = 5_000_000_000
+/// Releases upload their apps after the server. Give the upload three minutes, not the next periodic check.
+priv const UPLOAD_NS: u64 = 180_000_000_000
+priv const RETRY_UPLOAD_NS: u64 = 5_000_000_000
+priv const CHECK_EVERY_NS: u64 = 900_000_000_000
+/// What the window's exit code is when the new build should take over.
+pub const RELAUNCH: u8 = 75
+
+pub enum AppUpdate { Idle, Checking, Latest, Downloading, Ready { version: str, notes: str, path: str, signature: str }, Preparing, Installing, Failed(str) }
+
+pub enum UpdateAsk { Check, Prepare { login: u64, expected: str }, Install { path: str } }
+
+/// Where this program is, which build it is, and what it may take updates from. On a phone, Windows and macOS `program` only names the folder for downloads.
+pub struct Install { pub list: str, pub key: str, pub program: str, pub version: str, pub phone: bool, pub auto: bool, pub test_tls: bool }
+
+/// Which app upload to wait for after a server release.
+pub fn release_channel(phone: bool) -> str {
+    if phone { "android" } else if std.os.target() is .MacOs { "macos" } else { "windows" }
+}
+
+/// The version `windows/build.sh` put inside the program.
+priv fn built_version() -> Option<str> needs { nako.native.Files } { if nako.native.built_in("VERSION") is .Some(raw) { .Some(std.text.from_utf8_lossy(raw).trim()) } else { .None } }
+
+pub fn this_install(test_tls: bool) -> Install needs { nako.native.Mobile, nako.native.Files, nako_macos.C, std.sys.Env, std.sys.Fs } {
+    let bundle = nako_macos.info(false)
+    let version = std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? bundle.clone() ?? built_version() ?? APP_VERSION.clone()
+    if std.os.target() is .MacOs && bundle is .None {
+        return Install { list: "", key: "", program: "", version, phone: false, auto: false, test_tls }
+    }
+    let phone = nako.native.mobile()
+    let program = if phone { std.path.join(std.sys.Env.var("TMPDIR") ?? ".", "app") } else if std.os.target() is .Windows || bundle is .Some(_) { std.path.join(std.path.join(config_folder(), "update"), "app") } else { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "" }
+    Install {
+        list: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else if std.os.target() is .Windows { WINDOWS_LIST.clone() } else if bundle is .Some(_) { MAC_LIST.clone() } else { UPDATE_LIST.clone() }), key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
+        program, version, phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
+    }
+}
+
+priv const STAGE_PREFIX: str = ".nako-blood-update-"
+
+priv fn update_platform(phone: bool) -> str {
+    if phone { PHONE_PLATFORM.clone() } else if std.os.target() is .Windows { WINDOWS_PLATFORM.clone() } else if std.os.target() is .MacOs { MAC_PLATFORM.clone() } else { PLATFORM.clone() }
+}
+
+/// The same key also signs other apps. Check the signed filename on platforms that publish one.
+priv fn signed_for(phone: bool, version: str) -> nako.update.Note {
+    if !phone && !(std.os.target() is .Windows | .MacOs) { return .Version }
+    let suffix = if phone { "apk" } else { "zip" }
+    .VersionAndFile("nako-$version-${update_platform(phone)}.$suffix")
+}
+
+priv fn update_error(e: nako.update.Error) -> Refused {
+    let message = match e {
+        .Address => "The update's address isn't allowed",
+        .Offline => "Couldn't reach the update server",
+        .Http(code) => return Refused { message: "The update server answered HTTP $code", status: code },
+        .Redirects => "The update's address leads nowhere",
+        .InvalidList => "The update server sent something unexpected",
+        .Incomplete => "The update didn't download in full",
+        .Unsigned => "The update isn't signed by Nako",
+        .WrongVersion => "The update was signed for another version",
+        .WrongFile => "The update is for another app",
+        .Missing => "The update has no ${if std.os.target() is .Windows { WINDOWS_PROGRAM } else { PROGRAM }} in it",
+        .Damaged => "The update is damaged",
+        .Write | .Swap => "Couldn't put the update in place",
+    }
+    Refused { message }
+}
+
+priv fn staged_name(version: str) -> str {
+    let out: str = ""
+    for i in 0..version.len() { let c = cut(version, i, i + 1); out.push(if all_of(lower(c), "abcdefghijklmnopqrstuvwxyz0123456789.-_") { c } else { "_" }) }
+    "$STAGE_PREFIX$out"
+}
+
+/// Looks for a newer build. Downloads it, checks its signature and leaves it beside the program.
+priv fn find_update(own: Install, manual: bool, expected: str, had: Option<AppUpdate>, news: std.sync.Channel<News>) -> AppUpdate
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
+{
+    let url = if manual && (own.list == WINDOWS_LIST || own.list == PHONE_LIST || own.list == MAC_LIST) { "${own.list}?t=${std.sys.Clock.now()}" } else { own.list.clone() }
+    let feed = nako.update.Feed { url, system: update_platform(own.phone), current: own.version.clone(), loopback_only: own.test_tls, strict: true }
+    let latest = try { nako.update.latest(feed, expected)? } catch {
+        // Replacing latest.json briefly removes the old file.
+        nako.update.Error.Http(404) => if expected != "" { return .Latest } else { fail update_error(.Http(404)) },
+        e => fail update_error(e),
+    }
+    let .Some(build) = latest else { return .Latest }
+    let version = build.version.clone()
+    let notes = build.notes.clone()
+    if had is .Some(.Ready { version: old, path, signature, .. }) && old == version && signature == build.signature && ((try std.sys.Fs.exists(path)).ok() ?? false) { return .Ready { version, notes, path: path.clone(), signature: signature.clone() } }
+    let folder = std.path.parent(own.program) ?? fail Refused { message: "Couldn't find where this app is installed" }
+    let _ = news.send(News.AppUpdated(AppUpdate.Downloading))
+    let zip = try { nako.update.download(feed, build, own.key, signed_for(own.phone, version), MOST_UPDATE)? } catch { e => fail update_error(e) }
+    let program = if own.phone || std.os.target() is .MacOs { zip } else {
+        let name = if std.os.target() is .Windows { WINDOWS_PROGRAM } else { PROGRAM }
+        try { nako.update.unzip_one(zip, name, MOST_UPDATE)? } catch { e => fail update_error(e) }
+    }
+    nako.update.tidy(folder, STAGE_PREFIX)
+    let to = nako.update.stage(folder, staged_name(version), program) ?? fail Refused { message: "Can't write to $folder, where this app is installed" }
+    .Ready { version, notes, path: to, signature: build.signature.clone() }
+}
+
+pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<News>)
+    needs { nako.native.Mobile, nako.native.Files, nako_macos.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+{
+    if own.list.len() == 0 { return }
+    nako.update.tidy(std.path.parent(own.program) ?? return, STAGE_PREFIX)
+    let had: Option<AppUpdate> = .None
+    let wait = FIRST_CHECK_NS
+    let tidied = false
+    let retry: Option<UpdateAsk> = .None
+    let until: u64 = 0
+    loop {
+        let ask: Option<UpdateAsk> = match asks.recv_timeout(wait) {
+            .Ok(next) => { retry = .None; until = std.sys.Clock.now() + UPLOAD_NS; .Some(next.clone()) },
+            .Err(why) => if why is .Closed { return } else { std.mem.replace(mut retry, .None) },
+        }
+        wait = CHECK_EVERY_NS
+        // The build this one replaced may take a moment to end.
+        if !tidied { tidied = nako.native.remove_old_program() }
+        if ask is .Some(.Install { path }) {
+            if own.phone {
+                // The owner may still say no, so the build stays ready. Android stops the app when it replaces it.
+                let opened = nako.native.Mobile.install(std.bytes.of_str(path)) == 1
+                let _ = news.send(News.AppUpdated(if opened && had is .Some(ready) { ready.clone() } else { AppUpdate.Failed("Couldn't open Android's installer") }))
+                continue
+            }
+            if std.os.target() is .MacOs {
+                // A cached archive can change after download. Hand ditto only the exact bytes we check again.
+                let ok = false
+                if had is .Some(.Ready { version, signature, path: cached, .. }) && path == cached {
+                    if (try std.sys.Fs.read_regular_bounded(path, MOST_UPDATE)).ok() is .Some(zip) && (try nako.update.verify(zip.view_of(), signature, own.key, version, signed_for(false, version))).is_ok() {
+                        ok = nako_macos.swap(zip.view_of(), version)
+                    }
+                }
+                nako.update.tidy(std.path.parent(own.program) ?? return, STAGE_PREFIX)
+                let _ = news.send(if ok { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't install the update. Make sure Nako is in a writable Applications folder and try again.")) })
+                continue
+            }
+            let done = nako.update.replace_program(path, own.program)
+            let _ = news.send(if done { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't put the update in place")) })
+            continue
+        }
+        let manual = ask is .Some(_)
+        if !manual && !own.auto { continue }
+        if ask is .Some(.Check) { let _ = news.send(News.AppUpdated(AppUpdate.Checking)) }
+        let expected = if ask is .Some(.Prepare { expected, .. }) { expected.clone() } else { "" }
+        let found = try { find_update(own, manual, expected, had, news)? } catch { Refused { message, .. } => AppUpdate.Failed(message) }
+        if found is .Ready { .. } { had = .Some(found.clone()) }
+        if ask is .Some(.Prepare { login, .. }) {
+            if expected != "" && found is .Latest {
+                if std.sys.Clock.now() < until { retry = ask.clone(); wait = RETRY_UPLOAD_NS; continue }
+                found = .Failed("The app update isn't available yet. Try again later.")
+            }
+            let _ = news.send(News.Prepared { login, update: move found })
+            continue
+        }
+        // A check nobody asked for keeps quiet about what it couldn't do.
+        if manual || found is .Ready { .. } { let _ = news.send(News.AppUpdated(move found)) } else { let _ = news.send(News.AppUpdated(AppUpdate.Idle)) }
+    }
+}
+
+pub fn app_ready(s: State) -> bool { s.app is .Ready { .. } }
+
+pub fn check_app(mut s: State) {
+    if !s.updates_on || s.app is .Checking || s.app is .Downloading || s.app is .Preparing || s.app is .Installing || app_ready(s) { return }
+    s.update_asks.push(.Check)
+}
+
+pub fn heard_update(mut s: State, move update: AppUpdate) needs { std.sys.Clock } {
+    if s.app is .Preparing { return }
+    if s.app is .Installing && update is .Failed(why) { s.error = why.clone() }
+    s.app_at = std.sys.Clock.now()
+    s.app = move update
+    if s.modal is .Update && !any_ready(s) { s.modal = .None }
+}
+
+/// Only a fresh check for this click may install a build, never a periodic download.
+pub fn prepare_app(mut s: State, expected: str) {
+    s.app = .Preparing
+    s.update_asks.push(.Prepare { login: s.server.turn, expected: expected.clone() })
+}
+
+pub fn app_prepared(mut s: State, move update: AppUpdate) needs { std.sys.Clock } {
+    if !(s.app is .Preparing) { return }
+    if update is .Ready { path, .. } {
+        s.app = .Installing
+        s.update_asks.push(.Install { path: path.clone() })
+        return
+    }
+    if update is .Failed(why) { s.error = why.clone() }
+    s.app_at = std.sys.Clock.now()
+    s.app = move update
+}
+
+pub fn poll_app(mut s: State) -> bool needs { std.sys.Clock } {
+    if s.app is .Latest && std.sys.Clock.now() - s.app_at > 3_000_000_000 { s.app = .Idle; return true }
+    false
+}
+
+/// Once the windows are closed, the new build takes this one’s place.
+pub fn relaunch(own: Install) -> u8 needs { nako.native.Files, nako_macos.C, std.sys.Env, std.sys.ProcSys } {
+    if std.os.target() is .MacOs { return if nako_macos.restart() { 0 } else { 1 } }
+    nako.update.restart_program(own.program)
+}

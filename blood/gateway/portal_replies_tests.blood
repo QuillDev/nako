@@ -1,0 +1,48 @@
+namespace nako_gateway
+
+priv fn poster_result() -> OwnerRequestRow {
+    OwnerRequestRow {
+        id: "r1", session_id: "one", origin: r#"{"source":"portal","chat":"thread","user":"member","account":"ann","generation":null,"message":1,"thread":null,"external":null}"#,
+        requester: "Ann", place: "Portal", ask: "check the proof", expires: .None, decision: .Some("accept"), response: .Some("Your poster is ready."),
+        answered: .Some(2.0), handback: .Some(r#"{"message":"print approved"}"#), delivery: .Some("result"),
+    }
+}
+
+priv fn poster_lines(row: OwnerRequestRow, role: str) -> Vec<str> fails { sql.Error, Refused } {
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        data.values.insert("portal:role:ann", role.clone())
+        let live = request_recipient(ann_chat(), read_request_origin(row.origin)?, member_from(data, "ann")?, .None)
+        let lines: Vec<str> = []
+        for m in member_messages(config_from(data)?, row, live, true) {
+            if m.role == "assistant" && m.session_id == "one" { lines.push((m.content ?? "").clone()) }
+        }
+        lines
+    }
+}
+
+test "a member's findings wait for their running turn, then arrive once in their chat" {
+    let s = PortalReplies {}
+    let row = poster_result()
+    assert !can_compose(mut s, row.session_id, ["one"], { => .Err(.Busy) })?
+    assert can_compose(mut s, row.session_id, [], { => .Ok(false) })?
+    s.writing.insert(row.session_id.clone())
+    assert !can_compose(mut s, row.session_id, [], { => .Err(.Busy) })?
+    assert still_due(row, "result") && poster_lines(row, "user")? == ["Your poster is ready."]
+    assert !still_due(OwnerRequestRow { delivery: .Some("sent"), ..row }, "result")
+}
+
+test "a former member gets no reply" {
+    assert poster_lines(poster_result(), "former")?.len() == 0
+}
+
+test "a member's findings wait while another server works in their chat, and a result already written waits too" {
+    let row = poster_result()
+    let s = PortalReplies {}
+    assert replies_due(mut s, 0)
+    assert !can_compose(mut s, row.session_id, [], { => .Ok(true) })?
+    assert !replies_due(mut s, 1_000_000_000) && replies_due(mut s, 2_000_000_000)
+    assert can_compose(mut s, row.session_id, [], { => .Ok(false) })?
+    assert waits_for_turn(row, true) && !waits_for_turn(row, false)
+    assert poster_lines(row, "user")? == ["Your poster is ready."]
+}

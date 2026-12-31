@@ -1,0 +1,47 @@
+/// Light and dark: which one to draw in, and each dark color's light counterpart.
+namespace nako_desktop
+
+/// Tells the drawing code whether to use the light colors.
+pub service Theme { fn light() -> bool }
+pub layer Theme.Of(on: bool): Theme { fn light() -> bool { on } }
+
+pub fn is_light(s: State) -> bool { match s.prefs.theme { "light" => true, "dark" => false, _ => s.system_light } }
+
+/// `rgb` as the light theme draws it. Colors that look the same in both themes come back unchanged.
+pub fn light_of(rgb: u32) -> u32 {
+    match rgb {
+        BG => 0xfbfbfc,
+        CARD | FLOAT => 0xffffff,
+        SECOND => 0xf1f1f4,
+        RAISED => 0xededf0,
+        BUBBLE => 0xf0f0f4,
+        TEXT => 0x18181b,
+        MUTED => 0x6b6b76,
+        FAINT => 0x9494a0,
+        DANGER => 0xdc2626,
+        WARNING => 0xd97706,
+        SUCCESS => 0x059669,
+        INFO => 0x0284c7,
+        BUTTON => 0xf4f4f8,
+        BUTTON_HOVER => 0xe4e4e8,
+        STOP_HOVER => 0xf8dfe2,
+        TAG => 0xededf0,
+        TAG_ON => 0xe5e5e9,
+        TAG_KEY => 0x53535e,
+        DOCK => 0xf8f8f9,
+        DOCK_EDGE => 0xefeff0,
+        KEYWORD => 0x76529d,
+        STRING => 0x327837,
+        COMMENT => 0x7b7b86,
+        NUMBER => 0x975200,
+        TYPE => 0x007a7b,
+        FUNCTION => 0x3167a9,
+        PROPERTY => 0x9f4550,
+        OPERATOR => 0x4f4f57,
+        VARIABLE => 0x747474,
+        _ => rgb,
+    }
+}
+
+/// Hovers and picked rows are a little fainter in the light theme.
+pub fn light_alpha(alpha: f32) -> f32 { if alpha == 0.06 { 0.05 } else if alpha == 0.10 || alpha == 0.11 { 0.08 } else if alpha == 0.17 { 0.13 } else { alpha } }

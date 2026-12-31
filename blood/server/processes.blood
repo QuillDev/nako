@@ -1,0 +1,75 @@
+/// The background jobs a chat started, and what they printed.
+namespace nako_server
+
+@derive(std.Json)
+priv struct BackgroundProcess {
+    id: str, command: str, label: str, cwd: str, running: bool, ended: Option<str>, started_at: i64, exited_at: Option<i64>, exit_code: Option<i64>, notify: bool,
+}
+
+@derive(std.Json)
+priv struct ProcessLog { lines: str, total_chars: u64 }
+
+/// A step that only prepares the shell: a variable, or cd, source, export and `.`.
+priv fn is_setup_step(step: str) -> bool {
+    let at = std.text.skip_bytes(step, 0, { c => std.text.is_ascii_alnum(c) || c == '_' })
+    if at > 0 && at < step.len() && step.byte(at) == '=' { return true }
+    let word = nako_agent.text.words(step)[0].clone()
+    word.len() < step.len() && (word == "cd" || word == "source" || word == "export" || word == ".")
+}
+
+/// What a command does, without the steps that set it up.
+pub fn process_label(command: str) -> str {
+    let first = ""
+    for part in command.replace("&&", "\n").replace(";", "\n").split("\n") {
+        let step = nako_agent.text.trim(part)
+        if step == "" { continue }
+        if !is_setup_step(step) { return nako_agent.text.squash(step) }
+        if first == "" { first = step }
+    }
+    nako_agent.text.squash(if first == "" { command.clone() } else { first })
+}
+
+priv fn is_process_id(id: str) -> bool {
+    if !id.starts_with("proc_") || id.len() < 6 || id.len() > 37 { return false }
+    for i in 5..id.len() { let c = id.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// The owner's live Portal session for a chat.
+priv fn live_owner_chat(id: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let none = refuse("No chat with that id")
+    let row = owner_session(id)? ?? fail none
+    if row.source != "portal" { fail refuse("No chat with that id") }
+    let live = nako_agent.db.live_session(id)? ?? fail refuse("No chat with that id")
+    let mine = owner_session(live.id)? ?? fail refuse("No chat with that id")
+    mine.id.clone()
+}
+
+pub fn answer_processes(route: Route, req: http.Request) -> http.Response needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
+    let given = session_param(req)?
+    let id = req.param(1) ?? ""
+    if route is .ProcessLog && !is_process_id(id) { fail refuse("bad process id") }
+    if !Gateway.online() { fail offline() }
+    let session = live_owner_chat(given)?
+    if route is .ProcessLog {
+        let log = Gateway.job_log(session, id, 200)? ?? fail Refused { status: 404, message: "" }
+        return json_reply(ProcessLog { lines: log.lines.clone(), total_chars: log.total_chars })
+    }
+    let now = nako_agent.db.now().to_i64()
+    let rows: Vec<BackgroundProcess> = []
+    for j in Gateway.session_jobs(session) {
+        let running = j.exit_code.is_none()
+        rows.push(BackgroundProcess {
+            id: j.id.clone(), command: j.command.clone(), label: process_label(j.command), cwd: j.cwd.clone(), running,
+            ended: if running { .None } else { .Some("exited") }, started_at: j.started_at.to_i64(),
+            exited_at: if running { .None } else { .Some(now) }, exit_code: j.exit_code, notify: false,
+        })
+    }
+    // Running ones first, then the newest.
+    let out = [r.clone() for r in rows if r.running]
+    let done = [r.clone() for r in rows if !r.running]
+    out.sort_by { a, b => b.started_at.cmp(a.started_at) }
+    done.sort_by { a, b => b.started_at.cmp(a.started_at) }
+    for r in done { out.push(r.clone()) }
+    json_reply(out)
+}

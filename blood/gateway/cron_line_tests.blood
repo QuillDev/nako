@@ -1,0 +1,53 @@
+namespace nako_gateway
+
+priv const OVERDUE: str = r#"{"id":"often","prompt":"x","schedule":{"kind":"interval","minutes":30},"next_run_at":"2020-01-01T00:00:00Z"},{"id":"once","prompt":"x","schedule":{"kind":"once","run_at":"2020-01-01T00:00:00Z"}},{"id":"later","prompt":"x","schedule":{"kind":"interval","minutes":30},"next_run_at":"2999-01-01T00:00:00Z"}"#
+
+priv layer CronStart.Memory: CronStart {
+    fn first(data: CronData) -> bool { !data.marks.contains(CRON_STARTED) }
+    fn mark(mut data: CronData, key: str) { data.marks.push(key.clone()) }
+}
+
+test "a server that is off, read-only or beside another Nako leaves the jobs file alone" {
+    provide { CronStart.Memory, JobStore.Memory, CronZones.Utc } {
+        let data = scheduled(OVERDUE)?
+        let before = data.file.clone()
+        assert !start_jobs(mut data, false, false)?
+        let read_only: Option<bool> = try start_jobs(mut data, true, true)
+        assert read_only.is_none()
+        assert (try check_home(gateway_pid("gateway-321.sock"))).is_err()
+        assert (try check_lock(.WouldBlock)).is_err()
+        assert data.file == before && data.marks.len() == 0
+        assert start_jobs(mut data, true, false)?
+    }
+}
+
+test "turning it on for the first time fires nothing overdue, and later starts leave the times alone" {
+    provide { CronStart.Memory, JobStore.Memory, CronZones.Utc } {
+        let data = scheduled(OVERDUE)?
+        assert start_jobs(mut data, true, false)?
+        for job in scheduled_jobs(data.file) { assert !is_due(job, FRIDAY)? }
+        let once = job_named(data, "once")?
+        assert json_text(once, "state") == .Some("paused") && json_get(once, "enabled").as_bool() == .Some(false)
+        assert json_text(job_named(data, "often")?, "next_run_at") == .Some("2026-11-27T17:30:00.000+00:00")
+        assert json_text(job_named(data, "later")?, "next_run_at") == .Some("2999-01-01T00:00:00Z")
+        let before = scheduled(OVERDUE)?.file
+        data.file = before.clone()
+        assert start_jobs(mut data, true, false)? && data.file == before
+    }
+}
+
+test "once the server is stopping a due job stays due for the next start, while one a turn asks for still runs" {
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"often","script":"hi.sh","no_agent":true,"deliver":"local","schedule":{"kind":"interval","minutes":30},"next_run_at":"2020-01-01T00:00:00Z"}"#)?
+        data.scripts.insert("hi.sh", ScriptExit { out: "hi\n" })
+        let before = data.file.clone()
+        let job = job_named(data, "often")?
+        assert data.room.idle() && is_due(job, FRIDAY)?
+        data.room.draining = true
+        assert cron_tick(mut data).len() == 0 && data.file == before && data.room.idle()
+        data.room.asked.push(CronRun { id: "run-1", job: job.clone(), taken: true })
+        assert !data.room.idle()
+        data.room.asked = []
+        assert run_job(mut data, job, FRIDAY)?.text == "hi" && data.room.idle()
+    }
+}

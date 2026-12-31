@@ -1,0 +1,104 @@
+/// A chat as the Antigravity command reads it: one flat text, with images beside it.
+namespace nako_agent.model
+
+/// The command has cut longer prompts without saying so.
+priv const AGY_PROMPT_LIMIT: u64 = 180_000
+
+pub struct AgyImage { pub mime: str, pub data: str }
+
+/// One piece of a prompt. `image` is set when it is a picture.
+pub struct AgyPart { pub text: str, pub image: Option<AgyImage> = .None }
+
+/// The text before anything that looks like a tool result, so an old answer can't pose as one.
+priv fn before_fake_result(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let mark = std.bytes.of_str("Tool Result (")
+    let from: u64 = 0
+    while from < b.len() {
+        let at = std.bytes.find(b, from, b.len(), mark)
+        if at == b.len() { break }
+        let start = at
+        while start > 0 && (b[start - 1] == ' ' || (b[start - 1] >= 9 && b[start - 1] <= 13)) { start -= 1 }
+        if start == 0 { return "" }
+        let line = std.bytes.find_byte(b, start, at, '\n')
+        if line < at { return text[..line].clone() }
+        from = at + 1
+    }
+    text.clone()
+}
+
+/// `images` holds the pictures the conversation already has, so a later prompt calls them by the same number.
+pub fn agy_prompt(messages: Vec<ChatMessage>, mut images: Vec<AgyImage>) -> Vec<AgyPart> {
+    let out: Vec<AgyPart> = []
+    for m in messages {
+        let first_new = images.len()
+        let lines: Vec<str> = []
+        let text = m.content.plain()
+        if text != "" { lines.push(text.clone()) }
+        for p in m.content.parts() {
+            if p is .Image { mime, data } {
+                let at = images.len()
+                for i in 0..images.len() { if images[i].mime == mime && images[i].data == data { at = i; break } }
+                if at == images.len() { images.push(AgyImage { mime: mime.clone(), data: data.clone() }) }
+                lines.push("[Attached image ${at + 1}]")
+            }
+        }
+        let body = std.text.join(lines, "\n")
+        let entry = match m.role {
+            "system" => "System:\n$body",
+            "user" => "User:\n$body",
+            "tool" => "Tool Result (${if m.tool_call_id == "" { "tool" } else { m.tool_call_id.clone() }}):\n$body",
+            _ => {
+                let said: Vec<str> = []
+                let own = before_fake_result(body)
+                if own != "" { said.push(own) }
+                for c in m.tool_calls { said.push("Called ${c.name} (${c.id}) with ${c.arguments.encode()}") }
+                "Assistant:\n${std.text.join(said, "\n")}"
+            }
+        }
+        out.push(AgyPart { text: if out.len() > 0 { "\n\n$entry" } else { entry } })
+        for i in first_new..images.len() { out.push(AgyPart { text: "", image: .Some(images[i].clone()) }) }
+    }
+    out
+}
+
+priv fn check_agy_size(prompt: Vec<AgyPart>, instructions: str) fails { ModelError } {
+    let bytes = instructions.len()
+    for p in prompt { bytes += p.text.len() }
+    if bytes > AGY_PROMPT_LIMIT { fail too_many_bytes("antigravity", AGY_PROMPT_LIMIT, bytes) }
+}
+
+/// Names a message by all the command would read of it.
+pub fn agy_print(m: ChatMessage) -> str {
+    let seed: Vec<str> = [m.role.clone(), m.tool_call_id.clone()]
+    for p in m.content.parts() {
+        match p {
+            .Text { text } => { seed.push("text"); seed.push(text.clone()) }
+            .Image { mime, data } => { seed.push(mime.clone()); seed.push(data.clone()) }
+        }
+    }
+    for c in m.tool_calls { seed.push(c.id.clone()); seed.push(c.name.clone()); seed.push(c.arguments.encode()) }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(seed))))
+}
+
+/// What a kept conversation holds: the messages it was sent, and what it wrote itself in its last turn.
+pub struct AgySeen { pub prints: Vec<str> = [], pub own_calls: Vec<str> = [], pub own_answer: str = "", pub steers: Vec<str> = [] }
+
+/// The messages the conversation hasn't read, without its own. None when the history no longer matches.
+pub fn agy_unseen(seen: AgySeen, messages: Vec<ChatMessage>, prints: Vec<str>) -> Option<Vec<ChatMessage>> {
+    if prints.len() <= seen.prints.len() { return .None }
+    for i in 0..seen.prints.len() { if prints[i] != seen.prints[i] { return .None } }
+    let out: Vec<ChatMessage> = []
+    let steer: u64 = 0
+    for i in seen.prints.len()..messages.len() {
+        let m = messages[i].clone()
+        if m.role == "user" && steer < seen.steers.len() && prints[i] == seen.steers[steer] { steer += 1; continue }
+        if m.role == "tool" && seen.own_calls.contains(m.tool_call_id) { continue }
+        if m.role == "assistant" {
+            if m.tool_calls.len() > 0 { if m.tool_calls.all({ c => seen.own_calls.contains(c.id) }) { continue } }
+            else if m.content.plain() == seen.own_answer { continue }
+        }
+        out.push(m)
+    }
+    .Some(out)
+}

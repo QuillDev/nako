@@ -1,0 +1,51 @@
+namespace nako_agent.turn
+
+fn keep_row(mut s: Saved, m: nako_agent.db.NewMessage) -> nako_agent.db.Message {
+    let row = nako_agent.db.Message {
+        id: s.rows.len().to_i64() + 1, session_id: m.session_id.clone(), role: m.role.clone(), content: m.content.clone(), tool_call_id: m.tool_call_id.clone(), tool_calls: m.tool_calls.clone(),
+        tool_name: m.tool_name.clone(), timestamp: m.timestamp ?? 0.0, token_count: m.token_count, finish_reason: m.finish_reason.clone(), reasoning: m.reasoning.clone(),
+        reasoning_signature: m.reasoning_signature.clone(), prompt_images: m.prompt_images.clone(), display_kind: m.display_kind.clone(),
+        sender_type: match m.sender { .Some(by) => .Some(by.kind.clone()), .None => .None }, sender_id: match m.sender { .Some(by) => by.id.clone(), .None => .None },
+        compacted: 0, active: if m.active { 1 } else { 0 }, observed: 0,
+    }
+    s.rows.push(row.clone())
+    row
+}
+
+/// Keeps everything in the `Saved` it is handed, the way the database would.
+pub layer TurnStore.Memory: TurnStore {
+    fn rows(s: Saved, session: str, active_only: bool) -> Vec<nako_agent.db.Message> fails { sql.Error } {
+        [r.clone() for r in s.rows if r.session_id == session && (!active_only || r.active == 1)]
+    }
+    fn append(mut s: Saved, m: nako_agent.db.NewMessage) -> nako_agent.db.Message fails { sql.Error } { keep_row(mut s, m) }
+    fn compact(mut s: Saved, session: str, plan: Plan, summary: str) fails { sql.Error } {
+        for i in 0..s.rows.len() {
+            let r = s.rows[i].clone()
+            if r.session_id != session || r.active != 1 || plan.keep.contains(r.id) || (r.id > plan.through && !plan.folded.contains(r.id)) { continue }
+            r.active = 0
+            r.compacted = 1
+            s.rows[i] = r
+        }
+        let _ = keep_row(mut s, nako_agent.db.NewMessage { session_id: session.clone(), role: "system", content: .Some("[Compacted conversation summary]\n$summary"), finish_reason: .Some("compaction") })
+    }
+    fn key(s: Saved, key: str) -> Option<str> fails { sql.Error } { s.keys.lookup(key) }
+    fn set_key(mut s: Saved, key: str, value: str) fails { sql.Error } { s.keys.insert(key.clone(), value.clone()) }
+    fn drop_key(mut s: Saved, key: str) fails { sql.Error } { let _ = s.keys.remove(key) }
+    fn count(mut s: Saved, u: nako_agent.db.Usage) fails { sql.Error } { s.used.push(u.clone()) }
+    fn recall(_s: Saved, mut _routes: Vec<nako_agent.model.Route>, _session: str) fails { sql.Error } {}
+    fn note(mut _s: Saved, _note: nako_agent.model.ClaudeNote) fails { sql.Error } {}
+    fn halt(mut s: Saved, turn: str) { s.halted.push(turn.clone()) }
+}
+
+/// A turn that goes on from what is already saved.
+fn turn_on(o: TurnOptions, saved: Saved) -> Turn {
+    let t = Turn.new(o)
+    t.saved = saved.clone()
+    t
+}
+
+fn tokens_in(s: Saved, session: str) -> i64 {
+    let n: i64 = 0
+    for u in s.used { if u.session_id == session { n += u.input } }
+    n
+}

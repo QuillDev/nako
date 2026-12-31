@@ -1,0 +1,194 @@
+namespace nako_gateway
+
+priv const FRIDAY: i64 = 1_795_798_800_000 // 2026-11-27T17:00:00Z
+
+layer CronZones.Utc: CronZones {
+    fn zone(name: str) -> time.TimeZone fails { Refused } {
+        if name != "" && name != "UTC" { fail Refused { why: "Unexpected zone: $name" } }
+        time.TimeZone.utc()
+    }
+}
+
+layer JobStore.Memory: JobStore {
+    fn now(data: CronData) -> i64 { data.now }
+    fn log(_message: str) {}
+    fn unreadable() {}
+    fn read(data: CronData) -> std.json.Value { data.file.clone() }
+    fn update(mut data: CronData, id: str, names: Vec<str>, values: Vec<std.json.Value>) {
+        if updated_jobs(data.file, id, names, values, data.now) is .Some(file) { data.file = file.clone() }
+    }
+}
+
+layer CronFiles.Memory: CronFiles {
+    fn names(data: CronData, id: str) -> Vec<str> { (data.reports.lookup(id) ?? Map.new()).keys() }
+    fn read(data: CronData, id: str, name: str) -> str { (data.reports.lookup(id) ?? Map.new()).lookup(name) ?? "" }
+    fn snapshot(data: CronData, id: str) -> str { (data.reports.lookup(id) ?? Map.new()).lookup(SNAPSHOT) ?? "" }
+    fn write(mut data: CronData, id: str, name: str, text: str) {
+        let reports = data.reports.lookup(id) ?? Map.new()
+        reports.insert(name.clone(), text.clone())
+        data.reports.insert(id.clone(), reports)
+    }
+    fn script(data: CronData, script: str, _workdir: str) -> ScriptExit fails { Refused } {
+        data.scripts.lookup(script) ?? fail Refused { why: "The job's script $script doesn't exist" }
+    }
+}
+
+layer CronHost.Memory: CronHost {
+    fn run(mut data: CronData, job: std.json.Value, prompt: str) -> CronResult fails { Refused } {
+        data.prompts.push(prompt.clone())
+        if job_id(job) == "broken" { fail Refused { why: "provider down" } }
+        data.reply.clone() ?? CronResult { text: "ran: $prompt", ok: true }
+    }
+    fn silence_rule() -> str { "STAY QUIET" }
+    fn platforms() -> Vec<str> { ["slack", "portal", "discord"] }
+    fn deliver(mut data: CronData, target: Target, text: str, _job: std.json.Value) {
+        data.sent.push("${target.platform} ${target.chat_id ?? "home"} $text")
+    }
+    fn load_skill(name: str) -> str fails { Refused } { if name == "my-skill" { "SKILL BODY HERE" } else { fail Refused { why: "Skill \"$name\" not found" } } }
+    fn attach(mut data: CronData, target: Target, text: str) { data.attached.push("${target.platform} ${target.chat_id ?? "home"} $text") }
+    fn stopping() -> bool { false }
+    fn claim(mut data: CronData, id: str, due: bool) -> bool { data.room.claim(id, due) }
+    fn release(mut data: CronData, id: str) { data.room.release(id) }
+}
+
+priv fn job_named(data: CronData, id: str) -> std.json.Value fails { Refused } {
+    named_job(scheduled_jobs(data.file), id) ?? fail Refused { why: "missing $id" }
+}
+
+priv fn scheduled(jobs: str) -> CronData fails { Refused } {
+    CronData { file: jobs_from_text("{\"jobs\":[$jobs],\"kept\":1}", "jobs.json")?, now: FRIDAY }
+}
+
+test "due jobs run once, reach their chats and are recorded without losing unknown fields" {
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"daily","prompt":"news","schedule":{"kind":"cron","expr":"0 17 * * *"},"timezone":"UTC","deliver":"origin,portal","origin":{"platform":"slack","chat_id":"C1"},"next_run_at":"2026-11-27T16:59:00Z","repeat":{"times":null,"completed":4},"custom":{"a":1}},{"id":"watch","prompt":"alert","script":"watch.sh","schedule":{"kind":"interval","minutes":15},"deliver":"discord:D9,local"},{"id":"later","prompt":"no","schedule":{"kind":"interval","minutes":30},"next_run_at":"2026-11-27T18:00:00Z"},{"id":"paused","prompt":"no","enabled":false,"schedule":{"kind":"cron","expr":"* * * * *"}},{"id":"busy","prompt":"no","schedule":{"kind":"cron","expr":"* * * * *"},"timezone":"UTC"},{"id":"remind","prompt":"stretch","schedule":{"kind":"once","run_at":"2026-11-27T16:59:00Z"},"deliver":"telegram"}"#)?
+        data.room.running.push("busy")
+        data.scripts.insert("watch.sh", ScriptExit { out: "new mail: 2\n" })
+
+        assert std.text.join(cron_tick(mut data), " ") == "daily watch remind"
+        assert data.sent == [
+            "slack C1 ran: news\n\nSTAY QUIET", "portal home ran: news\n\nSTAY QUIET", "discord D9 ran: new mail: 2\n\nalert",
+        ]
+        let daily = job_named(data, "daily")?
+        assert json_text(daily, "next_run_at") == .Some("2026-11-28T17:00:00.000+00:00")
+        assert json_get(daily, "repeat").encode() == r#"{"times":null,"completed":5}"#
+        assert json_get(daily, "custom").encode() == r#"{"a":1}"#
+        assert json_text(job_named(data, "watch")?, "next_run_at") == .Some("2026-11-27T17:15:00.000+00:00")
+        let remind = job_named(data, "remind")?
+        assert json_text(daily, "last_status") == .Some("ok") && json_get(remind, "enabled") == std.json.Value.Bool { value: false } && json_get(remind, "next_run_at").is_null()
+        assert json_text(job_named(data, "later")?, "next_run_at") == .Some("2026-11-27T18:00:00Z") && !json_has(job_named(data, "paused")?, "last_run_at")
+        assert json_text(remind, "state") == .Some("completed") && json_text(remind, "last_delivery_error") == .Some("telegram: telegram isn't connected")
+        assert latest_output(data, "watch")? == .Some("ran: new mail: 2\n\nalert")
+        let saved = CronFiles.names(data, "watch")?
+        assert saved.len() == 1 && CronFiles.read(data, "watch", saved[0])?.contains("## Response\n\nran: new mail: 2\n\nalert\n")
+        assert json_get(data.file, "kept").as_i64() == .Some(1)
+
+        assert cron_tick(mut data).len() == 0
+        assert data.sent.len() == 3
+    }
+}
+
+test "a failing agent or script is recorded and the job stays scheduled" {
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"broken","prompt":"x","timezone":"UTC","schedule":{"kind":"cron","expr":"0 17 * * *"},"deliver":"local"},{"id":"noscript","script":"missing.py","schedule":{"kind":"interval","minutes":5},"deliver":"local"},{"id":"fails","script":"fails.sh","no_agent":true,"schedule":{"kind":"interval","minutes":5},"deliver":"local","failure_deliver":"slack:C2"}"#)?
+        data.scripts.insert("fails.sh", ScriptExit { code: 3, error: "out of disk\n" })
+        assert cron_tick(mut data).len() == 3
+        assert (json_text(job_named(data, "broken")?, "last_error") ?? "").contains("provider down")
+        assert (json_text(job_named(data, "noscript")?, "last_error") ?? "").contains("missing.py")
+        for id in ["broken", "noscript"] {
+            let job = job_named(data, id)?
+            assert json_text(job, "last_status") == .Some("error") && json_get(job, "enabled") != std.json.Value.Bool { value: false }
+        }
+        assert json_text(job_named(data, "broken")?, "next_run_at") == .Some("2026-11-28T17:00:00.000+00:00") && data.reports.contains("broken")
+        assert data.sent == ["slack C2 Cron job \"fails\" failed: fails.sh exited 3: out of disk"]
+        let failed = job_named(data, "fails")?
+        assert json_text(failed, "last_status") == .Some("error") && json_get(failed, "failure_streak").encode() == "1"
+        assert json_text(failed, "next_run_at") == .Some("2026-11-27T17:05:00.000+00:00")
+    }
+}
+
+test "a monitor runs the agent only when its output changed, and a wake gate can stop it" {
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"m","prompt":"tell me","monitor_script":"m.sh","schedule":{"kind":"interval","minutes":1},"deliver":"portal"},{"id":"gate","prompt":"no","script":"gate.sh","schedule":{"kind":"interval","minutes":1},"deliver":"portal"}"#)?
+        data.scripts.insert("gate.sh", ScriptExit { out: "checked\n{\"wakeAgent\": false}\n" })
+        data.scripts.insert("m.sh", ScriptExit { out: "one\n" })
+        assert cron_tick(mut data).len() == 2
+        assert json_text(job_named(data, "gate")?, "last_status") == .Some("skipped")
+        assert !wants_agent("log line\n{\"wakeAgent\": false}\n") && wants_agent("{\"wakeAgent\": true}") && wants_agent("plain output")
+        data.now += 60_000
+        assert cron_tick(mut data).len() == 2
+        assert json_text(job_named(data, "m")?, "last_status") == .Some("no_change")
+        data.scripts.insert("m.sh", ScriptExit { out: "two\n" })
+        data.now += 60_000
+        let _ = cron_tick(mut data)
+        let sent = data.sent
+        assert data.prompts.len() == 2
+        assert sent.len() == 2 && sent[0].contains("INITIAL SNAPSHOT") && sent[1].contains("CHANGE DETECTED") && sent[1].contains("- one\n+ two")
+    }
+}
+
+/// A time in November or December 2026, in UTC. November 27 is a Friday.
+priv fn on_day(month: u64, day: u64, hour: u64, minute: u64) -> i64 {
+    // 2026-11-01T00:00:00Z
+    let days: u64 = if month == 12 { day + 29 } else { day - 1 }
+    1_793_491_200_000i64 + ((days * 1440 + hour * 60 + minute) * 60_000).to_i64()
+}
+
+test "cron expressions match the minutes standard cron fires in, and find the next one" {
+    let zone = time.TimeZone.utc()
+    for c in [
+        ("0 17 * * *", on_day(11, 27, 17, 0), true), ("0 17 * * *", on_day(11, 27, 17, 1), false), ("*/15 * * * *", on_day(11, 27, 9, 45), true), ("*/15 * * * *", on_day(11, 27, 9, 50), false),
+        ("0 9-17/4 * * *", on_day(11, 27, 13, 0), true), ("0 9-17/4 * * *", on_day(11, 27, 15, 0), false), ("30 8 * * mon-fri", on_day(11, 27, 8, 30), true), ("30 8 * * mon-fri", on_day(11, 28, 8, 30), false),
+        ("0 0 * * 7", on_day(11, 29, 0, 0), true), ("0 0 1,15 jan,nov *", on_day(11, 15, 0, 0), true), ("0 0 1,15 jan,nov *", on_day(12, 15, 0, 0), false),
+        ("0 12 1 * fri", on_day(11, 27, 12, 0), true), ("0 12 1 * fri", on_day(12, 1, 12, 0), true), ("0 12 1 * fri", on_day(11, 26, 12, 0), false), ("@daily", on_day(11, 27, 0, 0), true),
+    ] { assert cron_matches(parse_cron(c.0)?, c.1, zone) == c.2 }
+    for bad in [("61 * * * *", "out of range"), ("* * *", "5 fields")] {
+        let said: str = try { let _ = parse_cron(bad.0)?; "parsed" } catch { Refused { why } => why }
+        assert said.contains(bad.1)
+    }
+    for c in [
+        ("0 17 * * *", on_day(11, 27, 17, 0), on_day(11, 28, 17, 0)), ("0 17 * * *", on_day(11, 27, 16, 59), on_day(11, 27, 17, 0)), ("30 8 * * mon-fri", on_day(11, 27, 9, 0), on_day(11, 30, 8, 30)),
+        // 2028-02-29T00:00:00Z
+        ("0 0 29 2 *", on_day(11, 27, 0, 0), 1_835_395_200_000i64),
+    ] { assert next_cron_time(parse_cron(c.0)?, c.1, zone)? == c.2 }
+    // Friday noon in Los Angeles fires at 17:00 the same day, and Friday 18:00 waits until Monday.
+    let weekdays = parse_cron("0 17 * * 1-5")?
+    let pacific = time.TimeZone.fixed(-28_800, "PST")
+    assert next_cron_time(weekdays, on_day(11, 27, 20, 0), pacific)? == on_day(11, 28, 1, 0)
+    assert next_cron_time(weekdays, on_day(11, 28, 2, 0), pacific)? == on_day(12, 1, 1, 0)
+    assert next_cron_time(parse_cron("*/15 * * * *")?, on_day(11, 27, 10, 7) + 30_000i64, zone)? == on_day(11, 27, 10, 15)
+}
+
+test "a job gets its skills and last report, a silent run posts nothing, and a failure goes to its own place" {
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"rich","prompt":"check items","skills":["my-skill"],"context_from":["self"],"attach_to_session":true,"deliver":"portal:chat-9","failure_deliver":"slack:D-ERR","schedule":{"kind":"interval","minutes":10}}"#)?
+        data.reply = .Some(CronResult { text: "first report", ok: true })
+        assert cron_tick(mut data) == ["rich"]
+        assert data.prompts.len() == 1 && data.prompts[0].contains("SKILL BODY HERE") && !data.prompts[0].contains("Previous Run Output")
+        assert data.sent == ["portal chat-9 first report"] && data.attached == ["portal chat-9 first report"]
+
+        data.now += 600_000
+        data.reply = .Some(CronResult { text: "[SILENT]", ok: true })
+        assert cron_tick(mut data) == ["rich"]
+        assert data.prompts[1].contains("Previous Run Output (self)") && data.prompts[1].contains("first report") && data.sent.len() == 1 && data.attached.len() == 1
+
+        data.now += 600_000
+        data.reply = .Some(CronResult { text: "boom", ok: false })
+        assert cron_tick(mut data) == ["rich"]
+        assert data.sent == ["portal chat-9 first report", "slack D-ERR boom"] && data.attached.len() == 1
+    }
+}
+
+test "a job that keeps its output to itself tells its origin once when it can't do its work" {
+    provide { CronZones.Utc, JobStore.Memory, CronFiles.Memory, CronHost.Memory } {
+        let data = scheduled(r#"{"id":"video","prompt":"check","deliver":"local","origin":{"platform":"discord","chat_id":"D1"},"schedule":{"kind":"interval","minutes":3}},{"id":"quiet","prompt":"check","deliver":"local","failure_deliver":"local","origin":{"platform":"discord","chat_id":"D1"},"schedule":{"kind":"interval","minutes":3}}"#)?
+        let told: Vec<str> = ["discord D1 I couldn't finish a scheduled check: higgsfield isn't available"]
+        for c in [("JOB_FAILED: higgsfield isn't available", 1u64, "error"), ("JOB_FAILED: higgsfield isn't available", 1u64, "error"), ("", 1u64, "ok"), ("still rendering", 1u64, "ok"), ("JOB_FAILED: higgsfield isn't available", 2u64, "error")] {
+            data.reply = .Some(cron_result(c.0, true))
+            assert cron_tick(mut data).len() == 2
+            assert data.sent.len() == c.1 && data.sent[data.sent.len() - 1] == told[0]
+            assert json_text(job_named(data, "video")?, "last_status") == .Some(c.2.clone())
+            data.now += 180_000
+        }
+    }
+}

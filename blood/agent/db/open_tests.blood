@@ -1,0 +1,9 @@
+namespace nako_agent.db
+
+test "a server that cannot migrate reports missing search triggers even when their table exists" {
+    let installed = [made_name(s) for s in SCHEMA if !s.contains("messages_ai ") && !s.contains("messages_ad ")]
+    let missing = absent_parts(SCHEMA, installed)
+    assert missing.len() == 2 && missing.contains("messages_ai") && missing.contains("messages_ad")
+    installed.append_cloned(missing)
+    assert absent_parts(SCHEMA, installed).len() == 0
+}

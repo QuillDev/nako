@@ -1,0 +1,15 @@
+namespace nako_agent.db
+
+test "chat cleanup lists settings for each thread and ignores paths outside the uploads folder" {
+    let s = made_session("two", "portal", "gone")
+    let keys = saved_keys(s, ["one", "two"], "/home")
+    for id in ["one", "two"] {
+        for key in ["session_effort:$id", "handoff_from:$id", "nako_prompt:[\"default\",\"$id\"]", "claude_account:[\"/home\",\"$id\"]", "codex_account:[\"/home\",\"$id\"]"] { assert keys.contains(key) }
+    }
+    assert keys.contains("yolo:portal:default:gone") && keys.contains("worker-origin:gone")
+    assert unique(keys).len() == keys.len()
+    let said = "[attached: /home/attachments/0a1b2c3d-only.pdf]\n[Image attached at: /home/attachments/1a1b2c3d-shared.png]\n[attached: /elsewhere/2a1b2c3d-other.pdf]\n[attached: /home/attachments/../0a1b2c3d-up.pdf]\n[attached: /home/attachments/plain.pdf]"
+    let found = attached_paths(said, "/home/attachments")
+    found.sort()
+    assert found == ["/home/attachments/0a1b2c3d-only.pdf", "/home/attachments/1a1b2c3d-shared.png"]
+}

@@ -1,0 +1,158 @@
+/// Brings an unencrypted Bitwarden export into the vault. Importing it again updates what is there.
+namespace nako_server
+
+@derive(std.Json)
+priv struct ImportWrite { json: str }
+
+@derive(std.Json)
+priv struct ImportCounts { logins_imported: i64 = 0, logins_updated: i64 = 0, passkeys_imported: i64 = 0, passkeys_updated: i64 = 0, skipped_other: i64 = 0 }
+
+@derive(std.Json)
+priv struct WardenFolder { id: Option<str>, name: Option<str> }
+
+@derive(std.Json)
+priv struct WardenUri { uri: Option<str> }
+
+@derive(std.Json)
+priv struct WardenPasskey {
+    @std.Json(rename: "credentialId") credential_id: str, @std.Json(rename: "keyValue") key_value: str, @std.Json(rename: "rpId") rp_id: str,
+    @std.Json(rename: "rpName") rp_name: Option<str>, @std.Json(rename: "userHandle") user_handle: Option<str>, @std.Json(rename: "userName") user_name: Option<str>,
+    @std.Json(rename: "userDisplayName") display_name: Option<str>, counter: Option<std.json.Value>, discoverable: Option<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct WardenLogin {
+    username: Option<str>, password: Option<str>, totp: Option<str>, uris: Option<Vec<WardenUri>>, @std.Json(rename: "fido2Credentials") passkeys: Option<Vec<WardenPasskey>>,
+}
+
+@derive(std.Json)
+priv struct WardenItem { id: Option<str>, @std.Json(rename: "folderId") folder_id: Option<str>, r#type: f64, name: Option<str>, notes: Option<str>, login: Option<WardenLogin> }
+
+@derive(std.Json)
+priv struct WardenExport { encrypted: Option<bool>, folders: Option<Vec<WardenFolder>>, items: Vec<WardenItem> }
+
+/// Reads base64 or base64url, padded or not. Empty when it is neither.
+priv fn any_base64(raw: str) -> Vec<u8> {
+    let clean = nako_agent.text.trim(raw)
+    for i in 0..clean.len() { if nako_agent.text.is_space(clean.byte(i).to_u32()) { return [] } }
+    unb64url(clean) ?? []
+}
+
+/// A credential id is a UUID, or base64 after `b64.`.
+priv fn warden_credential(raw: str) -> Vec<u8> {
+    let clean = nako_agent.text.trim(raw)
+    if clean.starts_with("b64.") { return any_base64(clean[4..]) }
+    let hex = clean.replace("-", "")
+    if clean.len() == 36 && hex.len() == 32 && clean.byte(8) == '-' && clean.byte(13) == '-' && clean.byte(18) == '-' && clean.byte(23) == '-' {
+        if (try std.enc.hex_decode_vec(hex)).ok() is .Some(bytes) { return bytes.clone() }
+    }
+    any_base64(clean)
+}
+
+/// The number at the start of the text, as parseInt reads it.
+priv fn warden_count(v: std.json.Value) -> i64 {
+    let raw = nako_agent.text.trim(v.as_str() ?? v.encode())
+    let end = std.text.skip_bytes(raw, 0, { c => c >= '0' && c <= '9' })
+    std.num.parse_i64(raw[..end]) ?? 0
+}
+
+priv fn warden_passkey(p: WardenPasskey, name: Option<str>, username: Option<str>, uris: Vec<str>) -> PasskeyWrite fails { Refused } {
+    let credential = warden_credential(p.credential_id)
+    let key = any_base64(p.key_value)
+    if credential.len() == 0 || !is_private_key(key) { fail refuse("Could not decode passkey for ${p.rp_id}") }
+    let rp = std.text.ascii_lower_str(nako_agent.text.trim(p.rp_id))
+    let origin = "https://$rp"
+    for raw in uris {
+        let page = passkey_page(raw) ?? continue
+        if rp_matches(rp, page.host) { origin = page.origin(); break }
+    }
+    let handle = any_base64(p.user_handle ?? "")
+    let user = trimmed(p.user_name)
+    let found = p.discoverable ?? std.json.Value.Null
+    PasskeyWrite {
+        name: .None, rp_id: rp.clone(), origin, account: if user.is_some() { user.clone() } else { username.clone() }, label: .Some(name.clone() ?? trimmed(p.rp_name) ?? rp.clone()),
+        credential_id: std.enc.base64_str(credential, .Standard), private_key: std.enc.base64_str(key, .Standard),
+        user_handle: if handle.len() == 0 { .None } else { .Some(std.enc.base64_str(handle, .Standard)) },
+        is_resident_credential: .Some(found.as_bool() == .Some(true) || found.as_str() == .Some("true")), sign_count: .Some(warden_count(p.counter ?? std.json.Value.Null)),
+        backup_eligibility: .None, backup_state: .None, user_name: user, user_display_name: trimmed(p.display_name),
+    }
+}
+
+priv enum ImportStep { Login(LoginDraft), Passkey(PasskeyWrite) }
+
+/// Saves one thing. True when it was there already.
+priv fn import_once(home: str, step: ImportStep) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken }
+{
+    match step {
+        .Login(d) => save_login(home, d)?.1,
+        .Passkey(p) => {
+            let next = p.clone()
+            for e in read_passkeys(home, "")? {
+                if e.key.rp_id != p.rp_id || e.key.credential_id != p.credential_id { continue }
+                next.name = .Some(e.name.clone())
+                next.sign_count = .Some(std.num.max(e.key.sign_count, p.sign_count ?? 0))
+                break
+            }
+            let _ = save_passkey(home, next)?
+            next.name.is_some()
+        }
+    }
+}
+
+priv fn import_step(home: str, step: ImportStep) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        try { return import_once(home, step)? } catch {
+            Refused { status, message } => fail Refused { status, message },
+            nako_agent.vault.BadToken { why } => fail refuse(why),
+            bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(10)),
+            _ => break,
+        }
+    }
+    std.sys.Stdio.eprintln("portal: an import couldn't write to the vault")
+    fail Refused { status: 500, message: "The vault couldn't be read or changed" }
+}
+
+priv fn import_items(home: str, export: WardenExport, mut counts: ImportCounts) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused } {
+    let folders: Map<str, str> = Map.new()
+    for f in export.folders ?? [] { if trimmed(f.id) is .Some(id) { if trimmed(f.name) is .Some(name) { folders.insert(id.clone(), name.clone()) } } }
+    for item in export.items {
+        if item.r#type != 1.0 || item.login.is_none() { counts.skipped_other += 1; continue }
+        let login = item.login ?? continue
+        let uris = clean_uris([u.uri.clone() ?? "" for u in login.uris ?? []])
+        let name = trimmed(item.name)
+        let username = trimmed(login.username)
+        let passkeys = login.passkeys ?? []
+        for p in passkeys {
+            if import_step(home, ImportStep.Passkey(warden_passkey(p, name, username, uris)?))? { counts.passkeys_updated += 1 } else { counts.passkeys_imported += 1 }
+        }
+        let notes = trimmed(item.notes)
+        if some_text(login.password).is_none() && trimmed(login.totp).is_none() && notes.is_none() && (passkeys.len() > 0 || username.is_none()) { continue }
+        let source: Option<str> = match trimmed(item.id) { .Some(id) => .Some("bw:$id"), .None => .None }
+        let draft = LoginDraft {
+            source_id: source, label: name.clone() ?? if uris.len() > 0 { uris[0].clone() } else { username.clone() ?? "" }, username: username.clone(), password: login.password.clone(),
+            totp_secret: login.totp.clone(), uris, folder: folders.lookup(item.folder_id ?? ""), notes,
+        }
+        if import_step(home, ImportStep.Login(draft))? { counts.logins_updated += 1 } else { counts.logins_imported += 1 }
+    }
+}
+
+priv fn import_bitwarden(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused }
+{
+    let raw = read_vault_body<ImportWrite>(req, [])?.json
+    if raw == "" { fail refuse(BAD_BODY) }
+    let value = std.json.decode<std.json.Value>(raw) ?? fail refuse("Invalid Bitwarden JSON export")
+    let wrong = "Unsupported Bitwarden JSON format"
+    let export = std.json.decode<WardenExport>(raw) ?? fail refuse(wrong)
+    refuse_null(value, ["encrypted"], wrong)?
+    for item in export.items {
+        for p in (item.login ?? continue).passkeys ?? [] { if p.credential_id == "" || p.key_value == "" || p.rp_id == "" { fail refuse(wrong) } }
+    }
+    if export.encrypted == .Some(true) { fail refuse("Encrypted Bitwarden exports are not supported; export as unencrypted JSON") }
+    let counts = ImportCounts {}
+    import_items(home, export, mut counts)?
+    realm.with_mutex { mut r => r.hub.broadcast(Frame.SecretsChanged) }
+    json_reply(counts)
+}

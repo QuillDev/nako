@@ -1,0 +1,72 @@
+/// The Blood runtime expects Linux even when the C library is Bionic.
+namespace nako_android
+
+extern service Libc {
+    fn syscall(number: i64, out: u64) -> i64 = "syscall";
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn close(lib: u64) -> i32 = "dlclose";
+    @indirect fn resolve(f: u64, host: u64, port: u64, hints: std.sys.CAddrInfo, out: u64) -> i32;
+    @indirect fn release(f: u64, addr: u64);
+}
+
+// Introduced in API 34. The phone starts no programs.
+@export("posix_spawn_file_actions_addchdir_np") pub fn chdir(_actions: u64, _path: u64) -> i32 { 38 }
+
+// An Intel emulator reports the emulator's machine, not the ABI running our syscalls.
+@export("uname") pub fn uname(out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Libc } {
+        if Libc.syscall(160, out) != 0 { return -1 }
+        let machine = std.ffi.MutPtr.from_raw<u8>(out + 4 * 65)
+        let arch = c"aarch64"
+        let bytes = std.ffi.Ptr.from_raw<u8>(arch.as_ptr())
+        for i in 0..8 { machine.write_at(i, bytes.read_at(i)) }
+        0
+    } }
+}
+
+// Bionic exchanges ai_canonname and ai_addr. Restore the list before returning it to libc.
+priv fn swap(addr: u64) needs { std.Unsafe } {
+    let at = addr
+    while at != 0 {
+        let p = std.ffi.MutPtr.from_raw<std.sys.CAddrInfo>(at)
+        let a = p.read()
+        let name = a.ptr_24
+        a.ptr_24 = a.ptr_32
+        a.ptr_32 = name
+        p.write(a)
+        at = a.next
+    }
+}
+@export("getaddrinfo") pub fn resolve(host: u64, port: u64, hints: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Libc } {
+        let lib = Libc.open(c"libc.so", 2)
+        if lib == 0 { return 4 }
+        defer { let _ = Libc.close(lib) }
+        let f = Libc.symbol(lib, c"getaddrinfo")
+        if f == 0 { return 4 }
+        let want = std.sys.CAddrInfo { flags: 0, family: 0, socktype: 0, protocol: 0, addrlen: 0, pad: 0, ptr_24: 0, ptr_32: 0, next: 0 }
+        if hints != 0 {
+            let a = std.ffi.Ptr.from_raw<std.sys.CAddrInfo>(hints).read()
+            want.family = a.family
+            want.socktype = a.socktype
+            want.protocol = a.protocol
+        }
+        let r = Libc.resolve(f, host, port, want, out)
+        if r == 0 { swap(std.ffi.Ptr.from_raw<u64>(out).read()) }
+        r
+    } }
+}
+@export("freeaddrinfo") pub fn free(addr: u64) {
+    provide { std.Unsafe } { provide { Libc } {
+        let lib = Libc.open(c"libc.so", 2)
+        if lib == 0 { return }
+        defer { let _ = Libc.close(lib) }
+        let f = Libc.symbol(lib, c"freeaddrinfo")
+        swap(addr)
+        if f != 0 { Libc.release(f, addr) }
+    } }
+}
+
+/// The activity unpacks the fonts and pictures from the APK, so none are built into the library.
+@export("nako_linux_asset") pub fn asset(_name: [u8], mut _into: [u8]) -> u64 { 0 }

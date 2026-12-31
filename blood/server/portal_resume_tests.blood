@@ -1,0 +1,90 @@
+namespace nako_server
+
+priv layer ResumeHistory.Examples: ResumeHistory {
+    fn last(_row: nako_agent.db.Session, rows: ResumeRows) -> Option<LastWords> fails { sql.Error } { rows.last.clone() }
+    fn changed(_row: nako_agent.db.Session, rows: ResumeRows) -> bool fails { sql.Error, nako_gateway.Refused } { rows.changed }
+    fn previous(_row: nako_agent.db.Session, rows: ResumeRows) -> i64 fails { sql.Error } { rows.previous }
+}
+
+test "resuming a Portal turn requires a matching chat, account and sender, and preserves the member role" {
+    provide { nako_gateway.AccessRows.Memory, nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for member in [false, true] {
+            let row = if member { my_topic() } else { portal_row("owner", "default", "owner", "mine") }
+            let record = portal_record(row, if member { MEMBER_ROUTE } else { "" })
+            let good = nako_gateway.parse_json(record.encode())?
+            check_saved(row, good)?
+            for (key, bad) in [("accountId", "bob"), ("chatId", "other"), ("userId", "other"), ("platform", "cli")] {
+                assert (try check_saved(row, nako_gateway.json_with(good, key, nako_gateway.json_str(bad)))).is_err()
+            }
+            let data = nako_gateway.AccessData {}
+            if member {
+                let route = nako_gateway.json_text(good, "continuation") ?? fail refuse("missing route")
+                check_resume_origin(row, route)?
+                for (key, bad) in [("account", "bob"), ("user", "owner")] {
+                    let other = nako_gateway.json_with(nako_gateway.parse_json(route)?, key, nako_gateway.json_str(bad))
+                    assert (try check_resume_origin(row, other.encode())).is_err()
+                }
+                assert !same_work_chat(row.id, portal_row("other", "bob", "member", "topic"))
+                let revoked: Option<bool> = try nako_gateway.member_chat_from(data, row.account_id, row.source, row.user_id, row.chat_id)
+                assert revoked.is_none()
+                data.values.insert("portal:role:ann", "user")
+            }
+            let team = nako_gateway.member_chat_from(data, row.account_id, row.source, row.user_id, row.chat_id)?
+            let turn = portal_turn(row.id, "m", team)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some("count the boxes") })?
+            let job = only_reply(mut turn)?
+            assert job.context.coworker == member && reply_text(job).contains("count the boxes") && turn.take_jobs().len() == 0
+        }
+    }
+}
+
+test "a cut-off turn of a member without the team workspace goes on, but not on old messages once their connected accounts changed" {
+    provide { ResumeHistory.Examples } {
+        let row = my_topic()
+        let config = nako_gateway.Config { root: .Null }
+        let fresh = LastWords { id: 3, role: "user", sender_type: .Some("user"), sender_id: .Some("member") }
+        let partial = LastWords { id: 2, role: "assistant", sender_type: .None, sender_id: .None }
+        let saved = nako_gateway.portal_scope(config, "ann", false, nako_gateway.WorkAccounts.none())
+        let linked = nako_gateway.WorkAccounts { github: .Some("3b589d2d-d601-4d78-a48b-1a07af6750b6"), ..nako_gateway.WorkAccounts.none() }
+        let changed = saved != nako_gateway.portal_scope(config, "ann", false, linked)
+        assert resume_message(row, ResumeRows { last: .Some(partial.clone()), previous: 1 })? == 1
+        assert resume_message(row, ResumeRows { last: .Some(partial), previous: 1, changed })? == 0
+        assert resume_message(row, ResumeRows { last: .Some(fresh), previous: 1, changed })? == 3
+    }
+}
+
+test "a resumed model call sees its own pending work once and never the private worker brief" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        for member in [false, true] {
+            let row = if member { my_topic() } else { portal_row("owner", "default", "owner", "topic") }
+            let note = nako_agent.tools.JobNotice { session: row.id.clone(), job: "proc_1", platform: "portal", chat_id: "topic", turn: "k", text: "The crate ended." }
+            let turn = portal_turn(row.id, "m", member)
+            let _ = nako_agent.turn.TurnStore.append(mut turn.saved, nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some("count the boxes") })?
+            let record = portal_record(row, if member { MEMBER_ROUTE } else { "" })
+            assert nako_gateway.json_text(record, "continuation").is_some() == member
+            if member {
+                assert (try owner_notice(row, note)).is_err()
+                let command = MemberWork { session: row.id.clone(), job: row.id.clone(), text: note.text.clone(), route: MEMBER_ROUTE, sender: nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) } }
+                let findings = worker_report("worker", MEMBER_ROUTE, "Seven boxes.") ?? fail refuse("no report")
+                let brief = MemberWork { private: true, session: "worker", text: "look again", ..command.clone() }
+                let waiting: Vec<MemberWork> = [command, findings, brief]
+                for w in take_member_work(mut waiting) {
+                    let message = if w.private { waiting_work(portal_row("worker", "ann", "member", "worker:one"), w) } else { waiting_work(row, w) }
+                    let saved = nako_agent.turn.TurnStore.append(mut turn.saved, message)?
+                    assert saved.display_kind == .Some(nako_agent.turn.HANDOFF_HIDDEN)
+                }
+                assert take_member_work(mut waiting).len() == 0
+                let worker = portal_turn("worker", "m", true)
+                worker.saved = turn.saved.clone()
+                let counting = only_reply(mut worker)?
+                assert counting.context.coworker && reply_text(counting).contains("look again")
+            } else {
+                let saved = nako_agent.turn.TurnStore.append(mut turn.saved, owner_notice(row, note)?)?
+                assert saved.display_kind.is_none()
+            }
+            let said = reply_text(only_reply(mut turn)?)
+            assert said.contains("count the boxes") && said.split("The crate ended.").len() == 2
+            assert said.contains("Seven boxes.") == member && !said.contains("look again")
+        }
+    }
+}

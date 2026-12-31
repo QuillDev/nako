@@ -1,0 +1,83 @@
+namespace nako_gateway
+
+priv fn judged_by(data: AccessData, c: Config, chat: str, session: Option<nako_agent.db.Session>, standard: Vec<nako_agent.model.Route>) -> str needs { AccessRows } fails { sql.Error, Refused } {
+    let id = match session { .Some(row) => row.id.clone(), .None => "" }
+    let pick = judge_pick_from(data, c, "slack_judge_preset:default", "slack", chat, id, session, channel_pin(c, chat))?
+    let chosen: Vec<nako_agent.model.Route> = if pick.model == "" { [] } else { [sample_route(pick.provider, pick.model)] }
+    let routes = eligible_judges(c, move chosen, standard)
+    if routes.len() == 0 { return "none" }
+    let out = ["${r.provider}/${r.model}" for r in routes]
+    "${std.text.join(out, ",")} ${pick.effort}"
+}
+
+test "the judge runs on its own preset, else on the chat's or channel's model, and never through a subscription's proxy" {
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        data.values.insert("portal:model_presets", TEAM_PRESETS.clone())
+        let c = config_from(data)?
+        c.root = json_with(c.root, "slack", json_with(c.slack(), "channel_models", parse_json(r#"{"C1":{"provider":"openai","model":"channel-model","effort":"high"}}"#)?))
+        let chat = mate_chat(c, "C1")
+        let row = sample_row("UMATE", chat, "thread")
+        let standard: Vec<nako_agent.model.Route> = [sample_route("openai", "private-model")]
+        assert judged_by(data, c, chat, .None, standard)? == "openai/channel-model,openai/private-model high"
+        assert judged_by(data, c, chat, .Some(row.clone()), standard)? == "openai/channel-model,openai/private-model high"
+        row.provider = .Some("openrouter")
+        row.model = .Some("own-model")
+        assert judged_by(data, c, chat, .Some(row.clone()), standard)? == "openrouter/own-model,openai/private-model "
+        data.values.insert("slack_judge_preset:default", "tp")
+        assert judged_by(data, c, chat, .Some(row.clone()), standard)? == "openai/team-model,openai/private-model low"
+        data.values.insert("slack_judge_preset:default", "gone")
+        assert judged_by(data, c, chat, .Some(row.clone()), standard)? == "openrouter/own-model,openai/private-model "
+        assert (judged_by(data, c, "C1:other", .Some(row.clone()), standard) ?? "refused") == "refused"
+        row.user_id = .Some("member")
+        assert (judged_by(data, c, chat, .Some(row.clone()), standard) ?? "refused") == "refused"
+        let codex = sample_route("openai-codex", "m")
+        assert judge_may_use(c, codex) && !judge_may_use(c, nako_agent.model.Route { problem: "no login", ..codex.clone() })
+        c.root = json_with(c.root, "model", parse_json(r#"{"provider":"openai-codex","default":"m","base_url":"https://proxy.example.test"}"#)?)
+        assert judged_by(data, c, "C9:x", .None, [codex])? == "none"
+    }
+}
+
+test "nothing configured means no judge, and a person without access is refused before a model is picked or called" {
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        let config = config_from(data)?
+        let chat = mate_chat(config, "C1")
+        let book = SlackLedger { data: data.clone() }
+        for c in [("UMATE", chat.clone(), true), ("UOTHER", "C1:team:UOTHER", false), ("UOTHER", chat.replace("UMATE", "UOTHER"), false)] {
+            let m = SlackMessage { kind: "message", channel: "C1", channel_type: "channel", user: c.0.clone(), text: "hi", ts: "1.1", thread: .None, parent_user: "", files: [] }
+            let facts = SlackFacts { user: c.0.clone(), channel: "C1", person: .None, member: true, channel_type: "channel" }
+            let plan = SlackPlan { id: "p", m, chat: c.1.clone(), kind: "channel", said: "hi", text: "hi", owner: false, command: false, direct: false, sheets: false, joins: "", facts, event: work_event(c.0, "C1") }
+            let allowed = try { check_plan(book, plan)?; true } catch { Refused { .. } => false, e => fail e }
+            assert allowed == c.2
+        }
+        assert judged_by(data, config, "C1:team:UOTHER", .None, [sample_route("openai", "private-model")])? == "openai/private-model "
+        assert judged_by(data, read_config("{}")?, "C1:team:UOTHER", .None, [])? == "none"
+    }
+}
+
+test "only RESPOND or SKIP alone on the first line is a verdict" {
+    let yes = read_verdict(" respond \nasks for\nthe count ") ?? SlackVerdict { respond: false, reason: "" }
+    assert yes.respond && yes.reason == "asks for the count"
+    assert read_verdict("SKIP") is .Some(no) && !no.respond && no.reason == ""
+    for text in ["", "RESPOND: yes", "maybe\nRESPOND"] { assert read_verdict(text) is .None }
+}
+
+priv fn judge_with(answers: Vec<ReplyAttempt>, left: u64) -> ModelSaid {
+    model_attempts(sample_work().model.routes, { i => i < left }, { _, i => answers[i].clone() }, { _ => false }, { _ => false })
+}
+
+test "the judge sees the rules and the message, access is checked before every call, and its tokens are counted" {
+    let asked = judge_request(sample_work().model, "s", "slack", "JUDGE", "ASKED")
+    assert asked.session == "s" && asked.system == "JUDGE" && asked.tools.len() == 0 && asked.max_tokens == Option<i64>.Some(2048)
+    assert asked.messages[0].content.plain() == "ASKED"
+    let yes = ReplyAttempt { used: [nako_agent.model.TokenUse { input: 7, output: 1 }], ..said_attempt("RESPOND\nasks") }
+    let good = judge_with([failed_attempt(.Http, false), yes.clone()], 2)
+    assert read_verdict(good.text ?? "") is .Some(v) && v.respond && v.reason == "asks"
+    assert good.used.len() == 1 && good.used[0].model == "two" && good.used[0].tokens.input == 7
+    let lost = judge_with([failed_attempt(.Http, false), yes.clone()], 1)
+    assert lost.text.is_none() && lost.used.len() == 0
+    let blocked = judge_with([yes], 0)
+    assert blocked.text.is_none() && blocked.used.len() == 0
+    assert read_verdict(judge_with([said_attempt("not sure")], 1).text ?? "").is_none()
+}

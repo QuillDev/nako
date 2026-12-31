@@ -1,0 +1,16 @@
+/// Which idle temporary chats are safe to delete on a home another server shares.
+namespace nako_server
+
+test "an idle temporary chat another server holds, or used since the list was read, is kept" {
+    for server in ["me", ""] { assert idle_action(server, false, true) is .Keep }
+    let idle = nako_agent.db.Session { temporary: 1, last_activity_at: .Some(100.0), ..example_session("id", "portal", "chat") }
+    assert still_idle(idle, 3700.0)
+    assert !still_idle(nako_agent.db.Session { last_activity_at: .Some(90100.0), ..idle.clone() }, 3700.0)
+    assert !still_idle(nako_agent.db.Session { pinned: 1, ..idle.clone() }, 3700.0)
+    assert !still_idle(nako_agent.db.Session { snoozed_until: .Some(90160.0), ..idle.clone() }, 3700.0)
+}
+
+test "an idle temporary chat that is running a turn is kept until the turn is over" {
+    for server in ["me", ""] { assert idle_action(server, true, false) is .Keep }
+    assert idle_action("me", false, false) is .Claim && idle_action("", false, false) is .Delete
+}

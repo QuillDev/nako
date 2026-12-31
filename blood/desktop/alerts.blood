@@ -1,0 +1,15 @@
+namespace nako_desktop
+
+/// `session` is the chat a click opens, or empty for a test alert.
+pub struct Alert { pub session: str, pub title: str, pub body: str }
+
+/// A click opens the chat named by the key. A test alert has no key.
+pub fn answer_alerts(asks: std.sync.Channel<Alert>, news: std.sync.Channel<News>) needs { nako.native.Mobile, std.sys.Process } {
+    nako.native.answer_alerts("Nako", asks, { alert => nako.native.Alert { key: alert.session.clone(), title: alert.title.clone(), body: alert.body.clone() } }) { move result =>
+        let _ = news.send(match move result {
+            .Clicked { key, token } => News.AlertClicked { session: key, token },
+            .Failed => News.AlertFailed,
+            .Shown => News.AlertShown,
+        })
+    }
+}

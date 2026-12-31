@@ -1,0 +1,10 @@
+namespace nako_agent.model
+
+test "a shared chat's Claude can't touch files, and nothing that acts on this machine answers one" {
+    let claude = Route { claude: .Some(ClaudePlan { home: "/h", logins: [ClaudeLogin { source: "s" }] }), ..stuck("claude-subscription", "m", "") }
+    let agy = Route { agy: .Some(AgyPlan { command: "agy", home: "/h" }), ..stuck("antigravity", "m", "") }
+    let shared = shareable_routes([claude.clone(), agy, stuck("openai", "m", "no key")])
+    assert shared.len() == 1 && shared[0].claude is .Some(plan) && plan.locked
+    // The owner's own chat keeps the normal one.
+    assert claude.claude is .Some(own) && !own.locked
+}

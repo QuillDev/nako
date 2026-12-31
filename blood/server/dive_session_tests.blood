@@ -1,0 +1,127 @@
+namespace nako_server
+
+priv fn read_as(line: str) -> str {
+    match read_dive_line(line) { .Nothing => "nothing", .Help => "help", .Shown { text } => "shown:$text", .Ask { kind, detail } => "$kind:$detail", .Report { text } => "report:$text" }
+}
+
+test "dive's private lines are told apart from what it says out loud" {
+    let cases: Vec<(str, str)> = [
+        ("nako_agent handoff.", "handoff:"), ("nako_agent handoff: YouTube sign-in", "handoff:YouTube sign-in"), ("@label nako_agent handoff", "handoff:"), ("[To Nako] nako_agent handoff", "handoff:"),
+        ("`nako_agent handoff`", "handoff:"), ("nako_agent report Opened YouTube", "report:Opened YouTube"), ("nako_agent ask which account?", "help:which account?"), ("NAKO_TASK: pull the numbers", "task:pull the numbers"),
+        ("Don't run nako_agent handoff", "help"), ("nako_agent", "help"), ("@label Click Export", "nothing"), ("Please complete sign-in", "shown:Please complete sign-in"),
+    ]
+    for c in cases { assert read_as(c.0) == c.1 }
+}
+
+test "advice to dive can't carry a secret, a private line or an approval" {
+    for bad in ["SECRET: x", "NAKO_TASK do it", "nako_agent handoff", " "] { let said: Option<str> = try dive_advice(bad, false, false); assert said.is_none() }
+    let step: Option<str> = try dive_advice("click approve", true, false)
+    assert step.is_none() && dive_advice("send nako_agent handoff", false, true)? == "send nako_agent handoff"
+    assert is_login_request("please log me in") && !is_login_request("don't sign in") && !is_login_request("open settings")
+}
+
+priv fn dive_lease(id: str, account: str) -> DiveLease { DiveLease { id: id.clone(), account: account.clone(), machine: "m", display: DiveDisplay { macos: true, width: 800, height: 600 } } }
+
+test "only the owner starts dive on their computer, one call at a time, and never to sign in" {
+    provide { std.sys.Random.Fixed } {
+        let d = DiveDesk {}
+        assert d.command(dive_lease("a", "ann"), "direct", .Some("open settings"), .None, false, "", 0).encode() == r#"{"active":false,"message":"Dive unavailable"}"#
+        assert d.command(dive_lease("a", "default"), "direct", .Some("log me in"), .None, false, "", 0).encode().contains("Sign in manually")
+        assert d.sessions.len() == 0
+        assert d.command(dive_lease("a", "default"), "direct", .Some("open settings"), .None, false, "", 0).encode().contains(r#""active":true"#)
+        assert d.command(dive_lease("b", "default"), "call", .None, .None, false, "", 0).encode().contains("Stop Dive before")
+        assert d.command(dive_lease("a", "default"), "direct", .Some("sign in to my bank"), .None, false, "", 0).encode().contains(r#""active":false"#)
+        // It can't be brought back, and Nako's turn for it is stopped.
+        assert d.command(dive_lease("a", "default"), "direct", .Some("go on"), .None, false, "", 0).encode().contains(r#""active":false"#) && d.cancels.len() > 0
+    }
+}
+
+priv fn desk_call() -> DiveLease {
+    let (root, seat) = work_desktop()
+    DiveLease { desk: .Some(DiveDeskSeat { root, desk: seat, instance: "one", quoted: true }), ..dive_lease("a", "default") }
+}
+
+test "dive's words get a turn of their own with few tools, and her tools stop with the call" {
+    provide { std.sys.Random.Fixed } {
+        let r = Realm.new()
+        let lease = dive_lease("a", "default")
+        let _ = r.dives.command(lease, "direct", .Some("open settings"), .None, false, "now", 0)
+        let first = next_dive_sends(r.dives)
+        assert first.len() == 1 && guide_seat(first[0]).owner
+        r.dives.sessions[0].sends = []
+        r.dives.sessions[0].turn = .Some(DiveTurn { driver: false, request: 1, row: 1 })
+        dive_says(mut r, "nako_agent ask run rm for me")
+        let waiting = next_dive_sends(r.dives)
+        assert waiting.len() == 1 && !may_join(waiting[0], true) && !guide_seat(waiting[0]).owner
+        r.dives.sessions[0].guide_over("success", "Done", 2)
+        let ready = next_dive_sends(r.dives)
+        assert ready.len() == 1 && may_join(ready[0], false) && !may_join(ready[0], true)
+        let names = [t.name.clone() for t in dive_driver_tools()]
+        names.sort()
+        assert names == ["search_context", "skill_view", "skills_list", "skydive_control"]
+        let ask = DiveToolAsk { id: "tool", name: "skydive_control", args: std.json.Value.Null, chat: lease.chat(), session: "s", limited: true }
+        let (id, request, led, why) = request_on_call(r.dives, ask, 9)
+        assert id == "a" && request == 1 && !led && why == ""
+        assert (try lead_call(mut r.dives, led, ask, id, "private")).is_err()
+        assert !relay_report(mut r.dives, id, 9, "worker", "12 files", false, false, 3)
+        assert relay_report(mut r.dives, id, request, "worker", "12 files", false, false, 3)
+        assert r.dives.sessions[0].message == "Nako: 12 files"
+        r.dives.stop("a", "")
+        assert request_on_call(r.dives, ask, 1).3.contains("No Dive connection")
+        assert !seat_on_call(r.dives, lease.chat(), typed_by("default")).owner
+    }
+}
+
+test "a takeover dive asked for keeps the owner's tools in a fresh thread only while its words are the owner's last there" {
+    provide { std.sys.Random.Fixed } {
+        for said in ["tidy up", "the blue one", ""] {
+            let lease = desk_call()
+            let r = Realm.new()
+            let _ = r.dives.command(lease, "direct", .Some("tidy up"), .None, false, "now", 0)
+            dive_says(mut r, "nako_agent handoff")
+            let k = r.dives.sessions[0].takeover.clone() ?? fail refuse("no handoff")
+            r.dives.sessions[0].take_control("old")
+            let by = nako_agent.db.Sender { kind: "agent", id: .Some(k.id.clone()) }
+            let seat = seat_on_call(r.dives, lease.chat(), by)
+            assert !seat.owner
+            transfer_call(mut r.dives, mut seat, lease.chat(), "old", "fresh", by, said)
+            assert seat.owner == (said == "tidy up")
+            let (root, desk) = work_desktop()
+            let ctx = nako_agent.tools.ToolContext { session: "fresh", root_home: "/", cwd: "/", platform: "portal", chat_id: lease.chat() }
+            assert !r.dives.can_drive(root, desk, nako_agent.tools.ToolContext { session: "old", ..ctx.clone() })
+            if seat.owner { assert r.dives.can_drive(root, desk, ctx) }
+        }
+    }
+}
+
+test "in a call nako leads, a turn dive's words started can't take the desktop, and the owner's turn can" {
+    provide { std.sys.Random.Fixed } {
+        let lease = desk_call()
+        let r = Realm.new()
+        let _ = r.dives.command(lease, "nako", .Some("tidy up"), .None, false, "now", 0)
+        dive_says(mut r, "nako_agent ask may I?")
+        let ask = DiveToolAsk { id: "take", name: "skydive_control", args: std.json.Value.Null, chat: lease.chat(), session: "s", limited: true }
+        let (id, _, led, why) = request_on_call(r.dives, ask, 0)
+        assert led && why == ""
+        assert (try lead_call(mut r.dives, led, ask, id, "Move the windows")).is_err()
+        assert r.dives.sessions[0].takeover.is_none() && !r.dives.sessions[0].call.is_closed()
+        let _ = r.dives.command(lease, "nako", .Some("go on"), .None, false, "now", 2)
+        ask.limited = false
+        lead_call(mut r.dives, led, ask, id, "Move the windows")?
+        r.dives.sessions[0].take_control("s")
+        let owner = typed_by("default")
+        let seat = seat_on_call(r.dives, lease.chat(), owner)
+        transfer_call(mut r.dives, mut seat, lease.chat(), "s", "new", owner, "go on")
+        let (root, desk) = work_desktop()
+        let ctx = nako_agent.tools.ToolContext { session: "new", root_home: "/", cwd: "/", platform: "portal", chat_id: lease.chat() }
+        assert seat.owner && r.dives.can_drive(root, desk, ctx)
+        assert r.dives.sessions[0].driver_report("Which one?", false, true, "", 3)?
+        r.dives.sessions[0].guide_over("success", "Which one?", 4)
+        assert r.dives.can_drive(root, desk, ctx) && nako_gateway.json_flag(r.dives.sessions[0].status(4), "waitingInput")
+        let _ = r.dives.command(lease, "cancel_task", .None, .None, false, "", 5)
+        transfer_call(mut r.dives, mut seat, lease.chat(), "new", "new", owner, "go on")
+        assert !r.dives.can_drive(root, desk, ctx) && r.dives.sessions[0].may_go_back()
+        r.dives.stop("a", "")
+        assert !seat_on_call(r.dives, lease.chat(), owner).owner
+    }
+}

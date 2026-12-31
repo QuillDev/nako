@@ -1,0 +1,189 @@
+namespace nako_gateway
+
+priv fn tool_session(id: str, source: str, chat: str, user: str) -> nako_agent.db.Session {
+    nako_agent.db.Session { user_id: .Some(user.clone()), ..chat_row(id, source, chat) }
+}
+
+priv fn host_up() -> HostUp { HostUp { slack: true, discord: true, slack_account: "UOWNER", discord_account: "99999999999999999", home: "/home" } }
+
+priv fn host_ctx(platform: str) -> nako_agent.tools.ToolContext {
+    nako_agent.tools.ToolContext { session: "s", root_home: "/home", cwd: "/", platform: platform.clone(), chat_id: "mine", turn: "k" }
+}
+
+priv fn ask_send(ctx: nako_agent.tools.ToolContext, target: str, allowed: bool) -> SendPlan fails { Refused } {
+    let _ = host_read("send_message", ctx, allowed)?
+    let args = json_object(["target", "message"], [json_str(target), json_str("hello")])
+    plan_send(args, ctx, host_up(), { _ => "" })?
+}
+
+test "a teammate's turn can send until they lose access, and a message already waiting is then held back" {
+    provide { AccessRows.Memory, nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let data = test_access()
+        let c = config_from(data)?
+        let live = sample_run(c, "UMATE", "tell C2", false)?
+        let ctx = nako_agent.tools.ToolContext { turn: live.turn.options.key.clone(), ..host_ctx("slack") }
+        let turns = SlackTurns {}
+        turns.runner.live.insert(live.session.clone(), move live)
+        assert running_plan(turns, "made-up") is .None && running_plan(SlackTurns {}, ctx.turn) is .None
+        let p = running_plan(turns, ctx.turn) ?? fail bad_origin()
+        let s = p.ask.session.clone()
+        let current = audience_from(data, c, s.source, s.chat_id, s.chat_type, s.user_id, p.ask.event)?
+        let .Post { send, .. } = ask_send(ctx, "slack:C2", same_audience(p.who, current))? else { fail bad_origin() }
+        turns.sends.push(send.clone())
+        let first = take_send(mut turns) ?? fail bad_origin()
+        assert first.chat == "C2" && take_send(mut turns) is .None
+        data.values.insert("access:default:slack-blocked", r#"["UMATE"]"#)
+        let waiting = running_plan(turns, send_turn(turns, first.id) ?? fail bad_origin()) ?? fail bad_origin()
+        let after = audience_from(data, c, s.source, s.chat_id, s.chat_type, s.user_id, p.ask.event)?
+        assert !same_audience(waiting.who, after)
+        assert (try ask_send(ctx, "slack:C2", same_audience(p.who, after))) is .Err(Refused { why }) && why == "Chat unavailable"
+    }
+}
+
+test "only the owner's own open Portal chats can send" {
+    let ctx = host_ctx("portal")
+    let mine = tool_session("s", "portal", "mine", "owner")
+    let member = nako_agent.db.Session { account_id: "ann", ..tool_session("s", "portal", "theirs", "member") }
+    let foreign = tool_session("s", "slack", "D1:guest:dm:UMATE", "UMATE")
+    let closed = nako_agent.db.Session { ended_at: .Some(5.0), ..mine.clone() }
+    for row in [Option<nako_agent.db.Session>.Some(member), .Some(foreign), .Some(closed), .None] {
+        for target in ["slack:C2", "portal:mine"] {
+            assert (try ask_send(ctx, target, portal_call(ctx, row, false))) is .Err(Refused { why }) && why == "Chat unavailable"
+        }
+    }
+    assert ask_send(ctx, "slack:C2", portal_call(ctx, .Some(mine), false))? is .Post { send, .. } && send.chat == "C2"
+}
+
+test "a scheduled job's turn can send only while it runs" {
+    let ctx = host_ctx("cron")
+    let room = CronRoom { turns: ["another"] }
+    for target in ["slack:C2", "portal:inbox"] { assert (try ask_send(ctx, target, call_allowed(ctx, .Some(running_job(room, ctx.turn)), .None, false))) is .Err(Refused { why }) && why == "Chat unavailable" }
+    room.turns.push("k")
+    assert ask_send(ctx, "slack:C2", call_allowed(ctx, .Some(running_job(room, ctx.turn)), .None, false))? is .Post { send, .. } && send.turn == "k"
+    room.turns.retain { key => key != "k" }
+    assert (try ask_send(ctx, "slack:C2", call_allowed(ctx, .Some(running_job(room, ctx.turn)), .None, false))) is .Err(_)
+}
+
+test "a finished send is handed over once, and one nobody can finish is reported as unsure" {
+    let one = HostSend { id: "a", turn: "k", from_chat: "mine", chat: "C2", thread: .None, text: "hello", blocks: [] }
+    let sends: Vec<HostSend> = [HostSend { result: .Some(json_str("posted")), ..one.clone() }, HostSend { id: "b", ..one.clone() }]
+    assert send_result(mut sends, "slack", "a", true, false) is .Done { value } && value == json_str("posted")
+    assert send_result(mut sends, "slack", "a", true, false) is .Done { value } && value.encode().contains("Couldn't confirm")
+    assert send_result(mut sends, "slack", "b", true, false) is .Wait { .. } && sends.len() == 1
+    assert send_result(mut sends, "slack", "b", false, false) is .Done { value } && value.encode().contains("Couldn't confirm")
+    assert sends.len() == 0
+}
+
+/// Whether the reply to a message in C1's thread 17.1 counts as already posted, after a tool posted to this place.
+priv fn counts_as_answer(channel: str, thread: Option<str>, ok: bool) -> bool fails { Refused } {
+    let m = slack_message(test_self(), parse_json(r#"{"type":"message","channel_type":"channel","ts":"18.1","thread_ts":"17.1","user":"UMATE","channel":"C1","text":"<@UBOT> hi"}"#)?) ?? fail Refused { why: "no message" }
+    let s = SlackState.new(test_self(), "BSELF")
+    s.runs.insert("r", SlackRun { chat: "C1:17.1:guest:team:UMATE", turn: SlackTurn { user: "UMATE", root: "17.1", threaded: true, sheets: false }, m, direct: true, started: true })
+    let send = HostSend { id: "a", turn: "k", from_chat: "C1:17.1:guest:team:UMATE", chat: channel.clone(), thread: thread.clone(), text: "x", blocks: [] }
+    let value = if ok { sent_result("slack", send, ["900.1"]) } else { tool_error("no") }
+    note_host_post(mut s, send, value)
+    s.runs.lookup("r") is .Some(run) && run.sent_here
+}
+
+test "only a real post into the same thread counts as the turn's own answer" {
+    assert counts_as_answer("C1", .Some("17.1"), true)?
+    assert !counts_as_answer("C1", .Some("55.1"), true)? && !counts_as_answer("C2", .Some("17.1"), true)? && !counts_as_answer("C1", .Some("17.1"), false)?
+}
+
+test "an edit needs a channel, words and a sender who still has access" {
+    let ctx = host_ctx("portal")
+    let mine = tool_session("s", "portal", "mine", "owner")
+    for bad in [("discord:1", "hi", "target must be"), ("slack:", "hi", "target must be"), ("slack:C1", "  ", "edit needs a message"), ("slack:C1", "see\nMEDIA:/a.png", "An edit can't add files")] {
+        let args = json_object(["action", "target", "ts", "message"], [json_str("edit"), json_str(bad.0), json_str("1.0"), json_str(bad.1)])
+        let said: str = try { match plan_edit(args, ctx)? { .Done { value } => value.encode(), _ => "queued" } } catch { Refused { why } => why }
+        assert said.contains(bad.2)
+    }
+    let removal = json_object(["action", "target", "ts"], [json_str("delete"), json_str("slack:C1"), json_str("1.0")])
+    assert (try host_read("slack_message", ctx, portal_call(ctx, .None, false))) is .Err(Refused { why }) && why == "Chat unavailable"
+    let _ = host_read("slack_message", ctx, portal_call(ctx, .Some(mine), false))?
+    assert plan_edit(removal, ctx)? is .Post { send, .. } && send.action == "delete" && send.chat == "C1" && send.ts == "1.0"
+}
+
+/// Where a message to this place would go, or why it can't.
+priv fn placed(platform: str, chat: Option<str>, account: str) -> str {
+    let send = HostSend { id: "a", turn: "k", from_chat: "mine", chat: "", thread: .None, text: "private", blocks: [] }
+    let up = HostUp { slack: true, discord: true, slack_account: account.clone(), discord_account: account.clone(), home: "/home" }
+    try { "to ${addressed(send, MessageTarget { platform: platform.clone(), chat: chat.clone(), thread: .None }, up, { key => match key { "DISCORD_HOME_CHANNEL" => "700", "SLACK_HOME_CHANNEL" => "C7", _ => "" } })?.chat}" } catch { Refused { why } => why.clone() }
+}
+
+test "an imported chat can't be sent to, and DM me never falls back to the home channel" {
+    for platform in ["discord", "slack"] {
+        assert placed(platform, .Some("legacy-0a1b"), "123") == "Cannot send to an imported chat"
+        assert placed(platform, .Some("me"), "") == "Set My account in $platform first"
+        // An empty chat is the owner's own DM, looked up when the message goes out.
+        assert placed(platform, .Some("me"), "123") == "to "
+    }
+    assert placed("discord", .None, "") == "to 700" && placed("slack", .None, "") == "to C7"
+    assert parse_discord_chat("legacy-0a1b") is .None
+}
+
+test "blocks post as one message, with the markdown as its fallback" {
+    let chart = parse_json(r#"{"type":"data_visualization","title":"orders","chart":{"type":"pie","segments":[{"label":"a","value":1}]}}"#)?
+    let send = HostSend { id: "a", turn: "k", from_chat: "mine", chat: "C1", thread: .None, text: "orders by **day**", blocks: [chart.clone()] }
+    let posts = host_posts(send, Map.new())
+    assert posts.len() == 1
+    let body = post_body(send.chat, send.thread, posts[0])
+    assert json_text(body, "channel") == .Some("C1") && json_text(body, "text") == .Some("orders by *day*")
+    assert json_get(body, "blocks") == json_list([chart])
+}
+
+test "an edit shows the new table, a later edit without one clears it, and a delete removes the message" {
+    let edit = HostSend { id: "a", turn: "k", from_chat: "mine", chat: "C1", thread: .None, action: "edit", ts: "1.0", text: "the **entry**:\n\n| account | debit |\n|---|---|\n| Cash | 100 |", blocks: [] }
+    let (update, first, _) = slack_edit(edit, Map.new())?
+    let blocks = json_get(first, "blocks")
+    assert update == "chat.update" && json_text(first, "ts") == .Some("1.0")
+    assert blocks.len() == 2 && json_text(blocks.at(1)?, "type") == .Some("table")
+    assert blocks.at(0)? == parse_json(r#"{"type":"section","text":{"type":"mrkdwn","text":"the *entry*:"}}"#)?
+    let (_, plain, _) = slack_edit(HostSend { text: "never mind, it **posted**", ..edit.clone() }, Map.new())?
+    assert json_text(plain, "text") == .Some("never mind, it *posted*") && json_get(plain, "blocks") == json_list([])
+    let (delete, gone, after) = slack_edit(HostSend { action: "delete", text: "", ..edit.clone() }, Map.new())?
+    assert delete == "chat.delete" && gone == parse_json(r#"{"channel":"C1","ts":"1.0"}"#)? && after is .None
+}
+
+test "only an open owner chat may search past chats" {
+    let mine = tool_session("s", "portal", "mine", "owner")
+    let theirs = nako_agent.db.Session { account_id: "ann", ..tool_session("s", "portal", "theirs", "member") }
+    for c in [(mine.clone(), "portal", true), (theirs, "portal", false), (mine.clone(), "slack", false), (mine, "cron", false)] {
+        let ctx = host_ctx(c.1)
+        assert (host_read("session_search", ctx, call_allowed(ctx, .None, .Some(c.0.clone()), false)) ?? false) == c.2
+    }
+}
+
+test "only the owner's own open chats and running jobs count as the owner" {
+    provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        let c = read_config(TEST_CONFIG)?
+        for user in ["UOWNER", "UMATE"] {
+            let turns = SlackTurns {}
+            let live = sample_run(c, user, "hi", false)?
+            let ctx = sample_job(mut live)?.context.clone()
+            turns.runner.live.insert(live.session.clone(), move live)
+            let teammate = !running_owner(turns, ctx.turn)
+            assert (unrestricted(ctx) && owner_source(ctx, teammate, .None)) == (user == "UOWNER")
+            assert owner_source(nako_agent.tools.ToolContext { coworker: false, ..ctx }, teammate, .None) == (user == "UOWNER")
+        }
+    }
+    let ctx = host_ctx("portal")
+    let mine = tool_session("s", "portal", "mine", "owner")
+    let theirs = nako_agent.db.Session { account_id: "ann", ..tool_session("s", "portal", "theirs", "member") }
+    assert unrestricted(ctx) && portal_call(ctx, .Some(mine.clone()), false) && owner_source(ctx, false, .Some(mine.clone()))
+    assert !owner_source(ctx, false, .Some(theirs)) && !portal_call(ctx, .None, false)
+    let cron = host_ctx("cron")
+    assert !call_allowed(cron, .None, .Some(mine.clone()), false) && owner_source(cron, false, .None)
+    for other in [
+        nako_agent.tools.ToolContext { coworker: true, ..ctx.clone() },
+        nako_agent.tools.ToolContext { own: [nako_agent.tools.ToolSpec { name: "x", description: "", schema: "{}" }], ..ctx.clone() },
+        nako_agent.tools.ToolContext { work: .Some(nako_agent.tools.WorkContext { account: "ann", scope: "s", revisions: "r" }), ..ctx.clone() },
+    ] { assert !unrestricted(other) }
+    // The owner's own logins sit beside the shared ones and take nothing away.
+    let accounts = WorkAccounts { github: .Some("g1"), ..WorkAccounts.none() }
+    let work = owner_context(read_config(TEST_CONFIG)?, "me", accounts, "7") ?? fail bad_origin()
+    let connected = nako_agent.tools.ToolContext { work: .Some(work), ..ctx.clone() }
+    assert unrestricted(connected) && nako_agent.tools.work_scope(connected) == nako_agent.tools.work_scope(ctx)
+    assert owner_context(read_config(TEST_CONFIG)?, "me", WorkAccounts.none(), "7") is .None
+    assert !portal_call(ctx, .Some(nako_agent.db.Session { ended_at: .Some(5.0), ..mine }), false)
+}

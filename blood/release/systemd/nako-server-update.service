@@ -1,0 +1,8 @@
+[Unit]
+Description=Install the newest Nako release
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=4200
+ExecStart=/usr/bin/bash %h/.local/share/nako/blood/current/scripts/install.sh

@@ -1,0 +1,52 @@
+namespace nako_server
+
+priv fn work_desktop() -> (DesktopRoot, HostedDesktop) {
+    let root = DesktopRoot { root: "/desks", service: "", prefix: "", viewer_url: "", expose: "", unexpose: "", port_base: 1, slots: 1, user_home: "/", runtime_dir: "", env: [] }
+    let desk = HostedDesktop { name: "work", kind: "wayland", instance: "one", stream_port: 7, viewer_port: 8, cdp_port: 9, owner: "", task: "", stack: "", pinned: false, viewer: "", target: "" }
+    (root, desk)
+}
+
+/// A viewer someone has open. Its connection is pretend and already gone.
+priv fn open_viewer(r: DesktopRoot, d: HostedDesktop) -> DeskViewer fails { Refused } {
+    let nonce: [u8; 16] = [0u8; 16]
+    let ws = http.WsClient.connect("127.0.0.1:8", "/control", nonce, [], .None, http.WsClientConfig {}) ?? fail refuse("no socket")
+    DeskViewer {
+        ticket: "t", name: d.name.clone(), root: r.clone(), desk_id: d.instance.clone(), folder: 1, generation: "a".repeat(32), control: DeskWire { raw: -1, ws, over: true }, video: [],
+        port: 8, sequence: 0, hidden: false, capturing: false, stream: 0, until: 1 + VIEWER_NS, over: false, paused: false, signing: "", revision: 0, told: false, instance: d.instance.clone(),
+    }
+}
+
+test "a desktop is closed to tools and viewers while nako signs in, and shared again afterwards" {
+    let (r, d) = work_desktop()
+    let v = open_viewer(r, d)?
+    assert v.pause(r, d) && !v.pause(r, d)
+    assert std.json.encode(v.state()) == r#"{"ticket":"t","revision":1}"#
+    let state = SeatPrivacy { shared: false, generation: "b", blocked: false }
+    let generation = private_generation("private\n", state, "a")?
+    state.blocked = true
+    assert held_desktop(state, "one", "one", generation) && !held_desktop(state, "two", "one", generation)
+    assert (try tools_generation(state)).is_err()
+    assert can_resume(true, .Some(.Code { code: 0 }))
+    state.blocked = false
+    assert can_share(state, generation) && !can_share(state, "other")
+    assert tools_generation(SeatPrivacy { shared: true, generation: "c", blocked: false })? == "c"
+}
+
+test "nothing is signed in when the desktop can't be made private" {
+    let state = SeatPrivacy { shared: false, generation: "b", blocked: false }
+    assert (try private_generation("", state, "a")).is_err()
+    assert (try private_generation("private\n", state, "b")).is_err()
+    state.shared = true
+    assert (try private_generation("private\n", state, "a")).is_err()
+}
+
+test "a stopped turn cannot begin sign-in but a clean hold can still give the desktop back" {
+    assert may_sign_in("a", false) && !may_sign_in("a", true) && !may_sign_in("", false)
+    assert can_resume(true, .Some(.Code { code: 0 }))
+}
+
+test "a desktop whose hold was lost stays private" {
+    let state = SeatPrivacy { shared: false, generation: "c", blocked: true }
+    assert !can_share(state, "c") && !held_desktop(state, "one", "one", "b") && (try tools_generation(state)).is_err()
+    assert !can_resume(false, .Some(.Code { code: 0 })) && !can_resume(true, .Some(.Code { code: 1 })) && !can_resume(true, .None)
+}

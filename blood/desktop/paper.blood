@@ -1,0 +1,47 @@
+namespace nako_desktop
+
+pub enum PaperDrawn {
+    /// A page as a PNG, and how many pages there are.
+    Page { png: Vec<u8>, pages: u64 },
+    Bad,
+    /// This machine can't draw PDFs.
+    NoTool,
+}
+
+pub const PAPER_SIDE: u64 = 2048
+
+/// One page as pixels, for the window.
+priv fn pixels_of(png: Vec<u8>) -> Option<nako.native.DecodedImage> {
+    let .Some(art) = (try image.decode(png, image.Caps { max_pixels: PAPER_SIDE * PAPER_SIDE })).ok() else { return .None }
+    .Some(nako.native.DecodedImage { w: art.w, h: art.h, rgba: art.pixels.clone() })
+}
+
+/// The first page, small, for a tile.
+pub fn cover_of(pdf: Vec<u8>) -> Option<nako.native.DecodedImage> needs { Place } {
+    if Place.paper(pdf, 0, 440) is .Page { png, .. } { pixels_of(png) } else { .None }
+}
+
+/// What to tell the window about the page at `at`. `pdf` is nothing when the file couldn't be read.
+pub fn paper_news(path: str, pdf: Option<Vec<u8>>, at: u64) -> News needs { Place } {
+    let .Some(bytes) = pdf else { return News.Paper { path: path.clone(), at, pages: 0, art: .None, no_tool: false } }
+    match Place.paper(bytes, at, PAPER_SIDE) {
+        .Page { png, pages } => News.Paper { path: path.clone(), at, pages, art: pixels_of(png), no_tool: false },
+        .Bad => News.Paper { path: path.clone(), at, pages: 0, art: .None, no_tool: false },
+        .NoTool => News.Paper { path: path.clone(), at, pages: 0, art: .None, no_tool: true },
+    }
+}
+
+/// Takes in a drawn page, or opens the file in the system's browser when pages can't be drawn here.
+pub fn learn_paper(mut s: State, path: str, at: u64, pages: u64, move art: Option<nako.native.DecodedImage>, no_tool: bool) {
+    let .Picture { files, at: index } = s.modal else { return }
+    if index >= files.len() || files[index].path != path || s.look.page != at { return }
+    s.look.drawing = false
+    if no_tool && files[index].session.len() > 0 {
+        s.link = .Some("${s.origin}${file_url(files[index], false)}")
+        s.modal = .None
+        return
+    }
+    if pages > 0 { s.look.pages = pages }
+    s.look.failed = art is .None
+    if move art is .Some(p) { s.look.full_px = .Some(move p); s.look.at = LookAt {} }
+}

@@ -1,0 +1,14 @@
+namespace nako_server
+
+priv fn waiting_plan() -> RestartPlan { RestartPlan { phase: "waiting", instance: .Some("one"), threads: js_object([]) } }
+
+test "a restart waits for running work, ends with a new run, and fails after five minutes without one" {
+    assert advance_plan(waiting_plan(), "one", true, 1000.0).is_none()
+    let going = advance_plan(waiting_plan(), "one", false, 1000.0) ?? fail refuse("no step")
+    assert going.phase == "restarting" && going.started == .Some(1000.0)
+    assert advance_plan(going, "one", false, 1300.0).is_none()
+    let late = advance_plan(going, "one", false, 1301.0) ?? fail refuse("no step")
+    assert late.phase == "failed" && (late.error ?? "").contains("within five minutes")
+    let over = advance_plan(going, "two", true, 1010.0) ?? fail refuse("no step")
+    assert over.phase == "done"
+}

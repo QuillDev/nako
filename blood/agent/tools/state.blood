@@ -1,0 +1,240 @@
+/// What tools remember between calls. Turns run in parallel tasks, so it all sits behind one lock.
+namespace nako_agent.tools
+
+pub struct Shell { pub cwd: str, pub env: Vec<str> }
+
+/// A background job. Its output and exit code are files, so any task can read them.
+pub struct Job {
+    pub id: str,
+    pub session: str,
+    pub command: str,
+    pub cwd: str,
+    pub pty: bool,
+    pub pid: u64,
+    pub dir: str,
+    pub root_home: str,
+    pub started_ns: u64,
+    /// Wall-clock seconds.
+    pub started_at: f64,
+    pub delivered: u64 = 0,
+    pub notify: bool = false,
+    pub killed: bool = false,
+    /// Its chat has been told that it ended.
+    pub told: bool = false,
+    pub exit_code: Option<i64> = .None,
+    pub platform: str = "",
+    pub chat_id: str = "",
+    /// The turn that started it.
+    pub turn: str = "",
+    /// Whose connected accounts it runs with, and their logins to hide from its output.
+    pub scope: str = "",
+    pub secrets: Vec<nako_agent.vault.Secret> = [],
+}
+
+/// This process's variables as KEY=VALUE. Blood can't read them from a parallel task, so they are read once at startup.
+/// The server's own settings, its token among them, stay out: commands get this list.
+pub fn host_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() { if !pair.0.starts_with("NAKO_BLOOD_") { out.push("${pair.0}=${pair.1}") } }
+    out
+}
+
+pub shareable service ToolState {
+    fn env() -> Vec<str>;
+    /// When this session last read a file, as the file's modified time then.
+    fn seen(session: str, path: str) -> Option<i64>;
+    fn mark(session: str, path: str, modified: i64);
+    fn shell(session: str) -> Option<Shell>;
+    fn set_shell(session: str, shell: Shell);
+    fn next_job() -> u64;
+    fn put_job(job: Job);
+    fn job(id: str) -> Option<Job>;
+    fn jobs() -> Vec<Job>;
+    fn todos(session: str) -> str;
+    fn set_todos(session: str, list: str);
+    /// Tools of the connected servers.
+    fn connected_specs() -> Vec<ToolSpec>;
+    /// Replaces every tool of one server.
+    fn set_connected(source: str, specs: Vec<ToolSpec>);
+    /// Asks a turn's running tools and model call to stop.
+    fn stop(turn: str);
+    fn stopped(turn: str) -> bool;
+    /// Takes back a stop, for a name that is used again. Everything it stopped must be over.
+    fn go_on(turn: str);
+    /// Cancels `call` when the turn is stopped, at once if it already is. Answers the id that `unwatch` takes.
+    fn watch(turn: str, call: std.tasks.CancelSource) -> u64;
+    /// The same, and `cancel_late` cancels it once the clock reaches `until`.
+    fn watch_until(turn: str, call: std.tasks.CancelSource, until: u64) -> u64;
+    fn cancel_late(now: u64);
+    fn unwatch(id: u64);
+    /// Notes a chat's running code, so it can be ended when its sender loses access or the server stops. Its turn may be over by then.
+    fn begin_code(session: str) -> u64;
+    fn end_code(id: u64);
+    fn code_stopped(id: u64) -> bool;
+    /// Ends what one call's code still waits for.
+    fn stop_run(id: u64);
+    fn has_code(session: str) -> bool;
+    fn stop_code(session: str);
+    fn stop_all_code();
+    /// Whether every earlier code call of the round is in line or over.
+    fn code_turn(place: CodePlace) -> bool;
+    /// Lets the call after this one get in line.
+    fn pass_code(place: CodePlace);
+    /// The call is over. The round is forgotten with its last one.
+    fn end_code_place(place: CodePlace);
+    /// How many tasks may be started on demand. One started past the machine's thread limit would wait forever, without an error.
+    fn set_spare(threads: u64);
+    /// Claims a thread for one such task, or answers false when none is left. The task gives it back when it ends.
+    fn take_thread() -> bool;
+    fn give_thread();
+}
+
+priv const NEVER: u64 = 18_446_744_073_709_551_615
+
+/// Ends calls that run past their time, until `over` is stopped. One task does it for every call, since a task per call might never get a thread.
+pub fn keep_time(over: str) needs { std.sys.Clock, ToolState } {
+    while !ToolState.stopped(over) {
+        ToolState.cancel_late(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// A running call that ends with its turn.
+priv linear struct Watched { id: u64, turn: str, until: u64, call: std.tasks.CancelSource }
+
+priv fn drop_watched(move w: Watched) {
+    let Watched { id: _, turn: _, until: _, call } = move w
+    std.tasks.CancelSource.close(move call)
+}
+
+priv linear struct Calls { count: u64, stops: Set<str>, running: Vec<Watched> }
+
+priv fn stop_calls(mut c: Calls, turn: str) {
+    let _ = c.stops.insert(turn.clone())
+    for i in 0..c.running.len() { if c.running[i].turn == turn { c.running[i].call.cancel() } }
+}
+
+priv fn cancel_calls(mut c: Calls, now: u64) {
+    for i in 0..c.running.len() { if c.running[i].until <= now { c.running[i].call.cancel() } }
+}
+
+priv fn add_call(mut c: Calls, turn: str, call: std.tasks.CancelSource, until: u64) -> u64 {
+    c.count += 1
+    if c.stops.contains(turn) { call.cancel() }
+    c.running.push_linear(Watched { id: c.count, turn: turn.clone(), until, call: call.share() })
+    c.count
+}
+
+priv fn end_call(mut c: Calls, id: u64) {
+    for i in 0..c.running.len() { if c.running[i].id == id { if move (try c.running.swap_remove(i)) is .Ok(w) { drop_watched(move w) }; return } }
+}
+
+priv struct RunningCode { id: u64, session: str, stopped: bool }
+
+priv fn mark_code(mut m: Remembered, session: Option<str>) {
+    for r in mut m.code { if session.is_none() || session == .Some(r.session.clone()) { r.stopped = true } }
+}
+
+priv fn add_code(mut m: Remembered, session: str) -> u64 {
+    m.count += 1
+    m.code.push(RunningCode { id: m.count, session: session.clone(), stopped: m.closing })
+    m.count
+}
+
+/// `passed` are the calls that are in line or over, and `ended` counts those that are over.
+priv struct CodeRound { round: str, passed: Set<u64>, ended: u64 }
+
+priv fn pass_place(mut rounds: Vec<CodeRound>, p: CodePlace, over: bool) {
+    let at = rounds.find_index({ r => r.round == p.round }) ?? { rounds.push(CodeRound { round: p.round.clone(), passed: Set.new(), ended: 0 }); rounds.len() - 1 }
+    let _ = rounds[at].passed.insert(p.place)
+    if !over { return }
+    rounds[at].ended += 1
+    if rounds[at].ended >= p.of { let _ = (try rounds.swap_remove(at)).ok() }
+}
+
+priv fn is_next(rounds: Vec<CodeRound>, p: CodePlace) -> bool {
+    if p.place == 0 { return true }
+    for r in rounds { if r.round == p.round { for i in 0..p.place { if !r.passed.contains(i) { return false } }; return true } }
+    false
+}
+
+priv linear struct Remembered {
+    spare: u64,
+    code: Vec<RunningCode>,
+    rounds: Vec<CodeRound>,
+    closing: bool,
+    calls: Calls,
+    seen: Map<str, i64>,
+    shells: Map<str, Shell>,
+    jobs: Vec<Job>,
+    count: u64,
+    todos: Map<str, str>,
+    connected: Vec<ToolSpec>,
+}
+
+priv fn store_job(mut jobs: Vec<Job>, job: Job) {
+    for held in mut jobs { if held.id == job.id { held = job.clone(); return } }
+    jobs.push(job.clone())
+}
+
+priv fn find_job(jobs: Vec<Job>, id: str) -> Option<Job> {
+    for held in jobs { if held.id == id { return .Some(held.clone()) } }
+    .None
+}
+
+priv fn todo_text(todos: Map<str, str>, session: str) -> str { todos.lookup(session) ?? "" }
+
+priv fn claim_thread(mut m: Remembered) -> bool {
+    if m.spare == 0 { return false }
+    m.spare -= 1
+    true
+}
+
+priv fn drop_memory(move all: std.sync.Mutex<Remembered>) {
+    let Remembered { spare: _, code: _, rounds: _, closing: _, calls, seen: _, shells: _, jobs: _, count: _, todos: _, connected: _ } = std.sync.Mutex.into_inner(move all)
+    let Calls { count: _, stops: _, running } = move calls
+    Vec.drain_with(move running, { move w => drop_watched(move w) })
+}
+
+pub layer ToolState.Memory(move env: Vec<str>): ToolState {
+    fn env() -> Vec<str> { env.clone() }
+    let held: std.sync.Mutex<Remembered> = std.sync.Mutex.new(Remembered { spare: 1_000, code: [], rounds: [], closing: false, calls: Calls { count: 0, stops: Set.new(), running: Vec.new_linear() }, seen: Map.new(), shells: Map.new(), jobs: [], count: 0, todos: Map.new(), connected: [] })
+    defer drop_memory(move held)
+
+    fn seen(session: str, path: str) -> Option<i64> { held.with { mut m => m.seen.lookup("$session\n$path") } }
+    fn mark(session: str, path: str, modified: i64) { held.with { mut m => m.seen.insert("$session\n$path", modified) } }
+    fn shell(session: str) -> Option<Shell> { held.with { mut m => m.shells.lookup(session) } }
+    fn set_shell(session: str, shell: Shell) { held.with { mut m => m.shells.insert(session.clone(), shell.clone()) } }
+    fn next_job() -> u64 { held.with { mut m => m.count += 1; m.count } }
+    fn put_job(job: Job) { held.with { mut m => store_job(mut m.jobs, job) } }
+    fn job(id: str) -> Option<Job> { held.with { mut m => find_job(m.jobs, id) } }
+    fn jobs() -> Vec<Job> { held.with { mut m => m.jobs.clone() } }
+    fn todos(session: str) -> str {
+        let list = ""
+        held.with { mut m => list = todo_text(m.todos, session) }
+        list
+    }
+    fn set_todos(session: str, list: str) { held.with { mut m => m.todos.insert(session.clone(), list.clone()) } }
+    fn connected_specs() -> Vec<ToolSpec> { held.with { mut m => m.connected.clone() } }
+    fn set_connected(source: str, specs: Vec<ToolSpec>) { held.with { mut m => m.connected.retain { s => s.source != source }; m.connected.append_cloned(specs) } }
+    fn stop(turn: str) { held.with { mut m => stop_calls(mut m.calls, turn) } }
+    fn go_on(turn: str) { held.with { mut m => let _ = m.calls.stops.remove(turn) } }
+    fn stopped(turn: str) -> bool { held.with { mut m => m.calls.stops.contains(turn) } }
+    fn watch(turn: str, call: std.tasks.CancelSource) -> u64 { held.with { mut m => add_call(mut m.calls, turn, call, NEVER) } }
+    fn watch_until(turn: str, call: std.tasks.CancelSource, until: u64) -> u64 { held.with { mut m => add_call(mut m.calls, turn, call, until) } }
+    fn cancel_late(now: u64) { held.with { mut m => cancel_calls(mut m.calls, now) } }
+    fn set_spare(threads: u64) { held.with { mut m => m.spare = threads } }
+    fn take_thread() -> bool { held.with { mut m => claim_thread(mut m) } }
+    fn give_thread() { held.with { mut m => m.spare += 1 } }
+    fn begin_code(session: str) -> u64 { held.with { mut m => add_code(mut m, session) } }
+    fn end_code(id: u64) { held.with { mut m => m.code.retain { r => r.id != id } } }
+    fn code_stopped(id: u64) -> bool { held.with { mut m => m.code.any({ r => r.id == id && r.stopped }) } }
+    fn stop_run(id: u64) { held.with { mut m => for r in mut m.code { if r.id == id { r.stopped = true } } } }
+    fn has_code(session: str) -> bool { held.with { mut m => m.code.any({ r => r.session == session }) } }
+    fn stop_code(session: str) { held.with { mut m => mark_code(mut m, .Some(session.clone())) } }
+    fn stop_all_code() { held.with { mut m => m.closing = true; mark_code(mut m, .None) } }
+    fn code_turn(place: CodePlace) -> bool { held.with { mut m => is_next(m.rounds, place) } }
+    fn pass_code(place: CodePlace) { held.with { mut m => pass_place(mut m.rounds, place, false) } }
+    fn end_code_place(place: CodePlace) { held.with { mut m => pass_place(mut m.rounds, place, true) } }
+    fn unwatch(id: u64) { held.with { mut m => end_call(mut m.calls, id) } }
+}

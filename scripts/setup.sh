@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-(cd agent && bun install --frozen-lockfile)
-(cd portal/server && bun install --frozen-lockfile)
-(cd portal/web && bun install --frozen-lockfile)
-(cd portal/desktop && npm ci --ignore-scripts)
+cd "$(dirname "$0")/../blood"
+git submodule update --init --checkout --recursive -- nako-native
+blood pkg fetch
+bash sqlite/fetch.sh

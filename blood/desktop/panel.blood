@@ -1,0 +1,132 @@
+/// The window beside a module's program: the app itself on a small card, with an open chat of its own.
+namespace nako_desktop
+
+/// The app's windows.
+@derive(Copy, std.Eq)
+pub enum Win { Main, Panel, Note }
+
+pub enum PanelOp {
+    /// Opens the program's own chat, or a new one that becomes it.
+    Own,
+    /// Shows the open chat in the main window.
+    Full,
+    Close,
+}
+
+/// What the main window knows of the panel.
+pub struct Panel {
+    /// The module whose panel is open, or empty.
+    pub of: str = "",
+    /// The chat to open in it next, or empty for the list.
+    pub show: Option<str> = .None,
+    /// The chat in view there.
+    pub chat: str = "",
+    pub origin: Corner = Corner { x: 0, y: 0 },
+    pub focused: bool = false,
+    /// When it was last opened and closed.
+    pub opened: u64 = 0,
+    pub left: u64 = 0,
+}
+
+/// Clicking the program takes the keyboard from the panel first, so that click must not open it again.
+pub const SAME_CLICK_NS: u64 = 600_000_000
+/// Where the panel's numbers start. One player serves both windows, and tells files apart by number.
+priv const PANEL_REVS: u64 = 1_000_000_000_000
+
+/// Whether the shared player means the panel by `id`.
+pub fn is_panels(s: State, id: u64) -> bool { !s.beside && id >= PANEL_REVS }
+
+pub fn can_here(s: State, name: str, what: str) -> bool { s.offered.any({ m => m.name == name && m.client is .Some(c) && c.can.contains(what) }) }
+
+/// Whether the window should exist, shown or not.
+pub fn has_panel(s: State) -> bool { s.programs.running.any({ n => can_here(s, n, "chat") }) }
+
+/// Whether the panel has this chat in view.
+pub fn in_panel(s: State, id: str) -> bool { id.len() > 0 && id == s.panel.chat }
+
+/// Opens it on the chat `id`, or on the list for none.
+pub fn open_panel(mut s: State, name: str, id: str) needs { std.sys.Clock } {
+    s.panel.opened = std.sys.Clock.now()
+    if s.panel.of.len() == 0 { s.panel.of = name.clone(); s.panel.focused = false }
+    s.panel.show = .Some(id.clone())
+}
+
+pub fn close_panel(mut s: State) needs { std.sys.Clock } {
+    if s.panel.of.len() == 0 { return }
+    s.panel.of = ""
+    s.panel.chat = ""
+    s.panel.focused = false
+    s.panel.left = std.sys.Clock.now()
+}
+
+pub fn click_program(mut s: State, name: str) needs { std.sys.Clock } {
+    if s.panel.of.len() > 0 { close_panel(mut s); return }
+    if !can_here(s, name, "chat") || std.sys.Clock.now() - s.panel.left < SAME_CLICK_NS { return }
+    open_panel(mut s, name, "")
+}
+
+/// Whether the open chat is the program's, or will be once it starts.
+pub fn is_own(s: State) -> bool { s.beside && (s.own_new || (s.open.len() > 0 && s.open == s.own)) }
+
+pub fn act_panel(mut s: State, op: PanelOp) -> Vec<Ask> needs { std.sys.Clock } {
+    if !(op is .Own) { return [] }
+    if s.own.len() > 0 { return act(mut s, .Pick(s.own.clone())) }
+    let asks = act(mut s, .NewChat)
+    s.own_new = true
+    asks
+}
+
+/// Keeps the panel's app on the main window's login and look. It saves nothing itself, so the saved settings stay the main window's.
+pub fn sync_panel(main: State, mut s: State) needs { std.sys.Clock } {
+    let server = if has_panel(main) { main.server.clone() } else { Server {} }
+    if s.server.turn != server.turn {
+        clear_login(mut s)
+        s.beside = true
+        s.hidden = true
+        s.revs = std.num.max(s.revs, PANEL_REVS)
+        s.part = main.part.clone()
+        s.server = server
+        s.origin = main.origin.clone()
+        s.test_tls = main.test_tls
+        s.app_version = main.app_version.clone()
+        s.screen = .Main
+        s.prefs = Prefs { side_open: true, files_open: false, alerts: false, last_chat: "", programs: Map.new(), ..main.prefs.clone() }
+    }
+    s.system_light = main.system_light
+    s.prefs.theme = main.prefs.theme.clone()
+    if s.prefs.nest_chats != main.prefs.nest_chats { s.prefs.nest_chats = main.prefs.nest_chats; s.rows = build_rows(s.chats, s.prefs.nest_chats) }
+    if main.panel.of.len() > 0 { s.panel.of = main.panel.of.clone() }
+    if s.panel.of.len() > 0 { s.own = program_here(main, s.panel.of).session }
+    let hidden = main.panel.of.len() == 0
+    if hidden && !s.hidden {
+        cancel_dictation(mut s)
+        s.menu = Menu {}
+        s.picking = false
+        let _ = act(mut s, .CloseModal)
+    }
+    s.hidden = hidden
+}
+
+/// Whether the main window does this for the panel: settings, documents and desktops need the room.
+pub fn is_for_main(s: State, msg: Msg) -> bool {
+    if msg is .OpenLink(url) { return target_of(url, s.origin) is .Some(t) && (t is .Page(_) || t is .Doc { .. }) }
+    msg is .Tab(_) || msg is .TabList || msg is .OpenDesktop { .. }
+}
+
+/// Tells programs that may use `chats` what changed since they last heard.
+pub fn tell_programs(mut s: State) {
+    if !s.started { return }
+    for name in s.programs.running.clone() {
+        if !can_here(s, name, "chats") { continue }
+        let own = program_here(s, name).session
+        let was = (s.programs.told.lookup(name) ?? Map.new()).clone()
+        let now: Map<str, str> = Map.new()
+        for c in s.chats {
+            let line = "chat ${std.json.encode(ProgramChat { id: c.id.clone(), title: c.title.clone(), status: c.status.clone(), own: c.id == own })}"
+            if was.lookup(c.id) != .Some(line.clone()) { s.programs.asks.push(.Line { name: name.clone(), text: line.clone() }) }
+            now.insert(c.id.clone(), line)
+        }
+        for id in was.keys() { if now.lookup(id) is .None { s.programs.asks.push(.Line { name: name.clone(), text: "chat ${std.json.encode(ProgramChat { id: id.clone(), title: "", status: .None, own: false })}" }) } }
+        s.programs.told.insert(name.clone(), now)
+    }
+}

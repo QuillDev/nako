@@ -1,0 +1,75 @@
+/// Large owner attachments. The two servers sharing a home can take successive pieces of the same file.
+namespace nako_server
+
+pub const UPLOAD_PIECE: u64 = 8_388_608
+priv const MAX_UPLOAD: u64 = 5_368_709_120
+
+/// Only server-issued names can refer to a file in the staging directory. Its name fixes the expected length.
+priv fn upload_size(ticket: str) -> u64 fails { Refused } {
+    let bad = refuse("Invalid upload")
+    if ticket.len() < 66 || ticket.len() > 75 || ticket.byte(64) != '.' || !is_hex64(ticket[..64]) { fail bad }
+    let size = std.num.parse_u64(ticket[65..]) ?? fail bad
+    if size == 0 || size > MAX_UPLOAD || ticket[65..] != "$size" { fail bad }
+    size
+}
+
+priv fn discard_old_uploads(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let cutoff = std.sys.Clock.wall().ns - 86_400_000_000_000
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if (try upload_size(e.name)).is_err() { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.lstat(path) ?? continue
+        if st.modified.ns < cutoff { let _ = (try std.sys.Fs.remove(path)).ok() }
+    }
+}
+
+priv fn check_piece(size: u64, at: u64, count: u64) fails { Refused } {
+    if size > MAX_UPLOAD { fail refuse("Files must be 5 GiB or smaller") }
+    if at >= size || count == 0 || count > UPLOAD_PIECE || count > size - at { fail refuse("Invalid upload range") }
+}
+
+pub fn take_piece(req: http.Request, home: str) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Refused } {
+    let dir = "$home/attaching"
+    let bad = refuse("Invalid upload")
+    let at = std.num.parse_u64(query_value(req, "at") ?? "") ?? fail bad
+    let size = std.num.parse_u64(query_value(req, "size") ?? "") ?? fail bad
+    let bytes = req.body_bytes()
+    check_piece(size, at, bytes.len())?
+    let given = query_value(req, "id") ?? ""
+    let fresh = given == ""
+    if fresh && at != 0 { fail bad }
+    let id = if fresh { "${nako_gateway.random_hex(32) ?? fail bad}.$size" } else { given.clone() }
+    if upload_size(id)? != size { fail bad }
+    try {
+        if fresh { nako_gateway.make_private_dir(dir)?; discard_old_uploads(dir) }
+        let path = "$dir/$id"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), if fresh { .ReadWriteCreateNew } else { .ReadWriteNoFollow }, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let end = std.sys.Fs.size(fd)?
+        if at == end {
+            let _ = std.sys.Fs.write_at(fd, at, bytes)?
+        } else {
+            // A lost reply can cause a retry. Never overwrite already acknowledged data.
+            let old = std.bytes.Bytes.new()
+            if at + bytes.len() != end || std.sys.Fs.read_at(fd, at, bytes.len(), mut old)? != bytes.len() || !std.bytes.eq(old.view_of(), bytes) { fail bad }
+        }
+        http.Response.text(200, id)
+    } catch {
+        std.sys.IoError { .. } => fail refuse("Couldn't save the upload"),
+        err => fail err,
+    }
+}
+
+priv fn drop_upload_links(paths: Vec<str>) needs { std.sys.Fs } {
+    for path in paths { let _ = (try std.sys.Fs.remove(path)).ok() }
+}
+
+/// Publish only complete files. A hard link never replaces an existing attachment or copies the file into RAM.
+priv fn attach_upload(home: str, ticket: str, path: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let size = upload_size(ticket)?
+    let source = "$home/attaching/$ticket"
+    let st = std.sys.Fs.lstat(source) ?? fail refuse("Upload expired. Send the file again.")
+    if st.kind != .File || st.len != size { fail refuse("Upload incomplete") }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))?
+}

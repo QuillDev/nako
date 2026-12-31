@@ -1,0 +1,26 @@
+namespace nako_server
+
+test "documents the ERP stops listing are removed, but an answer that isn't a list removes nothing" {
+    let stored: Vec<ErpStored> = [ErpStored { doc_id: "erp:a", remote_id: "a" }, ErpStored { doc_id: "erp:b", remote_id: "b" }]
+    let doc = StoredDoc { doc_id: "erp:b", remote_id: "b", name: "T", folder_path: "", parents_json: "[]", modified_time: "t", version: "1", md5_checksum: "", local_path: "", meta_json: "{}", trashed: 0 }
+    for odd in [r#"{"error":"made up"}"#, r#"{"data":null}"#, "null"] {
+        let response = nako_gateway.parse_json(odd)?
+        assert (try erp_doc_page(response)).is_err()
+    }
+    {
+        let (rows, more) = erp_doc_page(nako_gateway.parse_json(r#"{"data":[{"id":"b","title":"T","revision":1,"updatedAt":"t"}],"pageInfo":{}}"#)?)?
+        assert !more
+        assert rows.len() == 1 && erp_unchanged(doc, rows[0], "T")
+        doc.version = "0"
+        assert !erp_unchanged(doc, rows[0], "T")
+        let seen: Set<str> = Set.new()
+        for row in rows { let _ = seen.insert(cell_text(nako_gateway.json_get(row, "id"))) }
+        let gone = missing_erp(stored, seen)
+        assert gone.len() == 1 && gone[0].doc_id == "erp:a"
+    }
+}
+
+test "an ERP link names its heading as the TypeScript does" {
+    assert erp_link("https://erp.example.test", "x", "  Q4: Close & FX! ") == "https://erp.example.test/context/x#q4-close-fx"
+    assert erp_link("https://erp.example.test", "x", "é") == "https://erp.example.test/context/x"
+}

@@ -1,0 +1,74 @@
+namespace nako_desktop
+
+priv fn approval() -> Request { Request { method: "approval", id: "r1", answerable: true, params: RequestParams { choices: ["once", "deny"] } } }
+
+priv fn page_with(move requests: Vec<Request>) -> Page { Page { session: "s1", running: true, requests, ..empty_page() } }
+
+priv fn said(kind: str) -> Frame { Frame { kind: kind.clone(), session: "s1", payload: .None, status: .None, request: .None, hermes: .None } }
+
+priv fn raised() -> Frame { Frame { request: .Some(approval()), ..said("request") } }
+
+priv fn new_chat(sync: PageSync, page: Page) -> PageRead {
+    let session = created_chat("", Delivery { status: "started", session: "s1", row_id: .None }) ?? ""
+    let first = sync.read(session, page)
+    assert first.session == "s1" && first.since is .None
+    first
+}
+
+/// Only send the next page if the client asked the server for it.
+priv fn send_again(sync: PageSync, mut page: Page, read: Option<PageRead>, move requests: Vec<Request>) {
+    let .Some(r) = read else { assert false; return }
+    assert r.session == "s1"
+    assert sync.opened(mut page, page_with(move requests), r) is .None
+}
+
+test "a request raised before a new chat's page has loaded is shown once" {
+    let sync = PageSync.new()
+    let page = empty_page()
+    let first = new_chat(sync, page)
+    sync.frame(first.session, mut page, raised())
+    let next = sync.opened(mut page, page_with([]), first)
+    send_again(sync, mut page, next, [approval()])
+    assert [r.id.clone() for r in page.requests] == ["r1"]
+    sync.frame(first.session, mut page, raised())
+    assert [r.id.clone() for r in page.requests] == ["r1"]
+}
+
+test "a request the server never sent, because it didn't know this window was watching, is read" {
+    let sync = PageSync.new()
+    let page = empty_page()
+    let first = new_chat(sync, page)
+    assert sync.opened(mut page, page_with([]), first) is .None
+    let next = sync.watched(first.session, page, "s1")
+    send_again(sync, mut page, next, [approval()])
+    assert [r.id.clone() for r in page.requests] == ["r1"]
+}
+
+test "an answered request stays gone when an older page or frame still has it, and returns if the answer failed" {
+    let sync = PageSync.new()
+    let page = empty_page()
+    let first = new_chat(sync, page)
+    assert sync.opened(mut page, page_with([approval()]), first) is .None
+    let older = sync.read(first.session, page)
+    let answer = std.json.decode<std.json.Value>(sync.approve(mut page, "r1", "once")) ?? std.json.Value.Null
+    assert (answer.get("choice") ?? std.json.Value.Null).as_str() == .Some("once")
+    assert page.requests.len() == 0
+    let _ = sync.opened(mut page, page_with([approval()]), older)
+    assert page.requests.len() == 0
+    sync.frame(first.session, mut page, raised())
+    assert page.requests.len() == 0
+    let error: str = ""
+    let next = sync.not_answered(first.session, page, "r1", mut error, "made up")
+    send_again(sync, mut page, next, [approval()])
+    assert [r.id.clone() for r in page.requests] == ["r1"] && error == "made up"
+}
+
+test "a page read before a request closed elsewhere is read again" {
+    let sync = PageSync.new()
+    let page = empty_page()
+    let first = new_chat(sync, page)
+    sync.frame(first.session, mut page, Frame { id: "r1", ..said("request.closed") })
+    let next = sync.opened(mut page, page_with([approval()]), first)
+    send_again(sync, mut page, next, [])
+    assert page.requests.len() == 0
+}

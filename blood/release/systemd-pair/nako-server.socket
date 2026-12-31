@@ -1,0 +1,11 @@
+[Unit]
+Description=Nako's ports, held open for the proxy
+
+[Socket]
+ListenStream=127.0.0.1:8797
+ListenStream=127.0.0.1:8798
+Backlog=1024
+Service=nako-front.service
+
+[Install]
+WantedBy=sockets.target

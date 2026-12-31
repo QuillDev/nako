@@ -1,0 +1,47 @@
+/// Whose providers and models a Portal member can reach.
+namespace nako_agent.model
+
+priv fn asks_for(provider: str, model: str) -> ModelChange {
+    ModelChange { preset: .None, provider: .Some(provider.clone()), model: .Some(model.clone()), effort: .None, speed: .None, reset: .None }
+}
+
+priv fn signed_in(token: str, home: str) -> OwnSignIns fails { BadSignIns } {
+    OwnSignIns { codex: codex_identity(std.json.Value.parse("{\"providers\":{\"openai-codex\":{\"tokens\":{\"access_token\":\"$token\"}}}}") ?? .Null, home)? }
+}
+
+test "a member with no login of their own reaches no model, and a chat that used their own never moves to the shared one" {
+    let none = logins_from("/h/ann", OwnSignIns {})
+    assert none.len() == 0
+    for p in all_providers() {
+        assert (try need_offered([], MemberPick { provider: p.id.clone(), model: "gpt-5.5" })).ok() is .None
+    }
+    let (nothing, shares) = member_view(OwnChoice { in_chat: true }, false, [])
+    assert nothing.model == "" && shares
+    let hers = logins_from("/h/ann", signed_in("hers", "/h/ann")?)
+    assert [l.id.clone() for l in hers] == ["openai-codex"]
+    assert !member_view(OwnChoice { in_chat: true }, true, []).1
+    assert !member_view(OwnChoice { in_chat: true, personal: true }, false, []).1
+}
+
+test "members on the same provider keep their own model lists, presets and choices" {
+    // The same login in two folders names two different saved lists.
+    let ann = logins_from("/h/ann", signed_in("same", "/h/ann")?)
+    let bob = logins_from("/h/bob", signed_in("same", "/h/bob")?)
+    assert ann[0].seed != "" && catalog_key("openai-codex", ann[0].seed) != catalog_key("openai-codex", bob[0].seed)
+    assert pick_key("ann", .None) != pick_key("bob", .None) && pick_key("ann", .Some("one")) != pick_key("ann", .Some("two"))
+
+    let first = CatalogModel { id: "first", name: "F", context_window: 9, efforts: ["low"], speeds: [] }
+    let all: Vec<ModelProvider> = [provider_row("openai-codex", "ChatGPT", .None, [first, CatalogModel { id: "private", name: "P", context_window: 9, efforts: [], speeds: [] }])]
+    let presets = presets_in("[{\"id\":\"p\",\"name\":\"P\",\"pick\":{\"provider\":\"openai-codex\",\"model\":\"private\",\"effort\":\"\",\"speed\":\"\"}}]")
+    let preset = ModelChange { preset: .Some("p"), provider: .None, model: .None, effort: .None, speed: .None, reset: .None }
+    let usual = changed_pick(preset, MemberPick {}, all, presets)?
+    assert member_view(OwnChoice { in_chat: false, choice: usual.clone() }, true, all).0.model == "private"
+    assert (try changed_pick(preset, MemberPick {}, all, [])).ok() is .None
+
+    // A chat's own choice comes before the default, and one the provider doesn't offer is refused.
+    let chat = changed_pick(ModelChange { effort: .Some("low"), ..asks_for("openai-codex", "first") }, usual.clone() ?? MemberPick {}, all, [])?
+    let seen = member_view(OwnChoice { in_chat: true, choice: chat, usual: usual.clone() }, true, all).0
+    assert seen.model == "first" && seen.effort == .Some("low") && seen.overridden == .Some(true)
+    assert (try need_offered(all, MemberPick { provider: "openai-codex", model: "gone" })).ok() is .None
+    assert member_view(OwnChoice { in_chat: true, usual }, true, all).0.model == "private"
+}

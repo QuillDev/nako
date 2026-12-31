@@ -1,0 +1,150 @@
+/// Names a new Portal chat with a short model call, on the same workers as turns. The database thread owns every naming.
+namespace nako_server
+
+/// A chat being named. `key` names the model call that is out, or is "" while the first turn's reply is awaited.
+priv struct Naming {
+    /// What the model is told to do.
+    rules: str, key: str, session: nako_agent.db.Session, said: str, routes: Vec<nako_agent.model.Route>, heard: str = "", until: u64 = 0,
+    /// How the first turn ended: its text, or "" when it gave none.
+    reply: Option<str> = .None,
+    /// Whether the reply was already part of the question.
+    with_reply: bool = false,
+}
+
+priv const NAME_TIME: u64 = 30_000_000_000
+/// The name in a model's answer, or "" when it gave none.
+priv fn clean_name(raw: str) -> str {
+    let name = nako_agent.text.squash(raw)
+    while name.starts_with("\"") || name.starts_with("'") || name.starts_with("`") { name = name[1..].clone() }
+    while name.ends_with("\"") || name.ends_with("'") || name.ends_with("`") || name.ends_with(".") { name = name[..name.len() - 1].clone() }
+    name = nako_agent.text.trim(nako_agent.text.head(name, 60))
+    if std.text.upper(name) == "NONE" { "" } else { name }
+}
+
+/// Whether the first message of this chat should name it. `row` is the chat before that message.
+priv fn wants_name(row: nako_agent.db.Session, said: str) -> bool {
+    row.source == "portal" && nako_agent.db.is_owners(row.account_id) && (row.user_id ?? "owner") == "owner" && (row.title ?? "") == "" && row.message_count == 0
+        && (!said.starts_with("/") || said.starts_with("/skill:"))
+}
+
+priv fn start_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, said: str)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
+{
+    try {
+        let config = nako_gateway.get_config()?.root
+        let pick = nako_agent.model.Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
+        let routes = nako_agent.model.turn_routes(setup.reach, config, pick)?
+        let n = Naming { rules: nako_agent.prompts.prompt(config, "agent.name_chat"), key: "", session: row.clone(), said: said.clone(), routes }
+        if !nako_agent.text.is_blank(said) { let _ = jobs.send(name_job(mut n, said)) }
+        desk.with_mutex { mut d => d.names.push(n.clone()) }
+    } catch { _ => std.sys.Stdio.eprintln("agent: a new chat couldn't be named") }
+}
+
+priv fn name_job(mut n: Naming, text: str) -> nako_agent.turn.Job needs { std.sys.Clock, std.sys.Random } {
+    n.key = new_id()
+    n.heard = ""
+    n.until = std.sys.Clock.now() + NAME_TIME
+    let said = nako_agent.model.ChatMessage { role: "user", content: .Text { text: "<chat>\n${nako_agent.text.head(text, 4000)}\n</chat>" } }
+    // No session: it would touch what the provider keeps for the chat itself.
+    let request = nako_agent.model.Request { source: n.session.source.clone(), system: n.rules.clone(), messages: [said], max_tokens: .Some(1000), effort: "low" }
+    nako_agent.turn.Job { turn: n.key.clone(), step: 0, context: nako_agent.tools.ToolContext { session: "", root_home: "", cwd: "", turn: n.key.clone() }, work: .Reply { routes: n.routes.clone(), request, preset: "" } }
+}
+
+/// Asks again with the reply once there is one, and forgets the naming when there is nothing more to ask.
+priv fn go_on_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, move n: Naming) needs { std.sys.Clock, std.sys.Random } {
+    match continue_name(mut n) {
+        .Done => return,
+        .Ask { job } => { let _ = jobs.send(job.clone()) }
+        .Wait => {}
+    }
+    desk.with_mutex { mut d => d.names.push(n.clone()) }
+}
+
+priv enum NameStep { Done, Wait, Ask { job: nako_agent.turn.Job } }
+
+priv fn continue_name(mut n: Naming) -> NameStep needs { std.sys.Clock, std.sys.Random } {
+    if n.key != "" || n.reply.is_none() { return .Wait }
+    if n.reply == .Some("") || n.with_reply { return .Done }
+    n.with_reply = true
+    let text = "${n.said}\n\n[Nako's reply]\n${n.reply ?? ""}"
+    .Ask { job: name_job(mut n, text) }
+}
+
+priv fn take_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, wanted: |Naming| -> bool) -> Option<Naming> {
+    desk.with_mutex { mut d => take_name(mut d.names, wanted) }
+}
+
+priv fn take_name(mut names: Vec<Naming>, wanted: |Naming| -> bool) -> Option<Naming> {
+    let i = names.find_index(wanted) ?? return .None
+    (try names.remove(i)).ok()
+}
+
+/// Two accounts can have a chat with the same id.
+priv fn names_chat(n: Naming, account: str, chat: str) -> bool { chat != "" && nako_agent.db.key_account(n.session.account_id) == nako_agent.db.key_account(account) && (n.session.chat_id ?? "") == chat }
+
+/// The chat's first turn ended with this text, or with "" when it gave no answer. Every way a turn can end must come here,
+/// or a later reply would be taken for the first.
+priv fn name_from_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, account: str, chat: str, text: str) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(n) = desk.with_mutex({ mut d => for_reply(mut d.names, account, chat, text) }) else { return }
+    go_on_naming(desk, jobs, move n)
+}
+
+priv fn for_reply(mut names: Vec<Naming>, account: str, chat: str, text: str) -> Option<Naming> {
+    let n = take_name(mut names, { n => names_chat(n, account, chat) && n.reply is .None }) ?? return .None
+    n.reply = .Some(text.clone())
+    .Some(n)
+}
+
+/// Takes news of a naming call. False when it is about something else.
+priv fn hear_name(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, item: nako_agent.turn.News) -> bool
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(n) = take_naming(desk, { n => n.key == item.turn }) else { return false }
+    try {
+        match item.what {
+            .Event { route, event: .Text { text } } => n.heard.push(text),
+            .Event { route, event: .Usage { usage } } => nako_agent.db.record_usage(nako_agent.db.Usage {
+                session_id: n.session.id.clone(), model: n.routes[route].model.clone(), provider: n.routes[route].provider.clone(), input: usage.input, output: usage.output,
+                cache_read: usage.cache_read, cache_write: usage.cache_write ?? 0, reasoning: usage.reasoning ?? 0, cacheable: false,
+            })?,
+            .ReplyEnded { error: .Some(e) } => { std.sys.Stdio.eprintln("agent: a new chat couldn't be named: ${e.message}"); return true }
+            .ReplyEnded { .. } => {
+                let name = clean_name(n.heard)
+                if name != "" {
+                    nako_agent.db.name_chat(n.session, name)?
+                    desk.with_mutex { mut d => d.news.push(AgentEvent.SessionsChanged) }
+                    return true
+                }
+                n.key = ""
+            }
+            _ => {}
+        }
+        go_on_naming(desk, jobs, move n)
+    } catch { err => std.sys.Stdio.eprintln("agent: a new chat couldn't be named because the database failed: ${std.text.show(err)}") }
+    true
+}
+
+/// Ends naming calls that took too long.
+priv fn end_late_names(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    let now = std.sys.Clock.now()
+    while take_naming(desk, { n => n.key != "" && now >= n.until }) is .Some(n) { nako_agent.tools.ToolState.stop(n.key) }
+}
+
+/// Stops naming one chat.
+priv fn stop_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, row: nako_agent.db.Session) needs { nako_agent.tools.ToolState } {
+    let keys = desk.with_mutex { mut d => drop_names(mut d.names, .Some(row.clone())) }
+    for key in keys { nako_agent.tools.ToolState.stop(key) }
+}
+
+priv fn stop_all_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { nako_agent.tools.ToolState } {
+    let keys = desk.with_mutex { mut d => drop_names(mut d.names, .None) }
+    for key in keys { nako_agent.tools.ToolState.stop(key) }
+}
+
+priv fn drop_names(mut names: Vec<Naming>, target: Option<nako_agent.db.Session>) -> Vec<str> {
+    let keys: Vec<str> = []
+    while take_name(mut names, { n => match target { .Some(row) => names_chat(n, row.account_id, row.chat_id ?? ""), .None => true } }) is .Some(n) {
+        if n.key != "" { keys.push(n.key.clone()) }
+    }
+    keys
+}

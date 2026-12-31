@@ -1,0 +1,76 @@
+/// The `message_log` tool: what was seen and done on Slack and Discord, read from the saved log.
+namespace nako_gateway
+
+@derive(sql.Row)
+priv struct FullLogRow {
+    id: i64, at: f64, platform: str, kind: str, channel: str, message_id: Option<str>, thread_id: Option<str>, user_id: Option<str>, user_name: Option<str>,
+    text: Option<str>, detail: Option<str>, reason: Option<str>, target_id: Option<str>, session_id: Option<str>, backfilled: i64,
+}
+
+priv const LOG_FIELDS: str = "id, at, platform, kind, channel, message_id, thread_id, user_id, user_name, text, detail, reason, target_id, session_id, backfilled"
+
+/// What a lookup found. `Slack` means the log has nothing at all for this place, so Slack's own history may be read instead of `empty`.
+pub enum LogAnswer { Rows { value: std.json.Value }, Slack { channel: str, thread: Option<str>, limit: u64, empty: std.json.Value } }
+
+/// A row as the model reads it: no empty fields, and long text cut to its head and tail.
+priv fn readable_row(r: FullLogRow) -> std.json.Value {
+    let names: Vec<str> = ["id", "at", "platform", "kind", "channel"]
+    let values: Vec<std.json.Value> = [std.json.Value.from_i64(r.id), json_number(r.at), json_str(r.platform), json_str(r.kind), json_str(r.channel)]
+    let text: Option<str> = match r.text { .Some(t) => .Some(nako_agent.tools.head_tail(t, 4000, "")), .None => .None }
+    let rest: Vec<(str, Option<str>)> = [
+        ("message_id", r.message_id.clone()), ("thread_id", r.thread_id.clone()), ("user_id", r.user_id.clone()), ("user_name", r.user_name.clone()), ("text", text),
+        ("detail", r.detail.clone()), ("reason", r.reason.clone()), ("target_id", r.target_id.clone()), ("session_id", r.session_id.clone()),
+    ]
+    for pair in rest { if pair.1 is .Some(v) { names.push(pair.0.clone()); values.push(json_str(v)) } }
+    if r.backfilled == 1 { names.push("backfilled"); values.push(.Bool { value: true }) }
+    json_object(names, values)
+}
+
+/// A text argument, with an empty one counting as missing.
+priv fn filled_arg(args: std.json.Value, key: str) -> Option<str> { some_text(json_text(args, key) ?? "") }
+
+@derive(sql.Row)
+priv struct LogMark { at: f64, id: i64 }
+
+/// Runs on the database thread. `args` already fit the tool's schema, with its defaults filled in.
+pub fn read_message_log(args: std.json.Value) -> LogAnswer needs { sql.Db } fails { sql.Error } {
+    let platform = filled_arg(args, "platform")
+    let channel = filled_arg(args, "channel")
+    let thread = filled_arg(args, "thread")
+    let fields = sql.frag(LOG_FIELDS)
+    if filled_arg(args, "message_id") is .Some(id) {
+        let from = platform ?? ""
+        let place = channel ?? ""
+        if from.len() == 0 || place.len() == 0 { return .Rows { value: tool_error("message_id needs platform and channel") } }
+        let about: Vec<std.json.Value> = []
+        for r in sql"SELECT $fields FROM platform_events WHERE profile = 'default' AND platform = $from AND channel = $place AND (message_id = $id OR target_id = $id) ORDER BY at ASC, id ASC LIMIT 500".query_as<FullLogRow>()? { about.push(readable_row(r)) }
+        return .Rows { value: json_object(["source", "rows"], [json_str("log"), json_list(about)]) }
+    }
+    // Other integrations log here too, such as pull requests. Only chat events count unless one is named.
+    let on = match platform { .Some(p) => sql"platform = $p", .None => sql.frag("platform IN ('slack', 'discord')") }
+    let within = match channel { .Some(c) => sql"channel = $c", .None => sql.frag("1") }
+    let under = match thread { .Some(t) => sql"(thread_id = $t OR message_id = $t)", .None => sql.frag("1") }
+    let by = match filled_arg(args, "user") { .Some(u) => sql"user_id = $u", .None => sql.frag("1") }
+    let kinds = string_list(json_get(args, "kinds")) ?? []
+    let kind = if kinds.len() > 0 { sql"kind IN ${sql.list(kinds)}" } else { sql.frag("1") }
+    let says_it = match filled_arg(args, "text") { .Some(t) => { let like = "%${std.text.lower(t)}%"; sql"lower(text) LIKE $like" }, .None => sql.frag("1") }
+    let since = match json_get(args, "since").as_f64() { .Some(n) => sql"at >= $n", .None => sql.frag("1") }
+    let until = match json_get(args, "until").as_f64() { .Some(n) => sql"at < $n", .None => sql.frag("1") }
+    let mark: Option<LogMark> = .None
+    if json_get(args, "before").as_i64() is .Some(id) { mark = sql"SELECT at, id FROM platform_events WHERE id = $id".query_opt<LogMark>()? }
+    // Backfilled rows arrive after newer live ones, so paging follows time, with the id breaking ties.
+    let older = match mark { .Some(m) => sql"(at < ${m.at} OR (at = ${m.at} AND id < ${m.id}))", .None => sql.frag("1") }
+    let limit = json_get(args, "limit").as_i64() ?? 50
+    let found = sql"SELECT $fields FROM platform_events WHERE profile = 'default' AND $on AND $within AND $under AND $by AND $kind AND $says_it AND $since AND $until AND $older ORDER BY at DESC, id DESC LIMIT $limit".query_as<FullLogRow>()?
+    let rows: Vec<std.json.Value> = []
+    for r in found { rows.push(readable_row(r)) }
+    let names: Vec<str> = ["source", "rows"]
+    let values: Vec<std.json.Value> = [json_str("log"), json_list(rows)]
+    if found.len() > 0 && found.len().to_i64() == limit { names.push("before"); values.push(std.json.Value.from_i64(found[found.len() - 1].id)) }
+    let result = json_object(names, values)
+    let place = channel ?? return .Rows { value: result }
+    if found.len() > 0 || platform != Option<str>.Some("slack") { return .Rows { value: result } }
+    // Slack is read only when the log has nothing for this place, not when the filters matched nothing.
+    let known = sql"SELECT id FROM platform_events WHERE profile = 'default' AND platform = 'slack' AND channel = $place AND $under LIMIT 1".scalar_opt<i64>()?
+    if known is .Some(_) { .Rows { value: result } } else { .Slack { channel: place, thread, limit: limit.to_u64(), empty: result } }
+}

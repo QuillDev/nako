@@ -1,0 +1,48 @@
+/// Saved logins: their codes, and the sites they may be used on.
+namespace nako_server
+
+priv fn login_site(host: str, scheme: str = "https", port: Option<u16> = .None) -> std.url.Url {
+    example_url("$scheme://$host/", scheme, host, port, "/", "", .None)
+}
+
+test "one-time codes match the examples in RFC 6238" {
+    let key = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    let sha1 = otp_rule("otpauth", "totp", key, "sha1", "8", "30") ?? fail refuse("bad sha1 rule")
+    let sha256 = otp_rule("otpauth", "totp", "${key}GEZDGNBVGY3TQOJQGEZA", "SHA256", "8", "30") ?? fail refuse("bad sha256 rule")
+    assert totp_code(sha1, 59000).code == "94287082" && totp_code(sha1, 1_111_111_109_000).code == "07081804"
+    assert totp_code(sha256, 59000).code == "46119246"
+    assert otp_rule("steam", "ABC", key, "sha1", "8", "30").is_none()
+}
+
+test "a new passkey may cover a parent domain, but never one that other people's sites share" {
+    for (host, shared) in [("co.uk", true), ("github.io", true), ("uk", true), ("foo.ck", true), ("city.kobe.jp", false), ("www.ck", false), ("acme.co.uk", false), ("me.github.io", false), ("acme.com", false)] { assert is_public_suffix(host) == shared }
+    assert is_shared_site(" CO.UK. ")
+}
+
+test "a login is only offered on the site it was saved for" {
+    assert login_matches(login_site("app.acme.test"), login_site("app.acme.test"))
+    assert login_matches(login_site("www.acme.test"), login_site("acme.test"))
+    assert login_matches(login_site("accounts.google.com"), login_site("mail.google.com"))
+    assert !login_matches(login_site("evil.test"), login_site("acme.test"))
+    assert !login_matches(login_site("acme.test.evil.test"), login_site("acme.test"))
+    assert !login_matches(login_site("acme.test", "http"), login_site("acme.test"))
+    assert !login_matches(login_site("acme.test", "https", .Some(444)), login_site("acme.test"))
+    assert !login_matches(login_site("one.okta.com"), login_site("two.okta.com"))
+}
+
+test "linking an app to a login leaves its websites alone" {
+    let web: Vec<str> = ["https://acme.test"]
+    let linked = with_app_link(web, "com.acme.app", false)?
+    assert linked == ["https://acme.test", "androidapp://com.acme.app"]
+    assert with_app_link(linked, "com.acme.app", false)? == linked
+    assert with_app_link(linked, "com.acme.app", true)? == web
+    for bad in ["https://evil.test", "evil.test/login", "evil", "com..app", "com.acme.app?x", ""] { assert (try with_app_link(web, bad, false)).is_err() }
+}
+
+test "a kept unlock ends with the master password it was made with, and only works for its own app" {
+    let mark = master_mark("old-hash")
+    assert still_opens("android", mark, "android", "old-hash")
+    assert !still_opens("android", mark, "android", "new-hash")
+    assert !still_opens("android", mark, "chrome", "old-hash")
+    assert !still_opens("android", master_mark(""), "android", "")
+}

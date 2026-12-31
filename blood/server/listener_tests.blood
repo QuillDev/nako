@@ -1,0 +1,15 @@
+namespace nako_server
+
+test "the listener's words belong to what it was sent, and an answer out of turn isn't trusted" {
+    let l = Listener {}
+    assert l.take_line("ready") is .Ready
+    let waiting: Vec<HeardSound> = [HeardSound.Sound([1, 2]), HeardSound.Sound([3, 4]), HeardSound.End { clip: 7 }, HeardSound.Drop]
+    let bytes: Vec<Vec<u8>> = []
+    while next_sound(mut waiting, 5) is .Some((message, one)) { bytes.push(message.clone()); l.sent.push(one) }
+    assert bytes == [['A', 4, 0, 0, 0, 1, 2, 3, 4], ['F', 0, 0, 0, 0], ['R', 0, 0, 0, 0]]
+    // Dropped since, so its early words aren't shown. A finished sentence still counts.
+    assert l.take_line("words 2 Open") is .Nothing
+    assert l.take_line("done 2 Open the report") is .Done { clip, text } && clip == 7 && text == "Open the report"
+    assert l.take_line("dropped 0 ") is .Nothing
+    assert l.take_line("words 2 Hello") is .Broken
+}

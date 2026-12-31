@@ -1,0 +1,52 @@
+/// Nako's `<signoff>line</signoff>` tag.
+namespace nako_agent.transcript
+
+priv const OPEN: str = "<signoff>"
+priv const CLOSE: str = "</signoff>"
+
+pub struct Signed { pub text: str, pub line: Option<str> }
+
+priv fn find_fold(s: str, needle: str, from: u64) -> Option<u64> { (try std.text.find_fold_from(s, needle, from)).ok() }
+
+/// Drops a tag that is still being streamed at the end of a reply.
+priv fn without_open_tag(text: str) -> str {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    let start = match (try text[..end].rfind("\n")).ok() { .Some(at) => at + 1, .None => 0 }
+    let line = std.text.ascii_lower_str(nako_agent.text.trim_start(text[start..end]))
+    let partial = line.len() >= 2 && line.len() < OPEN.len() && OPEN.starts_with(line)
+    let unclosed = line.starts_with(OPEN) && !line[OPEN.len()..].contains("<")
+    if partial || unclosed { text[..start].clone() } else { text.clone() }
+}
+
+/// A reply without its sign-off, plus the last sign-off line.
+pub fn split_sign_off(raw: str) -> Signed {
+    let out = ""
+    let last = ""
+    let done: u64 = 0
+    while find_fold(raw, CLOSE, done) is .Some(close) {
+        // The innermost opening tag wins, so a quoted one before it stays text.
+        let open: Option<u64> = .None
+        let at = done
+        while find_fold(raw, OPEN, at) is .Some(found) {
+            if found >= close { break }
+            open = .Some(found)
+            at = found + 1
+        }
+        let next = close + CLOSE.len()
+        if open is .Some(start) {
+            out.push(nako_agent.text.trim_end(raw[done..start]))
+            out.push("\n\n")
+            last = raw[start + OPEN.len()..close].clone()
+            done = raw.len() - nako_agent.text.trim_start(raw[next..]).len()
+        } else {
+            out.push(raw[done..next])
+            done = next
+        }
+    }
+    out.push(raw[done..])
+    let line = nako_agent.text.squash(last)
+    let from = std.text.skip_bytes(line, 0, { c => c == '"' || c == '\'' || c == '`' || c == ' ' })
+    let to = std.text.rskip_bytes(line, line.len(), { c => c == '"' || c == '\'' || c == '`' || c == ' ' })
+    let short = if from < to { nako_agent.text.head_chars(line[from..to], 80) } else { "" }
+    Signed { text: nako_agent.text.trim(without_open_tag(out)), line: if short == "" { .None } else { .Some(short) } }
+}

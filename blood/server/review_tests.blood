@@ -1,0 +1,321 @@
+/// Pull request reviews with a pretend GitHub, Slack and Portal. Follows gateway/tests/modules.test.ts.
+namespace nako_server
+
+/// GitHub responses used by the real event, pull, comment and check readers.
+priv struct PullRoom {
+    sha: str = "aaaaaaaaaa", author: str = "\"login\":\"sam\",\"id\":501,\"type\":\"User\"", association: str = "MEMBER", state: str = "open", more: str = "", branch: str = "totals", base: str = "develop",
+    comments: Vec<str> = [], reviews: Vec<str> = [], checks: Vec<(str, str)> = [],
+}
+
+priv fn pull_text(r: PullRoom) -> str {
+    "{\"number\":7,\"title\":\"Add totals\",\"html_url\":\"https://github.example.test/acme/app/pull/7\",\"state\":\"${r.state}\"${r.more},\"user\":{${r.author}},\"author_association\":\"${r.association}\",\"head\":{\"sha\":\"${r.sha}\",\"ref\":\"${r.branch}\"},\"base\":{\"ref\":\"${r.base}\"}}"
+}
+
+priv fn github_text(r: PullRoom, url: str) -> str {
+    if url.ends_with("/graphql") {
+        let nodes: Vec<str> = []
+        for (name, result) in r.checks { nodes.push("{\"kind\":\"StatusContext\",\"context\":\"$name\",\"state\":\"$result\",\"createdAt\":\"t\"}") }
+        return "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[${std.text.join(nodes, ",")}]}}}}]}}}}}"
+    }
+    if url.contains("/reviews?") { "[${std.text.join(r.reviews, ",")}]" } else if url.contains("/issues/7/comments?") { "[${std.text.join(r.comments, ",")}]" } else if url.contains("?") { "[]" } else { pull_text(r) }
+}
+
+@derive(std.Eq)
+priv enum ReviewFixture { Open, Replaced, Push, Noise, Pending, Failed, Partial, Green, Red, Closed, Lost, Down }
+
+priv fn fixture_pull(which: ReviewFixture) -> PullRoom {
+    if which is .Open { return PullRoom {} }
+    if which is .Replaced { return PullRoom { author: r#""login":"dev","id":503,"type":"User""# } }
+    if which is .Push { return PullRoom { sha: "bbbbbbbbbb", comments: ["{\"id\":3,\"body\":\"do this\",\"user\":$LEE,\"author_association\":\"MEMBER\",\"created_at\":\"$LATER\"}"] } }
+    if which is .Closed { return PullRoom { state: "closed" } }
+    if which is .Lost { return PullRoom { sha: "cccccccccc" } }
+    if which is .Green { return PullRoom { checks: [("lint", "SUCCESS")] } }
+    if which is .Red { return PullRoom { sha: "bbbbbbbbbb", checks: [("lint", "FAILURE")] } }
+    let r = PullRoom {}
+    let eve = "{\"login\":\"eve\",\"id\":504,\"type\":\"User\"}"
+    let bot = "{\"login\":\"noise[bot]\",\"type\":\"Bot\"}"
+    r.reviews = [a_review(2, eve, "CHANGES_REQUESTED", "CONTRIBUTOR"), a_review(4, LEE, "APPROVED", "MEMBER"), a_review(5, bot, "APPROVED", "NONE")]
+    r.comments = ["{\"id\":3,\"body\":\"my words\",\"user\":$eve,\"author_association\":\"NONE\",\"created_at\":\"$LATER\"}", "{\"id\":4,\"body\":\"my words\",\"user\":$bot,\"created_at\":\"$LATER\"}", "{\"id\":5,\"body\":\"my words\",\"user\":{\"login\":\"nako-bot\",\"type\":\"User\"},\"created_at\":\"$LATER\"}", "{\"id\":6,\"body\":\"my words\",\"user\":$LEE,\"author_association\":\"MEMBER\",\"created_at\":\"2001-01-01T00:00:00Z\"}"]
+    r.checks = [("lint", "SUCCESS")]
+    if which is .Noise { return r }
+    r.reviews.push(a_review(6, LEE, "CHANGES_REQUESTED", "MEMBER"))
+    r.checks = [("lint", "SUCCESS"), ("tests", if which is .Pending { "PENDING" } else { "FAILURE" })]
+    if which is .Partial { r.sha = "bbbbbbbbbb"; r.checks = [("lint", "FAILURE")] }
+    r
+}
+
+priv layer ReviewWeb.Room(index: u64): ReviewWeb {
+    fn github(url: str, body: str) -> GitHubSaid fails { nako_gateway.Refused } {
+        let which = fixtures()[index].clone()
+        if which is .Down { return GitHubSaid { status: 503, text: "unavailable" } }
+        if url.ends_with("/graphql") && body == "" { fail nako_gateway.Refused { why: "no query" } }
+        GitHubSaid { status: 200, text: github_text(fixture_pull(which), url) }
+    }
+    fn forget_login() {}
+    fn rest(_ms: u64) -> bool { true }
+    fn slack(channel: str, user: str, ts: str) -> Vec<str> fails { nako_gateway.Refused } {
+        if channel != "D1" || user != "U1" || ts != "1" { fail nako_gateway.Refused { why: "unexpected DM" } }
+        if fixtures()[index] is .Pending { ["2"] } else { [] }
+    }
+    fn portal(_path: str, _body: std.json.Value) -> std.json.Value fails { nako_gateway.Refused } { fail nako_gateway.Refused { why: "no Portal" } }
+}
+
+priv layer ReviewDesk.NoThread: ReviewDesk {
+    fn ask(ask: ReviewAsk) -> ReviewAnswer fails { ReviewFault } {
+        if ask is .IsThread { .. } { return .Yes { yes: false } }
+        fail ReviewFault { why: "no thread" }
+    }
+}
+
+priv fn test_settings(owner: str = "501") -> ReviewSettings {
+    ReviewSettings {
+        secret: "HOOK", preset: "p1", repos: [], skip_repos: [], mention: "nako-bot", skip_authors: [], skip_bases: ["main"], skip_heads: ["develop"], me: ["nako-bot"], owner_id: owner.clone(), allowed_bots: [], ignored_checks: [],
+        slack_replies: true, max_age_days: 60.0, give_up_ms: 3_600_000, brief: "Review {repo}#{number} at {head}: {title}",
+    }
+}
+
+priv const SAM: str = "{\"login\":\"sam\",\"id\":501,\"type\":\"User\"}"
+priv const LEE: str = "{\"login\":\"lee\",\"type\":\"User\"}"
+priv const LATER: str = "2999-01-01T00:00:00Z"
+
+priv fn delivery(rest: str) -> std.json.Value fails { ReviewFault } {
+    parsed(GitHubSaid { status: 200, text: "{\"repository\":{\"full_name\":\"acme/app\"},$rest}" })?
+}
+
+priv fn opened(room: PullRoom, sender: str = SAM, action: str = "opened") -> str { "\"action\":\"$action\",\"sender\":$sender,\"pull_request\":${pull_text(room)}" }
+
+priv fn tagged(body: str, sender: str = SAM, by: str = SAM) -> str { "\"action\":\"created\",\"sender\":$sender,\"issue\":{\"number\":7,\"title\":\"Add totals\",\"html_url\":\"u\",\"pull_request\":{}},\"comment\":{\"id\":1,\"body\":\"$body\",\"author_association\":\"MEMBER\",\"user\":$by}" }
+
+/// Every message of a thread: "user " or "assistant " and its text, with "hidden " first when the model never sees it.
+priv fn a_review(id: i64, who: str, state: str, trust: str) -> str { "{\"id\":$id,\"user\":$who,\"state\":\"$state\",\"body\":\"my words\",\"author_association\":\"$trust\",\"submitted_at\":\"$LATER\"}" }
+
+priv fn sent_review(bot: str, pull: str, id: i64, state: str, body: str) -> str { "\"action\":\"submitted\",\"sender\":$bot,\"pull_request\":$pull,\"review\":{\"id\":$id,\"state\":\"$state\",\"body\":$body,\"html_url\":\"r\",\"user\":$bot}" }
+
+priv fn candidate(s: ReviewSettings, event: str, rest: str, live: ReviewFixture = .Open) -> Option<ReviewPull> fails { ReviewFault } {
+    let d = read_delivery(delivery(rest)?)?
+    provide { ReviewWeb.Room(fixture_index(live)) } { delivery_review(s, event, d)?.1 }
+}
+
+priv fn watching() -> ReviewWatch {
+    ReviewWatch { repo: "acme/app", pr: 7, session: "home", ask: "", head: "aaaaaaaaaa", draft: false, added: 1.0, since: "2020-01-01T00:00:00Z" }
+}
+
+priv fn pull_news(which: ReviewFixture, w: ReviewWatch) -> Vec<ReviewNews> fails { ReviewFault } {
+    provide { ReviewWeb.Room(fixture_index(which)) } {
+        review_news(test_settings(), w, github_pull(w.repo, w.pr)?)?.0
+    }
+}
+
+test "opening a pull request starts one review thread, and nobody else can start one for its author" {
+    let s = test_settings()
+    let r = PullRoom {}
+    let dev = r#"{"login":"dev","id":503,"type":"User"}"#
+    for sender in [dev.clone(), "null", r#"{"login":"nako-bot","type":"Bot"}"#] {
+        assert candidate(s, "pull_request", opened(r, sender))?.is_none()
+    }
+    for (body, sender, by) in [("@nako-bot look", dev.clone(), dev.clone()), ("@nako-bot look", SAM.clone(), dev.clone()), ("@nako-bot look", dev.clone(), SAM.clone()), ("ask @nako-bot-two", SAM.clone(), SAM.clone())] {
+        assert candidate(s, "issue_comment", tagged(body, sender, by))?.is_none()
+    }
+    for bad in [PullRoom { more: ",\"draft\":true" }, PullRoom { branch: "develop", base: "main" }, PullRoom { author: r#""login":"dev","type":"User""# }, PullRoom { author: r#""login":"eve","id":504,"type":"User""#, association: "CONTRIBUTOR" }, PullRoom { author: r#""login":"dep[bot]","id":9,"type":"Bot""# }] {
+        assert !is_eligible(s, "acme/app", read_review_pull(nako_gateway.json_get(delivery(opened(bad))?, "pull_request"))?)
+    }
+    let p = candidate(s, "pull_request", opened(r))? ?? fail unreadable("pull")
+    assert is_eligible(s, "acme/app", p)
+    let (id, body) = review_start(s, "acme/app", p, "")
+    let text = nako_gateway.json_text(body, "text") ?? ""
+    assert nako_gateway.json_text(body, "title") == .Some("auto review acme/app#7 (sam)")
+    assert text.contains("Review acme/app#7 at aaaaaaaaaa: (see GitHub)") && !text.contains("Add totals")
+    let ready = candidate(s, "pull_request", opened(r, SAM, "ready_for_review"))? ?? fail unreadable("pull")
+    assert review_start(s, "acme/app", ready, "").0 == id
+}
+
+test "the owner's tag starts a review, and a private member's own pull request does without an owner number" {
+    let r = PullRoom {}
+    let tag = candidate(test_settings(), "issue_comment", tagged("Hey @Nako-Bot, please look"))? ?? fail unreadable("tag")
+    assert tag.number == 7 && is_eligible(test_settings(), "acme/app", tag)
+    let s = test_settings("")
+    let event = opened(r).replace("MEMBER", "CONTRIBUTOR")
+    let live = candidate(s, "pull_request", event)? ?? fail unreadable("membership")
+    assert is_eligible(s, "acme/app", live)
+    assert candidate(s, "pull_request", event, .Replaced)?.is_none()
+}
+
+test "owner wildcards match whole owners in repos and skip_repos" {
+    let p = read_review_pull(nako_gateway.parse_json(pull_text(PullRoom {}))?)?
+    let skipped = ReviewSettings { skip_repos: ["Acme/*"], ..test_settings() }
+    assert !is_eligible(skipped, "acme/app", p) && !is_eligible(skipped, "ACME/other", p)
+    assert is_eligible(skipped, "acme2/app", p) && is_eligible(skipped, "beta/app", p)
+    assert candidate(skipped, "pull_request", opened(PullRoom {}))?.is_none()
+    let listed = ReviewSettings { repos: ["Beta/*"], ..test_settings() }
+    assert is_eligible(listed, "beta/app", p) && !is_eligible(listed, "beta2/app", p) && !is_eligible(listed, "acme/app", p)
+    assert candidate(listed, "pull_request", opened(PullRoom {}))?.is_none()
+}
+
+test "GitHub's signature must match the body" {
+    let body = std.bytes.of_str("Hello, World!")
+    // The example in GitHub's own documentation.
+    let good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert is_signed_by("It's a Secret to Everybody", body, good) && !is_signed_by("wrong", body, good) && !is_signed_by("It's a Secret to Everybody", std.bytes.of_str("Hello"), good)
+    for bad in ["", "sha256=", good["sha256=".len()..].clone()] { assert !is_signed_by("It's a Secret to Everybody", body, bad) }
+}
+
+test "a new commit is reviewed again in its own thread, and nothing written on GitHub reaches it" {
+    let w = watching()
+    let s = test_settings()
+    let r = fixture_pull(.Push)
+    let p = read_review_pull(nako_gateway.parse_json(pull_text(r))?)?
+    assert can_ask_again(s, w, p) && !can_ask_again(s, w, ReviewPull { draft: true, ..p.clone() })
+    let news = pull_news(.Push, w)?
+    let (queue, seen, _, _) = watch_update(s, w, news, unseen_news(w, news), false, .Some(("home", "review:bbbbbbbbbb")))
+    let (to, message) = queue ?? fail unreadable("no notice")
+    assert to == "home" && message.notice && message.text.contains("github comment") && !message.text.contains("new head") && !message.text.contains("do this")
+    w.seen = seen
+    assert unseen_news(w, news).len() == 0
+}
+
+priv fn request_ends(id: str) -> Vec<TurnEnd> {
+    let prompt = TurnEnd { id: 1, role: "user", content: .Some("ask\n\n(review-owner:$id)"), timestamp: 100.5, sender_type: .Some("user"), sender_id: .Some("owner"), finish_reason: .None }
+    [TurnEnd { id: 2, role: "assistant", content: .Some("failed"), timestamp: 101.0, sender_type: .None, sender_id: .None, finish_reason: .Some("failure") }, prompt]
+}
+
+test "a request that never reached a model is asked once more, and no other is" {
+    let w = watching()
+    let sha = "bbbbbbbbbb"
+    let id = message_id(REVIEW_MODULE, "ask")
+    let ends = request_ends(id)
+    let (again, first) = review_attempt(w, sha, false) ?? fail unreadable("no attempt")
+    assert !again
+    w.seen.push(first)
+    assert review_attempt(w, sha, true).is_none()
+    let (retry, next) = review_attempt(w, sha, false) ?? fail unreadable("no retry")
+    assert retry && failed_request(ends, id, false, { row, _ => row == 2 }, { _ => false })
+    assert !failed_request(ends, id, false, { _, _ => false }, { _ => false })
+    assert !failed_request(ends, "wrong", false, { _, _ => true }, { _ => false })
+    ends[1].sender_id = .Some("member")
+    assert !failed_request(ends, id, false, { _, _ => true }, { _ => false })
+    w.seen.push(next)
+    assert review_attempt(w, sha, false).is_none()
+}
+
+test "the TypeScript's record of a turn counts too, only for the message inside it" {
+    let id = "0123456789abcdef01234567"
+    let traces: Vec<(f64, str, i64, str, bool)> = [(100.0, "message", 1, "", true), (50.0, "message", 1, "", false), (100.0, "resume", 1, "", false), (100.0, "message", 2, "", false), (100.0, "message", 1, "openai", false)]
+    for (started, by, rounds, provider, want) in traces {
+        let named: Option<str> = some_text(.Some(provider.clone()))
+        let t = LastTrace { started_by: .Some(by.clone()), outcome: "failure", status: .Some("error"), rounds, provider: named, started_at: started, duration_ms: 1000.0 }
+        assert failed_request(request_ends(id), id, false, { _, at => failed_trace(t, at) }, { _ => false }) == want
+    }
+}
+
+test "a stranger isn't heard, and trusted news is posted once without its words, approvals or green checks" {
+    let w = watching()
+    w.slack_channel = "D1"
+    w.slack_user = "U1"
+    w.slack_ts = "1"
+    let s = test_settings()
+    let news = pull_news(.Noise, w)?
+    assert watch_update(s, w, news, unseen_news(w, news), false, .None).0.is_none()
+    let later = pull_news(.Pending, w)?
+    let (queue, seen, _, _) = watch_update(s, w, later, unseen_news(w, later), false, .None)
+    let (_, msg) = queue ?? fail unreadable("no notice")
+    assert msg.notice && msg.text.contains("github review [CHANGES_REQUESTED]") && msg.text.contains("Slack DM reply") && !msg.text.contains("my words") && !msg.text.contains("ci finished")
+    w.seen = seen
+    assert unseen_news(w, later).len() == 0
+    let failed = pull_news(.Failed, w)?
+    let (note, _, checks, _) = watch_update(s, w, failed, unseen_news(w, failed), false, .None)
+    assert note is .Some((_, m)) && m.text.contains("1 failed")
+    w.checks = checks
+    let partial = pull_news(.Partial, w)?
+    assert watch_update(s, w, partial, unseen_news(w, partial), false, .None).0 is .Some((_, n)) && n.text.contains("new head bbbbbbb") && !n.text.contains("ci finished")
+}
+
+test "an explicit wait hears green checks and closing, and a watch ends after its days" {
+    let w = watching()
+    w.wait_ci = true
+    w.notify_close = true
+    let s = test_settings()
+    for (result, words) in [(ReviewFixture.Green, "passed"), (ReviewFixture.Red, "1 failed")] {
+        let news = pull_news(result, w)?
+        assert watch_update(s, w, news, unseen_news(w, news), false, .None).0 is .Some((_, note)) && note.text.contains(words)
+    }
+    let closed = pull_news(.Closed, w)?
+    let (sent, _, _, end) = watch_update(s, w, closed, unseen_news(w, closed), false, .None)
+    assert end && sent is .Some((_, m)) && m.text.contains("now closed")
+    assert !watch_expired(s, w, 5184001000) && watch_expired(s, w, 5184001001)
+    assert watch_update(s, w, [], [], true, .None).0 is .Some((_, expired)) && expired.text.contains("watched for 60 days")
+}
+
+test "only the owner's thread can watch, and not with a login of the caller's own" {
+    let args = nako_gateway.parse_json(r#"{"repo":"acme/app","pr":7}"#)?
+    let ctx = nako_agent.tools.ToolContext { session: "home", root_home: "/home", cwd: "/", platform: "portal" }
+    assert !owner_destination(example_session("s", "slack", "c"))
+    assert !owner_destination(nako_agent.db.Session { user_id: .Some("member"), ..example_session("m", "portal", "m") })
+    provide { ReviewWeb.Room(fixture_index(.Down)), ReviewDesk.NoThread, std.sys.Clock.Fixed } {
+        assert review_tool(test_settings(), "review_watch", args, ctx).encode().contains("isn't a portal thread")
+        let own = nako_agent.tools.ToolContext { work: .Some(nako_agent.tools.WorkContext { account: "ann", scope: "a", revisions: "r", github: "made-up" }), ..ctx.clone() }
+        assert review_tool(test_settings(), "review_watch", args, own).encode().contains("shared GitHub login")
+    }
+}
+
+test "an unclean thread gets notices but a new one does the next review, and an old message is dropped" {
+    let s = test_settings()
+    let w = watching()
+    let r = fixture_pull(.Red)
+    let news = pull_news(.Red, w)?
+    let .Fresh { previous, attempt } = replace_review(false, "old", "review:bbbbbbbbbb") else { fail unreadable("no fresh thread") }
+    assert replace_review(true, "old", "retry:bbbbbbbbbb") is .Done
+    let p = read_review_pull(nako_gateway.parse_json(pull_text(r))?)?
+    let (id, body) = review_start(s, w.repo, p, previous)
+    assert id != review_start(s, w.repo, p, "").0 && body.encode().contains("bbbbbbbbbb")
+    let (queue, _, _, _) = watch_update(s, w, news, unseen_news(w, news), false, .Some(("new", attempt)))
+    assert queue is .Some((to, msg)) && to == "new" && msg.text.contains("1 failed") && !msg.text.contains("new head")
+    let old = nako_gateway.parse_json(r#"{"module":"review","text":"their words","marker":"review:old"}"#)?
+    assert unverified_review(old, "old")
+}
+
+test "a notice for a thread with another person's messages goes to the inbox once its time is up" {
+    let news = pull_news(.Lost, watching())?
+    let (to, note) = watch_update(test_settings(), watching(), news, news, false, .None).0 ?? fail unreadable("no notice")
+    let id = message_id(REVIEW_MODULE, note.key)
+    let entry = queued_entry(REVIEW_MODULE, id, to, note, 0)
+    assert !unverified_review(entry, id) && waiting_delivery(entry, example_session(to, "portal", "home"), false) is .Notice { .. }
+    assert fallback_message(entry, "untrusted", 3599999).is_none()
+    let inbox = fallback_message(entry, "untrusted", 3600000) ?? fail unreadable("no inbox message")
+    assert inbox.contains("new head ccccccc") && !inbox.contains("new head bbbbbbb")
+}
+
+test "the owner hears of a pull request that can't be read three times in a row, once" {
+    let w = watching()
+    provide { ReviewWeb.Room(fixture_index(.Down)) } {
+        let why = try { let _ = github_pull(w.repo, w.pr)?; "" } catch { ReviewFault { why, .. } => why }
+        assert why.contains("503")
+        for n in 1..6 {
+            let (fails, alert) = review_failures(w, why)
+            assert alert.is_some() == (n == 3)
+            w.fails = fails
+        }
+        assert review_failures(w, "").0 == 0
+    }
+}
+
+test "GitHub log entries keep stable ids across redelivery and skip checks and empty reviews" {
+    let r = PullRoom { more: ",\"body\":\"Sums the cart\"" }
+    let s = test_settings()
+    let bot = r#"{"login":"nako-bot","type":"Bot"}"#
+    let (_, row) = log_row(s, "pull_request", "d1", delivery(opened(r))?)? ?? fail unreadable("no log")
+    assert row.kind == "message" && row.thread_id == .Some("7") && row.channel == "acme/app" && row.user_name == .Some("sam") && row.text == .Some("opened #7: Add totals\n\nSums the cart")
+    assert log_row(s, "check_run", "d2", delivery(r#""action":"completed","check_run":{"head_sha":"a"}"#)?)?.is_none()
+    let event = delivery(sent_review(bot, pull_text(r), 5, "approved", js_text("<img alt=\"nit:\" src=\"x\"> ship it<!-- meta -->").encode()))?
+    let (_, one) = log_row(s, "pull_request_review", "d3", event)? ?? fail unreadable("no log")
+    let (_, two) = log_row(s, "pull_request_review", "d4", event)? ?? fail unreadable("no log")
+    assert one.message_id.is_some() && one.message_id == two.message_id && one.kind == "sent" && one.user_name == .Some("nako-bot") && one.text == .Some("approved #7: Add totals\n\nnit: ship it")
+    assert log_row(s, "pull_request_review", "d5", delivery(sent_review(bot, pull_text(r), 6, "commented", "null"))?)?.is_none()
+    r.state = "closed"
+    r.more = ",\"merged\":true"
+    let (_, end) = log_row(s, "pull_request", "d6", delivery(opened(r, SAM, "closed"))?)? ?? fail unreadable("no log")
+    assert end.text == .Some("merged #7: Add totals")
+}
+
+/// Blood can cache a service fixture selected by number, but not an enum or string stored on the layer.
+priv fn fixtures() -> Vec<ReviewFixture> { [.Open, .Replaced, .Push, .Noise, .Pending, .Failed, .Partial, .Green, .Red, .Closed, .Lost, .Down] }
+priv fn fixture_index(which: ReviewFixture) -> u64 { fixtures().find_index({ f => f == which }) ?? 0 }

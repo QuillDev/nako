@@ -1,0 +1,9 @@
+namespace nako_agent.model
+
+test "the removal lock covers the whole range a login uses" {
+    assert REMOVAL_BYTES.0 <= USE_BYTES.0 && USE_BYTES.0 + USE_BYTES.1 <= REMOVAL_BYTES.0 + REMOVAL_BYTES.1
+}
+
+test "only a shared home needs a login lock path" {
+    assert lock_file("/h/one", false).is_none() && lock_file("/h/one", true) == .Some("/h/one.lock")
+}

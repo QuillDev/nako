@@ -10,8 +10,9 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     app.push(TabInfo { id: "account", icon: "user", label: "Account" })
     if s.me.role.len() > 0 { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
     app.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
-    let nako: Vec<TabInfo> = [TabInfo { id: "models", icon: "sparkles", label: "My models" }, TabInfo { id: "usage", icon: "chart_line", label: "My usage" }]
-    let out: Vec<(str, Vec<TabInfo>)> = [("App", app), ("Nako", nako)]
+    app.push(TabInfo { id: "models", icon: "sparkles", label: "My models" })
+    app.push(TabInfo { id: "usage", icon: "chart_line", label: "My usage" })
+    let out: Vec<(str, Vec<TabInfo>)> = [("App", app)]
     // The rest is the owner's.
     if has_connections(s) { return out }
     let admin: Vec<TabInfo> = []

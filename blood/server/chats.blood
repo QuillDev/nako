@@ -10,6 +10,8 @@ pub struct Realm {
     pub wake_at_ms: u64,
     /// When to look for idle temporary chats again.
     pub tidy_at_ms: u64,
+    /// When to look again whether the owner's older chats can move.
+    pub move_at_ms: u64 = 0,
     /// SQLite's count of other connections' commits, when it was last read.
     pub other_writes: Option<i64>,
     /// A hash of what windows showed then.
@@ -446,8 +448,8 @@ pub fn voice_chat_key(chat: str) -> str { "voice-chat:$chat" }
 pub struct NewChat { pub title: Option<str> = .None, pub temporary: bool = false, pub from: Option<str> = .None, pub cwd: Option<str> = .None, pub archived: bool = false, pub yolo: bool = false, pub voice: bool = false, pub model: Option<nako_agent.model.ModelChange> = .None }
 
 /// Whose a new chat is. One the owner starts is theirs, and one a thread starts belongs to whoever that thread does.
-priv fn chat_account(from: Option<str>, thread: Option<nako_agent.db.Session>) -> str {
-    if from is .None { return nako_agent.db.OWN_ACCOUNT.clone() }
+priv fn chat_account(from: Option<str>, thread: Option<nako_agent.db.Session>, own: str) -> str {
+    if from is .None { return own.clone() }
     if thread is .Some(t) && t.account_id == nako_agent.db.OWN_ACCOUNT { nako_agent.db.OWN_ACCOUNT.clone() } else { "default" }
 }
 
@@ -456,7 +458,7 @@ pub fn start_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, new: NewChat, s
     needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let chat = std.text.to_hex(std.sys.Random.bytes(8)?)
-    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("owner"), account_id: chat_account(new.from, match new.from { .Some(id) => nako_agent.db.get_session(id)?, .None => .None }), title: new.title.clone(), cwd: new.cwd.clone(), temporary: new.temporary })?
+    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("owner"), account_id: chat_account(new.from, match new.from { .Some(id) => nako_agent.db.get_session(id)?, .None => .None }, nako_agent.db.own_account()?), title: new.title.clone(), cwd: new.cwd.clone(), temporary: new.temporary })?
     if new.model is .Some(change) {
         try { let _ = change_model(realm, site.reach, row.id, change)? } catch {
             err => {

@@ -85,6 +85,9 @@ test "a member's open window hears only their own chats, and nothing once they a
 test "a chat the owner starts is theirs, and one a thread starts belongs to that thread's side" {
     let own = portal_row("own", nako_agent.db.OWN_ACCOUNT, "owner", "a")
     let nakos = portal_row("nakos", "default", "owner", "b")
-    assert chat_account(.None, .None) == nako_agent.db.OWN_ACCOUNT && chat_account(.Some("own"), .Some(own)) == nako_agent.db.OWN_ACCOUNT
-    assert chat_account(.Some("nakos"), .Some(nakos)) == "default" && chat_account(.Some("gone"), .None) == "default"
+    let mine = nako_agent.db.OWN_ACCOUNT.clone()
+    assert chat_account(.None, .None, mine) == mine && chat_account(.Some("own"), .Some(own), mine) == mine
+    assert chat_account(.Some("nakos"), .Some(nakos), mine) == "default" && chat_account(.Some("gone"), .None, mine) == "default"
+    // Until the older chats have moved, new ones stay where earlier releases find them.
+    assert chat_account(.None, .None, "default") == "default"
 }

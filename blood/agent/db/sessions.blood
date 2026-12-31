@@ -72,6 +72,12 @@ pub fn generate_session_id() -> str needs { std.sys.Clock, std.sys.Random } fail
 /// The account of the owner's own chats. "default" is Nako's.
 pub const OWN_ACCOUNT: str = "owner"
 
+/// Set once the owner's older chats are under their own account.
+pub const OWNER_CHATS_MOVED: str = "migration:owner-chats:v1"
+
+/// The account a chat the owner starts gets. Nako's until the older ones have moved, since an earlier release may still be running beside this one.
+pub fn own_account() -> str needs { sql.Db } fails { sql.Error } { if get_kv(OWNER_CHATS_MOVED)?.is_some() { OWN_ACCOUNT.clone() } else { "default" } }
+
 /// Whether an account is one the owner reaches: Nako's or their own. Every other account is a teammate's.
 pub fn is_owners(account: str) -> bool { account == "default" || account == OWN_ACCOUNT }
 

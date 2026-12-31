@@ -25,7 +25,7 @@ pub fn read_movie(env: u64, _class: u64, key: u64, at: u64, dst: u64, off: i32, 
 }
 
 layer Movies: nako_desktop.MovieHost needs { nako_phone.Native } {
-    fn open(key: u64, size: u64) -> bool { nako_phone.Native.movie(5, key, size) }
+    fn open(key: u64, size: u64, path: str) -> bool { nako_phone.Native.movie(if nako_desktop.is_audio(path) { 6 } else { 5 }, key, size) }
     fn order(code: i32, value: i64) { let _ = nako_phone.Native.movie(code, std.num.max(0, value).to_u64(), 0) }
     fn poll() -> nako.platform.Playback {
         let status: [u8; 12] = [0; 12]

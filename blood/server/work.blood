@@ -269,15 +269,17 @@ priv fn write_work(home: str, service: str, revision: str, login: Option<WorkLog
 }
 
 /// What the shared database says now, read on a connection of its own.
-/// `vault` holds the person's own secrets. The owner's are the ones on their Secrets page, which are Nako's too.
-priv struct WorkState { owner: bool, vault: str, member: bool, home: str, revision: Option<str>, config: std.json.Value }
+/// `vaults` are where a secret the person names is looked for, in order. The owner may name one of the system's.
+priv struct WorkState { owner: bool, vaults: Vec<str>, member: bool, home: str, revision: Option<str>, config: std.json.Value }
 
 priv fn work_state(site: Site, account: str, service: str) -> WorkState needs { nako_sqlite.C } fails { ServiceDown } {
     try {
         provide { nako_sqlite.OpenAs(site.db, true) } {
             let owner = nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? == .Some(account.clone())
             let home = member_home(site.home, account)?
-            WorkState { owner, vault: if owner { site.home.clone() } else { own_vault(home) }, member: nako_gateway.is_member(account)?, home, revision: saved_revision(account, service)?, config: model_config()? }
+            let vaults: Vec<str> = [own_vault(home)]
+            if owner { vaults.push(site.home.clone()) }
+            WorkState { owner, vaults, member: nako_gateway.is_member(account)?, home, revision: saved_revision(account, service)?, config: model_config()? }
         }
     } catch { _ => fail ServiceDown {} }
 }
@@ -306,23 +308,28 @@ priv fn google_client(site: Site, config: std.json.Value, back: str) -> GoogleCl
 /// A member's ERP login works only while the module and its tools are on. Asked at every use, since each one reads the login again.
 priv fn check_erp(config: std.json.Value) fails { LoginRefused } { if !nako_gateway.erp_on(config) { fail LoginRefused {} } }
 
-/// Signs an application in with the ID and secret from the member's own Secrets page.
-priv fn own_secret_login(site: Site, h: ErpHome, vault: str, names: OwnSecrets) -> WorkLogin
+priv fn named_secret(vaults: Vec<str>, name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { LoginRefused, ServiceDown } {
+    for vault in vaults { if (nako_agent.vault.read_secret(vault, name) ?? fail ServiceDown {}) is .Some(value) { return value } }
+    fail LoginRefused {}
+}
+
+/// Signs an application in with the ID and secret from the person's secrets.
+priv fn own_secret_login(site: Site, h: ErpHome, vaults: Vec<str>, names: OwnSecrets) -> WorkLogin
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
-    let id = (nako_agent.vault.read_secret(vault, names.id) ?? fail ServiceDown {}) ?? fail LoginRefused {}
-    let value = (nako_agent.vault.read_secret(vault, names.secret) ?? fail ServiceDown {}) ?? fail LoginRefused {}
+    let id = named_secret(vaults, names.id)?
+    let value = named_secret(vaults, names.secret)?
     let login = application_login(site.reach, h, WorkApplication { client_id: id, client_secret: value })?
     WorkLogin { client_id: .None, application: .Some(WorkApplication { client_id: "", client_secret: "" }), secrets: .Some(names.clone()), ..login }
 }
 
-priv fn renew_work(site: Site, vault: str, service: str, login: WorkLogin, client: Option<GoogleClient>, config: std.json.Value) -> WorkLogin
+priv fn renew_work(site: Site, vaults: Vec<str>, service: str, login: WorkLogin, client: Option<GoogleClient>, config: std.json.Value) -> WorkLogin
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown }
 {
     if client is .Some(c) && login.google is .Some(g) { return google_login(site.reach, c, g.products, g.write, g.disclosure, .Renewal { token: login.refresh.clone() ?? fail LoginRefused {} })? }
     if service != "erp" { fail LoginRefused {} }
     let h = erp_home(config)?
-    if login.application is .Some(app) { return if login.secrets is .Some(names) { own_secret_login(site, h, vault, names)? } else { application_login(site.reach, h, app)? } }
+    if login.application is .Some(app) { return if login.secrets is .Some(names) { own_secret_login(site, h, vaults, names)? } else { application_login(site.reach, h, app)? } }
     erp_login(site.reach, h, login.client_id.clone() ?? fail LoginRefused {}, .Renewal { token: login.refresh.clone() ?? fail LoginRefused {} })?
 }
 
@@ -356,7 +363,7 @@ priv fn held_login(site: Site, account: str, service: str, revision: str) -> Wor
     let until = login.expires ?? return login
     if until > work_now() + margin { return login }
     if site.read_only { if service == "github" { fail LoginRefused {} }; return login }
-    let next = try { renew_work(site, state.vault, service, login, client, state.config)? } catch {
+    let next = try { renew_work(site, state.vaults, service, login, client, state.config)? } catch {
         LoginRefused {} => {
             // One with named secrets stays, so correcting those is enough to sign in again.
             if login.secrets is .None && work_state(site, account, service)?.is(home, mine) { write_work(home, service, revision, .None)? }
@@ -475,7 +482,7 @@ priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm:
     let flow = begin_work(realm, ticket, "erp", [], false)?
     let state = work_state(site, flow.account, "erp")?
     let h = erp_home(state.config)?
-    let login = if given.secrets is .Some(names) { own_secret_login(site, h, state.vault, names)? } else {
+    let login = if given.secrets is .Some(names) { own_secret_login(site, h, state.vaults, names)? } else {
         application_login(site.reach, h, WorkApplication { client_id: given.client_id.clone() ?? fail LoginRefused {}, client_secret: given.client_secret.clone() ?? fail LoginRefused {} })?
     }
     switch_work(realm, site, flow, .Some(login))?

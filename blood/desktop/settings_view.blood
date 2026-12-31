@@ -5,10 +5,12 @@ priv struct TabInfo { id: str, icon: str, label: str }
 
 priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     let app: Vec<TabInfo> = [TabInfo { id: "general", icon: "sliders_horizontal", label: "General" }, TabInfo { id: "appearance", icon: "palette", label: "Appearance" }]
-    if !has_connections(s) { app.push(TabInfo { id: "notifications", icon: "bell", label: "Notifications" }) }
+    // Only the owner's phone hears alerts in the background.
+    if !has_connections(s) || !s.on_phone { app.push(TabInfo { id: "notifications", icon: "bell", label: "Notifications" }) }
     app.push(TabInfo { id: "account", icon: "user", label: "Account" })
     if s.me.role.len() > 0 { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
-    let nako: Vec<TabInfo> = [TabInfo { id: "models", icon: "sparkles", label: "Models" }, TabInfo { id: "usage", icon: "chart_line", label: "Usage" }, TabInfo { id: "secrets", icon: "key_round", label: "Secrets" }]
+    app.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
+    let nako: Vec<TabInfo> = [TabInfo { id: "models", icon: "sparkles", label: "Models" }, TabInfo { id: "usage", icon: "chart_line", label: "Usage" }]
     let out: Vec<(str, Vec<TabInfo>)> = [("App", app), ("Nako", nako)]
     // The rest is the owner's.
     if has_connections(s) { return out }
@@ -16,7 +18,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     if is_owner(s) { admin.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
     for tab in [
         TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }, TabInfo { id: "performance", icon: "gauge", label: "Performance" }
-        TabInfo { id: "context", icon: "library", label: "Context" }, TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
+        TabInfo { id: "context", icon: "library", label: "Context" }, TabInfo { id: "system-secrets", icon: "key_round", label: "System secrets" }, TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
     ] { admin.push(tab.clone()) }
     if s.me.environments { admin.push(TabInfo { id: "environments", icon: "boxes", label: "Environments" }) }
     out.push(("Admin", admin))
@@ -516,7 +518,7 @@ priv fn account_loading(mut v: ui.View<Msg>, room: f32) needs { Theme } {
 /// Whether the server has no route for the open page, so nothing will ever load.
 priv fn page_missing(s: State) -> bool {
     if s.set.error != MISSING { return false }
-    match s.tab { "secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, _ => false }
+    match s.tab { "secrets" | "system-secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, _ => false }
 }
 
 priv fn draw_usage_loading(s: State, mut v: ui.View<Msg>) needs { Theme } {
@@ -838,7 +840,7 @@ priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
         "errors" => draw_errors(s, mut v),
         "performance" => draw_performance(s, mut v),
         "usage" => draw_usage(s, mut v),
-        "secrets" => draw_secrets(s, mut v),
+        "secrets" | "system-secrets" => draw_secrets(s, mut v),
         "mcp" => draw_mcp(s, mut v),
         "modules" => draw_modules(s, mut v),
         "environments" => draw_environments(s, mut v),

@@ -73,7 +73,7 @@ pub enum Modal {
     Access(AccessDialog),
     Module,
     ModuleSetup { label: str, prompt: str },
-    /// Without `field` it is for the Secrets page.
+    /// Without `field` it is for a secrets page.
     ModuleSecret { field: str },
     Secret { name: str, replacing: bool },
     Provider { slug: str, replacing: bool },
@@ -1226,7 +1226,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
             return asks
         },
         "model.changed" => if f.session == s.open { return [Ask.ChatModel { session: f.session.clone() }] },
-        "secrets.changed" => if s.tab == "secrets" { load_tab(mut s) },
+        "secrets.changed" => if s.tab == "secrets" || s.tab == "system-secrets" { load_tab(mut s) },
         "providers.changed" => if s.tab == "models" { read_models(mut s) },
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
         "alert" => {
@@ -1360,10 +1360,10 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         },
         .Jobs { session, jobs } => if session == s.open { s.jobs = move jobs },
         .JobLog { id, text } => { s.log = .Some(ShownLog { id, text: if text.len() == 0 { "(no output yet)" } else { text } }); s.modal = .Log },
-        .Revealed { name, value, copy } => {
+        .Revealed { name, own, value, copy } => {
             if s.modal is .Secret { .. } { s.set.error = "" }
             if copy { s.copy = .Some(value); s.set.secret_copied = s.modal is .Secret { name: open, .. } && open == name; return [] }
-            s.revealed.insert(name.clone(), value)
+            s.revealed.insert(shown_key(own, name), value)
             touch_secret(mut s, name)
         },
         .NotRevealed { name, error } => if s.modal is .Secret { name: open, .. } && open == name { s.set.error = move error } else if !in_settings(s) { s.error = move error },
@@ -1397,6 +1397,8 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Pasted { files, text } => if s.files_for != box_name(s) { () } else if files.len() > 0 { attach(mut s, files) } else if text.len() > 0 { s.edit.ops.push(.Insert(text)) },
         .Part { part, path } => {
             if part is .Thread(_) && !path.contains("/${segment(s.set.thread_of)}/") { return [] }
+            // The list of the page that was left can come after the open one asked for its own.
+            if part is .Secrets(_) && path != secrets_path(own_secrets(s)) { return [] }
             let _ = s.set.failed.remove(path)
             if part is .Prompt(x) { take_prompt(mut s, path, x); return [] }
             take_part(mut s, move part, path.contains("before="))
@@ -1721,7 +1723,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         },
         .ShowJobs(open) => s.jobs_open = open,
         .OpenLog(id) => { s.jobs_open = false; return [Ask.JobLog { session: s.open.clone(), id }] },
-        .Reveal { name, copy } => return [Ask.Reveal { name, copy }],
+        .Reveal { name, copy } => return [Ask.Reveal { name, own: false, copy }],
         .Conceal(name) => { let _ = s.revealed.remove(name); touch_secret(mut s, name) },
         .Hidden(change) => if !is_saving(s, "secret-value") { edit_dots(mut s.secret, mut s.secret_dots, change) },
         .Context(op) => act_context(mut s, move op),

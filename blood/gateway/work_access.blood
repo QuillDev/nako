@@ -87,7 +87,7 @@ priv fn owner_context(c: Config, account: str, a: WorkAccounts, message: str) ->
     let actor = "portal:$account"
     // The ERP's tools get names of their own, so the shared ones stay.
     .Some(nako_agent.tools.WorkContext {
-        account: account.clone(), scope: sha256_hex("$actor:$revisions"), revisions, github: a.github.clone() ?? "", erp: if erp_on(c.root) { a.erp.clone() ?? "" } else { "" }, google: a.google.clone() ?? "",
+        account: account.clone(), scope: sha256_hex("$actor:$revisions"), revisions, github: a.github.clone() ?? "", erp: if erp_on(c.root) { a.erp.clone() ?? "" } else { "" }, google: a.google.clone() ?? "", secrets: a.secrets is .Some(_),
         erp_prefix: "mcp__my_erp__", erp_name: "my_erp", event: owner_event(account, message), actor, beside: true,
     })
 }
@@ -100,6 +100,7 @@ priv fn owner_words(c: Config, a: WorkAccounts, google: Option<GoogleAccount>) -
     if own_login(a.github) { out.push(c.prompt("accounts.owner_github")) }
     if own_login(a.erp) && erp_on(c.root) { out.push(c.prompt("accounts.owner_erp")) }
     if google is .Some(g) { out.push(c.prompt("accounts.owner_google", [("account", describe_google(g)), ("label", g.label.clone())])) }
+    if a.secrets is .Some(_) { out.push(c.prompt("accounts.secrets")) }
     std.text.join(out, "\n")
 }
 

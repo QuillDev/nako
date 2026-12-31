@@ -419,6 +419,10 @@ pub fn linked(app: u64, on: u32) {
 @export("nako_web_light")
 pub fn light(app: u64, on: u32) { std.hot.with_box_mut<App, ()>(app) { mut a => let _ = a.ch.looks.send(on == 1) } }
 
+/// The page's address names something to open.
+@export("nako_web_follow")
+pub fn follow(app: u64, url: [u8]) { std.hot.with_box_mut<App, ()>(app) { mut a => let _ = a.ch.news.send(nako_desktop.News.Followed { url: std.text.from_utf8_lossy(url) }) } }
+
 /// What became of a notification: 1 when it was clicked, 2 when the test one is up, 0 when it couldn't be shown.
 @export("nako_web_alerted")
 pub fn alerted(app: u64, clicked: u32, session: [u8]) {

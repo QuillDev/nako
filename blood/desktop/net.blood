@@ -198,6 +198,8 @@ pub enum News {
     SignedOut,
     /// `token` lets the window come forward.
     AlertClicked { session: str, token: str },
+    /// The browser was sent to an address of this portal.
+    Followed { url: str },
     TrayPressed { what: u64, token: str },
     AlertFailed,
     /// The test alert is up.

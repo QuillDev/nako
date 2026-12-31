@@ -57,12 +57,12 @@ fi
 cp "$native_cached" dist/lib/libnako_native.so
 
 # Cache Java/Kotlin DEX and compiled resources, building misses alongside Blood.
-fields=../nako-native/android-view/src/moe/quill/nativeui
+fields=../nako-native/platform/android/view/src/moe/quill/nativeui
 stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
 dex_key=$({
   printf '%s\n' "$api" "$tools" "$jar" "$stdlib"
   stat -c '%n %s %Y' "$jar" "$stdlib" "$tools/d8" "$(readlink -f "$(command -v javac)")" "$(readlink -f "$(command -v kotlinc)")"
-  printf '%s\n' build.sh "$fields"/{Fields,FieldMenu,Fingers}.java ../nako-native/android-host/kotlin/*.kt src/bot/nako/blood/*.kt | LC_ALL=C sort | xargs -d '\n' sha256sum
+  printf '%s\n' build.sh "$fields"/{Fields,FieldMenu,Fingers}.java ../nako-native/platform/android/view/kotlin/*.kt src/bot/nako/blood/*.kt | LC_ALL=C sort | xargs -d '\n' sha256sum
 } | sha256sum | cut -d' ' -f1)
 res_key=$({
   stat -c '%n %s %Y' "$tools/aapt2"
@@ -78,7 +78,7 @@ res_cached=$cache/res-$res_key.zip
       mkdir -p "$work/java" "$work/dex"
       javac --release 11 -cp "$jar" -d "$work/java" "$fields"/{Fields,FieldMenu,Fingers}.java
       (cd "$work/java" && zip -q -r "$work/java.jar" .)
-      kotlinc -cp "$jar:$work/java.jar" -jvm-target 11 -d "$work/classes.jar" ../nako-native/android-host/kotlin/*.kt src/bot/nako/blood/*.kt
+      kotlinc -cp "$jar:$work/java.jar" -jvm-target 11 -d "$work/classes.jar" ../nako-native/platform/android/view/kotlin/*.kt src/bot/nako/blood/*.kt
       "$tools/d8" --release --lib "$jar" --min-api $api --output "$work/dex" "$work/classes.jar" "$work/java.jar" "$stdlib" 2>"$work/d8.log" || { cat "$work/d8.log"; exit 1; }
       mv "$work/dex" "$dex_cached" 2>/dev/null || [[ -d $dex_cached ]]
       ls -1dt "$cache"/dex-* 2>/dev/null | tail -n +3 | xargs -r rm -rf

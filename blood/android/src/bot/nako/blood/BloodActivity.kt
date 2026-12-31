@@ -6,8 +6,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -23,6 +26,7 @@ class BloodActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         Phone.activity = this
+        if (state == null) opened(intent)
         val things = unpack()
         System.loadLibrary("nako_host")
         view = BloodView(this)
@@ -69,6 +73,39 @@ class BloodActivity : Activity() {
     override fun onResume() {
         super.onResume()
         Phone.front(true)
+        // Signing in is saved a moment after the browser hands back to the app.
+        frame.postDelayed(listen, 3_000)
+    }
+
+    override fun onPause() {
+        frame.removeCallbacks(listen)
+        AlertService.sync(this)
+        super.onPause()
+    }
+
+    private val listen = Runnable { AlertService.sync(this); askOnce() }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        opened(intent)
+    }
+
+    private fun opened(from: Intent) { from.getStringExtra(Alerts.CHAT)?.let(Phone::tap) }
+
+    /** Asks for one missing permission at a time, and never again after a no. */
+    private fun askOnce() {
+        if (Account.load(this) == null) return
+        val asked = getSharedPreferences("alerts", MODE_PRIVATE)
+        fun once(key: String): Boolean = !asked.getBoolean(key, false).also { asked.edit().putBoolean(key, true).apply() }
+        if (!Alerts.allowed(this)) {
+            if (once("asked-notifications")) askAlerts()
+        } else if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName) && once("asked-battery")) {
+            runCatching { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
+        }
+    }
+
+    fun askAlerts() {
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), ALERTS) else Phone.allowed(false)
     }
 
     override fun onStop() {
@@ -102,7 +139,7 @@ class BloodActivity : Activity() {
     fun askMicrophone() = requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
 
     override fun onRequestPermissionsResult(code: Int, names: Array<out String>, results: IntArray) {
-        if (code == MICROPHONE) Phone.allowed(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        if (code == MICROPHONE || code == ALERTS) Phone.allowed(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
     }
 
     /** Fonts and pictures are read by path, so they are copied out once for each installed version. */
@@ -119,5 +156,5 @@ class BloodActivity : Activity() {
         return to
     }
 
-    private companion object { const val PICK = 1; const val MICROPHONE = 2 }
+    private companion object { const val PICK = 1; const val MICROPHONE = 2; const val ALERTS = 3 }
 }

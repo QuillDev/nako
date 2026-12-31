@@ -550,7 +550,9 @@ priv fn turn_app(l: Lines, mut r: ui.app.Runner<Win, Msg>, win: Win, mut s: Stat
         if s.server.turn != k.wired {
             // What the last login asked for or was told is no use to this one.
             l.line.with_mutex { mut now => now = s.server.clone() }
-            empty_out(l.asks); empty_out(l.pages); empty_out(l.files); empty_out(l.tabs); empty_out(l.desks); empty_out(l.news)
+            empty_out(l.asks); empty_out(l.pages); empty_out(l.files); empty_out(l.tabs); empty_out(l.desks)
+            // At the start there was no last login, and the alert that opened the app may be waiting.
+            if k.wired != 0 || s.beside { empty_out(l.news) }
             let _ = l.voice.send(.Cancel)
             // Desktops open in the main window only.
             if !s.beside { let _ = l.views.send(.Close) }
@@ -870,7 +872,7 @@ priv fn run_client(test_ca: str) -> u8 needs { MovieHost, std.sys.Host, tls.Tls,
         let assets = std.path.parent(here.fonts) ?? "."
         let tray = fork { if !phone { answer_tray(assets, news, stop) } }
         let watcher = fork { nako.native.follow_system(desktop, looks, stop) }
-        let alerter = fork { answer_alerts(alerts, news) }
+        let alerter = fork { answer_alerts(std.path.join(assets, "nako.png"), alerts, news) }
         let code = provide { Wire.Direct, Place.Machine(here.clone()) } {
             let (r, s, k) = open_window(own.list.len() > 0)
             defer r.close()

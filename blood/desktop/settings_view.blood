@@ -4,24 +4,22 @@ namespace nako_desktop
 priv struct TabInfo { id: str, icon: str, label: str }
 
 priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
-    let nako: Vec<TabInfo> = [
-        TabInfo { id: "models", icon: "sparkles", label: "Models" }, TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }
-        TabInfo { id: "performance", icon: "gauge", label: "Performance" }, TabInfo { id: "usage", icon: "chart_line", label: "Usage" }, TabInfo { id: "context", icon: "library", label: "Context" }
-        TabInfo { id: "secrets", icon: "key_round", label: "Secrets" }
-        TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
-    ]
-    let out: Vec<(str, Vec<TabInfo>)> = []
-    let app: Vec<TabInfo> = [TabInfo { id: "general", icon: "sliders_horizontal", label: "General" }, TabInfo { id: "appearance", icon: "palette", label: "Appearance" }, TabInfo { id: "notifications", icon: "bell", label: "Notifications" }, TabInfo { id: "account", icon: "user", label: "Account" }]
+    let app: Vec<TabInfo> = [TabInfo { id: "general", icon: "sliders_horizontal", label: "General" }, TabInfo { id: "appearance", icon: "palette", label: "Appearance" }]
+    if !has_connections(s) { app.push(TabInfo { id: "notifications", icon: "bell", label: "Notifications" }) }
+    app.push(TabInfo { id: "account", icon: "user", label: "Account" })
     if s.me.role.len() > 0 { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
-    if s.me.role == "owner" { app.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
-    if has_connections(s) {
-        // The rest is the owner's.
-        app.retain { t => t.id != "notifications" }
-        nako.retain { t => t.id == "models" || t.id == "usage" || t.id == "secrets" }
-    }
-    out.push(("App", app))
-    out.push(("Nako", nako))
-    if s.me.environments && !has_connections(s) { out.push(("Machines", [TabInfo { id: "environments", icon: "boxes", label: "Environments" }])) }
+    let nako: Vec<TabInfo> = [TabInfo { id: "models", icon: "sparkles", label: "Models" }, TabInfo { id: "usage", icon: "chart_line", label: "Usage" }, TabInfo { id: "secrets", icon: "key_round", label: "Secrets" }]
+    let out: Vec<(str, Vec<TabInfo>)> = [("App", app), ("Nako", nako)]
+    // The rest is the owner's.
+    if has_connections(s) { return out }
+    let admin: Vec<TabInfo> = []
+    if is_owner(s) { admin.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
+    for tab in [
+        TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }, TabInfo { id: "performance", icon: "gauge", label: "Performance" }
+        TabInfo { id: "context", icon: "library", label: "Context" }, TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
+    ] { admin.push(tab.clone()) }
+    if s.me.environments { admin.push(TabInfo { id: "environments", icon: "boxes", label: "Environments" }) }
+    out.push(("Admin", admin))
     out
 }
 

@@ -1,20 +1,22 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 extern int32_t nako_macos_read(uint64_t key, uint64_t at, uint8_t *dst, size_t count);
 
 // Only this synthetic URL can be resolved. AVFoundation never sees the server or its credentials.
 @interface MovieSource : NSObject <AVAssetResourceLoaderDelegate>
 @property uint64_t key, size;
+@property (nonatomic, copy) NSString *type;
 @property (atomic) BOOL closed;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @end
 
 @implementation MovieSource
 - (BOOL)resourceLoader:(AVAssetResourceLoader *)loader shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)request {
-    if (self.closed || ![request.request.URL.absoluteString isEqual:@"movie://local/clip.mp4"]) return NO;
+    if (self.closed || ![request.request.URL.absoluteString isEqual:@"movie://local/clip"]) return NO;
     AVAssetResourceLoadingContentInformationRequest *info = request.contentInformationRequest;
-    info.contentType = @"public.mpeg-4";
+    info.contentType = self.type;
     info.contentLength = self.size;
     info.byteRangeAccessSupported = YES;
     AVAssetResourceLoadingDataRequest *data = request.dataRequest;
@@ -55,12 +57,14 @@ static CVPixelBufferRef picture;
 static BOOL playing;
 static float speed;
 
-int32_t nako_macos_movie(uint64_t key, uint64_t size) {
+int32_t nako_macos_movie(uint64_t key, uint64_t size, const uint8_t *ending, size_t length) {
     @autoreleasepool {
         source = [MovieSource new];
         source.key = key;
         source.size = size;
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL URLWithString:@"movie://local/clip.mp4"] options:nil];
+        NSString *name = [[NSString alloc] initWithBytes:ending length:length encoding:NSUTF8StringEncoding];
+        source.type = [UTType typeWithFilenameExtension:name].identifier;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL URLWithString:@"movie://local/clip"] options:nil];
         source.queue = dispatch_queue_create("movie", DISPATCH_QUEUE_SERIAL);
         [asset.resourceLoader setDelegate:source queue:source.queue];
         AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];

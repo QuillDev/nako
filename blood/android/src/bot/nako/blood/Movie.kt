@@ -72,7 +72,7 @@ internal object Movie {
     }
 
     fun stop(activity: BloodActivity) {
-        if (texture?.context === activity) fail()
+        if (texture?.context === activity) fail() else if (texture == null) command(1, 0, 0)
     }
 
     private fun fail() { close(); status = report(4) }
@@ -89,11 +89,39 @@ internal object Movie {
         }
     }
 
-    private fun open(key: Long, size: Long) {
+    private fun open(key: Long, size: Long, sound: Boolean) {
         close()
-        val activity = Phone.activity ?: return fail()
         val p = MediaPlayer()
         player = p
+        p.setOnErrorListener { _, _, _ -> if (player === p) fail(); true }
+        p.setOnPreparedListener {
+            if (player === p) {
+                ready = true; buffering = false
+                if (playing) p.start()
+                update(p)
+            }
+        }
+        p.setOnInfoListener { _, code, _ ->
+            if (player === p) {
+                when (code) {
+                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> buffering = true
+                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> buffering = false
+                    MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> { rendered = true; buffering = false }
+                }
+                update(p)
+            }
+            false
+        }
+        p.setOnCompletionListener { if (player === p) { ended = true; playing = false; update(p) } }
+        if (sound) {
+            rendered = true
+            p.setDataSource(Source(key, size))
+            p.prepareAsync()
+        } else show(key, size, p)
+    }
+
+    private fun show(key: Long, size: Long, p: MediaPlayer) {
+        val activity = Phone.activity ?: return fail()
         val view = TextureView(activity)
         texture = view
         view.alpha = 0f
@@ -116,28 +144,7 @@ internal object Movie {
                 return true
             }
         }
-        p.setOnErrorListener { _, _, _ -> if (player === p) fail(); true }
-        p.setOnPreparedListener {
-            if (player === p) {
-                ready = true; buffering = false
-                fit(activity, p, view)
-                if (playing) p.start()
-                update(p)
-            }
-        }
         p.setOnVideoSizeChangedListener { _, _, _ -> if (player === p) fit(activity, p, view) }
-        p.setOnInfoListener { _, code, _ ->
-            if (player === p) {
-                when (code) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> buffering = true
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> buffering = false
-                    MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> { rendered = true; buffering = false }
-                }
-                update(p)
-            }
-            false
-        }
-        p.setOnCompletionListener { if (player === p) { ended = true; playing = false; update(p) } }
         activity.frame.addView(view)
         val resize = android.view.View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (player === p && ready) fit(activity, p, view)
@@ -150,11 +157,11 @@ internal object Movie {
     }
 
     fun command(code: Int, a: Long, b: Long) {
-        if (code == 5) status = report(0)
+        if (code >= 5) status = report(0)
         ui.post {
             try {
                 if (code == 0) { close(); return@post }
-                if (code == 5) { open(a, b); return@post }
+                if (code >= 5) { open(a, b, code == 6); return@post }
                 val p = player ?: return@post
                 when (code) {
                     1 -> {

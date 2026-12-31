@@ -141,7 +141,7 @@ priv fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sy
                     held.stop(source)
                     server = server_on(line)
                     let opened = false
-                    if is_video(file.path) {
+                    if host || is_video(file.path) {
                         let movie = Movie { turn: server.turn, path: file_url(file, false) }
                         if movie_block(server, movie, 0) is .Some((size, tag, _)) && server_on(line).turn == server.turn {
                             held.pipe = nako.native.media_pipe(reads)
@@ -149,7 +149,7 @@ priv fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sy
                                 movie.key = held.pipe; movie.size = size; movie.tag = tag.clone()
                                 source.with_mutex { mut m => m = movie.clone() }
                                 held.host = host
-                                opened = if host { MovieHost.open(held.pipe, size) } else { nako.native.open_movie(id, held.pipe, size) }
+                                opened = if host { MovieHost.open(held.pipe, size, file.path) } else { nako.native.open_movie(id, held.pipe, size) }
                             }
                         }
                     } else {
@@ -222,7 +222,7 @@ priv fn draw_sound(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
     module_frame(s, mut v, file_name(p.file.path), "", std.num.min(540.0, v.width() - 32.0), false, false, { mut v =>
         if p.fetching || p.failed {
             v.row("status", ui.Box { min_h: 108.0, align: .Center }) { mut v =>
-                v.row("words", ui.Box { align: .Center }) { mut v => words_in(mut v, "text", if p.failed { if !s.in_tab && !nako.native.supports_media(s.on_phone) { "Playing audio isn’t available on this device. Try downloading it." } else { "Can’t play this audio. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
+                v.row("words", ui.Box { align: .Center }) { mut v => words_in(mut v, "text", if p.failed { "Can’t play this audio. Try downloading it." } else { "Loading…" }, 13.0, SANS, MUTED) }
                 play_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(p.file.clone()))
             }
             return

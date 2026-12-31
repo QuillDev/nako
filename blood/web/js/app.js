@@ -236,6 +236,14 @@ function watchTouch() {
 
 function wake() { host?.wake() }
 
+/** Opens what the address names, then clears it so the same link works again. */
+function follow() {
+  if (!location.hash.startsWith('#/')) return
+  guard(() => pass(encoder.encode(location.hash), (p, n) => wasm.nako_web_follow(app, p, n)))
+  history.replaceState(null, '', location.pathname + location.search)
+  wake()
+}
+
 async function start() {
   await settle()
   const ready = Promise.all([
@@ -256,8 +264,11 @@ async function start() {
   addEventListener('focus', back); addEventListener('visibilitychange', back)
   addEventListener('pageshow', e => { if (e.persisted) location.reload() })
   connect()
+  let first = true
   host.run(() => {
     const on = guard(() => wasm.nako_web_turn(app))
+    // The first turn drops any news from before it.
+    if (first) { first = false; follow(); addEventListener('hashchange', follow) }
     if (on === 0) { over = true; say('Nako is closed. Reload to open it again.') }
     return on
   })

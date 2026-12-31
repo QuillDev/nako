@@ -1527,6 +1527,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .SignedOut => signed_out(mut s),
         .TrayPressed { what, token } => return tray_pressed(mut s, what, move token),
         .AlertClicked { session, token } => { s.raise = .Some(token); if s.screen == .Main { return open_target(mut s, .Chat(session)) } },
+        .Followed { url } => if s.screen == .Main && target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) },
         // Only the test button waits for an answer.
         .AlertFailed => if s.tab == "notifications" { settle(mut s, "alert", if !s.in_tab && !nako.native.supports_alerts(s.on_phone) { "Desktop alerts aren't available on this device." } else { "Desktop notification was not delivered" }) },
         .AlertShown => if s.tab == "notifications" { settle(mut s, "alert", "") },

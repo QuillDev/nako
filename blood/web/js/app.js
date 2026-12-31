@@ -171,20 +171,20 @@ const js = {
   nako_web_signed_out() { host.clearImages(); leaving = true; socket?.close(); sound.close(); sound.record(false); sound.call(0, false); screen.open('', '', false) },
   nako_web_alert(sp, sn, tp, tn, bp, bn) {
     const session = words(sp, sn), title = words(tp, tn), body = words(bp, bn)
-    // A blocked notification can fail immediately. Let the current app turn finish before calling back into it.
-    const tell = clicked => queueMicrotask(() => {
-      guard(() => pass(encoder.encode(session), (p, n) => wasm.nako_web_alerted(app, clicked, p, n)))
-      wake()
-    })
     const show = async () => {
-      if (!window.Notification || (Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission) !== 'granted') return tell(0)
-      const note = new Notification(title, { body, icon: 'nako.png', tag: session || undefined })
-      note.onerror = () => tell(0)
-      if (!session) note.onshow = () => tell(2)
-      note.onclick = () => { window.focus(); note.close(); if (session) tell(1) }
+      // Some browsers only let a click ask. There, turning the alerts switch on does.
+      if (!window.Notification || (Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission) !== 'granted') return
+      const note = new Notification(title, { body, icon: 'nako.png', tag: session })
+      note.onclick = () => {
+        window.focus(); note.close()
+        guard(() => pass(encoder.encode(session), (p, n) => wasm.nako_web_alerted(app, p, n)))
+        wake()
+      }
     }
-    show().catch(() => tell(0))
+    // Chrome on Android only shows notifications from a service worker, and throws here.
+    show().catch(() => {})
   },
+  nako_web_ask_alerts() { if (window.Notification?.permission === 'default') Notification.requestPermission().catch(() => {}) },
   nako_web_play_open: (id, p, n, video) => sound.open(id, words(p, n), video === 1), nako_web_play_close: () => sound.close(), nako_web_play: on => sound.play(on === 1),
   nako_web_play_seek: at => sound.seek(at), nako_web_play_rate: rate => sound.rate(rate), nako_web_play_loud: (at, muted) => sound.loud(at, muted === 1),
   nako_web_record(on) { sound.record(on === 1) },

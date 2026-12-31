@@ -169,7 +169,6 @@ pub enum Msg {
     ToggleNest,
     SetTheme(str),
     SetRenderer(str),
-    TestAlert,
     ResetUsage { key: str, body: str },
     /// Passkeys can only be added in the browser.
     AddPasskey,
@@ -1529,9 +1528,6 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .TrayPressed { what, token } => return tray_pressed(mut s, what, move token),
         .AlertClicked { session, token } => { s.raise = .Some(token); if s.screen == .Main { return open_target(mut s, .Chat(session)) }; s.prefs.last_chat = session.clone() },
         .Followed { url } => if s.screen == .Main && target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) },
-        // Only the test button waits for an answer.
-        .AlertFailed => if s.tab == "notifications" { settle(mut s, "alert", "The notification wasn’t shown. Check that this device allows notifications from Nako.") },
-        .AlertShown => if s.tab == "notifications" { settle(mut s, "alert", "") },
         .ResetDone { key, usage, error } => { reset_done(mut s, key, usage, error); return missing_usage(s) },
         .UsageRead { turn, provider, usage, error } => usage_read(mut s, turn, provider, usage, error),
         .Failed { error } => { s.dock.busy = false; s.searching = false; s.error = move error; s.loading = false },
@@ -1794,7 +1790,6 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .SetTheme(theme) => { s.prefs.theme = theme },
         .SetRenderer(name) => { s.prefs.renderer = name },
         .ToggleNest => { s.prefs.nest_chats = !s.prefs.nest_chats; s.rows = build_rows(s.chats, s.prefs.nest_chats) },
-        .TestAlert => { s.set.error = ""; s.alerts.push(Alert { session: "", title: "Nako Desktop", body: "Native notifications are working." }) },
         .ResetUsage { key, body } => {
             if s.set.busy { return [] }
             s.set.busy = true

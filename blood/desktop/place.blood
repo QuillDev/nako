@@ -56,26 +56,30 @@ pub layer Place.Machine(move at: Folders): Place needs { Wire, nako.native.Mobil
 }
 
 /// Copy resources embedded in the executable to the asset folder.
-pub fn unpack(at: Folders) needs { std.sys.Fs, nako.native.Files } {
-    if !nako.native.embedded_assets() { return }
+pub fn unpack(at: Folders) needs { std.sys.Env, std.sys.Fs, nako.native.Files, nako_linux.C } {
+    // A folder given by the environment already has them.
+    if !has_built_in() || (std.sys.Env.var("NAKO_BLOOD_FONTS") ?? "").len() > 0 { return }
     let _ = try std.sys.Fs.make_dir_all(at.fonts)
     let app = std.path.parent(at.fonts) ?? return
     for name in ["nako.png", "antigravity.png"] { unpack_one(name, std.path.join(app, name)) }
     for name in ["InstrumentSerif-normal.ttf", "InstrumentSerif-italic.ttf", "Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Oblique.ttf", "Inter-SemiBoldOblique.ttf", "Inter-LICENSE.txt"] { unpack_one(name, std.path.join(at.fonts, name)) }
 }
 
-priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako.native.Files } {
-    let .Some(bytes) = nako.native.built_in(name) else { return }
+priv fn has_built_in() -> bool { nako.native.embedded_assets() || std.os.target() is .Linux }
+
+priv fn unpack_one(name: str, to: str) needs { std.sys.Fs, nako.native.Files, nako_linux.C } {
+    let .Some(bytes) = (if std.os.target() is .Linux { nako_linux.built_in(name) } else { nako.native.built_in(name) }) else { return }
     if (try std.sys.Fs.read(to)).ok() is .Some(had) && had == bytes { return }
     let _ = try std.sys.Fs.write_atomic(to, bytes)
 }
 
-/// The fonts sit in a folder beside the program, or in Windows with the app's things.
+/// The fonts sit with the app's things in Windows and Linux, and in the bundle on a Mac.
 priv fn font_folder() -> str needs { std.sys.Env, std.sys.Fs, nako_macos.C } {
     let given = std.sys.Env.var("NAKO_BLOOD_FONTS") ?? ""
     if given.len() > 0 { return given }
     if nako_macos.info(true) is .Some(resources) { return std.path.join(resources, "fonts") }
-    std.path.join(nako.native.asset_folder(std.path.join(config_folder(), "app")), "fonts")
+    let own = std.path.join(config_folder(), "app")
+    std.path.join(if has_built_in() { own } else { nako.native.asset_folder(own) }, "fonts")
 }
 
 priv fn config_folder() -> str needs { std.sys.Env } {

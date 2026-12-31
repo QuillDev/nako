@@ -67,3 +67,6 @@ priv fn swap(addr: u64) needs { std.Unsafe } {
         if f != 0 { Libc.release(f, addr) }
     } }
 }
+
+/// The activity unpacks the fonts and pictures from the APK, so none are built into the library.
+@export("nako_linux_asset") pub fn asset(_name: [u8], mut _into: [u8]) -> u64 { 0 }

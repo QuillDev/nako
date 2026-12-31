@@ -93,7 +93,7 @@ pub fn opens_vault(route: Route) -> bool { route is .VaultUnlock | .VaultLock | 
 
 /// Routes an unlocked extension or app may use instead of the owner's sign-in.
 pub fn takes_vault_session(route: Route) -> bool {
-    route is .VaultLogins | .SaveLogin | .LoginSecret | .LoginCode | .RemoveLogin | .ImportLogins
+    route is .VaultLogins | .SaveLogin | .EditLogin | .LoginSecret | .LoginCode | .RemoveLogin | .ImportLogins
         | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .RemoveAgentPasskey | .VaultSuggestions | .VaultFill
 }
 
@@ -110,7 +110,7 @@ pub fn is_extension_write(route: Option<Route>, req: http.Request) -> bool {
     let allowed = opens_vault(r) || takes_vault_session(r) || r is .ProofOptions | .ProvenSave | .ProvenAssert
     // Other secrets share the passkeys' names, so the extension may only name a passkey.
     if r is .RemoveAgentPasskey && !is_passkey_path_name(path_param(req)) { return false }
-    if r is .LoginSecret | .LoginCode | .RemoveLogin && !is_login_id(path_param(req)) { return false }
+    if r is .EditLogin | .LoginSecret | .LoginCode | .RemoveLogin && !is_login_id(path_param(req)) { return false }
     allowed && req.method() is .Post && req.header("Origin") == .Some(EXTENSION.clone()) && req.header("X-Nako-Extension") == .Some("1")
 }
 
@@ -424,6 +424,11 @@ priv fn vault_reply(route: Route, req: http.Request, realm: std.sync.Shared<std.
     match route {
         .VaultLogins => json_reply(list_logins(home)?),
         .SaveLogin => json_reply(save_login(home, read_login_write(req)?)?.0),
+        .EditLogin => {
+            let edit = read_login_edit(req)?
+            let entry = find_login(home, path_param(req))? ?? fail Refused { status: 404, message: "Login not found" }
+            json_reply(save_login(home, edited_login(entry, edit)?)?.0)
+        }
         .LoginSecret => json_reply(reveal_login(find_login(home, path_param(req))? ?? fail Refused { status: 404, message: "Login not found" })),
         .LoginCode => json_reply(login_code(home, path_param(req))? ?? fail Refused { status: 404, message: "No OTP configured for this login" }),
         .RemoveLogin => json_reply(SecretRemoval { removed: remove_login(home, path_param(req))? }),

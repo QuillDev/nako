@@ -46,3 +46,18 @@ test "a kept unlock ends with the master password it was made with, and only wor
     assert !still_opens("android", mark, "chrome", "old-hash")
     assert !still_opens("android", master_mark(""), "android", "")
 }
+
+test "editing a login changes only what was sent" {
+    let saved = SavedLogin {
+        v: 1, kind: "nakopass_login", label: "Acme", username: .Some("ann"), password: .Some("old"), totp_secret: .Some("JBSWY3DPEHPK3PXP"),
+        uris: ["https://acme.test"], folder: .Some("Work"), notes: .Some("one\ntwo"), source_id: .Some("import-1"), created_at: 1.0, updated_at: 1.0,
+    }
+    let entry = LoginEntry { id: "login-1", login: saved }
+    let blank = LoginWrite { id: .None, label: .None, username: .None, password: .None, totp_secret: .None, uris: .None, folder: .None, notes: .None }
+    let next = edited_login(entry, LoginWrite { username: .Some(""), password: .Some("new"), ..blank.clone() })?
+    assert next.id == .Some("login-1") && next.source_id == .Some("import-1")
+    assert next.username.is_none() || next.username == .Some("")
+    assert next.password == .Some("new") && next.totp_secret == .Some("JBSWY3DPEHPK3PXP")
+    assert next.label == "Acme" && next.uris == ["https://acme.test"] && next.folder == .Some("Work") && next.notes == .Some("one\ntwo")
+    assert (try edited_login(entry, LoginWrite { username: .Some(""), password: .Some(""), totp_secret: .Some(""), notes: .Some(""), ..blank })).is_err()
+}

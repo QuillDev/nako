@@ -20,7 +20,7 @@ pub enum Route {
     Dictation, UpdateDictation, Transcribe, LiveSpeech, SendSpoken, CreateSpoken,
     LiveStart, LivePoll, LiveStop,
     Mcp, McpCatalog, McpInstall, McpAdd, McpEnabled, McpRemove, McpTools, McpTest, McpSignIn, McpFlow, McpCancel, McpCallback,
-    VaultLogins, SaveLogin, LoginSecret, LoginCode, RemoveLogin, ImportLogins, AgentPasskeys, SaveAgentPasskey, AssertPasskey, ProofOptions, ProvenSave, ProvenAssert, RemoveAgentPasskey,
+    VaultLogins, SaveLogin, EditLogin, LoginSecret, LoginCode, RemoveLogin, ImportLogins, AgentPasskeys, SaveAgentPasskey, AssertPasskey, ProofOptions, ProvenSave, ProvenAssert, RemoveAgentPasskey,
     MasterStatus, SetMaster, VaultUnlock, VaultLock, VaultSave, VaultAssert, VaultSuggestions, VaultFill,
     Users, UserPrompt, InviteUser, ChangeRole, RevokeUser, ConnectUser, DisconnectUser, MyConnections, ClaimConnection, DisconnectMe,
     Services, StartService, StartGoogle, GoogleChat, ConnectGithub, ConnectApplication, DisconnectService, GoogleCallback,
@@ -28,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 221] = [
+priv const ROUTES: [(http.Method, str, Route); 222] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -189,6 +189,7 @@ priv const ROUTES: [(http.Method, str, Route); 221] = [
     (.Get, "/api/mcp/oauth/callback/{name}", .McpCallback),
     (.Get, "/api/vault-logins", .VaultLogins),
     (.Post, "/api/vault-logins", .SaveLogin),
+    (.Post, "/api/vault-logins/{id}/edit", .EditLogin),
     (.Post, "/api/vault-logins/{id}/secret", .LoginSecret),
     (.Post, "/api/vault-logins/{id}/totp", .LoginCode),
     (.Post, "/api/vault-logins/{id}/remove", .RemoveLogin),
@@ -528,7 +529,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .RestartState | .Restart => .Reply(answer_restart(route, req, realm, site)?),
         .Commands => .Reply(commands_reply(site.home)?),
         .Processes | .ProcessLog => .Reply(answer_processes(route, req)?),
-        .VaultLogins | .SaveLogin | .LoginSecret | .LoginCode | .RemoveLogin | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .ProofOptions | .ProvenSave | .ProvenAssert | .RemoveAgentPasskey | .MasterStatus | .VaultSuggestions | .VaultFill => .Reply(answer_vault(route, req, .Some(by), realm, site)?),
+        .VaultLogins | .SaveLogin | .EditLogin | .LoginSecret | .LoginCode | .RemoveLogin | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .ProofOptions | .ProvenSave | .ProvenAssert | .RemoveAgentPasskey | .MasterStatus | .VaultSuggestions | .VaultFill => .Reply(answer_vault(route, req, .Some(by), realm, site)?),
         .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(if by.account.role == "owner" { answer_secrets(route, req, realm, site.home)? } else { answer_own_secrets(route, req, realm, site.home, by.account.account_id)? }),
         .MachineLoad => .Reply(machine_load_reply(realm)?),
         .Voice | .PutVoice | .RemoveVoice | .VoiceActive | .VoiceSpeed => .Reply(answer_voice(route, req, site.home)?),

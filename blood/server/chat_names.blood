@@ -33,7 +33,7 @@ priv fn start_naming(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync
     try {
         let config = nako_gateway.get_config()?.root
         let pick = nako_agent.model.Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
-        let routes = nako_agent.model.turn_routes(setup.reach, config, pick)?
+        let routes = nako_agent.model.turn_routes(owner_reach(setup.reach, setup.home), config, pick)?
         let n = Naming { rules: nako_agent.prompts.prompt(config, "agent.name_chat"), key: "", session: row.clone(), said: said.clone(), routes }
         if !nako_agent.text.is_blank(said) { let _ = jobs.send(name_job(mut n, said)) }
         desk.with_mutex { mut d => d.names.push(n.clone()) }

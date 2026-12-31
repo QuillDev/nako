@@ -166,7 +166,7 @@ pub fn check_usage_accounts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site:
     for one in realm.with_mutex({ mut r => std.mem.replace(mut r.usage.checks, []) }) {
         let why: str = try {
             let role = nako_agent.db.get_kv("portal:role:${one.account}")? ?? ""
-            if role != "admin" && role != "user" { "Member account unavailable" } else if member_home(site.home, one.account)? != one.home { NOT_CHANGED.clone() } else { "" }
+            if role != "admin" && role != "user" && role != "owner" { "Member account unavailable" } else if member_home(site.home, one.account)? != one.home { NOT_CHANGED.clone() } else { "" }
         } catch { _ => NOT_CHANGED.clone() }
         realm.with_mutex { mut r => r.usage.answers.insert(one.id, why.clone()) }
     }

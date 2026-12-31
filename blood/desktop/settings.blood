@@ -289,15 +289,17 @@ pub fn typed_in(s: State, key: str) -> str { s.set.typed.lookup(key) ?? "" }
 priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
     match tab {
         "account" => if s.me.role == "owner" { [.Read { part: "passkeys", path: "/api/passkeys" }, .Read { part: "master", path: MASTER }] } else { [.Read { part: "passkeys", path: "/api/passkeys" }] },
-        "models" => if s.me.role != "owner" { [.Read { part: "model", path: "/api/model" }, .Read { part: "picks", path: "/api/model-picks" }, .Read { part: "providers", path: "/api/providers" }] } else { [
-            .Read { part: "model", path: "/api/model" }, .Read { part: "picks", path: "/api/model-picks" }, .Read { part: "judge", path: "/api/slack-judge" }
-            .Read { part: "providers", path: "/api/providers" }
-        ] },
+        "models" | "shared-models" => {
+            let own = own_accounts(s)
+            let out: Vec<TabAsk> = [.Read { part: "model", path: "/api/model" }, .Read { part: "picks", path: "/api/model-picks" }, .Read { part: "providers", path: providers_path(own) }]
+            if !own { out.push(.Read { part: "judge", path: "/api/slack-judge" }) }
+            out
+        },
         "errors" => [.Read { part: "errors", path: errors_path(s) }],
         "performance" => [.Read { part: "turns", path: turns_path(s) }],
         "connections" => [.Services, .Links, .Read { part: "secrets", path: secrets_path(true) }],
         "users" => [.Read { part: "users", path: "/api/users" }],
-        "usage" => [.Read { part: "usage", path: "/api/usage?provider=list" }],
+        "usage" | "shared-usage" => [.Read { part: "usage", path: "${usage_path(own_accounts(s))}?provider=list" }],
         "secrets" | "system-secrets" => [.Read { part: "secrets", path: secrets_path(own_secrets(s)) }],
         "mcp" => [.Read { part: "mcp", path: "/api/mcp" }, .Read { part: "catalog", path: "/api/mcp/catalog" }],
         "modules" => [.Read { part: "modules", path: "/api/modules" }, .Read { part: "voice", path: "/api/voice" }, .Read { part: "dictation", path: "/api/dictation" }],
@@ -320,7 +322,7 @@ pub fn older_path(path: str, before: str) -> str { "$path${if path.contains("?")
 /// Reads the models and providers again.
 pub fn read_models(mut s: State) {
     s.tab_asks.push(.Read { part: "model", path: "/api/model" })
-    s.tab_asks.push(.Read { part: "providers", path: "/api/providers" })
+    s.tab_asks.push(.Read { part: "providers", path: providers_path(own_accounts(s)) })
 }
 
 pub fn load_tab(mut s: State) { s.tab_asks.append_move(parts_of(s, s.tab)) }
@@ -369,11 +371,11 @@ priv fn show_usage(mut s: State, usage: Usage) needs { std.sys.Clock } {
 /// The server first lists providers without their limits. Each is then read on its own, so a slow one holds up nothing.
 pub fn missing_usage(s: State) -> Vec<Ask> {
     let .Some(usage) = s.set.usage else { return [] }
-    [Ask.Usage { turn: s.set.usage_turn, provider: p.provider.clone() } for p in usage.providers if p.accounts.len() == 0]
+    [Ask.Usage { turn: s.set.usage_turn, own: own_accounts(s), provider: p.provider.clone() } for p in usage.providers if p.accounts.len() == 0]
 }
 
 pub fn usage_read(mut s: State, turn: u64, provider: str, usage: Option<Usage>, error: str) needs { std.sys.Clock } {
-    if s.tab != "usage" || turn != s.set.usage_turn { return }
+    if !on_usage(s) || turn != s.set.usage_turn { return }
     let .Some(had) = s.set.usage else { return }
     let all = had.clone()
     for p in mut all.providers {
@@ -386,7 +388,7 @@ pub fn usage_read(mut s: State, turn: u64, provider: str, usage: Option<Usage>, 
 }
 
 pub fn reset_done(mut s: State, key: str, usage: Option<Usage>, error: str) needs { std.sys.Clock } {
-    if s.tab != "usage" { return }
+    if !on_usage(s) { return }
     s.set.busy = false
     if usage is .Some(x) { show_usage(mut s, x) }
     settle(mut s, key, error)

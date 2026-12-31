@@ -190,7 +190,11 @@ priv fn turn_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str, s
     let private = talk_only(row, sender)?
     let work: Option<nako_gateway.RequestTurn> = if private.is_some() { .None } else { nako_gateway.request_turn(row)? }
     if work is .Some(w) && w.talk_only { private = .Some(w.instructions.clone()) }
-    let picked = try { nako_agent.model.turn_model(setup.reach, config, row, private.is_some())? } catch {
+    let last = sql"SELECT max(id) FROM messages WHERE session_id = ${row.id} AND role = 'user' AND sender_type = 'user'".scalar_opt<Option<i64>>()? ?? Option<i64>.None
+    let began = private.is_none() && work.is_none() && (if last is .None && sender.kind != "user" { sender.kind == "thread" && nako_gateway.owner_began(sender.id ?? "")? } else { nako_gateway.owner_began(row.id)? })
+    // Chats the owner began use their personal accounts first.
+    let using = if began { AgentSetup { reach: owner_reach(setup.reach, setup.home), ..setup.clone() } } else { setup.clone() }
+    let picked = try { nako_agent.model.turn_model(using.reach, config, row, private.is_some())? } catch {
         nako_agent.vault.BadToken { why } => fail nako_gateway.Refused { why },
         err => fail err,
     }
@@ -229,8 +233,7 @@ priv fn turn_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str, s
         place = ""
         task = w.context.clone()
     }
-    let last = sql"SELECT max(id) FROM messages WHERE session_id = ${row.id} AND role = 'user' AND sender_type = 'user'".scalar_opt<Option<i64>>()? ?? Option<i64>.None
-    let own = if work.is_none() && (if last is .None && sender.kind != "user" { sender.kind == "thread" && nako_gateway.owner_began(sender.id ?? "")? } else { nako_gateway.owner_began(row.id)? }) { nako_gateway.owner_work(settings, setup.home, "${last ?? 0}")? } else { Option<nako_gateway.OwnerWork>.None }
+    let own = if began { nako_gateway.owner_work(settings, setup.home, "${last ?? 0}")? } else { Option<nako_gateway.OwnerWork>.None }
     if own is .Some(o) { place = nako_agent.text.trim("$place\n\n${o.words}") }
     let layers = portal_layers(row, place, task, nako_gateway.owner_layers(config, setup.home))
     let cwd = row.cwd.clone() ?? ""
@@ -238,7 +241,7 @@ priv fn turn_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str, s
     if cwd == "" { cwd = setup.cwd.clone() }
     let prompt = nako_agent.skills.session_prompt(config, row.id, row.account_id, setup.home, extra)?
     let literal = match call { .Some(seat) => seat.literal, .None => false }
-    let handoff = try { handoff_options(setup, config, row, said, literal, prompt.stale, row.model.clone() ?? "")? } catch {
+    let handoff = try { handoff_options(using, config, row, said, literal, prompt.stale, row.model.clone() ?? "")? } catch {
         nako_agent.vault.BadToken { why } => fail nako_gateway.Refused { why },
         err => fail err,
     }
@@ -337,7 +340,7 @@ priv fn begin(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channe
     trace.step("save user message", saving)
     turn.trace = trace
     let literal = match dive { .Some(d) => d.literal, .None => false }
-    if !turn.options.isolated && !literal { turn.options.command = nako_agent.turn.read_command(setup.reach, nako_gateway.get_config()?.root, row, prompt.said)? }
+    if !turn.options.isolated && !literal { turn.options.command = nako_agent.turn.read_command(owner_reach(setup.reach, setup.home), nako_gateway.get_config()?.root, row, prompt.said)? }
     if !turn.options.isolated && !literal && turn.options.command.is_none() { load_named_skills(setup.home, row.id, prompt.text)? }
     provide { nako_agent.turn.TurnStore.Db } { turn.begin()? }
     let said = owner_instruction(row, sender, prompt.text, saved.id)

@@ -79,7 +79,7 @@ pub fn act_models(mut s: State, move op: ModelsOp) -> Vec<Ask> needs { std.sys.C
         .Providers => go_dialog(mut s, .Providers),
         .Ways(company) => go_dialog(mut s, .ProviderWays(company)),
         .Add(goal) => go_dialog(mut s, .PickModel { only: "", goal }),
-        .Start => { open_tab(mut s, "models"); go_dialog(mut s, .PickModel { only: "", goal: "default" }) },
+        .Start => { open_tab(mut s, if is_owner(s) { "shared-models" } else { "models" }); go_dialog(mut s, .PickModel { only: "", goal: "default" }) },
         .Choose { provider, model } => add_model(mut s, provider, model),
         .Step { up } => {
             let many = pickable(dialog_rows(s, typed_in(s, find_key(s.modal)))).len()
@@ -112,7 +112,7 @@ priv fn add_model(mut s: State, provider: str, model: str) needs { std.sys.Clock
         return
     }
     // The first model is also what new chats use.
-    if s.set.presets.len() == 1 && s.default_model is .Some(m) && m.preset.len() == 0 { post_tab(mut s, "/api/model", std.json.encode(selection_of(p))) }
+    if s.set.presets.len() == 1 && !(is_owner(s) && own_accounts(s)) && s.default_model is .Some(m) && m.preset.len() == 0 { post_tab(mut s, "/api/model", std.json.encode(selection_of(p))) }
     s.set.trail = [Modal.Presets]
     s.modal = .None
     edit_preset(mut s, p)
@@ -165,7 +165,7 @@ priv fn is_set_up(p: Provider) -> bool { p.connected || (p.accounts ?? []).len()
 priv fn company_note(s: State, company: str) -> str { std.text.join([provider_note(p) for p in ways_of(s, company) if is_set_up(p)], " · ") }
 
 /// Whether a provider has to be connected before there is any model to add.
-pub fn needs_connecting(s: State) -> bool { if s.set.providers is .None { no_models(s) } else { ai_providers(s, true).all({ p => is_lapsed(p) }) } }
+pub fn needs_connecting(s: State) -> bool { if s.set.providers is .None || (is_owner(s) && own_accounts(s)) { no_models(s) } else { ai_providers(s, true).all({ p => is_lapsed(p) }) } }
 
 /// What setting up a provider takes.
 priv fn connect_verb(p: Provider) -> str { if is_lapsed(p) { "Sign in again" } else if signs_in(p) || p.kind == "cli" { "Sign in" } else { "Add key" } }

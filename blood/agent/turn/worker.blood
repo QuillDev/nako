@@ -2,7 +2,7 @@
 namespace nako_agent.turn
 
 pub enum Work {
-    /// `preset` is added to the system prompt of the first route only.
+    /// `preset` is added to the system prompt of the routes with the first one's model.
     Reply { routes: Vec<nako_agent.model.Route>, request: nako_agent.model.Request, preset: str },
     Tool { index: u64, call: nako_agent.db.ToolCall },
     /// Counts the owner's connected servers, for `/status`.
@@ -36,7 +36,7 @@ priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent
 {
     for i in 0..routes.len() {
         let asked = request.clone()
-        if i == 0 && preset != "" { asked.system = if asked.system == "" { preset.clone() } else { "${asked.system}\n\n$preset" } }
+        if preset != "" && routes[i].same_model(routes[0]) { asked.system = if asked.system == "" { preset.clone() } else { "${asked.system}\n\n$preset" } }
         let waits: [u64; 2] = [1_000_000_000, 3_000_000_000]
         for attempt in 0..3 {
             let started = false
@@ -63,7 +63,7 @@ priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent
             } catch { nako_agent.model.ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(nako_agent.model.ModelError { kind, message, status, body, retry_after, limit_bytes }) }
             let .Some(error) = failed else { return .None }
             if cancel.is_cancelled() { return .Some(nako_agent.model.ModelError { kind: .Interrupted, message: "Interrupted" }) }
-            if started || !error.retryable() { return .Some(error) }
+            if started || !(if i + 1 < routes.len() { error.moves_on(routes[i], routes[i + 1]) } else { error.retryable() }) { return .Some(error) }
             if (error.kind == .Connection || (error.server_failed() && i + 1 == routes.len())) && attempt < 2 {
                 if cancel.wait_timeout(waits[attempt]) { return .Some(nako_agent.model.ModelError { kind: .Interrupted, message: "Interrupted" }) }
                 continue

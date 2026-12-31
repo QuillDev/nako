@@ -17,6 +17,14 @@ pub fn initial_model(raw: Option<str>) -> Option<nako_agent.model.ModelChange> f
     .Some(read_model_change(value, "Pick model settings")?)
 }
 
+/// How the owner's own chats reach models: with their personal accounts beside the shared ones.
+priv fn owner_reach(reach: nako_agent.model.Reach, home: str) -> nako_agent.model.Reach needs { sql.Db } {
+    try {
+        let account = nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? ?? return reach.clone()
+        nako_agent.model.Reach { own: member_home(home, account)?, ..reach.clone() }
+    } catch { _ => reach.clone() }
+}
+
 /// The preset with this id, or the only one with this name.
 pub fn preset_named(name: str) -> nako_agent.model.ModelChange needs { sql.Db } fails { sql.Error, Refused } {
     let needle = std.text.lower(nako_agent.text.trim(name))
@@ -72,7 +80,7 @@ pub fn answer_model(route: Route, req: http.Request, account: str, realm: std.sy
         if account != "default" { return json_reply(member_options(site, account, provider, model)?) }
         if !Gateway.online() { fail offline() }
         let config = model_config()?
-        let options = try { nako_agent.model.model_options(site.home, config, provider, model)? } catch {
+        let options = try { nako_agent.model.model_options(owner_reach(site.reach, site.home), config, provider, model)? } catch {
             nako_agent.vault.BadToken { why } => fail refuse(why),
             err => fail err,
         }
@@ -82,10 +90,11 @@ pub fn answer_model(route: Route, req: http.Request, account: str, realm: std.sy
     if !(route is .GetModel | .SetModel) { return answer_default_model(route, req, realm, site)? }
     let session = session_param(req)?
     if !Gateway.online() { fail offline() }
-    let now = current_model(site.reach, session)?
+    let reach = owner_reach(site.reach, site.home)
+    let now = current_model(reach, session)?
     if route is .GetModel { return json_reply(now) }
     let live = nako_agent.db.live_session(session)? ?? fail Refused { status: 404, message: "" }
     if realm.with_mutex({ mut r => r.hub.running.contains(session) || r.hub.running.contains(live.id) }) { fail Refused { status: 409, message: "Wait for this turn to finish" } }
     let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
-    json_reply(change_model(realm, site.reach, session, read_model_change(raw, "Invalid request body")?)?)
+    json_reply(change_model(realm, reach, session, read_model_change(raw, "Invalid request body")?)?)
 }

@@ -100,7 +100,7 @@ priv fn save_custom(one: CustomSave, site: Site, token: str) needs { sql.Db, Por
     // Access may have ended while the worker asked.
     let by = caller_by(t.proof, token)? ?? fail refuse("sign in")
     check_member(.SaveCustom, by)?
-    if by.account.account_id != t.account { fail refuse(NOT_CHANGED) }
+    if !speaks_for_account(by.account, t.account) { fail refuse(NOT_CHANGED) }
     let owner = t.account == "default"
     if one.models.len() == 0 && one.next.models.len() == 0 && (nako_agent.db.get_kv(one.catalog)? ?? "") == "" {
         fail refuse(if one.next.base_url.starts_with("http://") || ((!owner || site.reach.proxy == "") && site.reach.secure.on) { "No chat models found. Check the base URL and API key or add a model ID manually." } else { "This server can't ask an https:// address for its models yet. Add a model ID manually." })

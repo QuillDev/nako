@@ -1227,7 +1227,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         },
         "model.changed" => if f.session == s.open { return [Ask.ChatModel { session: f.session.clone() }] },
         "secrets.changed" => if s.tab == "secrets" || s.tab == "system-secrets" { load_tab(mut s) },
-        "providers.changed" => if s.tab == "models" { read_models(mut s) },
+        "providers.changed" => if on_models(s) { read_models(mut s) },
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
         "alert" => {
             hear_news(mut s, f.session, f.title, f.body)
@@ -1399,10 +1399,12 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             if part is .Thread(_) && !path.contains("/${segment(s.set.thread_of)}/") { return [] }
             // The list of the page that was left can come after the open one asked for its own.
             if part is .Secrets(_) && path != secrets_path(own_secrets(s)) { return [] }
+            if part is .Providers(_) && path != providers_path(own_accounts(s)) { return [] }
+            if part is .Usage(_) && !path.starts_with("${usage_path(own_accounts(s))}?") { return [] }
             let _ = s.set.failed.remove(path)
             if part is .Prompt(x) { take_prompt(mut s, path, x); return [] }
             take_part(mut s, move part, path.contains("before="))
-            if path.starts_with("/api/usage") { return missing_usage(s) }
+            if path.starts_with(usage_path(own_accounts(s))) { return missing_usage(s) }
         },
         .Provider(item) => learn_provider(mut s, move item),
         .Changed { tab } => {
@@ -1514,11 +1516,11 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             // The window reads these on its own, so a page that doesn't show them shouldn't show their errors.
             if path == "/api/owner-requests/count" || path == "/api/commands" || (path == "/api/environments" && s.tab != "environments") || (path == MASTER && error == MISSING) { return [] }
             if path == "/api/modules" { s.modules_failed = s.desks_on is .None; if s.tab != "modules" { return [] } }
-            if (s.tab != "modules" && path == "/api/dictation") || (s.tab != "models" && (path == "/api/model" || path == "/api/model-picks")) { return [] }
+            if (s.tab != "modules" && path == "/api/dictation") || (!on_models(s) && (path == "/api/model" || path == "/api/model-picks")) { return [] }
             s.set.busy = false
             s.set.testing = ""
             if path == "/api/model" { s.set.finding = false }
-            if (s.tab == "models" && path.len() > 0) || path == "/api/voice" || path == "/api/dictation" { s.set.failed.insert(path, error); return [] }
+            if (on_models(s) && path.len() > 0) || path == "/api/voice" || path == "/api/dictation" { s.set.failed.insert(path, error); return [] }
             if path.len() == 0 && s.set.doing.len() > 0 { let key = s.set.doing.clone(); unflip_tool(mut s, key); settle(mut s, key, error) } else { s.set.wrong_at = ""; s.set.error = move error }
         },
         .NoPicker => { s.choosing = false; s.ask_path = true },
@@ -1982,7 +1984,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         },
         .CloseDoc => { s.set.doc = OpenDoc {}; s.set.error = "" },
         .Post { path, body } => {
-            if s.tab == "models" && is_model_menu(s.set.unfolded) { s.set.unfolded = "" }
+            if on_models(s) && is_model_menu(s.set.unfolded) { s.set.unfolded = "" }
             post_tab(mut s, move path, move body)
         },
         .PostTyped { path, name, key } => {

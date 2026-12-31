@@ -11,13 +11,26 @@ priv struct ProviderKey { value: str }
 priv const NOT_CHANGED: str = "Couldn't update this provider. Try again."
 priv const NO_KEY: str = "API key cannot be empty"
 
+/// Whose model accounts a request is about: a person's own under `/api/me`, else the shared ones for the owner.
+pub fn models_account(req: http.Request, by: Account) -> str fails { Refused } {
+    if !asks_own(req) { return by.account_id.clone() }
+    if by.person == "" { fail refuse(NOT_CHANGED) }
+    by.person.clone()
+}
+
+/// Whether this sign-in may still save into `account`.
+priv fn speaks_for_account(by: Account, account: str) -> bool { account != "" && (by.account_id == account || by.person == account) }
+
 /// Reads everything that needs the database or this server's environment, before the request leaves for a worker.
 pub fn admit_providers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, site: Site)
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let page = if account == "default" { owner_page(site)? } else {
         let home = member_home(site.home, account)?
-        ProviderPage { rows: nako_agent.model.member_providers(home) ?? fail refuse(NOT_CHANGED), agy: "", env: [] }
+        let rows = nako_agent.model.member_providers(home) ?? fail refuse(NOT_CHANGED)
+        // A personal Antigravity runs without tools, so the owner's chats don't use one.
+        if nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? == .Some(account.clone()) { rows.retain { r => r.slug != "antigravity" } }
+        ProviderPage { rows, agy: "", env: [] }
     }
     realm.with_mutex { mut r => r.providers.insert(request, page.clone()) }
 }

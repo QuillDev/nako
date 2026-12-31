@@ -441,8 +441,8 @@ priv fn reply_ended(mut t: Turn, error: Option<nako_agent.model.ModelError>) nee
     if was is .Summarizing { plan, forced_by } { summary_ended(mut t, plan, forced_by, error.is_some())?; return }
     let own_routes = was is .Noting { own_routes: true, .. }
     if !own_routes && t.answered is .Some(route) && route > 0 {
+        if !t.routes[route].same_model(t.routes[0]) { t.left_first = true }
         t.routes = t.routes.slice(route, t.routes.len())
-        t.left_first = true
     }
     if was is .Noting { request, pending, upgrade, .. } {
         if error is .Some(e) && e.kind == .Interrupted { finish(mut t, "interrupted"); return }

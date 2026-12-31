@@ -30,20 +30,21 @@ pub enum ProviderOp {
     CodeShown, FocusCode,
 }
 
+/// `own` is for the person's own accounts, not the shared ones.
 pub enum ProviderAsk {
-    Start { turn: u64, slug: str },
-    Poll { slug: str, attempt: str },
-    Finish { slug: str, attempt: str, code: str },
-    Cancel { slug: str, attempt: str },
-    SaveKey { turn: u64, slug: str, body: str },
-    SaveCustom { turn: u64, body: str },
+    Start { turn: u64, own: bool, slug: str },
+    Poll { own: bool, slug: str, attempt: str },
+    Finish { own: bool, slug: str, attempt: str, code: str },
+    Cancel { own: bool, slug: str, attempt: str },
+    SaveKey { turn: u64, own: bool, slug: str, body: str },
+    SaveCustom { turn: u64, own: bool, body: str },
     /// Has the server look for models again.
-    Refresh,
+    Refresh { own: bool },
 }
 
 pub enum ProviderNews {
     /// Without `prompt` the start failed.
-    Started { turn: u64, slug: str, prompt: Option<SignInPrompt>, error: str },
+    Started { turn: u64, own: bool, slug: str, prompt: Option<SignInPrompt>, error: str },
     Progress { attempt: str, state: SignInState },
     /// `error` is empty when it saved. `slug` is the provider, or empty when the server doesn't say.
     Saved { turn: u64, slug: str, error: str },
@@ -74,26 +75,26 @@ pub fn answer_provider(server: Server, ask: ProviderAsk) -> Option<News>
     needs { Wire, std.sys.Clock }
 {
     match ask {
-        .Start { turn, slug } => {
+        .Start { turn, own, slug } => {
             let item = try {
-                let said = call(server, http.ClientRequest.post("${server.url}${signin_path(slug)}").with_json_body("{}"))?
-                ProviderNews.Started { turn, slug: slug.clone(), prompt: .Some(std.json.decode<SignInPrompt>(said)?), error: "" }
+                let said = call(server, http.ClientRequest.post("${server.url}${signin_path(own, slug)}").with_json_body("{}"))?
+                ProviderNews.Started { turn, own, slug: slug.clone(), prompt: .Some(std.json.decode<SignInPrompt>(said)?), error: "" }
             } catch {
-                Refused { message } => ProviderNews.Started { turn, slug: slug.clone(), prompt: .None, error: message },
-                std.json.Bad { .. } => ProviderNews.Started { turn, slug: slug.clone(), prompt: .None, error: "The server sent a bad reply" },
+                Refused { message } => ProviderNews.Started { turn, own, slug: slug.clone(), prompt: .None, error: message },
+                std.json.Bad { .. } => ProviderNews.Started { turn, own, slug: slug.clone(), prompt: .None, error: "The server sent a bad reply" },
             }
             .Some(News.Provider(item))
         },
-        .Poll { slug, attempt } => {
-            let state = try { read<SignInState>(server, "${signin_path(slug)}/${segment(attempt)}")? } catch { Refused { message } => SignInState { status: "error", error: message } }
+        .Poll { own, slug, attempt } => {
+            let state = try { read<SignInState>(server, "${signin_path(own, slug)}/${segment(attempt)}")? } catch { Refused { message } => SignInState { status: "error", error: message } }
             .Some(News.Provider(.Progress { attempt: attempt.clone(), state }))
         },
-        .Finish { slug, attempt, code } => {
+        .Finish { own, slug, attempt, code } => {
             // Checking a code takes the provider up to 90 seconds.
             let wait = http.ClientTimeout { headers_ms: 100_000, total_ms: 100_000, ..http.ClientTimeout.default() }
             let body = "{\"code\":${std.json.encode<str>(code)}}"
             let state = try {
-                let said = call(server, http.ClientRequest.post("${server.url}${signin_path(slug)}/${segment(attempt)}/code").with_json_body(body).with_timeout(wait))?
+                let said = call(server, http.ClientRequest.post("${server.url}${signin_path(own, slug)}/${segment(attempt)}/code").with_json_body(body).with_timeout(wait))?
                 SignInState { status: "done", result: .Some(std.json.decode<SignInResult>(said)?) }
             } catch {
                 Refused { message } => SignInState { status: "error", error: message },
@@ -101,21 +102,21 @@ pub fn answer_provider(server: Server, ask: ProviderAsk) -> Option<News>
             }
             .Some(News.Provider(.Progress { attempt: attempt.clone(), state }))
         },
-        .Cancel { slug, attempt } => {
-            let _ = try call(server, http.ClientRequest.post("${server.url}${signin_path(slug)}/${segment(attempt)}/cancel").with_json_body("{}"))
+        .Cancel { own, slug, attempt } => {
+            let _ = try call(server, http.ClientRequest.post("${server.url}${signin_path(own, slug)}/${segment(attempt)}/cancel").with_json_body("{}"))
             .None
         },
-        .SaveKey { turn, slug, body } => .Some(News.Provider(.Saved { turn, slug: slug.clone(), error: refusal(server, "/api/providers/${segment(slug)}/key", body) })),
-        .SaveCustom { turn, body } => {
+        .SaveKey { turn, own, slug, body } => .Some(News.Provider(.Saved { turn, slug: slug.clone(), error: refusal(server, "${providers_path(own)}/${segment(slug)}/key", body) })),
+        .SaveCustom { turn, own, body } => {
             let item = try {
-                let said = call(server, http.ClientRequest.post("${server.url}/api/providers/custom").with_json_body(body))?
+                let said = call(server, http.ClientRequest.post("${server.url}${providers_path(own)}/custom").with_json_body(body))?
                 ProviderNews.Saved { turn, slug: (std.json.decode<CustomSaved>(said) ?? CustomSaved {}).slug.clone(), error: "" }
             } catch { Refused { message } => ProviderNews.Saved { turn, slug: "", error: message } }
             .Some(News.Provider(item))
         },
-        .Refresh => {
+        .Refresh { own } => {
             let item = try {
-                let said = call(server, http.ClientRequest.post("${server.url}/api/model/refresh").with_json_body("{}"))?
+                let said = call(server, http.ClientRequest.post("${server.url}${if own { "/api/me/model/refresh" } else { "/api/model/refresh" }}").with_json_body("{}"))?
                 ProviderNews.Relisted { model: .Some(std.json.decode<ModelChoice>(said)?), error: "" }
             } catch {
                 Refused { message } => ProviderNews.Relisted { model: .None, error: message },
@@ -126,7 +127,18 @@ pub fn answer_provider(server: Server, ask: ProviderAsk) -> Option<News>
     }
 }
 
-priv fn signin_path(slug: str) -> str { "/api/providers/${segment(slug)}/accounts/signin" }
+/// Whether the open page works with the person's own accounts. Only the owner's shared pages don't.
+pub fn own_accounts(s: State) -> bool { !s.tab.starts_with("shared-") }
+
+pub fn providers_path(own: bool) -> str { if own { "/api/me/providers" } else { "/api/providers" } }
+
+pub fn usage_path(own: bool) -> str { if own { "/api/me/usage" } else { "/api/usage" } }
+
+pub fn on_models(s: State) -> bool { s.tab == "models" || s.tab == "shared-models" }
+
+pub fn on_usage(s: State) -> bool { s.tab == "usage" || s.tab == "shared-usage" }
+
+priv fn signin_path(own: bool, slug: str) -> str { "${providers_path(own)}/${segment(slug)}/accounts/signin" }
 
 /// Posts a change. Returns why it was refused, or empty.
 priv fn refusal(server: Server, path: str, body: str) -> str needs { Wire, std.sys.Clock } {
@@ -179,7 +191,7 @@ priv fn attempt_of(step: SignInStep) -> str {
 priv fn cancel_provider_sign_in(mut s: State) {
     if s.modal is .ProviderSignIn { slug, step } {
         let attempt = attempt_of(step)
-        if attempt.len() > 0 { s.provider_asks.push(.Cancel { slug: slug.clone(), attempt }) }
+        if attempt.len() > 0 { s.provider_asks.push(.Cancel { own: own_accounts(s), slug: slug.clone(), attempt }) }
     }
 }
 
@@ -192,7 +204,7 @@ priv fn sign_in_failed(mut s: State, move error: str) {
 
 priv fn start_provider_sign_in(mut s: State, slug: str) {
     go_dialog(mut s, .ProviderSignIn { slug: slug.clone(), step: .Starting })
-    s.provider_asks.push(.Start { turn: s.provider_turn, slug: slug.clone() })
+    s.provider_asks.push(.Start { turn: s.provider_turn, own: own_accounts(s), slug: slug.clone() })
 }
 
 priv fn open_sign_in_page(mut s: State) {
@@ -214,7 +226,7 @@ pub fn sign_in_not_opened(mut s: State, url: str) -> bool {
 pub fn poll_provider_sign_in(mut s: State) needs { std.sys.Clock } {
     let .ProviderSignIn { slug, step: .Device { attempt, url, code, every_ns, poll_at } } = s.modal else { return }
     if std.sys.Clock.now() < poll_at { return }
-    s.provider_asks.push(.Poll { slug: slug.clone(), attempt: attempt.clone() })
+    s.provider_asks.push(.Poll { own: own_accounts(s), slug: slug.clone(), attempt: attempt.clone() })
     s.modal = .ProviderSignIn { slug: slug.clone(), step: .Device { attempt: attempt.clone(), url: url.clone(), code: code.clone(), every_ns, poll_at: std.u64.MAX } }
 }
 
@@ -254,7 +266,7 @@ pub fn act_provider(mut s: State, move op: ProviderOp) {
             let .ProviderSignIn { slug, step: .Paste { attempt, .. } } = s.modal else { return }
             let code = s.secret.trim().clone()
             if code.len() == 0 { return }
-            s.provider_asks.push(.Finish { slug: slug.clone(), attempt: attempt.clone(), code })
+            s.provider_asks.push(.Finish { own: own_accounts(s), slug: slug.clone(), attempt: attempt.clone(), code })
             s.modal = .ProviderSignIn { slug: slug.clone(), step: .Finishing { attempt: attempt.clone() } }
             clear_secret(mut s)
         },
@@ -264,7 +276,7 @@ pub fn act_provider(mut s: State, move op: ProviderOp) {
             if value.len() == 0 { return }
             s.set.provider.saving = true
             s.set.error = ""
-            s.provider_asks.push(.SaveKey { turn: s.provider_turn, slug: slug.clone(), body: "{\"value\":${std.json.encode<str>(value)}}" })
+            s.provider_asks.push(.SaveKey { turn: s.provider_turn, own: own_accounts(s), slug: slug.clone(), body: "{\"value\":${std.json.encode<str>(value)}}" })
         },
         .SaveCustom => {
             let .CustomProvider(slug) = s.modal else { return }
@@ -272,13 +284,13 @@ pub fn act_provider(mut s: State, move op: ProviderOp) {
                 .Ok(body) => {
                     s.set.provider.saving = true
                     s.set.error = ""
-                    s.provider_asks.push(.SaveCustom { turn: s.provider_turn, body: body.clone() })
+                    s.provider_asks.push(.SaveCustom { turn: s.provider_turn, own: own_accounts(s), body: body.clone() })
                 },
                 .Err(why) => s.set.error = why.clone(),
             }
         },
-        .Remove(slug) => { step_back(mut s); post_tab(mut s, "/api/providers/${segment(slug)}/remove", "{}") },
-        .RemoveAccount { slug, account } => post_tab(mut s, "/api/providers/${segment(slug)}/accounts/${segment(account)}/remove", "{}"),
+        .Remove(slug) => { step_back(mut s); post_tab(mut s, "${providers_path(own_accounts(s))}/${segment(slug)}/remove", "{}") },
+        .RemoveAccount { slug, account } => post_tab(mut s, "${providers_path(own_accounts(s))}/${segment(slug)}/accounts/${segment(account)}/remove", "{}"),
         .Name(text) => s.set.provider.name = text,
         .Url(text) => s.set.provider.url = text,
         .Model { at, text } => if at < s.set.provider.models.len() { s.set.provider.models[at] = text },
@@ -293,9 +305,9 @@ pub fn act_provider(mut s: State, move op: ProviderOp) {
 
 pub fn learn_provider(mut s: State, move item: ProviderNews) needs { std.sys.Clock } {
     match move item {
-        .Started { turn, slug, prompt, error } => {
+        .Started { turn, own, slug, prompt, error } => {
             let waiting = turn == s.provider_turn && s.modal is .ProviderSignIn { step, .. } && step is .Starting
-            if !waiting { if prompt is .Some(p) { s.provider_asks.push(.Cancel { slug, attempt: p.attempt.clone() }) }; return }
+            if !waiting { if prompt is .Some(p) { s.provider_asks.push(.Cancel { own, slug, attempt: p.attempt.clone() }) }; return }
             let .Some(p) = prompt else { sign_in_failed(mut s, error); return }
             if p.mode == "code" {
                 let every_ns = std.num.max(p.poll_interval, 1).to_u64() * 1_000_000_000
@@ -329,8 +341,8 @@ pub fn learn_provider(mut s: State, move item: ProviderNews) needs { std.sys.Clo
         },
         .Relisted { model, error } => {
             s.set.finding = false
-            if model is .Some(m) { s.default_model = .Some(m.clone()); if s.tab == "models" { s.set.model = .Some(m) } }
-            if error.len() > 0 && s.tab == "models" { s.set.error = error }
+            if model is .Some(m) { s.default_model = .Some(m.clone()); if on_models(s) { s.set.model = .Some(m) } }
+            if error.len() > 0 && on_models(s) { s.set.error = error }
         },
         .IconRead { turn, icon, error } => {
             if turn != s.provider_turn || !(s.modal is .CustomProvider(_)) { return }
@@ -344,9 +356,9 @@ pub fn learn_provider(mut s: State, move item: ProviderNews) needs { std.sys.Clo
 
 /// Asks every provider for its models again, now that one was added or changed.
 priv fn relist(mut s: State) {
-    if s.tab == "models" { s.tab_asks.push(.Read { part: "providers", path: "/api/providers" }) }
+    if on_models(s) { s.tab_asks.push(.Read { part: "providers", path: providers_path(own_accounts(s)) }) }
     s.set.finding = true
-    s.provider_asks.push(.Refresh)
+    s.provider_asks.push(.Refresh { own: own_accounts(s) })
 }
 
 // Icons. A custom provider's own is kept with the other pictures under "provider <slug>".

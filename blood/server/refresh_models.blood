@@ -97,12 +97,12 @@ priv fn save_refresh(one: RefreshSave, site: Site, token: str) -> nako_agent.mod
     // Access or a login may have changed while the worker asked.
     let by = caller_by(t.proof, token)? ?? fail refuse(NO_MODEL)
     try { check_member(.RefreshModels, by)? } catch { Refused { .. } => fail refuse("Member account unavailable"), err => fail err }
-    if by.account.account_id != t.account { fail refuse(NO_MODEL) }
+    if !speaks_for_account(by.account, t.account) { fail refuse(NO_MODEL) }
     let owner = t.account == "default"
     if !owner && (member_home(site.home, t.account)? != t.home || nako_agent.model.member_revision(t.home)? != t.revision) { fail refuse(NO_MODEL) }
     let now = if owner { owner_lists(site)? } else { nako_agent.model.member_asks(t.home)? }
     for i in 0..t.asks.len() {
         if one.lists[i].len() > 0 && now.any({ n => n.key == t.asks[i].key }) { save_catalog(t.asks[i].key, one.lists[i])? }
     }
-    if owner { default_now(site)? } else { own_model(site, t.account, .None, .None)? }
+    if by.account.role == "owner" { default_now(site)? } else { own_model(site, t.account, .None, .None)? }
 }

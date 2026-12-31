@@ -119,6 +119,14 @@ pub fn ModelError.retryable(e: ModelError) -> bool {
     e.kind == .Connection || (e.kind == .Http && (e.status == 408 || e.status == 409 || e.status == 429 || e.status >= 500))
 }
 
+/// Whether the next route should be tried. The same model on another login also takes over from a login that was refused.
+pub fn ModelError.moves_on(e: ModelError, from: Route, to: Route) -> bool {
+    if e.retryable() { return true }
+    from.same_model(to) && ((e.kind == .Http && (e.status == 401 || e.status == 402 || e.status == 403)) || (e.kind == .Other && !e.context_overflow()))
+}
+
+pub fn Route.same_model(a: Route, b: Route) -> bool { a.provider == b.provider && a.model == b.model }
+
 /// The provider failed on its own side.
 pub fn ModelError.server_failed(e: ModelError) -> bool { e.kind == .Http && e.status >= 500 }
 

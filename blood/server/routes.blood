@@ -28,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 227] = [
+priv const ROUTES: [(http.Method, str, Route); 238] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -121,6 +121,17 @@ priv const ROUTES: [(http.Method, str, Route); 227] = [
     (.Post, "/api/me/secrets/{name}", .PutSecret),
     (.Post, "/api/me/secrets/{name}/create", .CreateSecret),
     (.Post, "/api/me/secrets/{name}/remove", .RemoveSecret),
+    (.Get, "/api/me/providers", .Providers),
+    (.Post, "/api/me/providers/custom", .SaveCustom),
+    (.Post, "/api/me/providers/{slug}/accounts/signin", .StartSignIn),
+    (.Get, "/api/me/providers/{slug}/accounts/signin/{attempt}", .SignInState),
+    (.Post, "/api/me/providers/{slug}/accounts/signin/{attempt}/code", .FinishSignIn),
+    (.Post, "/api/me/providers/{slug}/accounts/signin/{attempt}/cancel", .CancelSignIn),
+    (.Post, "/api/me/providers/{slug}/key", .SetProviderKey),
+    (.Post, "/api/me/providers/{slug}/remove", .RemoveProvider),
+    (.Post, "/api/me/providers/{slug}/accounts/{account}/remove", .RemoveAccount),
+    (.Post, "/api/me/model/refresh", .RefreshModels),
+    (.Get, "/api/me/usage", .Usage),
     (.Get, "/api/sessions/{session}/processes", .Processes),
     (.Get, "/api/sessions/{session}/processes/{process}/log", .ProcessLog),
     (.Get, "/api/environments", .Environments),
@@ -520,8 +531,8 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Location | .ReportLocation | .ClearLocation => .Reply(answer_location(route, req, realm)?),
         .Requests | .RequestCount | .RequestLines | .AnswerRequest | .InstructRequest => .Reply(answer_requests(route, req, realm, site)?),
         .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .SlackJudge | .SetSlackJudge | .CommentJudge | .SetCommentJudge => .Reply(answer_model(route, req, by.account.account_id, realm, site)?),
-        .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, by.account.account_id, realm, site)?),
-        .SetProviderKey | .RemoveProvider | .RemoveAccount => .Reply(answer_provider(route, req, by.account.account_id, realm, site)?),
+        .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, models_account(req, by.account)?, realm, site)?),
+        .SetProviderKey | .RemoveProvider | .RemoveAccount => .Reply(answer_provider(route, req, models_account(req, by.account)?, realm, site)?),
         .Mcp | .McpCatalog | .McpInstall | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpFlow | .McpCancel => .Reply(answer_mcp(route, req, realm, site)?),
         .Users | .UserPrompt | .InviteUser | .ChangeRole | .RevokeUser | .ConnectUser | .DisconnectUser | .MyConnections | .ClaimConnection | .DisconnectMe => .Reply(answer_users(route, req, by.account, realm, site)?),
         .VideoMachine => stream_machine(req, request_id, by, realm)?,
@@ -535,7 +546,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Commands => .Reply(commands_reply(site.home)?),
         .Processes | .ProcessLog => .Reply(answer_processes(route, req)?),
         .VaultLogins | .SaveLogin | .EditLogin | .LoginSecret | .LoginCode | .RemoveLogin | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .ProofOptions | .ProvenSave | .ProvenAssert | .RemoveAgentPasskey | .MasterStatus | .VaultSuggestions | .VaultFill => .Reply(answer_vault(route, req, .Some(by), realm, site)?),
-        .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(if by.account.role == "owner" && !asks_own_secrets(req) { answer_secrets(route, req, realm, site.home)? } else { answer_own_secrets(route, req, realm, site.home, by.account.person)? }),
+        .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(if by.account.role == "owner" && !asks_own(req) { answer_secrets(route, req, realm, site.home)? } else { answer_own_secrets(route, req, realm, site.home, by.account.person)? }),
         .MachineLoad => .Reply(machine_load_reply(realm)?),
         .Voice | .PutVoice | .RemoveVoice | .VoiceActive | .VoiceSpeed => .Reply(answer_voice(route, req, site.home)?),
         .LiveStart | .LivePoll | .LiveStop => .Reply(answer_live_voice(route, req, realm, site)?),
@@ -616,14 +627,14 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
         let path = thumb_path(req, by.account.account_id, realm, site)?
         if path != "" { realm.with_mutex { mut r => r.thumbs.insert(request_id, path.clone()) } }
     }
-    if route is .Providers { admit_providers(realm, request_id, by.account.account_id, site)? }
-    if route is .StartSignIn | .FinishSignIn | .StartDevice { admit_signin(realm, request_id, by.account.account_id, site)? }
+    if route is .Providers { admit_providers(realm, request_id, models_account(req, by.account)?, site)? }
+    if route is .StartSignIn | .FinishSignIn | .StartDevice { admit_signin(realm, request_id, models_account(req, by.account)?, site)? }
     if route is .AddCommentWatch { admit_watch(realm, request_id, Proof.of(req, site)) }
-    if route is .RefreshModels { admit_refresh(realm, request_id, by.account.account_id, Proof.of(req, site), site)? }
-    if route is .SaveCustom { admit_custom(realm, request_id, by.account.account_id, Proof.of(req, site), site)? }
+    if route is .RefreshModels { admit_refresh(realm, request_id, models_account(req, by.account)?, Proof.of(req, site), site)? }
+    if route is .SaveCustom { admit_custom(realm, request_id, models_account(req, by.account)?, Proof.of(req, site), site)? }
     if is_desktop_route(route) { admit_desktops(route, req, realm, request_id, site)? }
     if route is .LogFilters { admit_filters(realm, request_id, site)? }
-    if route is .Usage | .UseReset { admit_usage(realm, request_id, by.account.account_id, site)? }
+    if route is .Usage | .UseReset { admit_usage(realm, request_id, models_account(req, by.account)?, site)? }
     if route is .Speak | .VoiceOptions { admit_voice(realm, route, req, request_id, site)? }
     if route is .ModuleSpeak { admit_module_voice(realm, path_param(req), req, request_id, site)? }
     if route is .ViewMachine { admit_machine(realm, request_id, path_param(req), by, site)? }

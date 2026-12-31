@@ -8,3 +8,18 @@ test "a shared chat's Claude can't touch files, and nothing that acts on this ma
     // The owner's own chat keeps the normal one.
     assert claude.claude is .Some(own) && !own.locked
 }
+
+test "a personal login answers before the shared one, which takes over when it is refused" {
+    let own = Route { key: "own", ..stuck("openai", "m", "") }
+    let shared = Route { key: "shared", ..stuck("openai", "m", "") }
+    let broken = stuck("openai", "m", "no key")
+    assert [r.key.clone() for r in beside(.Some(own.clone()), .Some(shared.clone()))] == ["own", "shared"]
+    assert [r.key.clone() for r in beside(.Some(own.clone()), .Some(broken.clone()))] == ["own"]
+    assert [r.key.clone() for r in beside(.Some(broken.clone()), .Some(shared.clone()))] == ["shared"]
+    // With nothing else, the broken one says what is wrong.
+    assert [r.problem.clone() for r in beside(.None, .Some(broken))] == ["no key"]
+
+    let revoked = http_error("openai", 401, "revoked", .None)
+    assert revoked.moves_on(own, shared) && !revoked.moves_on(own, stuck("gemini", "g", ""))
+    assert !http_error("openai", 400, "unknown field", .None).moves_on(own, shared)
+}

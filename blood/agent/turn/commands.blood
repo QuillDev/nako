@@ -36,7 +36,7 @@ pub fn read_command(reach: nako_agent.model.Reach, config: std.json.Value, row: 
             return .Some(.Status { model, messages: nako_agent.db.get_messages(row.id, true)?.len() })
         }
         if routes.len() == 0 { return .Some(.Say { text: "no model configured to summarize history.", failed: true }) }
-        let window = nako_agent.model.model_options(reach.home, config, routes[0].provider, routes[0].model)?.context_window
+        let window = nako_agent.model.model_options(reach, config, routes[0].provider, routes[0].model)?.context_window
         .Some(.Compact { routes, window })
     } catch {
         nako_agent.model.NoChoice { why } => .Some(.Say { text: "The turn failed: $why", failed: true }),

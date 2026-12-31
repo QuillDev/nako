@@ -4,7 +4,9 @@ namespace nako_agent.model
 /// How providers are reached. Keys go out in clear text, so `proxy` must be on this machine; it maps <proxy>/<provider> to that
 /// provider's HTTPS base address. With `fixed`, every turn uses that one model and no login is read.
 /// `renews` lets this server replace an expiring ChatGPT login. Off unless set, so nothing else ever spends one.
-pub struct Reach { pub home: str, pub proxy: str = "", pub secure: Secure = Secure {}, pub fixed: Option<Route> = .None, pub renews: bool = false }
+pub struct Reach { pub home: str, pub proxy: str = "", pub secure: Secure = Secure {}, pub fixed: Option<Route> = .None, pub renews: bool = false,
+    /// The folder of the owner's personal logins, for chats they began, or "". Those answer first, and the shared ones after them.
+    pub own: str = "" }
 
 pub fn is_local_proxy(url: str) -> bool { like(r"^http://(127\.0\.0\.1|localhost):[0-9]{1,5}(/[A-Za-z0-9._/-]*)?\z", url) }
 
@@ -75,6 +77,27 @@ pub fn route_to(reach: Reach, config: std.json.Value, provider: str, model: str,
     .Some(route)
 }
 
+/// The person's own login first, then the shared one. A shared route that can't be used is only kept when it is all there is.
+priv fn beside(own: Option<Route>, shared: Option<Route>) -> Vec<Route> {
+    let out: Vec<Route> = []
+    if own is .Some(r) && r.problem == "" { out.push(r.clone()) }
+    if shared is .Some(r) && (out.len() == 0 || r.problem == "") { out.push(r.clone()) }
+    out
+}
+
+/// Personal Antigravity runs without tools, so the owner's chats never use one.
+priv fn personal_route(reach: Reach, provider: str, model: str) -> Option<Route> needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    if reach.own == "" || provider == "antigravity" || !member_connected(reach.own, provider) { return .None }
+    (try own_route(reach, reach.own, provider, model)).ok()
+}
+
+priv fn routes_to(reach: Reach, config: std.json.Value, provider: str, model: str, base_url: str, api_key: str) -> Vec<Route>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    // Settings with an address of their own name one server, which a personal login isn't for.
+    beside(if base_url == "" { personal_route(reach, provider, model) } else { .None }, route_to(reach, config, provider, model, base_url, api_key)?)
+}
+
 /// The first provider with a login, in catalog order.
 pub fn auto_provider(home: str, config: std.json.Value) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
     for p in all_providers() { if login_identity(home, config, p.id) != "" { return p.id.clone() } }
@@ -96,7 +119,7 @@ pub fn default_routes(reach: Reach, config: std.json.Value, allow_auto: bool) ->
         if provider == "" { continue }
         let base = text_at(one, "base_url")
         if !like(r"^https?://", base) { base = "" }
-        if route_to(reach, config, canonical_provider(provider), model, base, text_at(one, "api_key"))? is .Some(r) { out.push(r.clone()) }
+        out.append_move(routes_to(reach, config, canonical_provider(provider), model, base, text_at(one, "api_key"))?)
     }
     out
 }
@@ -110,9 +133,10 @@ pub fn turn_routes(reach: Reach, config: std.json.Value, pick: Choice) -> Vec<Ro
     if pick.model != "" {
         let provider = if pick.provider != "" { pick.provider.clone() } else { text_at(section(config, "model"), "provider") }
         if provider == "" || provider == "auto" { provider = auto_provider(reach.home, config) }
-        if provider != "" && route_to(reach, config, canonical_provider(provider), pick.model, "", "")? is .Some(r) { out.push(r.clone()) }
+        if provider != "" { out = routes_to(reach, config, canonical_provider(provider), pick.model, "", "")? }
     }
-    for r in default_routes(reach, config, true)? { if !out.any({ o => o.provider == r.provider && o.model == r.model }) { out.push(r.clone()) } }
+    let picked = out.clone()
+    for r in default_routes(reach, config, true)? { if !picked.any({ o => o.provider == r.provider && o.model == r.model }) { out.push(r.clone()) } }
     if out.len() == 0 {
         let auto = auto_provider(reach.home, config)
         let first = known(auto)
@@ -152,6 +176,25 @@ pub fn offered_models(home: str, config: std.json.Value, provider: str) -> Vec<C
     saved_models(provider, seed, typed)?
 }
 
+/// The same for the logins `reach` may use: the shared login's list, else that of a provider only the person connected.
+priv fn reachable_models(reach: Reach, config: std.json.Value, provider: str) -> Vec<CatalogModel>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    if reach.own != "" && !has_shared(reach, config, provider) {
+        for l in own_logins(reach.own) ?? [] { if l.id == provider && l.seed != "" { return saved_models(l.id, l.seed, l.typed)? } }
+    }
+    offered_models(reach.home, config, provider)?
+}
+
+priv fn has_shared(reach: Reach, config: std.json.Value, provider: str) -> bool needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    custom_providers(config).any({ p => p.slug == provider }) || login_identity(reach.home, config, provider) != ""
+}
+
+/// Whether only the person's own login reaches this provider. Slack and scheduled work can't use it then.
+pub fn is_only_personal(reach: Reach, config: std.json.Value, provider: str) -> bool needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    reach.own != "" && !has_shared(reach, config, provider) && member_connected(reach.own, provider)
+}
+
 /// What names the saved list of one of the owner's logins, or "" when not connected.
 priv fn owner_seed(home: str, config: std.json.Value, provider: str) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
     let who = login_identity(home, config, provider)
@@ -177,9 +220,9 @@ priv fn saved_models(provider: str, seed: str, typed: Vec<str>) -> Vec<CatalogMo
 @derive(std.Json)
 pub struct ModelOptions { pub efforts: Vec<str>, pub speeds: Vec<str>, @std.Json(rename: "contextWindow") pub context_window: i64 }
 
-pub fn model_options(home: str, config: std.json.Value, provider: str, model: str) -> ModelOptions
+pub fn model_options(reach: Reach, config: std.json.Value, provider: str, model: str) -> ModelOptions
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
 {
-    for m in offered_models(home, config, canonical_provider(provider))? { if m.id == model { return ModelOptions { efforts: m.efforts.clone(), speeds: m.speeds.clone(), context_window: m.context_window } } }
+    for m in reachable_models(reach, config, canonical_provider(provider))? { if m.id == model { return ModelOptions { efforts: m.efforts.clone(), speeds: m.speeds.clone(), context_window: m.context_window } } }
     ModelOptions { efforts: [], speeds: [], context_window: context_window_for(model) }
 }

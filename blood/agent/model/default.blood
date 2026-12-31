@@ -11,6 +11,12 @@ pub fn connected_models(reach: Reach, config: std.json.Value) -> Vec<ModelProvid
         if login_identity(reach.home, config, p.id) != "" { out.push(provider_row(p.id, p.label, .None, offered_models(reach.home, config, p.id)?)) }
     }
     for p in custom_providers(config) { out.push(provider_row(p.slug, p.label, .Some(p.icon.clone()), offered_models(reach.home, config, p.slug)?)) }
+    // What only the person connected comes after the shared ones.
+    if reach.own != "" {
+        for l in own_logins(reach.own) ?? [] {
+            if l.seed != "" && l.id != "antigravity" && !has_shared(reach, config, l.id) { out.push(provider_row(l.id, l.label, l.icon, saved_models(l.id, l.seed, l.typed)?)) }
+        }
+    }
     out.retain { p => p.catalog.len() > 0 }
     out
 }
@@ -23,7 +29,7 @@ pub fn default_model(reach: Reach, config: std.json.Value) -> ModelView
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
 {
     let now = default_choice(reach, config)?
-    let o = model_options(reach.home, config, now.provider, now.model)?
+    let o = model_options(reach, config, now.provider, now.model)?
     ModelView {
         provider: now.provider.clone(), model: now.model.clone(), preset: unless_blank(nako_agent.db.get_kv("profile_preset:default")? ?? ""),
         effort: unless_blank(text_at(section(config, "model"), "reasoning_effort")), speed: default_speed(config),

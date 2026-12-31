@@ -73,7 +73,7 @@ pub fn session_model(reach: Reach, config: std.json.Value, session: str) -> Sess
     let model = row.model.clone() ?? standard.model.clone()
     let saved = nako_agent.db.get_kv("session_effort:${row.id}")? ?? ""
     let chosen = (row.model ?? "") != "" || (row.provider ?? "") != ""
-    let o = model_options(reach.home, config, provider, model)?
+    let o = model_options(reach, config, provider, model)?
     SessionModel {
         effort: unless_blank(first_filled(saved, text_at(section(config, "model"), "reasoning_effort"))), cache_rates: nako_agent.db.portal_cache_rates("default")?,
         preset: unless_blank(preset_id(row.id, chosen)?), overridden: chosen || saved != "",
@@ -137,8 +137,8 @@ pub fn set_session_model(reach: Reach, config: std.json.Value, session: str, cha
 priv fn still_offered(reach: Reach, config: std.json.Value, provider: str, model: str) -> str
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
 {
-    if !custom_providers(config).any({ p => p.slug == provider }) && login_identity(reach.home, config, provider) == "" { return model.clone() }
-    let rows = offered_models(reach.home, config, provider)?
+    if !has_shared(reach, config, provider) && !is_only_personal(reach, config, provider) { return model.clone() }
+    let rows = reachable_models(reach, config, provider)?
     if rows.len() == 0 || rows.any({ m => m.id == model }) { model.clone() } else { rows[0].id.clone() }
 }
 
@@ -168,7 +168,7 @@ priv fn tune(reach: Reach, config: std.json.Value, mut routes: Vec<Route>, speed
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
 {
     for r in mut routes {
-        let o = model_options(reach.home, config, r.provider, r.model)?
+        let o = model_options(reach, config, r.provider, r.model)?
         r.context_window = o.context_window
         if speed != "normal" && o.speeds.contains(speed) { r.speed = if speed == "fast" { "priority" } else { speed.clone() } }
     }

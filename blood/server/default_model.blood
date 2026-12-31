@@ -10,7 +10,7 @@ priv struct Judge {
 
 priv fn default_now(site: Site) -> nako_agent.model.ModelView needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let config = model_config()?
-    try { nako_agent.model.default_model(site.reach, config)? } catch { nako_agent.vault.BadToken { why } => fail refuse(why), err => fail err }
+    try { nako_agent.model.default_model(owner_reach(site.reach, site.home), config)? } catch { nako_agent.vault.BadToken { why } => fail refuse(why), err => fail err }
 }
 
 /// The write lock is taken before the settings are read, so another server's edit isn't lost.
@@ -23,6 +23,9 @@ priv fn save_default(site: Site, change: nako_agent.model.ModelChange) needs { s
                 nako_agent.vault.BadToken { why } => fail refuse(why),
                 err => fail err,
             }
+            // Slack and scheduled work start on the default too, and only reach the shared accounts.
+            let provider = nako_gateway.json_text(nako_gateway.json_get(next, "model"), "provider") ?? ""
+            if nako_agent.model.is_only_personal(owner_reach(site.reach, site.home), next, provider) { fail refuse("Slack and scheduled work use this default too. Connect this provider in Shared models first, or pick it in one chat.") }
             try { nako_gateway.put_config(next)? } catch { nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"), err => fail err }
             nako_agent.db.set_kv("profile_preset:default", preset)?
         }

@@ -180,7 +180,7 @@ pub fn check_tries(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) ne
     for one in asked {
         let good = try {
             let role = nako_agent.db.get_kv("portal:role:${one.account}")? ?? ""
-            (role == "admin" || role == "user") && member_home(site.home, one.account)? == one.home
+            (role == "admin" || role == "user" || role == "owner") && member_home(site.home, one.account)? == one.home
         } catch { _ => false }
         realm.with_mutex { mut r => for a in mut r.signs.all { if a.id == one.id { a.may_save = if good { .Yes } else { .No } } } }
     }

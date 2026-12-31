@@ -10,13 +10,14 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     app.push(TabInfo { id: "account", icon: "user", label: "Account" })
     if s.me.role.len() > 0 { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
     app.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
-    let nako: Vec<TabInfo> = [TabInfo { id: "models", icon: "sparkles", label: "Models" }, TabInfo { id: "usage", icon: "chart_line", label: "Usage" }]
+    let nako: Vec<TabInfo> = [TabInfo { id: "models", icon: "sparkles", label: "My models" }, TabInfo { id: "usage", icon: "chart_line", label: "My usage" }]
     let out: Vec<(str, Vec<TabInfo>)> = [("App", app), ("Nako", nako)]
     // The rest is the owner's.
     if has_connections(s) { return out }
     let admin: Vec<TabInfo> = []
     if is_owner(s) { admin.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
     for tab in [
+        TabInfo { id: "shared-models", icon: "sparkles", label: "Shared models" }, TabInfo { id: "shared-usage", icon: "chart_line", label: "Shared usage" }
         TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }, TabInfo { id: "performance", icon: "gauge", label: "Performance" }
         TabInfo { id: "context", icon: "library", label: "Context" }, TabInfo { id: "system-secrets", icon: "key_round", label: "System secrets" }, TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
     ] { admin.push(tab.clone()) }
@@ -114,8 +115,8 @@ pub fn is_model_menu(key: str) -> bool { key == "default" || key == "judge" }
 
 /// Keeps the open menu under its button. Returns whether it moved.
 pub fn place_menu(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    if s.tab != "models" || !is_model_menu(s.set.unfolded) { return false }
-    let id = ui.Id.root().child("all").child("root").child("settings").child("body").child("page-models").child("content").child(s.set.unfolded).child("trigger")
+    if !on_models(s) || !is_model_menu(s.set.unfolded) { return false }
+    let id = ui.Id.root().child("all").child("root").child("settings").child("body").child("page-${s.tab}").child("content").child(s.set.unfolded).child("trigger")
     let .Some(r) = scene.rect_of(id) else { return false }
     if s.set.menu_x == r.x + r.w && s.set.menu_y == r.y + r.h { return false }
     s.set.menu_x = r.x + r.w
@@ -135,7 +136,7 @@ priv fn menu_row(s: State, mut v: ui.View<Msg>, key: str, text: str, on: bool, f
 /// The open menu of the Models page.
 pub fn draw_model_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let key = s.set.unfolded.clone()
-    if s.tab != "models" || !is_model_menu(key) || s.set.menu_x <= 0.0 { return }
+    if !on_models(s) || !is_model_menu(key) || s.set.menu_x <= 0.0 { return }
     draw_preset_menu(s, mut v, key == "judge")
 }
 
@@ -322,15 +323,18 @@ priv fn draw_missing(s: State, mut v: ui.View<Msg>, label: str, path: str) needs
 priv fn no_models(s: State) -> bool { s.default_model is .Some(m) && !(m.providers ?? []).any({ p => p.models.len() > 0 }) }
 
 priv fn draw_models(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let owner = is_owner(s)
-    if s.set.model is .Some(m) {
+    // The owner's default is also what Slack and scheduled work use, so it is on the shared page.
+    let shared = !own_accounts(s)
+    let usual = shared || !is_owner(s)
+    if usual && s.set.model is .Some(m) {
         if no_models(s) { setting_row(mut v, "default", "Default model") { mut v => small_button(mut v, "add", if needs_connecting(s) { "Connect a provider" } else { "Add model" }, true, .Models(.Add("default"))) } } else { chooser(s, mut v, "default", "Default model", icon_of_preset(s, m.preset), preset_name(s, s.set.model, "")) }
     }
-    draw_missing(s, mut v, "Default model", "/api/model")
-    if owner && s.set.judge is .Some(j) { chooser(s, mut v, "judge", "Slack triage judge", icon_of_preset(s, j.preset), preset_name(s, s.set.judge, "Chat's model")) }
-    if owner { draw_missing(s, mut v, "Slack triage judge", "/api/slack-judge") }
-    if s.set.failed.lookup("/api/model-picks") is .Some(_) { draw_missing(s, mut v, "Your models", "/api/model-picks") } else { setting_row(mut v, "mine", "Your models") { mut v => small_button(mut v, "manage", "Manage", true, .Models(.Mine)) } }
-    if s.set.failed.lookup("/api/providers") is .Some(_) { draw_missing(s, mut v, "AI providers", "/api/providers"); return }
+    if usual { draw_missing(s, mut v, "Default model", "/api/model") }
+    if shared && s.set.judge is .Some(j) { chooser(s, mut v, "judge", "Slack triage judge", icon_of_preset(s, j.preset), preset_name(s, s.set.judge, "Chat's model")) }
+    if shared { draw_missing(s, mut v, "Slack triage judge", "/api/slack-judge") }
+    if !shared { if s.set.failed.lookup("/api/model-picks") is .Some(_) { draw_missing(s, mut v, "Your models", "/api/model-picks") } else { setting_row(mut v, "mine", "Your models") { mut v => small_button(mut v, "manage", "Manage", true, .Models(.Mine)) } } }
+    let path = providers_path(!shared)
+    if s.set.failed.lookup(path) is .Some(_) { draw_missing(s, mut v, "AI providers", path); return }
     setting_row(mut v, "providers", "AI providers") { mut v =>
         if lapsed_provider(s) is .Some(p) { amber_button(mut v, "fix", "Sign in to ${p.label} again", .Provider(.SignIn(p.slug.clone()))) }
         small_button(mut v, "manage", "Manage", true, .Models(.Providers))
@@ -836,10 +840,10 @@ priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
         "connections" => draw_connections(s, mut v),
         "users" => draw_users(s, mut v),
         "context" => draw_context(s, mut v),
-        "models" => draw_models(s, mut v),
+        "models" | "shared-models" => draw_models(s, mut v),
         "errors" => draw_errors(s, mut v),
         "performance" => draw_performance(s, mut v),
-        "usage" => draw_usage(s, mut v),
+        "usage" | "shared-usage" => draw_usage(s, mut v),
         "secrets" | "system-secrets" => draw_secrets(s, mut v),
         "mcp" => draw_mcp(s, mut v),
         "modules" => draw_modules(s, mut v),
@@ -887,7 +891,7 @@ pub fn draw_settings(s: State, mut v: ui.View<Msg>) needs { Theme } {
                         }
                     } else { v.row("name", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 11.0 } }) { mut v => words_in(mut v, "text", tab_label(s), 14.0, SANS_MEDIUM, TEXT) } } }
                     if page_missing(s) { quiet(mut v, "missing", "Unavailable on this portal."); return }
-                    if s.set.error.len() > 0 && s.set.wrong_at.len() == 0 && !(s.tab == "usage" && s.set.usage is .None) && !(s.modal is .Secret { .. }) && !(s.modal is .ModuleSecret { .. }) && !is_models_dialog(s.modal) && !(s.modal is .Voice) && !(s.modal is .Dictation) && s.tab != "users" && s.tab != "connections" { problem(s, mut v, s.set.error) }
+                    if s.set.error.len() > 0 && s.set.wrong_at.len() == 0 && !(on_usage(s) && s.set.usage is .None) && !(s.modal is .Secret { .. }) && !(s.modal is .ModuleSecret { .. }) && !is_models_dialog(s.modal) && !(s.modal is .Voice) && !(s.modal is .Dictation) && s.tab != "users" && s.tab != "connections" { problem(s, mut v, s.set.error) }
                     draw_tab(s, mut v)
                 }
             }

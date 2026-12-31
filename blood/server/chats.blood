@@ -460,7 +460,7 @@ pub fn start_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, new: NewChat, s
     let chat = std.text.to_hex(std.sys.Random.bytes(8)?)
     let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), user_id: .Some("owner"), account_id: chat_account(new.from, match new.from { .Some(id) => nako_agent.db.get_session(id)?, .None => .None }, nako_agent.db.own_account()?), title: new.title.clone(), cwd: new.cwd.clone(), temporary: new.temporary })?
     if new.model is .Some(change) {
-        try { let _ = change_model(realm, site.reach, row.id, change)? } catch {
+        try { let _ = change_model(realm, owner_reach(site.reach, site.home), row.id, change)? } catch {
             err => {
                 // A chat nobody wrote in would only be left behind.
                 let _ = nako_agent.db.delete_chat(row, site.home)?

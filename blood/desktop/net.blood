@@ -72,7 +72,7 @@ pub enum Ask {
     Answer { request: str, result: str },
     Provider(ProviderAsk),
     /// One provider's usage limits.
-    Usage { turn: u64, provider: str },
+    Usage { turn: u64, own: bool, provider: str },
 }
 
 pub enum News {
@@ -533,8 +533,8 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                 }
             },
             .Overview { group } => .Some(News.Overview { data: read<GroupOverview>(server, "/api/groups/${segment(group)}/overview")? }),
-            .Usage { turn, provider } => {
-                let got = try read<Usage>(server, "/api/usage?provider=${segment(provider)}")
+            .Usage { turn, own, provider } => {
+                let got = try read<Usage>(server, "${usage_path(own)}?provider=${segment(provider)}")
                 match move got {
                     .Ok(usage) => .Some(News.UsageRead { turn, provider: provider.clone(), usage: .Some(usage), error: "" }),
                     .Err(e) => .Some(News.UsageRead { turn, provider: provider.clone(), usage: .None, error: e.message }),

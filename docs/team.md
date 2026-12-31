@@ -92,6 +92,8 @@ For new chats without a personal setup, Portal can use an explicitly configured 
 
 Members can connect their own accounts in Settings → Connected accounts. In Portal and linked Slack chats, for actions entirely inside a connected service, use only the member's selected login or app. That service authorizes the action instead of the owner's shared-account permissions and approval process. On denial, expiry or disconnection, stop and ask the member to reconnect. Never fall back to the owner. Discord can't use these connections. Other services keep their own rules.
 
+The owner connects accounts on the same page. They sit beside Nako's shared accounts instead of replacing them, and nothing the owner could do before is taken away. Chats the owner starts, and the threads those start, use the owner's GitHub by default, add the owner's Google account and get a second set of ERP tools. Slack, Discord, scheduled jobs and work they start keep using Nako's accounts. Disconnecting goes back to Nako's.
+
 ### Google
 
 For the owner: enable the Drive, Sheets, Docs, Gmail and Calendar APIs in a dedicated internal Google Workspace app. Register `https://<portal-host>/api/me/services/callback/google` on a Web client. Keep callback query strings out of proxy logs. Store the downloaded client JSON as `NAKO_GOOGLE_OAUTH_CLIENT` in the owner vault. Select it in the Google module, enter the allowed Workspace domains and enable the module. Nako checks the verified email and exact hosted domain, not an email suffix.

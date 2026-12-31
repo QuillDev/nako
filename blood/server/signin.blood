@@ -152,7 +152,7 @@ pub fn caller_of(req: http.Request, token: str, site: Site) -> Option<Caller> ne
 pub fn caller_by(proof: Proof, token: str) -> Option<Caller> needs { PortalStore, std.sys.Clock } fails { sql.Error } {
     if token != "" && std.crypto.ct_eq(std.bytes.of_str(proof.bearer), std.bytes.of_str(token)) {
         let name = std.json.decode<str>(PortalStore.meta("name")? ?? "\"\"") ?? ""
-        return .Some(Caller { account: Account { account_id: "default", role: "owner", name }, credential: [], login: "" })
+        return .Some(Caller { account: Account { account_id: "default", role: "owner", name, person: std.json.decode<str>(PortalStore.meta(OWNER_PERSON)? ?? "\"\"") ?? "" }, credential: [], login: "" })
     }
     let login = proof.login.clone()
     if login == "" { return .None }

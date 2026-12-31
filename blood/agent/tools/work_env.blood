@@ -15,7 +15,12 @@ pub struct WorkContext {
     pub erp_prefix: str = "", pub erp_name: str = "",
     /// Who asked, and the message behind the turn, or "". An ERP change is saved once for each message.
     pub actor: str = "", pub event: str = "",
+    /// The owner's logins, used beside the shared ones. Nothing is kept apart or taken away, and the shared login stands in for one that can't be read.
+    pub beside: bool = false,
 }
+
+/// Whether the turn's own accounts take the place of the shared ones, as a teammate's do.
+pub fn is_apart(ctx: ToolContext) -> bool { ctx.work is .Some(w) && !w.beside }
 
 /// A login read for one use. `expires` is in milliseconds, and `scopes` are only Google's.
 pub struct HeldLogin { pub access: str, pub id: str, pub label: str, pub expires: Option<i64> = .None, pub scopes: Vec<str> = [] }
@@ -38,12 +43,12 @@ pub fn erp_tool(ctx: ToolContext, name: str) -> str {
 }
 
 /// Starts the name of everything a chat with connected accounts keeps, or "".
-pub fn work_prefix(ctx: ToolContext) -> str { if ctx.work is .Some(w) { "${w.scope}." } else { "" } }
+pub fn work_prefix(ctx: ToolContext) -> str { if ctx.work is .Some(w) && !w.beside { "${w.scope}." } else { "" } }
 
 /// "" for a turn on the shared logins. Shells, jobs and code are kept apart by it.
-pub fn work_scope(ctx: ToolContext) -> str { match ctx.work { .Some(w) => w.scope.clone(), .None => "" } }
+pub fn work_scope(ctx: ToolContext) -> str { if ctx.work is .Some(w) && !w.beside { w.scope.clone() } else { "" } }
 
-priv fn work_key(ctx: ToolContext) -> str { if ctx.work is .Some(w) { "${ctx.session}:${w.scope}" } else { ctx.session.clone() } }
+priv fn work_key(ctx: ToolContext) -> str { if ctx.work is .Some(w) && !w.beside { "${ctx.session}:${w.scope}" } else { ctx.session.clone() } }
 
 priv fn is_own(revision: str) -> bool { revision != "" && revision != "blocked" }
 
@@ -65,6 +70,7 @@ priv fn add_git(mut w: WorkEnv, mut count: u64, key: str, value: str) {
 priv fn add_github(mut w: WorkEnv, ctx: ToolContext, scope: str, own: bool) needs { std.sys.Fs, HostTools } fails { std.sys.IoError } {
     let login = if own { HostTools.login("github", ctx) } else { Option<HeldLogin>.None }
     if login is .Some(l) && (l.access == "" || !matches(r"^[0-9]+\z", l.id) || !matches(r"^@[a-zA-Z0-9_-]+\z", l.label)) { login = .None }
+    if login is .None && !is_apart(ctx) { return }
     let token = "reconnect-GitHub"
     let author = "disconnected"
     let email = "disconnected@invalid"
@@ -129,11 +135,11 @@ priv fn work_env(ctx: ToolContext, base: Vec<str>) -> Option<WorkEnv> needs { st
     // Also when no login could be read: a process started with the shared logins must never be handed on.
     w.mark = work.scope.clone()
     // The ERP's tools carry its login themselves. No command gets one.
-    if work.erp != "" { w.env.retain { e => !matches(r"^(NAKO_)?(ERP|FMS)_.*(TOKEN|SECRET|API_KEY)\z", env_name(e)) } }
+    if work.erp != "" && !work.beside { w.env.retain { e => !matches(r"^(NAKO_)?(ERP|FMS)_.*(TOKEN|SECRET|API_KEY)\z", env_name(e)) } }
     if work.github != "" { add_github(mut w, ctx, work.scope, is_own(work.github))? }
     if is_own(work.google) { add_google(mut w, ctx, work.scope)? }
     if work.secrets { add_own_secrets(mut w, HostTools.own_secrets(ctx)) }
-    if !HostTools.may_work(ctx) { return .None }
+    if !HostTools.may_work(ctx) { return if work.beside { .Some(WorkEnv { env: base.clone() }) } else { .None } }
     if w.secrets.len() > 0 {
         for b in std.crypto.sha256(std.bytes.of_str(std.text.join([s.value.clone() for s in w.secrets], "\0"))) { std.text.push_hex_u64(mut w.mark, b.to_u64(), 2) }
     }

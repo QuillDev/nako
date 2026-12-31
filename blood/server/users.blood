@@ -210,7 +210,10 @@ pub fn answer_users(route: Route, req: http.Request, by: Account, realm: std.syn
             let owner = by.role == "owner"
             let all = try { nako_gateway.connections(if owner { .None } else { .Some(by.account_id.clone()) })? } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }
             let drive: Vec<nako_gateway.DriveLink> = if owner { user_directory_drive()? } else { [] }
-            return json_reply(MyLinks { connections: shown_links([l.clone() for l in all if owner || l.platform == "slack"], drive) })
+            let shown = shown_links([l.clone() for l in all if owner || l.platform == "slack"], drive)
+            // The owner's own Slack is picked in its module, not linked with a code.
+            if owner && (try { nako_gateway.get_config()? } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }).my_account("slack") is .Some(id) { shown.push(ShownLink { account_id: by.account_id.clone(), platform: "slack", user_id: id, label: .None }) }
+            return json_reply(MyLinks { connections: shown })
         }
         .ClaimConnection => {
             // A parse error could quote the code, so every bad body gets the same answer.

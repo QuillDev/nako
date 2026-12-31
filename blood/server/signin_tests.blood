@@ -46,7 +46,7 @@ test "a site gets a stable ID and header-safe name only while the account is all
         [{"host":"a.example.test","accounts":["member"]},{"host":"b.example.test","accounts":["default"]}]
         """
     let portal = "portal.example.test"
-    let member = Caller { account: Account { account_id: "member", role: "admin", name: "猫🦊\r\nX: !" }, credential: [1], login: "login" }
+    let member = Caller { account: Account { account_id: "member", role: "admin", name: "猫🦊\r\nX: !", person: "member" }, credential: [1], login: "login" }
     let a = registered_site(raw, "a.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
     let b = registered_site(raw, "b.example.test", portal) ?? SiteAccess { host: "", accounts: [] }
     let headers = site_identity(a, member) ?? []

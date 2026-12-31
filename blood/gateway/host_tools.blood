@@ -211,10 +211,10 @@ priv fn running_owner(t: SlackTurns, key: str) -> bool {
 }
 
 priv fn unrestricted(ctx: nako_agent.tools.ToolContext) -> bool {
-    !ctx.coworker && ctx.work is .None && ctx.own.len() == 0
+    !ctx.coworker && !nako_agent.tools.is_apart(ctx) && ctx.own.len() == 0
 }
 
-/// Whether the owner's own turn made this call. A teammate's, a turn on someone's connected accounts and one that may run only a few tools never count.
+/// Whether the owner's own turn made this call. A teammate's, a turn on a teammate's connected accounts and one that may run only a few tools never count.
 priv fn owner_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool needs { sql.Db } fails { sql.Error } {
     if !unrestricted(ctx) || !may_call(ctx, slack, discord, drive, news)? { return false }
     let row: Option<nako_agent.db.Session> = if ctx.platform == "portal" { nako_agent.db.get_session(ctx.session)? } else { .None }
@@ -246,7 +246,7 @@ priv fn from_teammate(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<
 /// A teammate searches what the owner's Portal does, but their own logins replace the shared copies.
 priv fn context_reader(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> ContextReader {
     if ctx.platform == "drive" { return drive.with_mutex { mut t => find_reader(t, ctx.turn) } }
-    if ctx.platform != "slack" && ctx.platform != "discord" { return ContextReader { members: ctx.platform == "portal", erp: ctx.work is .Some(w) && w.erp != "", github: ctx.work is .Some(o) && o.github != "" } }
+    if ctx.platform != "slack" && ctx.platform != "discord" { return ContextReader { members: ctx.platform == "portal", erp: ctx.work is .Some(w) && w.erp != "" && !w.beside, github: ctx.work is .Some(o) && o.github != "" && !o.beside } }
     if ctx.platform == "slack" { slack.with_mutex { mut t => find_reader(t, ctx.turn) } } else { discord.with_mutex { mut t => find_reader(t, ctx.turn) } }
 }
 

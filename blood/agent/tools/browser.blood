@@ -217,7 +217,7 @@ priv fn browser_exec(args: std.json.Value, ctx: ToolContext) -> std.json.Value
 
 /// People with connected accounts get a Chrome and a profile of their own for each session, so nobody else's sign-ins are in it.
 priv fn own_profile(ctx: ToolContext, session: str) -> str {
-    if ctx.work is .None { return "" }
+    if !is_apart(ctx) { return "" }
     let out = "chrome-"
     for b in std.crypto.sha256(std.bytes.of_str(session)) { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
     out

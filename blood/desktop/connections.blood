@@ -1,4 +1,4 @@
-/// The Connected accounts page members see: their own GitHub, ERP, Google and Slack accounts.
+/// The Connected accounts page: a person's own GitHub, ERP, Google and Slack accounts.
 namespace nako_desktop
 
 /// `status` is "shared", "connected" or "reconnect".
@@ -260,16 +260,16 @@ pub fn draw_connections(s: State, mut v: ui.View<Msg>) needs { Theme } {
         for r in a.services ?? [] {
             let google = r.service == "google"
             let status: str = match r.status {
-                "shared" => if google { "Not connected" } else { "Shared account" },
+                "shared" => if google || is_owner(s) { "Not connected" } else { "Shared account" },
                 "reconnect" => "Reconnect required",
                 _ => if r.application { "ERP application" } else { r.label ?? "Connected" },
             }
             account_row(s, mut v, "account_${r.service}", if r.service == "erp" { 30.0 } else if google { 26.0 } else { 24.0 }, service_name(r.service), status) { mut v => service_action(s, mut v, r) }
             if google && r.status == "connected" {
                 v.col("google-more", ui.Box { gap: 8.0, pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
-                    quiet(mut v, "scope", if r.regular_chats && r.write { "Works in 1:1 Portal chats and linked Slack." } else if r.regular_chats { "Read-only. Choose Change access and sign in again to let Nako edit." } else { "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack." })
+                    quiet(mut v, "scope", if is_owner(s) { "Works in your Portal chats." } else if r.regular_chats && r.write { "Works in 1:1 Portal chats and linked Slack." } else if r.regular_chats { "Read-only. Choose Change access and sign in again to let Nako edit." } else { "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack." })
                     v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-                        small_button(mut v, "chat", "New private Google chat", free, .Service(.NewGoogleChat))
+                        if !is_owner(s) { small_button(mut v, "chat", "New private Google chat", free, .Service(.NewGoogleChat)) }
                         small_button(mut v, "change", "Change access", free, .Service(.Open(.Google { products: r.products.clone(), expanded: false })))
                     }
                 }
@@ -278,10 +278,10 @@ pub fn draw_connections(s: State, mut v: ui.View<Msg>) needs { Theme } {
         if a.links is .Some(_) {
             let linked = my_slack(s)
             account_row(s, mut v, "slack", 22.0, "Slack", if linked.len() > 0 { linked } else { "Not linked" }) { mut v =>
-                if linked.len() > 0 { small_button(mut v, "action", "Unlink", free, .Service(.Open(.Unlink(linked.clone())))) } else { small_button(mut v, "action", "Connect", free, .Service(.Open(.Slack))) }
+                if is_owner(s) { small_button(mut v, "action", if linked.len() > 0 { "Change" } else { "Connect" }, free, .Tab("modules")) } else if linked.len() > 0 { small_button(mut v, "action", "Unlink", free, .Service(.Open(.Unlink(linked.clone())))) } else { small_button(mut v, "action", "Connect", free, .Service(.Open(.Slack))) }
             }
         } else if a.links_failed { v.col("slack-failed", ui.Box {}) { mut v => problem(s, mut v, "Couldn’t load Slack. Refresh to try again.") } } else { draw_waiting(mut v, 1, true, 528.0) }
-        if (a.services ?? []).any({ r => r.service != "google" && r.status == "shared" }) {
+        if !is_owner(s) && (a.services ?? []).any({ r => r.service != "google" && r.status == "shared" }) {
             v.col("once", ui.Box { max_w: 490.0, pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 0.0 } }) { mut v => quiet(mut v, "text", "Once you replace a shared account, Nako won’t switch back to it.") }
         }
         if a.services_error.len() > 0 { v.col("services-failed", ui.Box {}) { mut v => problem(s, mut v, a.services_error) } }
@@ -318,7 +318,7 @@ priv fn para(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { let roo
 priv fn draw_google_form(s: State, mut v: ui.View<Msg>, products: Vec<str>, expanded: bool) needs { Theme } {
     let drive = products.contains("drive")
     v.col("google", ui.Box { gap: 8.0 }) { mut v =>
-        para(mut v, "summary", if drive { "Works in 1:1 Portal chats and linked Slack DMs. Channel threads show Drive replies to all readers." } else { "Works in 1:1 Portal chats and linked Slack DMs." })
+        para(mut v, "summary", if is_owner(s) { "Works in your Portal chats." } else if drive { "Works in 1:1 Portal chats and linked Slack DMs. Channel threads show Drive replies to all readers." } else { "Works in 1:1 Portal chats and linked Slack DMs." })
         v.col("choices", ui.Box { gap: 4.0 }) { mut v =>
             for p in [("drive", "Drive"), ("gmail", "Gmail"), ("calendar", "Calendar")] {
                 let id: str = p.0.clone()
@@ -327,6 +327,7 @@ priv fn draw_google_form(s: State, mut v: ui.View<Msg>, products: Vec<str>, expa
             }
         }
         v.col("help", ui.Box {}) { mut v =>
+            if is_owner(s) { return }
             v.row("explain", ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.on_click(.Service(.Explain))
                 icon_in(s, mut v, "arrow", if expanded { "chevron_down" } else { "chevron_right" }, 14.0, 0.45)
@@ -409,7 +410,7 @@ priv fn draw_service_body(s: State, mut v: ui.View<Msg>, d: ServiceDialog) needs
             }
             para(mut v, "note", "Nako will use this application’s ERP permissions, not your personal ones.")
         },
-        .Disconnect(service) => para(mut v, "note", if service == "google" { "Google access stops in all chats. Private Google chats become read-only. Past messages stay." } else { "Nako will lose access until you reconnect. It won’t switch back to the shared account." }),
+        .Disconnect(service) => para(mut v, "note", if is_owner(s) { "Your chats go back to Nako’s own account." } else if service == "google" { "Google access stops in all chats. Private Google chats become read-only. Past messages stay." } else { "Nako will lose access until you reconnect. It won’t switch back to the shared account." }),
         .Unlink(id) => para(mut v, "note", "Unlink Slack ID $id from your Portal account? This stops access through that account. Linking again starts a new chat history."),
     }
 }

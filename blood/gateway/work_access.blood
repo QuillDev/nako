@@ -47,6 +47,62 @@ pub fn work_context(c: Config, p: TurnPlan, sent: SentMessage) -> Option<nako_ag
     .Some(own)
 }
 
+/// Where the owner's own account id is kept. Nako's shared account is "default".
+pub const OWNER_ACCOUNT: str = "portal:owner-account"
+
+/// The owner's connected accounts and what a chat is told about them, or none while they have none.
+pub struct OwnerWork { pub work: nako_agent.tools.WorkContext, pub words: str }
+
+/// For the owner's own Portal chats. `message` is the last thing they said there.
+pub fn owner_work(c: Config, home: str, message: str) -> Option<OwnerWork> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let account = nako_agent.db.get_kv(OWNER_ACCOUNT)? ?? return .None
+    let a = work_accounts(account)?
+    let work = owner_context(c, account, a, message) ?? return .None
+    .Some(OwnerWork { work, words: owner_words(c, a, google_account(home, .Some(account), a)?) })
+}
+
+/// Whether the owner began this chat, or the work that led to it. A thread that Slack, Discord or a schedule started uses Nako's accounts.
+pub fn owner_began(session: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let seen: Vec<str> = []
+    let id = session.clone()
+    while id != "" && !seen.contains(id) {
+        seen.push(id.clone())
+        let row = nako_agent.db.get_session(id)? ?? return false
+        if row.source != "portal" || !is_owner_session(row) { return false }
+        if nako_agent.db.get_kv("task_origin:$id")? is .Some(_) { return false }
+        let first = sql"SELECT sender_type, sender_id FROM messages WHERE session_id = $id AND role = 'user' ORDER BY id LIMIT 1".query_opt<FirstSender>()?
+        id = match row.parent_session_id { .Some(up) if up != "" => up.clone(), _ => match first {
+            .Some(f) if (f.sender_type ?? "") == "thread" => f.sender_id.clone() ?? "",
+            .Some(f) => return (f.sender_type ?? "") == "user" && (f.sender_id ?? "") == "owner",
+            // Nothing is saved yet, so this is the message that begins it.
+            .None => return true,
+        } }
+    }
+    false
+}
+
+priv fn owner_context(c: Config, account: str, a: WorkAccounts, message: str) -> Option<nako_agent.tools.WorkContext> {
+    let revisions = a.scope()
+    if revisions == "" { return .None }
+    let actor = "portal:$account"
+    // The ERP's tools get names of their own, so the shared ones stay.
+    .Some(nako_agent.tools.WorkContext {
+        account: account.clone(), scope: sha256_hex("$actor:$revisions"), revisions, github: a.github.clone() ?? "", erp: if erp_on(c.root) { a.erp.clone() ?? "" } else { "" }, google: a.google.clone() ?? "",
+        erp_prefix: "mcp__my_erp__", erp_name: "my_erp", event: owner_event(account, message), actor, beside: true,
+    })
+}
+
+/// Names the owner's message for a change that may only be made once.
+pub fn owner_event(account: str, message: str) -> str { json_strings(["portal:$account", message.clone()]).encode() }
+
+priv fn owner_words(c: Config, a: WorkAccounts, google: Option<GoogleAccount>) -> str {
+    let out: Vec<str> = [c.prompt("accounts.owner")]
+    if own_login(a.github) { out.push(c.prompt("accounts.owner_github")) }
+    if own_login(a.erp) && erp_on(c.root) { out.push(c.prompt("accounts.owner_erp")) }
+    if google is .Some(g) { out.push(c.prompt("accounts.owner_google", [("account", describe_google(g)), ("label", g.label.clone())])) }
+    std.text.join(out, "\n")
+}
+
 /// Names the message a person really sent, the same in both servers. "" when there is none.
 priv fn human_event(p: TurnPlan, sent: SentMessage) -> str {
     let s = p.ask.session.clone()
@@ -91,6 +147,9 @@ priv fn may_work(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.s
     if ctx.platform == "drive" { return turn_allowed(drive, ctx.turn) ?? false }
     if ctx.platform != "portal" { return false }
     let s = nako_agent.db.get_session(ctx.session)? ?? return false
+    if w.beside {
+        return is_owner_session(s) && s.ended_at is .None && nako_agent.db.get_kv(OWNER_ACCOUNT)? == Option<str>.Some(w.account.clone()) && work_accounts(w.account)?.scope() == w.revisions
+    }
     if s.account_id != w.account || s.ended_at is .Some(_) || is_machine_chat(s.chat_id ?? "") { return false }
     let who = portal_member(get_config()?, asking_chat(s)?, "member")?
     (who.accounts ?? WorkAccounts.none()).scope() == w.revisions

@@ -113,6 +113,17 @@ priv fn session_for(m: PlatformEvent, related: Vec<PlatformEvent>) -> Option<str
     .None
 }
 
+/// Comments on a Drive file are answered in the file's own chat, which their log rows don't name.
+priv fn shown_session(m: PlatformEvent, related: Vec<PlatformEvent>) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if session_for(m, related) is .Some(id) { return .Some(id) }
+    if !answered_in_drive(m, related) { return .None }
+    match nako_agent.db.find_by_chat("drive", nako_gateway.drive_chat_id(m.channel), "default")? { .Some(s) => .Some(s.id.clone()), .None => .None }
+}
+
+priv fn answered_in_drive(m: PlatformEvent, related: Vec<PlatformEvent>) -> bool {
+    m.platform == "drive" && (m.kind == "sent" || related.any({ r => r.kind == "decision" && r.target_id == m.message_id && r.detail == .Some("turn") }))
+}
+
 /// What came of a message, in a word, from its decisions in order.
 priv fn outcome_of(decisions: Vec<PlatformEvent>) -> Option<str> {
     if decisions.len() == 0 { return .None }
@@ -250,7 +261,7 @@ priv fn read_log(f: LogFilter) -> LogPage needs { sql.Db, nako_gateway.Connector
             text: last_text_of(edits, r.text), at: r.at,
             outcome: if nako { .None } else { outcome_of([x.clone() for x in about if x.kind == "decision" && x.target_id == r.message_id && x.detail.is_some()]) },
             reactions: current_reactions([x.clone() for x in about if x.kind.starts_with("reaction_")]), edited: edits.len() > 0,
-            deleted: about.any({ x => x.kind == "deleted" && x.message_id == r.message_id }), session: session_for(r, about), backfilled: r.backfilled == 1,
+            deleted: about.any({ x => x.kind == "deleted" && x.message_id == r.message_id }), session: shown_session(r, about)?, backfilled: r.backfilled == 1,
         })
     }
     for p in portal_rows(f)? { rows.push(portal_log_row(p, portal_vote(p.session_id, "${p.id}")?)) }
@@ -332,7 +343,7 @@ priv fn log_message(platform: str, channel: str, message: str) -> Option<LogMess
         let who = name_in(r, names)
         seen.insert(reaction_key(r), LogReaction { emoji: r.detail.clone() ?? "", user: if who.is_some() { who } else { r.user_id.clone() }, removed: r.kind == "reaction_removed" })
     }
-    let session = session_for(anchor, rows)
+    let session = shown_session(anchor, rows)?
     if session is .None { for r in replies { if session is .None { session = some_text(r.session_id) } } }
     .Some(LogMessage {
         platform: platform.clone(), channel: channel.clone(), channel_name: channel_name(platform, channel)?, message_id: message.clone(),

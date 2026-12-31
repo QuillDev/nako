@@ -8,10 +8,12 @@ pub const DRIVE_USER: str = "commenters"
 /// The comments behind a turn. `text` is what the turn was asked.
 pub struct DriveSeen { pub file: str, pub text: str }
 
+pub fn drive_chat_id(file: str) -> str { "$file:comments" }
+
 /// None while comments may not start turns.
 pub fn drive_chat(c: Config, file: str) -> Option<str> {
     if !c.module_enabled("drive_comments") || !workspace_enabled(c) || !text_matches("[A-Za-z0-9_-]+", file) { return .None }
-    .Some("$file:comments")
+    .Some(drive_chat_id(file))
 }
 
 priv fn drive_audience(c: Config, chat: str, kind: str, user: str) -> Audience {

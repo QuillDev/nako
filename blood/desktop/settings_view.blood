@@ -4,15 +4,15 @@ namespace nako_desktop
 priv struct TabInfo { id: str, icon: str, label: str }
 
 priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
-    let app: Vec<TabInfo> = [TabInfo { id: "general", icon: "sliders_horizontal", label: "General" }, TabInfo { id: "appearance", icon: "palette", label: "Appearance" }]
+    let user: Vec<TabInfo> = [TabInfo { id: "general", icon: "sliders_horizontal", label: "General" }, TabInfo { id: "appearance", icon: "palette", label: "Appearance" }]
     // Only the owner's phone hears alerts in the background.
-    if !has_connections(s) || !s.on_phone { app.push(TabInfo { id: "notifications", icon: "bell", label: "Notifications" }) }
-    app.push(TabInfo { id: "account", icon: "user", label: "Account" })
-    if s.me.role.len() > 0 { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
-    app.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
-    app.push(TabInfo { id: "models", icon: "sparkles", label: "My models" })
-    app.push(TabInfo { id: "usage", icon: "chart_line", label: "My usage" })
-    let out: Vec<(str, Vec<TabInfo>)> = [("App", app)]
+    if !has_connections(s) || !s.on_phone { user.push(TabInfo { id: "notifications", icon: "bell", label: "Notifications" }) }
+    user.push(TabInfo { id: "account", icon: "user", label: "Account" })
+    if s.me.role.len() > 0 { user.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
+    user.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
+    user.push(TabInfo { id: "models", icon: "sparkles", label: "My models" })
+    user.push(TabInfo { id: "usage", icon: "chart_line", label: "My usage" })
+    let out: Vec<(str, Vec<TabInfo>)> = [("User", user)]
     // The rest is the owner's.
     if has_connections(s) { return out }
     let admin: Vec<TabInfo> = []

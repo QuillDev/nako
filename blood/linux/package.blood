@@ -1,0 +1,9 @@
+/// The fonts and pictures inside the Linux program.
+Package {
+    name: "nako_linux"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["nako_linux_asset"]
+        linux: Link { c_sources: ["assets.c"], c_flags: ["-std=c23", "-Wall", "-Wextra"] }
+    }
+}

@@ -695,7 +695,7 @@ priv const LOOK_NS: u64 = 500_000_000
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, nako.native.Host, nako.native.Devices, nako_tls.Native, nako.native.Mobile.Absent, nako_windows.C, nako_macos.C, MovieHost.Desktop, std.sys.ProcSys } { run_app() } } }
+pub fn main() -> u8 { provide { std.Unsafe } { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, nako.native.Host, nako.native.Devices, nako_tls.Native, nako.native.Mobile.Absent, nako_windows.C, nako_linux.C, nako_macos.C, MovieHost.Desktop, std.sys.ProcSys } { run_app() } } }
 
 /// The panel's lines to workers of its own, so it follows its own chat. The rest it shares with the main window.
 priv linear struct PanelLines {
@@ -765,7 +765,7 @@ priv fn serve_panel(here: Folders, p: Lines, mic: std.sync.Mutex<bool>, stop: st
 }
 
 /// Runs the app until its window closes.
-pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.Native, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, MovieHost, std.sys.ProcSys } {
+pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, nako_tls.Native, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_linux.C, nako_macos.C, MovieHost, std.sys.ProcSys } {
     let test_ca = std.sys.Env.var(TEST_CA) ?? ""
     if test_ca.len() > 0 {
         provide { tls.Unaudited, nako_tls.ExtraTestRoot(test_ca), http.tls.Live, nako_tls.Loopback } { run_client(test_ca) }
@@ -774,7 +774,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, n
     }
 }
 
-priv fn run_client(test_ca: str) -> u8 needs { MovieHost, std.sys.Host, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_macos.C, std.sys.ProcSys } {
+priv fn run_client(test_ca: str) -> u8 needs { MovieHost, std.sys.Host, tls.Tls, http.Tls, http.HostLookup, std.tasks.Tasks, nako.native.Host, nako.native.Devices, std.Unsafe, nako.native.Mobile, nako_windows.C, nako_linux.C, nako_macos.C, std.sys.ProcSys } {
     let line = std.sync.Shared.new_mutex(Server {})
     defer std.sync.Shared.release_mutex(move line)
     let signs: std.sync.Channel<SignAsk> = std.sync.Channel.new(0)

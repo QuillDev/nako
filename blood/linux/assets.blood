@@ -1,0 +1,17 @@
+namespace nako_linux
+
+pub shareable extern service C {
+    @target(os: "linux")
+    priv fn asset(name: [u8], mut into: [u8]) -> u64 = "nako_linux_asset";
+}
+
+/// A file built into the program. Android has its own copies, so there it has none.
+pub fn built_in(name: str) -> Option<Vec<u8>> needs { C } {
+    if !(std.os.target() is .Linux) { return .None }
+    let none: Vec<u8> = []
+    let n = C.asset(std.bytes.of_str(name), mut none)
+    if n == 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    let _ = C.asset(std.bytes.of_str(name), mut bytes)
+    .Some(bytes)
+}

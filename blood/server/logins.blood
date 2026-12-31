@@ -277,6 +277,26 @@ priv fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
 priv fn read_login_write(req: http.Request) -> LoginDraft fails { Refused } {
     let body = read_vault_body<LoginWrite>(req, ["id", "label", "uris"])?
     if body.id == .Some("") { fail refuse(BAD_BODY) }
+    login_draft(move body, .None)?
+}
+
+/// A field that is left out stays as it was, and an empty one is cleared.
+priv fn read_login_edit(req: http.Request) -> LoginWrite fails { Refused } {
+    read_vault_body<LoginWrite>(req, ["id", "label", "username", "password", "totp_secret", "uris", "folder", "notes"])?
+}
+
+priv fn kept(sent: Option<str>, was: Option<str>) -> Option<str> { if sent.is_some() { sent.clone() } else { was.clone() } }
+
+priv fn edited_login(e: LoginEntry, edit: LoginWrite) -> LoginDraft fails { Refused } {
+    let l = e.login.clone()
+    let whole = LoginWrite {
+        id: .Some(e.id.clone()), label: .Some(edit.label.clone() ?? l.label), username: kept(edit.username, l.username), password: kept(edit.password, l.password),
+        totp_secret: kept(edit.totp_secret, l.totp_secret), uris: .Some(edit.uris.clone() ?? l.uris), folder: kept(edit.folder, l.folder), notes: kept(edit.notes, l.notes),
+    }
+    login_draft(move whole, l.source_id)?
+}
+
+priv fn login_draft(move body: LoginWrite, move source_id: Option<str>) -> LoginDraft fails { Refused } {
     let uris = body.uris ?? []
     if longer(body.id, 128) || longer(body.label, 200) || longer(body.username, 300) || longer(body.password, 16_384) || longer(body.totp_secret, 2048)
         || longer(body.folder, 200) || longer(body.notes, 32_768) || uris.len() > 64 || uris.any({ u => nako_agent.text.units(u) > 1024 }) { fail refuse("Invalid login payload") }
@@ -285,5 +305,5 @@ priv fn read_login_write(req: http.Request) -> LoginDraft fails { Refused } {
         fail refuse("Login must include a username, password, OTP secret, or note")
     }
     let label = trimmed(body.label) ?? if cleaned.len() > 0 { cleaned[0].clone() } else { trimmed(body.username) ?? "" }
-    LoginDraft { id: body.id, label, username: body.username, password: body.password, totp_secret: body.totp_secret, uris: cleaned, folder: body.folder, notes: body.notes }
+    LoginDraft { id: body.id, source_id, label, username: body.username, password: body.password, totp_secret: body.totp_secret, uris: cleaned, folder: body.folder, notes: body.notes }
 }

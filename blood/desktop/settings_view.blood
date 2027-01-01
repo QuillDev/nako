@@ -12,6 +12,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     user.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
     user.push(TabInfo { id: "models", icon: "sparkles", label: "My models" })
     user.push(TabInfo { id: "usage", icon: "chart_line", label: "My usage" })
+    if is_owner(s) { user.push(TabInfo { id: "experimental", icon: "flask", label: "Experimental" }) }
     let out: Vec<(str, Vec<TabInfo>)> = [("User", user)]
     // The rest is the owner's.
     if has_connections(s) { return out }
@@ -275,6 +276,15 @@ priv fn draw_alerts(s: State, mut v: ui.View<Msg>) needs { Theme } {
     words_in(mut v, "about", if s.on_phone { "Alerts when a chat finishes or needs you, also while the app is closed." } else { "Show OS alerts when a turn finishes or needs approval while unfocused." }, 11.0, SANS, MUTED)
 }
 
+priv fn draw_experimental(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(x) = s.set.experiments else {
+        if s.set.error.len() == 0 { draw_loading(s, mut v, 1, false, 0.0) }
+        return
+    }
+    let name = "Start new chats in native mode"
+    setting_row(mut v, "native-chats", name) { mut v => switch_in(mut v, "switch", name, x.native_chats, .Post { path: "/api/experiments", body: "{\"native_chats\":${!x.native_chats}}" }, !s.set.busy) }
+}
+
 priv fn draw_account(s: State, mut v: ui.View<Msg>) needs { Theme } {
     v.row("session", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v => words_in(mut v, "text", "Session", 11.0, SANS, MUTED) }
     if s.me.role.len() > 0 {
@@ -523,7 +533,7 @@ priv fn account_loading(mut v: ui.View<Msg>, room: f32) needs { Theme } {
 /// Whether the server has no route for the open page, so nothing will ever load.
 priv fn page_missing(s: State) -> bool {
     if s.set.error != MISSING { return false }
-    match s.tab { "secrets" | "system-secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, _ => false }
+    match s.tab { "secrets" | "system-secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, "experimental" => s.set.experiments is .None, _ => false }
 }
 
 priv fn draw_usage_loading(s: State, mut v: ui.View<Msg>) needs { Theme } {
@@ -838,6 +848,7 @@ priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
         "appearance" => draw_appearance(s, mut v),
         "notifications" => draw_alerts(s, mut v),
         "account" => draw_account(s, mut v),
+        "experimental" => draw_experimental(s, mut v),
         "connections" => draw_connections(s, mut v),
         "users" => draw_users(s, mut v),
         "context" => draw_context(s, mut v),

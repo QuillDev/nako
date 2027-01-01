@@ -11,7 +11,7 @@ pub enum Route {
     MachineLoad, Voice, PutVoice, RemoveVoice, VoiceActive, VoiceSpeed, VoiceClip, Speak, VoiceOptions, File, UploadPiece, Docs, DocItem, DocAsset, DocSearch, ModuleFile, ModuleSpeak,
     Requests, RequestCount, RequestLines, AnswerRequest, InstructRequest,
     Secrets, ReadSecret, PutSecret, CreateSecret, RemoveSecret, Processes, ProcessLog, Environments, StopEnvironment, Commands,
-    GetModel, SetModel, ModelOptions, DefaultModel, SetDefaultModel, RefreshModels, SlackJudge, SetSlackJudge, CommentJudge, SetCommentJudge,
+    GetModel, SetModel, ModelOptions, DefaultModel, SetDefaultModel, RefreshModels, SlackJudge, SetSlackJudge, CommentJudge, SetCommentJudge, Experiments, SetExperiments,
     StartSignIn, FinishSignIn, SignInState, CancelSignIn, StartDevice, DeviceState,
     Providers, SaveCustom, SetProviderKey, RemoveProvider, RemoveAccount,
     ChatDesktops, Desktops, CreateDesktop, StartDesktop, StopDesktop, PurgeDesktop, ViewDesktop, VideoDesktop,
@@ -28,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 238] = [
+priv const ROUTES: [(http.Method, str, Route); 240] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -146,6 +146,8 @@ priv const ROUTES: [(http.Method, str, Route); 238] = [
     (.Post, "/api/slack-judge", .SetSlackJudge),
     (.Get, "/api/comment-judge", .CommentJudge),
     (.Post, "/api/comment-judge", .SetCommentJudge),
+    (.Get, "/api/experiments", .Experiments),
+    (.Post, "/api/experiments", .SetExperiments),
     (.Get, "/api/providers", .Providers),
     (.Post, "/api/providers/custom", .SaveCustom),
     (.Post, "/api/providers/{slug}/signin", .StartDevice),
@@ -532,6 +534,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Location | .ReportLocation | .ClearLocation => .Reply(answer_location(route, req, realm)?),
         .Requests | .RequestCount | .RequestLines | .AnswerRequest | .InstructRequest => .Reply(answer_requests(route, req, realm, site)?),
         .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .SlackJudge | .SetSlackJudge | .CommentJudge | .SetCommentJudge => .Reply(answer_model(route, req, by.account.account_id, realm, site)?),
+        .Experiments | .SetExperiments => .Reply(answer_experiments(route, req)?),
         .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, models_account(req, by.account)?, realm, site)?),
         .SetProviderKey | .RemoveProvider | .RemoveAccount => .Reply(answer_provider(route, req, models_account(req, by.account)?, realm, site)?),
         .Mcp | .McpCatalog | .McpInstall | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpFlow | .McpCancel => .Reply(answer_mcp(route, req, realm, site)?),

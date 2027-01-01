@@ -1,0 +1,15 @@
+/// Settings > Experimental: features the owner opts in to while they're still being tried.
+namespace nako_server
+
+@derive(std.Json)
+priv struct Experiments { native_chats: bool }
+
+priv const NATIVE_CHATS: str = "experiment:native_chats"
+
+/// Whether chats the owner starts begin in native mode. `/native off` still turns it off in one.
+pub fn starts_native() -> bool needs { sql.Db } fails { sql.Error } { nako_agent.db.get_kv(NATIVE_CHATS)? == .Some("1") }
+
+pub fn answer_experiments(route: Route, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error, Refused } {
+    if route is .SetExperiments { nako_agent.db.set_kv(NATIVE_CHATS, if read_body<Experiments>(req, "Invalid request body")?.native_chats { "1" } else { "" })? }
+    json_reply(Experiments { native_chats: starts_native()? })
+}

@@ -113,18 +113,20 @@ pub fn read_servers(config: std.json.Value) -> Vec<ServerConfig> {
     out
 }
 
-/// Replaces `${NAME}` or `${env:NAME}` with its value in `env`, or nothing when it has none. The last entry for a name wins.
+/// Replaces `${NAME}`, `${env:NAME}` or `${secret:NAME}` with its value in `env`, or nothing when it has none. The last entry for a name wins.
 pub fn fill_in(value: str, env: Vec<(str, str)>) -> str {
     let out = ""
     let at: u64 = 0
     while at < value.len() {
         if value[at..].starts_with("$${") {
-            let from = if value[at + 2..].starts_with("env:") { at + 6 } else { at + 2 }
+            // A secret keeps its prefix, so a variable of the same name never stands in for it.
+            let secret = value[at + 2..].starts_with(SECRET_MARK)
+            let from = if secret { at + 2 + SECRET_MARK.len() } else if value[at + 2..].starts_with("env:") { at + 6 } else { at + 2 }
             let end = std.text.skip_bytes(value, from, { c => std.text.is_ascii_alnum(c) || c == '_' })
             let digit = value[from..].len() > 0 && std.bytes.of_str(value)[from] >= '0' && std.bytes.of_str(value)[from] <= '9'
             if end > from && !digit && value[end..].starts_with("}") {
                 let found = ""
-                for pair in env { if pair.0 == value[from..end] { found = pair.1.clone() } }
+                for pair in env { if pair.0 == value[(if secret { at + 2 } else { from })..end] { found = pair.1.clone() } }
                 out.push(found)
                 at = end + 1
                 continue
@@ -134,6 +136,27 @@ pub fn fill_in(value: str, env: Vec<(str, str)>) -> str {
         let next = std.text.skip_bytes(value, at + 1, { c => c != '$' })
         out.push(value[at..next])
         at = next
+    }
+    out
+}
+
+/// Starts the name of a saved secret inside `$${ }`.
+priv const SECRET_MARK: str = "secret:"
+
+/// The saved secrets a server's settings name.
+pub fn secrets_in(c: ServerConfig) -> Vec<str> {
+    let all: Vec<str> = [c.url.clone(), c.command.clone(), c.auth.clone()]
+    all.append_cloned(c.args)
+    for p in c.env { all.push(p.1.clone()) }
+    for p in c.headers { all.push(p.1.clone()) }
+    let out: Vec<str> = []
+    for value in all {
+        let rest = value.clone()
+        while (try rest.find("$${$SECRET_MARK")).ok() is .Some(at) {
+            rest = rest[at + 2 + SECRET_MARK.len()..].clone()
+            let name = rest[..std.text.skip_bytes(rest, 0, { b => std.text.is_ascii_alnum(b) || b == '_' })].clone()
+            if name != "" && !out.contains(name) { out.push(name) }
+        }
     }
     out
 }

@@ -1,0 +1,79 @@
+/// The server's half of the `mcp_manage` tool: who may change which MCP servers from a chat, and the change itself.
+namespace nako_server
+
+/// Answers the accounts whose servers the chat may see for a list, else the account and name of the server that changed. The shared ones are "".
+priv fn manage_servers(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState }
+{
+    let owner = nako_gateway.is_owner_turn(calls, ctx)
+    let action = nako_agent.tools.arg_text(args, "action")
+    try {
+        provide { nako_sqlite.OpenAs(site.db, site.read_only || action == "list") } {
+            let own = ctx.servers_of != "" && may_keep_servers(ctx.servers_of)?
+            if !own && !owner { fail refuse("This chat can't manage MCP servers") }
+            if action == "list" {
+                let all: Vec<str> = []
+                if own { all.push(ctx.servers_of.clone()) }
+                if owner { all.push("") }
+                return js_object([("accounts", nako_agent.tools.text_list(all))])
+            }
+            let whose = scope_account(nako_agent.tools.arg_text(args, "scope"), if own { ctx.servers_of } else { "" }, owner)?
+            let name = save_change(site, whose, action, args)?
+            js_object([("account", nako_agent.tools.text(whose)), ("name", nako_agent.tools.text(name))])
+        }
+    } catch {
+        Refused { message, .. } => nako_agent.tools.error(message),
+        nako_agent.mcp.BadServer { why } => nako_agent.tools.error(why),
+        _ => nako_agent.tools.error("The database failed."),
+    }
+}
+
+/// The write lock is taken before reading, so another change isn't lost.
+priv fn save_change(site: Site, own: str, action: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, nako_agent.mcp.BadServer } {
+    let (name, _) = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { change_servers(site, own, action, args)? } }?
+    name
+}
+
+/// Whose servers a change is for. Only the owner's own turns reach the shared ones.
+pub fn scope_account(scope: str, own: str, owner: bool) -> str fails { Refused } {
+    if scope == "shared" {
+        if !owner { fail refuse("Only the owner can change shared MCP servers") }
+        return ""
+    }
+    if own == "" { fail refuse("Personal MCP servers can only be managed from a Portal chat. Here only shared ones can") }
+    own.clone()
+}
+
+priv fn change_servers(site: Site, own: str, action: str, args: std.json.Value) -> (str, std.json.Value) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, nako_agent.mcp.BadServer } {
+    let config = servers_config(own, site)?
+    let name = nako_agent.text.trim(nako_agent.tools.arg_text(args, "name"))
+    if name == "" { fail refuse("Name the server") }
+    if own == "" { check_owner(config, name)? }
+    let next = match action {
+        "add" => {
+            if nako_gateway.json_get(nako_gateway.json_get(config, "mcp_servers"), name).is_object() { fail refuse("There is already a server named \"$name\". Remove it first or pick another name") }
+            let form = check_server_form(args)?
+            let guarded = own != "" && !is_owners_person(own)?
+            if guarded { check_guarded(form)? }
+            let (all, _) = nako_agent.mcp.add_server(config, form)?
+            check_secrets(all, name, own, guarded, site)?
+            all
+        }
+        "remove" => nako_agent.mcp.remove_server(config, name)?,
+        "enable" => nako_agent.mcp.enable_server(config, name, true)?,
+        "disable" => nako_agent.mcp.enable_server(config, name, false)?,
+        _ => fail refuse("Unknown action"),
+    }
+    keep_servers_config(own, config, next, name, site)?
+    (name, next)
+}
+
+/// A server that names a secret nobody saved would only fail later.
+priv fn check_secrets(config: std.json.Value, name: str, own: str, guarded: bool, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let home = if own == "" { "" } else { own_vault(member_home(site.home, own)?) }
+    for c in nako_agent.mcp.read_servers(config) {
+        if c.name != name { continue }
+        let mine = nako_agent.mcp.ServerConfig { home: home.clone(), guarded, ..c.clone() }
+        for secret in nako_agent.mcp.secrets_in(mine) { if nako_agent.mcp.server_secret(site.home, mine, secret) == "" { fail refuse("No secret named $secret is saved") } }
+    }
+}

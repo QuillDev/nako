@@ -213,8 +213,19 @@ try:
     check("a refusal is shown, and the old login stays", got[0] == 400 and "<b>" not in got[1] and now["status"] == "error" and "said no" in now["error"] and json.load(open(kept + ".json"))["access_token"] == "grant0" and len(registered) == 1, [got, now])
     f = call("/api/mcp/servers/web/signin", {}); q = approve(f, "c3"); call(f"/api/mcp/signin/{f['flow_id']}/cancel", {}); check("a cancelled sign-in can't finish", browser(f"{back}code=c3&state={q['state']}")[0] == 409 and len(granted) == 1, granted)
     f = call("/api/mcp/servers/web/signin", {}); q = approve(f, "c4"); call("/api/mcp/servers", {"name": "web", "url": far + "/keyed", "auth": "oauth"}); got = browser(f"{back}code=c4&state={q['state']}")
-    check("a login never goes to a server whose address changed", got[0] == 400 and json.load(open(kept + ".json"))["access_token"] == "grant0", got)
+    check("a login never goes to a server whose address changed", got[0] == 400 and not os.path.exists(kept + ".json"), got)
     r = [call("/api/mcp/servers/local/signin", {}), call("/api/mcp/signin/none")]; check("what can't sign in says why", all(x.get("http") == 400 for x in r) and "not a browser" in r[0]["body"], r)
+    # Adding and removing from a chat.
+    def manage(**args): return json.loads(use("mcp_manage", **args))
+    made = manage(action="add", scope="shared", name="told", url=far + "/keyed", headers={"Authorization": "Bearer ${KEY}"}); r = use("mcp__told__whoami")
+    check("a chat adds a server and can use it at once", made.get("status") == "connected" and made["scope"] == "shared" and r == "Bearer " + state["key"], [made, r])
+    got = [manage(action="add", scope="shared", name="told", url=web), manage(action="add", scope="shared", name="x", url=web, headers={"a": "${secret:NOPE}"}), manage(action="add", scope="shared", name="a:b", url=web)]
+    check("what can't be added says why", ["already" in got[0]["error"], "NOPE" in got[1]["error"], "error" in got[2]] == [True] * 3, got)
+    got = [manage(action="disable", scope="shared", name="told"), page()["told"]["enabled"], manage(action="enable", scope="shared", name="told")["status"], "told" in [x["name"] for x in manage(action="list")["servers"]], manage(action="remove", scope="shared", name="told"), manage(action="add", scope="shared", name="asks", url=picky_url)]
+    check("and turns it off, on and removes it", got[1:4] == [False, "connected", True] and "told" not in page(), got); check("one that needs a sign-in says so", got[5].get("needs_sign_in") is True and manage(action="remove", scope="shared", name="asks") == {"removed": "asks"}, got)
+    shared = json.dumps(config())
+    made = manage(action="add", name="mine", url=far + "/keyed", headers={"Authorization": "Bearer ${KEY}"}); r = use("mcp__personal_mine__whoami")
+    check("without a scope it is the person's own", made.get("scope") == "personal" and made["status"] == "connected" and r == "Bearer " + state["key"] and "mine" not in page() and json.dumps(config()) == shared and [s["name"] for s in call("/api/me/mcp")["servers"]] == ["mine"], [made, r]); manage(action="remove", name="mine"); check("and goes again", call("/api/me/mcp")["servers"] == [])
     # The same from a chat, where the person pastes the address their browser ended on.
     call("/api/mcp/servers/web/remove", {}); call("/api/mcp/servers", {"name": "pasted", "url": web, "auth": "oauth"}); until("it to ask again", lambda: page()["pasted"]["status"] == "failed")
     def signin(**args): return json.loads(use("mcp_signin", server="pasted", **args))
@@ -244,7 +255,6 @@ try:
         check(f"with background work {mode}, a server that never signed in asks for a sign-in", "Sign-in needed" in page()["fresh"]["error"] and not r["ok"] and "renew" not in r["error"] and (mode == "on" or "Sign-in needed" in r["error"]), [page()["fresh"], r]); call("/api/mcp/servers/fresh/remove", {})
     # A portal others can reach describes itself to services that read that instead of registering it.
     srv.send_signal(signal.SIGTERM); srv.wait(20); srv = subprocess.Popen([sys.argv[1]], env={**env, "NAKO_BLOOD_ORIGIN": "https://nako.example"}, cwd=top + "/w", stderr=open(top + "/log", "a")); until("the server", up)
-    for x in ("picky.json", "picky.client.json", "picky.meta.json"): os.remove(home + "/mcp-tokens/" + x)
     call("/api/mcp/servers", {"name": "picky", "url": picky_url}); until("it to ask for a sign-in", lambda: page()["picky"]["can_sign_in"]); f = call("/api/mcp/servers/picky/signin", {}); q = approve(f, "c8"); about = browser("/api/mcp/oauth/client"); said = json.loads(about[1])
     check("the portal's own page names it, without a login", about[0] == 200 and q["client_id"] == said["client_id"] == "https://nako.example/api/mcp/oauth/client" and q["redirect_uri"] in said["redirect_uris"], [q, about])
     got = browser(f"/api/mcp/oauth/callback?code=c8&state={q['state']}"); until("it to connect", lambda: page()["picky"]["status"] == "connected"); check("and signs in", got[0] == 200 and len(registered) == 2, [got, len(registered)]); call("/api/mcp/servers/picky/remove", {})

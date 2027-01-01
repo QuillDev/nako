@@ -39,6 +39,7 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if name == "nakopass_link_app" { return link_login_app(site, calls, args, ctx) }
         if name == "browser_sign_in" { return sign_in_there(site, calls, args, ctx, realm) }
         if name == "browser_register_passkey" { return register_there(site, calls, args, ctx, realm) }
+        if name == "mcp_manage" { return manage_servers(site, calls, args, ctx) }
         if name == "drive_comments_watch" { return use_watch(site, args, ctx, realm) }
         if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx, realm) }
         if name == "desktop" { return use_desktop(site, args, ctx, realm) }

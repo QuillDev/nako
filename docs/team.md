@@ -111,6 +111,10 @@ Settings → MCP servers holds servers only you can use, with their keys and log
 
 To add one, open **Add custom** and paste what its setup page says to copy: a URL, a command, the `mcpServers` JSON or a `claude mcp add` line. Fill in any keys it leaves empty. If a server asks for a sign-in, press **Sign in** beside it. Services that only accept apps they know, such as Slack or Asana, need the ID and secret of an app you register there with the redirect URL the form shows.
 
+You can also ask Nako in chat to add, remove, turn off or list servers. They are personal unless the owner asks for a shared one. Keys stay out of the chat: save them as secrets, and Nako names them in the settings as `${secret:NAME}`.
+
+Removing a server or changing its address also deletes its saved login.
+
 Members of the shared workspace can add a server by its public HTTPS address. Only the owner can add one that runs a command, since it runs on the host. Revoking a member deletes their servers.
 
 ### GitHub and other services

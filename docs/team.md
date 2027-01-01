@@ -96,7 +96,7 @@ The owner has My models and My usage too. Chats the owner starts, and the thread
 
 Members can connect their own accounts in Settings → Connected accounts. In Portal and linked Slack chats, for actions entirely inside a connected service, use only the member's selected login or app. That service authorizes the action instead of the owner's shared-account permissions and approval process. On denial, expiry or disconnection, stop and ask the member to reconnect. Never fall back to the owner. Discord can't use these connections. Other services keep their own rules.
 
-Choose **Add account** to connect more than one GitHub or Google account. The first GitHub account is the default for `gh` and `git`, and Nako picks another one when asked or when the repository needs it. Every connected Google account is available by its email address. Signing in to an account that is already connected replaces its login.
+Choose **Manage**, then **Add account** to connect more than one GitHub or Google account. The first GitHub account is the default for `gh` and `git`, and Nako picks another one when asked or when the repository needs it. Every connected Google account is available by its email address. Signing in to an account that is already connected replaces its login.
 
 The owner connects accounts on the same page. They sit beside Nako's shared accounts instead of replacing them, and nothing the owner could do before is taken away. Chats the owner starts, and the threads those start, use the owner's GitHub by default, add the owner's Google account and get a second set of ERP tools. Slack, Discord, scheduled jobs and work they start keep using Nako's accounts. Disconnecting goes back to Nako's.
 

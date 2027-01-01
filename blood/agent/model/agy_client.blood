@@ -203,10 +203,12 @@ pub fn stream_agy(route: Route, plan: AgyPlan, r: Request, context: nako_agent.t
     }
 }
 
-/// The same for a chat that opted in, with saved secrets hidden in what Nako keeps of its tool results.
+/// The same for a chat that opted in: its tools run without asking, and saved secrets are hidden in what Nako keeps of their results.
 pub fn stream_agy_native(route: Route, plan: AgyPlan, r: Request, context: nako_agent.tools.ToolContext, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, AgyDesk, ClaudePool } fails { ModelError }
 {
     let secrets = nako_agent.vault.read_secrets(context.root_home) ?? fail claude_error("The saved secrets can't be read")
-    stream_agy(route, plan, r, context, cancel) { e => emit(hide_result(e, secrets)) }?
+    let asked = r.clone()
+    if r.rules is .Some(rules) { asked.rules = .Some(HostRules { unasked: true, ..rules.clone() }) }
+    stream_agy(route, plan, asked, context, cancel) { e => emit(hide_result(e, secrets)) }?
 }

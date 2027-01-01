@@ -315,6 +315,7 @@ priv fn hear_ask(mut s: AgySession, mut talk: AgyTalk, frame: std.json.Value, ho
     let id = at(frame, "id")
     let ours = nako_tool(u, host) != ""
     let .Some(h) = host else { return settle_ask(mut s, id, options, false, cancel)? }
+    if h.rules.native && h.rules.unasked { return settle_ask(mut s, id, options, true, cancel)? }
     if ours || !h.rules.native || !h.rules.can_ask { return settle_ask(mut s, id, options, ours, cancel)? }
     let title = nako_agent.tools.arg_opt(u, "title") ?? "Antigravity tool"
     let args = at(u, "rawInput")

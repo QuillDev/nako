@@ -1,6 +1,6 @@
 namespace nako_android
 
-// MediaPlayer reads through the same range worker as the other native clients.
+// StreamHost reads through the same range worker as the other native clients.
 @export("Java_bot_nako_blood_Phone_readMovie")
 pub fn read_movie(env: u64, _class: u64, key: u64, at: u64, dst: u64, off: i32, count: i32) -> i32 {
     provide { std.Unsafe } { provide { Jni } {

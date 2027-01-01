@@ -1,4 +1,4 @@
-/// Other hosts use the same byte source and controls. Android renders video directly into a TextureView.
+/// Other hosts use the same byte source and controls. Android renders video directly into a SurfaceView.
 namespace nako_desktop
 
 pub shareable service MovieHost {

@@ -468,6 +468,7 @@ pub fn start_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, new: NewChat, s
             }
         }
     }
+    if new.from is .None && starts_native()? { nako_agent.db.set_kv("session_native:${row.id}", "1")? }
     if new.archived { nako_agent.db.set_archived(row.id, true)? }
     if new.voice { nako_agent.db.set_kv(voice_chat_key(chat), "1")? }
     if new.yolo { nako_agent.db.set_kv("yolo:portal:default:$chat", "1")? }

@@ -2,6 +2,9 @@
 namespace nako_desktop
 
 @derive(std.Json)
+pub struct Experiments { pub native_chats: bool }
+
+@derive(std.Json)
 pub struct Passkey { pub id: str, pub label: str, pub current: bool }
 
 @derive(std.Json)
@@ -154,6 +157,7 @@ pub enum TabPart {
     Model(ModelChoice),
     Commands(Vec<Command>),
     Judge(ModelChoice),
+    Experiments(Experiments),
     Picks(ModelPicks),
     Voice(Voice),
     Voices(VoiceOptions),
@@ -217,6 +221,7 @@ pub struct Settings {
     pub passkeys: Option<Vec<Passkey>> = .None,
     pub model: Option<ModelChoice> = .None,
     pub judge: Option<ModelChoice> = .None,
+    pub experiments: Option<Experiments> = .None,
     pub presets: Vec<ModelPreset> = [],
     pub preset: PresetForm = PresetForm {},
     pub voice: Option<Voice> = .None,
@@ -297,6 +302,7 @@ priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
             if !own { out.push(.Read { part: "judge", path: "/api/slack-judge" }) }
             out
         },
+        "experimental" => [.Read { part: "experiments", path: "/api/experiments" }],
         "errors" => [.Read { part: "errors", path: errors_path(s) }],
         "performance" => [.Read { part: "turns", path: turns_path(s) }],
         "connections" => [.Services, .Links, .Read { part: "secrets", path: secrets_path(true) }],
@@ -439,6 +445,7 @@ pub fn take_part(mut s: State, move part: TabPart, older: bool) needs { std.sys.
         .Model(x) => { s.set.finding = false; s.default_model = .Some(x.clone()); s.set.model = .Some(x) },
         .Commands(x) => s.commands = x.clone(),
         .Judge(x) => s.set.judge = .Some(x),
+        .Experiments(x) => s.set.experiments = .Some(x),
         .Picks(x) => { s.favorites = x.favorites.clone(); s.model_presets = x.presets.clone(); s.set.presets = x.presets.clone() },
         .Voice(x) => { s.set.voice = .Some(x); fill_voice(mut s) },
         .Voices(x) => s.set.voices = .Some(x),
@@ -493,6 +500,7 @@ priv fn read_part(server: Server, part: str, path: str) -> TabPart
         "model" => .Model(read<ModelChoice>(server, path)?),
         "commands" => .Commands(read<Vec<Command>>(server, path)?),
         "judge" => .Judge(read<ModelChoice>(server, path)?),
+        "experiments" => .Experiments(read<Experiments>(server, path)?),
         "picks" => .Picks(read<ModelPicks>(server, path)?),
         "voice" => .Voice(read<Voice>(server, path)?),
         "voices" => .Voices(read<VoiceOptions>(server, path)?),

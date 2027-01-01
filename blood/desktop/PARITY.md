@@ -181,6 +181,7 @@ What the Rust desktop app at `d75c799d:clients/` does, and where the Blood app s
 | Theme | Real server | Desktop app on the TypeScript server. Dark to light, and saved. Following the system was checked against a stand-in settings portal, not a real desktop |
 | Nest spawned chats switch | Real server | Desktop app on both servers |
 | Desktop alerts, click to open the chat | Real server | Desktop app on both servers, with a stand-in notification service on a private bus: the switch and an alert for a finished turn whose click opened the chat. On Linux through `gdbus` and `setpriv`, on Windows as toasts and on a Mac through Notification Center. Quill tried it on real Windows and a real Mac. A click on Linux does not raise the window |
+| Experimental: start new chats in native mode | Real server | Desktop app on the Blood server, which is the only one with it. A chat made with the switch on was native, and one made before it was not. No model was connected |
 | Role and passkey list | Real server | Desktop app on the TypeScript server |
 | Remove a passkey | Real server | Desktop app on both servers, with a made-up login. The passkey signed in with has no Remove button |
 | Add a passkey | Real server | Desktop app on both servers (Blood server at 284e65a7). Opens the account page in the browser, as the Rust app does. Only the link was checked |

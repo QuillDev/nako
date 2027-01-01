@@ -1,4 +1,4 @@
-/// Settings > Shared usage: how much of the shared accounts each person used.
+/// Settings > Usage by person: how much of the shared accounts each person used.
 namespace nako_server
 
 @derive(std.Json)

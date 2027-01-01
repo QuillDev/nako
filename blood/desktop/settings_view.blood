@@ -19,12 +19,15 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     let admin: Vec<TabInfo> = []
     if is_owner(s) { admin.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
     for tab in [
-        TabInfo { id: "shared-models", icon: "sparkles", label: "Shared models" }, TabInfo { id: "shared-usage", icon: "chart_line", label: "Shared usage" }
-        TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }, TabInfo { id: "performance", icon: "gauge", label: "Performance" }
+        TabInfo { id: "shared-models", icon: "sparkles", label: "Shared models" }
         TabInfo { id: "context", icon: "library", label: "Context" }, TabInfo { id: "system-secrets", icon: "key_round", label: "System secrets" }, TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
     ] { admin.push(tab.clone()) }
     if s.me.environments { admin.push(TabInfo { id: "environments", icon: "boxes", label: "Environments" }) }
     out.push(("Admin", admin))
+    out.push(("Reporting", [
+        TabInfo { id: "shared-usage", icon: "chart_line", label: "Shared usage" }, TabInfo { id: "shared-people", icon: "users", label: "Usage by person" }
+        TabInfo { id: "performance", icon: "gauge", label: "Timings" }, TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }
+    ]))
     out
 }
 
@@ -623,9 +626,8 @@ priv fn people_w(at: u64, room: f32) -> f32 { if at == 1 { if room < 480.0 { 52.
 priv fn draw_people(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let t = s.set.people.clone()
     let room = page_room(s, v.width())
-    v.col("people", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+    v.col("people", ui.Box { gap: 4.0 }) { mut v =>
         v.row("head", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
-            line_in(mut v, "title", "People", 14.0, SANS_MEDIUM, TEXT)
             draw_segments(s, mut v, "days", 190.0, [("24 hours", ""), ("7 days", ""), ("30 days", "")], PEOPLE_DAYS.to_vec().find_index({ d => d == t.days }) ?? 1) { i => Msg.PeopleDays(PEOPLE_DAYS[i]) }
         }
         let .Some(all) = t.used else {
@@ -930,8 +932,8 @@ priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
         "models" | "shared-models" => draw_models(s, mut v),
         "errors" => draw_errors(s, mut v),
         "performance" => draw_performance(s, mut v),
-        "usage" => draw_usage(s, mut v),
-        "shared-usage" => { draw_usage(s, mut v); rule(mut v, "people-rule"); draw_people(s, mut v) },
+        "usage" | "shared-usage" => draw_usage(s, mut v),
+        "shared-people" => draw_people(s, mut v),
         "secrets" | "system-secrets" => draw_secrets(s, mut v),
         "mcp" => draw_mcp(s, mut v),
         "modules" => draw_modules(s, mut v),

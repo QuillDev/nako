@@ -70,14 +70,14 @@ pub fn move_member_chat(s: nako_agent.db.Session) -> Option<nako_agent.db.Sessio
 priv fn workspace_plan(c: Config, home: str, ask: TurnAsk, who: Teammate, a: WorkAccounts) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
     let p = who.profile.clone() ?? fail Refused { why: "Workspace unavailable" }
     let user = ask.session.account_id.clone()
-    let google = google_account(home, who.account_id, a)?
+    let google = google_accounts(home, who.account_id, a)?
     let adds: Vec<str> = ["request_owner_approval", "prepare_owner_help", "request_owner_help"]
     if own_login(a.erp) && erp_on(c.root) { for tool in nako_agent.tools.ERP_TOOLS { adds.push("${erp_prefix(c)}$tool") } }
     let context = join_filled([
         person_head(c, user, false), identity_line(c, p, "portal", user, "", false),
         permission_lines(c, p, user),
         context_line(c, p),
-        untrusted_line(c, "person.follow_request"), own_words(c, a, google), service_words(c, a, google), upload_note(c, home, ask.session),
+        untrusted_line(c, "person.follow_request"), own_words(c, a, google), service_words(c, a, google, github_words(c, home, who.account_id, a)?), upload_note(c, home, ask.session),
     ], "\n\n")
     TurnPlan {
         owner: false, adds, disabled: COWORKER_DISABLED.split(" "), replaced: replaced_sources(c, a), accounts: a.clone(),
@@ -110,7 +110,7 @@ priv fn member_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPl
     if ask.continues && !who.team_workspace { fail Refused { why: "Chat unavailable" } }
     if who.team_workspace { return workspace_plan(c, home, ask, who, a)? }
     let actor = "portal:${ask.session.account_id}"
-    let services = service_words(c, a, google_account(home, who.account_id, a)?)
+    let services = service_words(c, a, google_accounts(home, who.account_id, a)?, github_words(c, home, who.account_id, a)?)
     TurnPlan {
         owner: false, adds: ["request_owner_approval"], disabled: [], replaced: [], accounts: a, account_id: who.account_id.clone(), actor: actor.clone(), preset: .None,
         instructions: join_filled([c.prompt("team.portal_member"), services, c.prompt("team.guest_limits", [("actor", actor.clone())])], "\n"),

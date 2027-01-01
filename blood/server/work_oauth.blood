@@ -279,7 +279,7 @@ priv fn google_page(client: GoogleClient, back: str, state: str, products: Vec<s
     let scopes: Vec<str> = ["openid", "email"]
     for p in products { scopes.push(google_scope(p, true)) }
     sign_in_page("https://accounts.google.com/o/oauth2/v2/auth", [
-        ("client_id", client.id.clone()), ("redirect_uri", back.clone()), ("state", state.clone()), ("access_type", "offline"), ("prompt", "consent"),
+        ("client_id", client.id.clone()), ("redirect_uri", back.clone()), ("state", state.clone()), ("access_type", "offline"), ("prompt", "consent select_account"),
         ("hd", if client.domains.len() == 1 { client.domains[0].clone() } else { "*" }), ("scope", std.text.join(scopes, " ")),
     ])?
 }

@@ -1,0 +1,10 @@
+/// What stays connected when an account is added, renewed or removed.
+namespace nako_server
+
+test "a new account goes last, a renewed one keeps its place, and a removed one leaves the rest" {
+    assert next_revisions(["a", "b"], [], "c") == ["a", "b", "c"]
+    assert next_revisions(["a", "b"], ["a"], "c") == ["c", "b"]
+    assert next_revisions(["a", "b", "c"], ["a", "c"], "d") == ["d", "b"]
+    assert next_revisions(["a", "b"], ["a"], "") == ["b"]
+    assert next_revisions(["a"], ["a"], "").len() == 0
+}

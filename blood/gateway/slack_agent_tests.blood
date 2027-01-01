@@ -17,7 +17,7 @@ priv fn sample_plan(data: AccessData, c: Config, ask: TurnAsk, speakers: std.jso
         let voice = voice_from(c, SAMPLE_SOUL)
         let plan = match platform_audience(data, c, ask)? {
             .Owner => owner_plan(data, c, ask)?,
-            .Team { who } => team_plan_from(data, c, ask, who, draft_access(c, ask, who)? is .Some(_), voice, .None, [])?,
+            .Team { who } => team_plan_from(data, c, ask, who, draft_access(c, ask, who)? is .Some(_), voice, [], "", [])?,
             .Nobody => fail Refused { why: "Chat unavailable" },
         }
         if is_shared_key(ask.session.source, ask.session.chat_id ?? "") { shared_from(data, c, plan, speakers, voice, [])? } else { plan }

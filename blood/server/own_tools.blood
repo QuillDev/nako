@@ -63,7 +63,7 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if hold.leaves { nako_agent.tools.close_browser(room, "desktop:${hold.session}") }
         nako_agent.tools.drop_hold(move hold)
     }
-    fn login(service: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin> { lend_login(site, calls, service, ctx) }
+    fn login(service: str, revision: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin> { lend_login(site, calls, service, revision, ctx) }
     fn own_secrets(ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.vault.Secret> { lend_secrets(site, calls, ctx) }
     fn work_specs(ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec> { erp_specs(site, calls, realm, ctx) }
     fn may_work(ctx: nako_agent.tools.ToolContext) -> bool { nako_gateway.turn_may_work(calls, ctx) }

@@ -35,7 +35,7 @@ Workspace requests use the owner's configured model. Review the shared voice abo
 
 Put what applies only to the owner's own requests in `OWNER.md` next to `SOUL.md`. It joins a chat when the owner talks, including shared threads, where it stays in the history for everyone's later turns. Keep anything teammates shouldn't learn out of it. Owner slash commands, vault secret requests and reveals, and dedicated browser sign-in tools aren't available to teammates.
 
-Everyone can save secrets of their own in Portal → Settings → My secrets. They are encrypted in that person's own vault, apart from the ones Nako runs on, which only the owner sees under Admin → System secrets. Connecting the ERP picks the application's client ID and secret from there. In the shared workspace Nako lends them only to that member's own turns, in Portal or from their connected Slack account, as `MY_<NAME>` in commands and code, and hides the values in output. Other teammates can't list or use them, and the owner's pages don't show them. A host administrator can still read them. Saving the first one starts that member's chats fresh. Revoking the member deletes them.
+Everyone can save secrets of their own in Portal → Settings → Secrets. They are encrypted in that person's own vault, apart from the ones Nako runs on, which only the owner sees under Admin → System secrets. Connecting the ERP picks the application's client ID and secret from there. In the shared workspace Nako lends them only to that member's own turns, in Portal or from their connected Slack account, as `MY_<NAME>` in commands and code, and hides the values in output. Other teammates can't list or use them, and the owner's pages don't show them. A host administrator can still read them. Saving the first one starts that member's chats fresh. Revoking the member deletes them.
 
 There is no separate switch. To stop someone, revoke their access. That doesn't undo actions, jobs or disclosures.
 
@@ -96,17 +96,17 @@ Permission prompts guide the model here too. They don't isolate people in a thre
 
 ### Models
 
-Members can connect providers under Settings → My models, and see their limits under My usage. Credentials live on the host. Use a trusted host and providers approved for the data. Personal custom endpoints require public HTTPS. Personal Antigravity chat requires Linux and `agy` 1.5.32 or later and runs without tools. Connecting a model grants no extra permissions.
+Members can connect providers under Settings → Models, and see their limits under Usage. Credentials live on the host. Use a trusted host and providers approved for the data. Personal custom endpoints require public HTTPS. Personal Antigravity chat requires Linux and `agy` 1.5.32 or later and runs without tools. Connecting a model grants no extra permissions.
 
 For new chats without a personal setup, Portal can use an explicitly configured shared HTTP API model, not the owner's personal subscription. Disconnecting a subscription doesn't move its chats. Slack, Discord and scheduled jobs use the shared accounts under Admin → Shared models and count toward Reporting → Shared usage.
 
 Reporting → Usage by person lists how many tokens each person used of the shared accounts. A turn counts for whoever asked, and work it starts counts for them too. Linked Slack and Discord accounts count as the same person. Scheduled jobs and the checks that decide whether to answer a message have rows of their own. Personal accounts are left out. Counting starts with the version that added it, and deleting a chat keeps its count.
 
-The owner has My models and My usage too. Chats the owner starts, and the threads those start, use the owner's personal account for a provider first. If it can't answer, the shared account for that provider does. The default model stays under Shared models, because Slack and scheduled jobs start on it.
+The owner has the Models and Usage pages too. Chats the owner starts, and the threads those start, use the owner's personal account for a provider first. If it can't answer, the shared account for that provider does. The default model stays under Shared models, because Slack and scheduled jobs start on it.
 
 ### MCP servers
 
-Settings → My MCP servers holds servers only you can use, with their keys and logins. They work in Portal chats you start and the threads those start, beside the shared ones. Their tools start with `mcp__personal_`. Nobody else can see them in Nako or call their tools, but a host administrator can still reach them. Slack, Discord and scheduled jobs use only the servers under Admin → Shared MCP servers.
+Settings → MCP servers holds servers only you can use, with their keys and logins. They work in Portal chats you start and the threads those start, beside the shared ones. Their tools start with `mcp__personal_`. Nobody else can see them in Nako or call their tools, but a host administrator can still reach them. Slack, Discord and scheduled jobs use only the servers under Admin → Shared MCP servers.
 
 Members of the shared workspace can add a server by its public HTTPS address. Only the owner can add one that runs a command, since it runs on the host. Revoking a member deletes their servers.
 

@@ -1,4 +1,4 @@
-/// Settings > My MCP servers and Shared MCP servers: list, add, remove, turn on and off, choose tools, test and sign in.
+/// Settings > MCP servers and Shared MCP servers: list, add, remove, turn on and off, choose tools, test and sign in.
 namespace nako_server
 
 @derive(std.Json)

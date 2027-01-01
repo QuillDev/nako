@@ -9,10 +9,10 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     if !has_connections(s) || !s.on_phone { user.push(TabInfo { id: "notifications", icon: "bell", label: "Notifications" }) }
     user.push(TabInfo { id: "account", icon: "user", label: "Account" })
     if s.me.role.len() > 0 { user.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
-    user.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
-    user.push(TabInfo { id: "models", icon: "sparkles", label: "My models" })
-    user.push(TabInfo { id: "usage", icon: "chart_line", label: "My usage" })
-    if s.me.own_mcp ?? false { user.push(TabInfo { id: "mcp", icon: "blocks", label: "My MCP servers" }) }
+    user.push(TabInfo { id: "secrets", icon: "key_round", label: "Secrets" })
+    user.push(TabInfo { id: "models", icon: "sparkles", label: "Models" })
+    user.push(TabInfo { id: "usage", icon: "chart_line", label: "Usage" })
+    if s.me.own_mcp ?? false { user.push(TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }) }
     if is_owner(s) { user.push(TabInfo { id: "experimental", icon: "flask", label: "Experimental" }) }
     let out: Vec<(str, Vec<TabInfo>)> = [("User", user)]
     // The rest is the owner's.

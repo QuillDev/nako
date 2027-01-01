@@ -117,7 +117,7 @@ pub fn work_slack(me: SlackSelf, bot_id: str, work: std.sync.Channel<SlackWork>)
             .Write { job } => if (try write_slack_reply(me, job)) is .Err(e) { std.sys.Stdio.eprintln("slack: returned findings are still waiting: ${e.why}") },
             .Send { send, names } => if (try send_host_slack(me, send, names)) is .Err(e) { std.sys.Stdio.eprintln("slack: a sent message couldn't be confirmed: ${e.why}") },
             .Check { check } => {
-                let facts = (try slack_facts(me, check.user, chat_channel(check.chat).clone())).ok()
+                let facts = (try sender_facts(me, check.user, chat_channel(check.chat).clone())).ok()
                 if (try SlackDesk.ask(.Checked { check: check.clone(), facts })) is .Err(e) { std.sys.Stdio.eprintln("slack: an access check failed: ${e.why}") }
             }
             .Resume { wait } => if (try resume_slack(me, wait)) is .Err(e) { std.sys.Stdio.eprintln("slack: starting a message failed: ${e.why}") },

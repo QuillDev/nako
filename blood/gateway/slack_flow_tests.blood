@@ -201,6 +201,8 @@ priv enum Step {
     WorkOnlyIn { channels: Vec<str> },
     /// The oldest running turn fails for this private reason.
     Fail { why: str },
+    /// The bots whose posts Nako hears in CALERTS. None turns it off.
+    Apps { bots: Vec<str> },
     /// An event exactly as given, from any workspace.
     Raw { team: str, event: str },
     /// The running turn reports an answer that was saved in another chat.
@@ -288,7 +290,7 @@ priv fn flow_start(mut w: World, mut book: SlackLedger, mut s: SlackState, p: Sl
     needs { SlackWeb, SlackRecords, AccessRows } fails { sql.Error, Refused }
 {
     let now = p.clone()
-    if !p.owner { now.facts = slack_facts(s.me, p.m.user, p.m.channel)? }
+    if !p.owner { now.facts = sender_facts(s.me, p.m.user, p.m.channel)? }
     let start = try { start_plan(mut book, mut s, now, recent, seen)? } catch { Refused { .. } => SlackAnswer.No, e => fail e }
     if !(start is .Yes) && seen { let _ = deliver(mut w, "reactions.remove", eyes_body(p.m.channel, p.m.ts))? }
     drop_run(mut s, p.id)
@@ -321,9 +323,9 @@ priv fn flow_plan(mut w: World, mut book: SlackLedger, mut s: SlackState, given:
 priv fn flow_route(mut w: World, mut book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer
     needs { SlackWeb, SlackRecords, AccessRows } fails { sql.Error, Refused }
 {
-    let begun = begin_message(book, mut s, team, event)?
+    let begun = begin_message(mut book, mut s, team, event)?
     if begun is .Contact { m: from } { flow_contact(mut w, mut book.data, s.me, from)?; return .No }
-    let .Message { m } = begun else { return .No }
+    let .Message { m } = begun else { return begun }
     let me = s.me.clone()
     let bot = s.bot_id.clone()
     route_after_lookup(me, bot, m, { facts, posted, quick =>
@@ -360,7 +362,7 @@ priv fn flow_reply(mut w: World, mut book: SlackLedger, mut s: SlackState, job: 
 {
     let at = parse_slack_chat(job.chat) ?? fail Refused { why: "bad reply chat" }
     let channel = chat_channel(at.base).clone()
-    let facts = if at.user == "" { slack_channel_facts(channel)? } else { slack_facts(s.me, at.user, channel)? }
+    let facts = if at.user == "" { slack_channel_facts(channel)? } else { sender_facts(s.me, at.user, channel)? }
     let allowed = reply_current_from(book.data, s.me, job.chat, facts)?
     let action = slack_response(job)
     let text: str = ""
@@ -442,6 +444,7 @@ priv fn advance(mut w: World, mut book: SlackLedger, mut s: SlackState, step: St
         .Demote => update_list(mut book.data, "slack-admins", [], "UOWNER")?,
         .Block { user } => update_list(mut book.data, "slack-blocked", [user.clone()])?,
         .WorkOnlyIn { channels } => flow_setting(mut book.data, "work_channels", json_strings(channels))?,
+        .Apps { bots } => flow_setting(mut book.data, "app_posts", if bots.len() == 0 { json_object([], []) } else { json_object(["CALERTS"], [json_object(["bots"], [json_strings(bots)])]) })?,
         .Share => flow_setting(mut book.data, "shared_threads", json_str("all"))?,
         .Permit { text } => flow_setting(mut book.data, "people", json_list([json_object(["slack_id", "permissions"], [json_str("UMATE"), json_str(text)])]))?,
         .Link { token } => {
@@ -789,6 +792,39 @@ test "outside free channels only a mention gets an answer, and bots get none any
     let r = play(steps, false)?
     assert r.stuck == "" && r.w.tasks.len() == 1 && r.w.tasks[0].text.ends_with("control")
     assert r.w.judged.len() == 1 && r.w.judged[0].contains("control") && r.w.posts.len() == 0 && r.w.eyes == ["120.1"]
+}
+
+/// A new post by an app, with its details only in a block as Sentry sends them.
+priv fn alert(ts: str, channel: str, bot: str, more: str = "") -> Step {
+    .Raw { team: "TEAM", event: "{\"type\":\"message\",\"channel\":\"$channel\",\"channel_type\":\"channel\",\"ts\":\"$ts\",\"user\":\"UAPP\",\"bot_id\":\"$bot\",\"app_id\":\"A1\",\"text\":\"[api] QueryFailedError\",$more\"blocks\":[{\"type\":\"context\",\"elements\":[{\"type\":\"mrkdwn\",\"text\":\"Short ID: API-440\"}]}]}" }
+}
+
+test "a listed app's alert is judged with its details and answered in its own thread, as nobody" {
+    let steps: Vec<Step> = [.Apps { bots: ["BSENTRY"] }, alert("100.1", "CALERTS", "BSENTRY"), .Tasks { n: 1 }]
+    let r = play(steps, false)?
+    assert r.stuck == "" && r.w.judged.len() == 1 && r.w.judged[0].contains("Short ID: API-440")
+    let t = r.w.tasks[0].clone()
+    assert t.user == "BSENTRY" && !t.owner && t.event.workspace is .None && !t.event.internal && t.text.contains("not a person") && t.text.contains("Short ID: API-440")
+    steps.push(.Answer { text: "the cause" })
+    assert play(steps, false)?.w.posts == ["CALERTS/100.1: the cause"]
+}
+
+test "only the listed bot is heard, only in its channel, only for new posts, and never Nako itself" {
+    let steps: Vec<Step> = [
+        .Apps { bots: ["BSENTRY", "BSELF"] }, alert("100.1", "CALERTS", "BOTHER"), alert("100.2", "C1", "BSENTRY"), alert("100.3", "CFREE", "BSENTRY"), alert("100.4", "CALERTS", "BSELF"),
+        alert("100.5", "CALERTS", "BSENTRY", "\"thread_ts\":\"90.1\","), alert("100.6", "CALERTS", "BSENTRY", "\"subtype\":\"message_changed\","),
+        alert("101.1", "CALERTS", "BSENTRY", "\"thread_ts\":\"90.1\",\"subtype\":\"thread_broadcast\","), .Tasks { n: 1 },
+        .Apps { bots: [] }, alert("102.1", "CALERTS", "BSENTRY"),
+    ]
+    let r = play(steps, false)?
+    assert r.stuck == "" && r.heard == ["101.1"] && r.w.tasks.len() == 1 && r.w.tasks[0].chat == "CALERTS:90.1:bot:team:BSENTRY"
+}
+
+test "an app's alert is dropped when the judge can't run or the app is no longer listed" {
+    let down = play([.Apps { bots: ["BSENTRY"] }, .JudgeOff, alert("100.1", "CALERTS", "BSENTRY", "\"thread_ts\":\"100.1\","), .Decided { what: "local fallback skip" }], false)?
+    assert down.stuck == "" && down.w.tasks.len() == 0 && down.w.eyes.len() == 0
+    let closed = play([.Apps { bots: ["BSENTRY"] }, alert("100.1", "CALERTS", "BSENTRY"), .Tasks { n: 1 }, .Apps { bots: [] }, .Answer { text: "too late" }], false)?
+    assert closed.stuck == "" && closed.w.posts.len() == 0
 }
 
 test "in a free channel the requester can cancel or correct pending work from the channel, without the judge" {

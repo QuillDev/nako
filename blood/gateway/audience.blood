@@ -105,6 +105,10 @@ priv fn audience_from(data: AccessData, c: Config, source: str, chat: Option<str
     let key = chat ?? ""
     let type_name = kind ?? ""
     if user.len() == 0 || key.len() == 0 || !c.module_enabled(source) { return .Nobody }
+    if source == "slack" && bot_chat(key) is .Some(b) {
+        if type_name != "thread" || !bot_chat_open(data, c, b, user)? { return .Nobody }
+        return .Team(Teammate { scope: BOT_SCOPE.clone(), account_id: .None, accounts: .None, draft_only: false, team_workspace: false, profile: .None })
+    }
     if !(if source == "slack" { is_slack_user(user) } else { is_digits(user, 1, 20) }) { return .Nobody }
     if type_name != "dm" && type_name != "channel" && type_name != "thread" { return .Nobody }
     let allowed = list_from(data, "$source-users")?

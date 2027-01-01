@@ -18,7 +18,7 @@ pub struct HostSend {
     pub id: str, pub turn: str, pub from_chat: str,
     /// A channel, or a whole chat key whose person is checked before the post. Empty when it goes to the owner's own DM.
     pub chat: str, pub thread: Option<str>, pub text: str, pub blocks: Vec<std.json.Value>,
-    /// "edit" or "delete" for a Slack message already posted, named by `ts`. "download" saves the Slack file `text` names, and "links" looks for `text` in the messages `links` allows. Empty posts a new one.
+    /// "edit" or "delete" for a Slack message already posted, named by `ts`. "download" saves the Slack file `text` names, "links" looks for `text` in the messages `links` allows, and "thread" reads `thread`. Empty posts a new one.
     pub action: str = "", pub ts: str = "",
     pub links: Option<EventLinks> = .None,
     taken: bool = false, result: Option<std.json.Value> = .None,
@@ -391,6 +391,7 @@ priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolCo
 {
     if host_read(name, ctx, may_call(ctx, slack, discord, drive, news)?)? { return .Read }
     if name == DRAFT_TOOL { return start_draft(ctx, up, slack)? }
+    if name == THREAD_TOOL { return .Wait { platform: "slack", id: queue_send(plan_thread(ctx)?, "slack", news, slack, discord) } }
     if name == LINKS_TOOL { return start_links(args, ctx, up, news, slack, discord)? }
     if ctx.added.any({ s => s.name == name }) { return .Wait { platform: "own", id: ask_own(name, args, ctx, slack, discord, drive, news) } }
     if name == "search_context" { return .Search { reader: context_reader(ctx, slack, discord, drive) } }
@@ -740,7 +741,7 @@ priv fn download_slack(send: HostSend) -> std.json.Value needs { SlackWeb, Slack
 }
 
 pub fn send_host_slack(me: SlackSelf, send: HostSend, names: Map<str, str>) needs { SlackWeb, SlackDesk, ChatImages, std.sys.Clock } fails { Refused } {
-    let value = try { if send.action == "download" { download_slack(send)? } else if send.action == "links" { links_for_host(me, send)? } else if send.action.len() > 0 { edit_host_slack(send, names)? } else { sent_result("slack", send, post_host_slack(me, send, names)?) } } catch { Refused { why } => tool_error(why) }
+    let value = try { if send.action == "download" { download_slack(send)? } else if send.action == "links" { links_for_host(me, send)? } else if send.action == "thread" { thread_for_host(send)? } else if send.action.len() > 0 { edit_host_slack(send, names)? } else { sent_result("slack", send, post_host_slack(me, send, names)?) } } catch { Refused { why } => tool_error(why) }
     let _ = SlackDesk.ask(.HostDone { send: send.clone(), value })?
 }
 

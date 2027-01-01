@@ -28,6 +28,11 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
     fn call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value {
         let erp = nako_agent.tools.erp_tool(ctx, name)
         if erp != "" { return run_erp(site, calls, erp, args, ctx) }
+        if name == nako_agent.tools.REPO_TOOL {
+            let config = try { provide { nako_sqlite.OpenAs(site.db, true) } { nako_gateway.get_config()? } } catch { nako_gateway.Refused { why } => return nako_agent.tools.error(why), e => return nako_agent.tools.error("The settings can't be read: ${std.text.show(e)}") }
+            let (repo, ref) = nako_gateway.app_repo(config, ctx.chat_id) ?? return nako_agent.tools.error("No repository is set for this channel")
+            return nako_agent.tools.read_repo(args, repo, ref)
+        }
         if name == "machine_desktop" || name == "machine_terminal" { return use_machine(realm, name, args, ctx) }
         if name == "skydive_control" || name == "skydive_report" { return use_dive(realm, name, args, ctx) }
         if name == "browser_list_logins" { return list_saved_logins(site, calls, args, ctx) }

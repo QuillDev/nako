@@ -342,8 +342,8 @@ priv fn incoming_message(me: SlackSelf, team: str, event: std.json.Value) -> Opt
     .Some(m)
 }
 
-priv fn begin_message(book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer needs { SlackRecords, AccessRows } fails { sql.Error, Refused } {
-    let m = incoming_message(s.me, team, event) ?? return .No
+priv fn begin_message(mut book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer needs { SlackRecords, AccessRows } fails { sql.Error, Refused } {
+    let m = incoming_message(s.me, team, event) ?? return begin_app(mut book, mut s, team, event)?
     if m.user != s.me.my_account && !first_time(mut s, m) { return .No }
     let c = config_from(book.data)?
     let who = identity_from(book.data, c, s.me, m.user, m.channel)?
@@ -717,7 +717,8 @@ priv fn judge_brief(book: SlackLedger, s: SlackState, p: SlackPlan, past: Vec<Sl
     let c = config_from(book.data)?
     let names = SlackRecords.names(book)?
     let channel = json_text(json_get(c.slack(), "channel_prompts"), p.m.channel) ?? ""
-    let team = p.event.workspace is .Some(_)
+    let app = bot_chat(p.chat) is .Some(_)
+    let team = p.event.workspace is .Some(_) || app
     let append = json_text(json_get(json_get(c.root, "platform_hints"), "slack"), "append") ?? ""
     let known = if names.len() > 0 { std.text.join(names, ", ") } else { "none set" }
     let recent = format_with_clock(s.me, past, s.names, SlackRecords.zone(s.zones.lookup(p.m.user) ?? ""), if p.feedback != "" { p.m.thread ?? "" } else { "" }, false).0
@@ -731,7 +732,8 @@ priv fn judge_brief(book: SlackLedger, s: SlackState, p: SlackPlan, past: Vec<Sl
         system: c.prompt("slack.judge"),
         prompt: c.prompt("slack.judge_input", [("reached", c.prompt("slack.judge_untagged", [("names", known)])), ("rules", shown), ("recent", recent), ("message", p.text.clone())]),
         plan: p.clone(), session: session.clone(), setup,
-        fallback: fallback_verdict(s.me, p.m, past, names, session.len() > 0 && p.m.thread is .Some(_) && !free_channels(c).contains(p.m.channel)),
+        // Nobody waits for an answer to an app's post.
+        fallback: if app { SlackVerdict { respond: false, reason: "the judge couldn't run" } } else { fallback_verdict(s.me, p.m, past, names, session.len() > 0 && p.m.thread is .Some(_) && !free_channels(c).contains(p.m.channel)) },
     }
 }
 
@@ -803,7 +805,7 @@ priv fn desk_answer(mut book: SlackLedger, mut s: SlackState, ask: SlackAsk) -> 
     needs { AccessRows, SlackRecords, sql.Db, std.sys.Clock, std.sys.Random, SlackAgent } fails { sql.Error, Refused }
 {
     match ask {
-        .Begin { team, event } => begin_message(book, mut s, team, event)?,
+        .Begin { team, event } => begin_message(mut book, mut s, team, event)?,
         .Route { team, m, facts, posted, quick } => route_message(mut book, mut s, team, m, facts, posted, quick)?,
         .Follow { plan } => take_on(mut book, mut s, plan)?,
         .Handled { event } => { slack_handled(mut s, event); .Yes }

@@ -1,0 +1,47 @@
+/// read_repo: looks at one repository as it is on one remote branch. The host picks both, and nothing outside the commit can be read.
+namespace nako_agent.tools
+
+pub const REPO_TOOL: str = "read_repo"
+
+pub fn repo_spec() -> ToolSpec {
+    ToolSpec { name: REPO_TOOL.clone(), description: "Read the deployed source code. 'search' finds an extended regular expression, below path if given. 'read' shows a file with line numbers, or lists a folder. 'log' lists the latest commits that touched path.",
+        schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["search","read","log"]},"pattern":{"type":"string","minLength":1},"path":{"type":"string","minLength":1,"description":"Relative to the repository root"},"offset":{"default":1,"type":"integer","minimum":1,"maximum":1000000},"limit":{"default":400,"type":"integer","minimum":1,"maximum":2000}},"required":["action"],"additionalProperties":false}"# }
+}
+
+/// The git command for a call, or none when the call lacks something.
+priv fn repo_command(args: std.json.Value, repo: str, ref: str) -> Option<Vec<str>> {
+    let path = arg_text(args, "path")
+    let argv: Vec<str> = ["git", "--literal-pathspecs", "-C", repo.clone()]
+    let rest: Vec<str> = match arg_text(args, "action") {
+        "search" if arg_text(args, "pattern") != "" => ["grep", "-n", "-I", "-E", "--no-color", "--no-textconv", "-e", arg_text(args, "pattern"), ref.clone(), "--"],
+        "read" if path != "" => ["show", "--no-color", "--no-textconv", "$ref:$path"],
+        "log" => ["log", "-n", "20", "--no-color", "--date=iso-strict", "--format=%h %ad %an: %s", ref.clone(), "--"],
+        _ => return .None,
+    }
+    argv.append_move(move rest)
+    if arg_text(args, "action") != "read" && path != "" { argv.push(path) }
+    .Some(argv)
+}
+
+priv fn run_git(argv: Vec<str>, seconds: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.timeout_ns = seconds * 1_000_000_000
+    std.sys.Process.run_status(cmd)?
+}
+
+pub fn read_repo(args: std.json.Value, repo: str, ref: str) -> std.json.Value needs { std.sys.Process } {
+    let argv = repo_command(args, repo, ref) ?? return error("search needs a pattern, and read needs a path")
+    // Without the newest commits the last known ones still answer.
+    let _ = (try run_git(["git", "-C", repo.clone(), "fetch", "-q", "origin", ref.replace("origin/", "")], 20)).ok()
+    let ran = (try run_git(argv, 30)).ok() ?? return error("git couldn't be run")
+    if arg_text(args, "action") == "search" && ran.status is .Code { code: 1 } { return text("No matches.") }
+    if !(ran.status is .Code { code: 0 }) { return error("git failed: ${nako_agent.text.head(nako_agent.text.trim(ran.stderr), 500)}") }
+    if arg_text(args, "action") != "read" { return text(head_tail(ran.stdout, 40_000, "")) }
+    let lines = ran.stdout.split("\n")
+    let from = arg_int(args, "offset").to_u64() - 1
+    let to = std.num.min(lines.len(), from + arg_int(args, "limit").to_u64())
+    let out: Vec<str> = []
+    for i in from..std.num.max(from, to) { out.push("${i + 1}|${cut_line(lines[i])}") }
+    text(head_tail("${std.text.join(out, "\n")}\n(${lines.len()} lines in all)", 100_000, ""))
+}

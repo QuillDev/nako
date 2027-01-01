@@ -88,6 +88,10 @@ priv fn slack_rule() -> Rule {
         must("team", pattern(TEAM)), must("user", pattern(SLACK_USER)), must("channel", pattern("C[A-Z0-9]+")), must("source", pattern("C[A-Z0-9]+")),
     ] }
     let profile: Rule = .Object { extra: .Refuse, fields: [must("team", pattern(TEAM)), must("permissions", .Trimmed { min: 1, max: 8000 })] }
+    let repo: Rule = .Object { extra: .Refuse, fields: [must("path", pattern("/.+")), must("ref", pattern("origin/[A-Za-z0-9_][A-Za-z0-9_./-]*"))] }
+    let app_channel: Rule = .Object { extra: .Refuse, fields: [
+        must("bots", list_of(pattern("B[A-Z0-9]+"), 1, NO_LIMIT)), opt("tools", list_of(pattern("mcp__[A-Za-z0-9_-]+"), 0, NO_LIMIT)), opt("repo", move repo),
+    ] }
     let channel_model: Rule = .Object { extra: .Strip, fields: [must("provider", .Text), must("model", .Text), opt("effort", .Text), opt("speed", .Text)] }
     .Object { extra: .Keep, fields: [
         opt("work_managers", record_of(SLACK_USER, .Object { extra: .Refuse, fields: [must("team", pattern(TEAM)), must("grant", .Trimmed { min: 1, max: 64 })] })),
@@ -100,7 +104,7 @@ priv fn slack_rule() -> Rule {
         opt("work_channels", list_of(pattern("[CG][A-Z0-9]+"), 0, NO_LIMIT)), opt("shared_threads", all_or_list_of(pattern("[CG][A-Z0-9]+"))),
         opt("team_preset", .Trimmed { min: 1, max: NO_LIMIT }), opt("chat_preset", .Trimmed { min: 1, max: NO_LIMIT }),
         opt("channel_prompts", record_of("", .Text)), opt("channel_models", record_of("", move channel_model)),
-        opt("free_response_channels", .TextOrList),
+        opt("free_response_channels", .TextOrList), opt("app_posts", record_of("[CG][A-Z0-9]+", move app_channel)),
     ] }
 }
 

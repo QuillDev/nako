@@ -1,0 +1,10 @@
+namespace nako_agent.tools
+
+priv fn git_for(args: str) -> str { std.text.join(repo_command(args_of(args), "/r", "origin/main") ?? return "", " ") }
+
+test "a call can only name text and paths, never another branch or a git option" {
+    assert git_for(r#"{"action":"search","pattern":"--output=/x","path":"--all"}"#).ends_with("-e --output=/x origin/main -- --all")
+    assert git_for(r#"{"action":"read","path":"--output=/x"}"#).ends_with(" origin/main:--output=/x")
+    assert git_for(r#"{"action":"log","path":"--all"}"#).ends_with(" origin/main -- --all")
+    assert git_for(r#"{"action":"push","path":"x"}"#) == "" && git_for(r#"{"action":"read"}"#) == ""
+}

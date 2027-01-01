@@ -62,6 +62,18 @@ In a verified private Slack DM, a manager can ask “let Alex draft inventory PR
 
 Managers cannot change themselves, the owner, admins, other managers, blocked IDs, linked accounts or custom permissions. They cannot delegate, edit team defaults, link identities or revoke access. Explicit role changes and delegated grants record the actor, Slack ID, action, work scope, time and source message reference under `team-access-audit:` in the same transaction as the change.
 
+## Hear an app's posts
+
+Nako ignores apps and bots. To have it look into one app's posts in a channel, such as Sentry alerts, list the app's exact bot ID there. This is off by default:
+
+```sh
+nako config set slack.app_posts '{"CEXAMPLE":{"bots":["BEXAMPLE"],"tools":["mcp__sentry__search_issues"],"repo":{"path":"/srv/api","ref":"origin/main"}}}' --profile default
+```
+
+- Each new post, and each thread reply the app also sends to the channel, goes to the Slack judge with that channel's instructions. If the judge can't decide, the post is skipped. Answers go in the post's thread.
+- The turn belongs to the bot ID, not to a person. It has no owner, team or personal permissions or accounts, and no terminal, files or messaging. It can call only the connected tools in `tools`, by exact name, read its own thread and read the committed code of `repo` on `ref`. List only tools that read.
+- Other bots, other channels and Nako's own posts stay ignored. Removing the bot ID stops running work and unsent answers.
+
 ## Share a thread
 
 By default, each person in a Slack thread has a separate conversation with Nako. List channel IDs in `slack.shared_threads` to give each thread in those channels one session that everyone in it shares:

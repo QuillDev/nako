@@ -303,6 +303,7 @@ pub fn call_tool(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.
             "skill_manage" => skill_manage(ready, ctx)?,
             "todo_list" => todo_list(ready, ctx),
             "mcp_signin" => mcp_signin(ready, ctx.servers_of),
+            "mcp_manage" => mcp_manage(ready, ctx),
             "secret_list" => secret_list(ctx)?,
             "vision_analyze" => vision_analyze(ready, ctx)?,
             "web_search" => web_search(ready, ctx),

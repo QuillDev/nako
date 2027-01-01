@@ -135,18 +135,18 @@ priv fn register_client(secure: nako_agent.model.Secure, issuer: str, meta: std.
     if redirects(got.body).len() == 0 { put(got.body, "redirect_uris", .Some(nako_agent.tools.text_list([redirect.clone()]))) } else { got.body.clone() }
 }
 
-/// A client someone registered by hand, typed in or kept in the vault. Null when the settings name none.
-priv fn own_client(home: str, auth: std.json.Value, redirect: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { SignInFailed } {
+/// A client someone registered by hand, typed in with `secret` or kept in the vault. Null when the settings name none.
+priv fn own_client(home: str, auth: std.json.Value, secret: str, redirect: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { SignInFailed } {
     let typed = nako_agent.tools.arg_text(auth, "client_id")
-    if typed != "" { return own_app(typed, nako_agent.tools.arg_text(auth, "client_secret"), redirect) }
+    if typed != "" { return own_app(typed, secret, redirect) }
     let name = nako_agent.tools.arg_text(auth, "client_id_secret")
     if name == "" { return .Null }
     let secret_name = nako_agent.tools.arg_text(auth, "client_secret_secret")
-    let (id, secret) = try {
+    let (id, kept) = try {
         (nako_agent.vault.read_secret(home, name)? ?? "", if secret_name == "" { "" } else { nako_agent.vault.read_secret(home, secret_name)? ?? "" })
     } catch { nako_agent.vault.BadToken { why } => fail SignInFailed { why } }
     if id == "" { fail SignInFailed { why: "Vault has no $name" } }
-    own_app(id, secret, redirect)
+    own_app(id, kept, redirect)
 }
 
 priv fn own_app(id: str, secret: str, redirect: str) -> std.json.Value {
@@ -167,7 +167,7 @@ priv fn random_word(bytes: u64) -> str needs { std.sys.Random } fails { SignInFa
 }
 
 /// Finds the sign-in server and makes the page address the owner opens.
-priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, server: str, portal: str, origin: str) -> Flow
+priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, server: str, env: Vec<(str, str)>, portal: str, origin: str) -> Flow
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
 {
     let far = dial_refusal(secure, server, "MCP servers")
@@ -190,7 +190,7 @@ priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, s
     // One address for every server, so an app registered by hand needs only that one.
     let fixed = if origin != "" && portal.starts_with("$origin/") { "$origin$CALLBACK" } else { portal.clone() }
     let redirect = if nako_agent.tools.arg_text(auth, "client_id") != "" { fixed } else { portal.clone() }
-    let client = own_client(home, auth, redirect)?
+    let client = own_client(home, auth, fill_in(nako_agent.tools.arg_text(auth, "client_secret"), env), redirect)?
     let own = !client.is_null()
     let fresh = own
     if !own && reads_client_page(meta, origin) {
@@ -256,7 +256,8 @@ pub fn start_sign_in(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name:
     if c.url == "" { fail SignInFailed { why: "Servers run by a command sign in with keys, not a browser" } }
     let now = wall_seconds()
     if hub.with_mutex({ mut h => has_open_flow(mut h, name, now) }) { fail SignInFailed { why: "A sign-in for ${shown_name(name)} is already open" } }
-    let flow = open_flow(secure_for(hub, c), place_of(c, home), c, fill_in(c.url, now_env(home, c)), portal, hub.with_mutex({ mut h => h.origin.clone() }))?
+    let env = now_env(home, c)
+    let flow = open_flow(secure_for(hub, c), place_of(c, home), c, fill_in(c.url, env), env, portal, hub.with_mutex({ mut h => h.origin.clone() }))?
     if !hub.with_mutex({ mut h => add_flow(mut h, flow, now) }) { fail SignInFailed { why: "A sign-in for ${shown_name(name)} is already open" } }
     view_flow(flow)
 }

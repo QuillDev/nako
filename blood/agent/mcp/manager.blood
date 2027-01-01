@@ -193,9 +193,16 @@ priv fn claim(mut h: Hub, name: str, seen: Option<u64>) -> Claim {
     .Yours { config: h.entries[i].config.clone(), round: h.rounds }
 }
 
-priv fn now_env(home: str, c: ServerConfig) -> Vec<(str, str)> needs { std.sys.Fs, nako_agent.tools.ToolState } {
-    if c.guarded { return [] }
-    let out: Vec<(str, str)> = []
+/// A saved secret a server may use: one from its person's own vault, else a shared one unless it is guarded.
+pub fn server_secret(home: str, c: ServerConfig, name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let own = if c.home == "" { "" } else { (nako_agent.vault.read_secret(c.home, name) ?? .None) ?? "" }
+    if own != "" || c.guarded { own } else { (nako_agent.vault.read_secret(home, name) ?? .None) ?? "" }
+}
+
+/// What a server's settings may be filled in from.
+priv fn now_env(home: str, c: ServerConfig) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let out: Vec<(str, str)> = [("$SECRET_MARK$name", server_secret(home, c, name)) for name in secrets_in(c)]
+    if c.guarded { return out }
     for entry in nako_agent.tools.ToolState.env() { let at = (try entry.find("=")).ok() ?? continue; out.push((entry[..at].clone(), entry[at + 1..].clone())) }
     // Read each time, so a token rewritten in .env works without a restart.
     out.append_cloned(nako_agent.model.read_env_file(std.sys.Fs.read_text("$home/.env") ?? ""))

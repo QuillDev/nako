@@ -1,4 +1,4 @@
-/// The `mcp_signin` tool: signs in to a connected server from chat.
+/// The `mcp_signin` and `mcp_manage` tools: sign in to connected servers from chat, and change which there are.
 namespace nako_agent.tools
 
 /// A pasted link finishes the sign-in, so a loopback address works for any server.
@@ -54,4 +54,67 @@ priv fn mcp_signin(args: std.json.Value, own: str) -> std.json.Value needs { Ser
         _ => "No open sign-in matches that link (it expired or came from an older start). Start it again.",
     }))
     o.finish()
+}
+
+/// How long a new server gets to connect before the answer says it is still at it. Commands often download themselves first.
+priv const CONNECT_WAIT: u64 = 40_000_000_000
+
+priv fn row_named(account: str, name: str) -> std.json.Value needs { Servers } {
+    let rows = Servers.list(account)
+    for i in 0..rows.len() { let row = rows.at(i) ?? std.json.Value.Null; if arg_text(row, "name") == name { return row } }
+    .Null
+}
+
+/// A server as the model sees it.
+priv fn told_row(row: std.json.Value, account: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", text(arg_text(row, "name")))
+    o.push("scope", text(if account == "" { "shared" } else { "personal" }))
+    for key in ["url", "command", "status", "error"] { if arg_text(row, key) != "" { o.push(key, text(arg_text(row, key))) } }
+    if arg_bool(row, "can_sign_in") { o.push("needs_sign_in", yes_no(true)) }
+    o.finish()
+}
+
+/// The host decides who may change what and saves it. This waits to see how the server does.
+priv fn mcp_manage(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { Servers, HostTools, std.sys.Clock, ToolState } {
+    let form = args.clone()
+    if arg_text(args, "app_id") != "" {
+        let auth = std.json.object()
+        auth.push("type", text("oauth"))
+        auth.push("client_id", text(arg_text(args, "app_id")))
+        if arg_text(args, "app_secret") != "" { auth.push("client_secret", text(arg_text(args, "app_secret"))) }
+        form = nako_agent.mcp.put(form, "auth", .Some(auth.finish()))
+    }
+    let said = HostTools.call("mcp_manage", form, ctx)
+    if said.get_view("error").is_some() { return said }
+    let o = std.json.object()
+    let action = arg_text(args, "action")
+    if action == "list" {
+        let all: buf<std.json.Value> = std.buf.new()
+        let accounts = said.get("accounts") ?? std.json.Value.Null
+        for i in 0..accounts.len() {
+            let account = (accounts.at(i) ?? std.json.Value.Null).as_str() ?? ""
+            let rows = Servers.list(account)
+            for k in 0..rows.len() { all.push(told_row(rows.at(k) ?? std.json.Value.Null, account)) }
+        }
+        o.push("servers", .List { items: move all })
+        return o.finish()
+    }
+    let account = arg_text(said, "account")
+    let name = arg_text(said, "name")
+    if action == "remove" || action == "disable" {
+        // Its tools are gone once the connections follow the settings, about a second later.
+        let soon = std.sys.Clock.now() + 5_000_000_000
+        while arg_bool(row_named(account, name), "enabled") && std.sys.Clock.now() < soon && !call_over(ctx) { std.sys.Clock.sleep(std.time.millis(100)) }
+        o.push(if action == "remove" { "removed" } else { "disabled" }, text(name))
+        return o.finish()
+    }
+    let until = std.sys.Clock.now() + CONNECT_WAIT
+    let row = row_named(account, name)
+    while !["connected", "failed"].any({ s => s == arg_text(row, "status") }) && std.sys.Clock.now() < until && !call_over(ctx) {
+        std.sys.Clock.sleep(std.time.millis(100))
+        row = row_named(account, name)
+    }
+    if row.is_null() { o.push("name", text(name)); o.push("status", text("saved, not connected yet")); return o.finish() }
+    told_row(row, account)
 }

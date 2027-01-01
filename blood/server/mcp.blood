@@ -15,9 +15,12 @@ priv struct McpPicks { tools: Vec<str>, on: Vec<str> }
 
 priv fn is_text(v: std.json.Value) -> bool { v is .Str { .. } }
 
-/// The add form, checked. Problems never repeat what was typed, since it may hold a key.
 priv fn read_server_form(req: http.Request) -> std.json.Value fails { Refused } {
-    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    check_server_form(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON"))?
+}
+
+/// The add form, checked. Problems never repeat what was typed, since it may hold a key.
+priv fn check_server_form(raw: std.json.Value) -> std.json.Value fails { Refused } {
     let bad = Refused { status: 400, message: "bad server" }
     if !raw.is_object() || nako_agent.tools.arg_text(raw, "name") == "" { fail bad }
     for key in ["url", "command", "token"] { if raw.get_view(key) is .Some(v) && !(v is .Str { .. }) { fail refuse("bad server") } }
@@ -25,12 +28,12 @@ priv fn read_server_form(req: http.Request) -> std.json.Value fails { Refused } 
         if !v.is_array() { fail refuse("bad server") }
         for i in 0..v.len() { if !is_text(v.at(i) ?? std.json.Value.Null) { fail refuse("bad server") } }
     }
-    if (try raw.get("env")).ok() is .Some(v) {
+    for key in ["env", "headers"] { if (try raw.get(key)).ok() is .Some(v) {
         if !v.is_object() { fail refuse("bad server") }
         if v is .Object { values, .. } { for i in 0..values.len() { if !is_text(values.get(i)) { fail refuse("bad server") } } }
-    }
+    } }
     if (try raw.get("auth")).ok() is .Some(v) { if !is_text(v) && !(v.is_object() && nako_agent.tools.arg_opt(v, "type").is_some()) { fail refuse("bad server") } }
-    raw
+    raw.clone()
 }
 
 /// Whose servers a request is about: a person's own under `/api/me`, else the shared ones, as "", for the owner.
@@ -113,8 +116,7 @@ pub fn follow_servers(site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nak
 priv fn check_owner(config: std.json.Value, name: str) fails { Refused } { if nako_agent.mcp.managed_name(config) == Option<str>.Some(name.clone()) { fail refuse(nako_agent.mcp.IN_MODULES) } }
 
 priv fn edit_servers(route: Route, name: str, req: http.Request, own: str, site: Site) -> (str, std.json.Value) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
-    let home = if own == "" { "" } else { own_vault(member_home(site.home, own)?) }
-    let config = if own == "" { model_config()? } else { own_servers(home, own)? ?? fail Refused { status: 500, message: "Your MCP servers couldn't be read" } }
+    let config = servers_config(own, site)?
     if own == "" && !(route is .McpAdd) { check_owner(config, name)? }
     let made = name.clone()
     let next = try {
@@ -136,13 +138,29 @@ priv fn edit_servers(route: Route, name: str, req: http.Request, own: str, site:
         Refused { status, message } => fail Refused { status, message },
         err => fail err,
     }
-    if own != "" { keep_own_servers(home, own, next)?; return (made, next) }
-    try { nako_gateway.put_config(next)? } catch {
-        nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"),
-        err => fail err,
-    }
+    keep_servers_config(own, config, next, made, site)?
     (made, next)
 }
+
+/// The settings that hold `own`'s servers, or the shared ones for "".
+priv fn servers_config(own: str, site: Site) -> std.json.Value needs { sql.Db, std.sys.Fs } fails { sql.Error, Refused } {
+    if own == "" { return model_config()? }
+    own_servers(own_vault(member_home(site.home, own)?), own)? ?? fail Refused { status: 500, message: "Your MCP servers couldn't be read" }
+}
+
+/// Saves them after a change to the server `name`. Its login goes when its address did.
+priv fn keep_servers_config(own: str, was: std.json.Value, next: std.json.Value, name: str, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let home = if own == "" { site.home.clone() } else { own_vault(member_home(site.home, own)?) }
+    if own != "" { keep_own_servers(home, own, next)? } else {
+        try { nako_gateway.put_config(next)? } catch {
+            nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"),
+            err => fail err,
+        }
+    }
+    if address_of(was, name) != "" && address_of(was, name) != address_of(next, name) { nako_agent.mcp.forget_login(home, nako_agent.mcp.own_key(own, name)) }
+}
+
+priv fn address_of(config: std.json.Value, name: str) -> str { nako_gateway.json_text(nako_gateway.json_get(nako_gateway.json_get(config, "mcp_servers"), name), "url") ?? "" }
 
 /// `own` is the person whose servers these are, or "" for the shared ones.
 pub fn answer_mcp(route: Route, req: http.Request, own: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
@@ -155,7 +173,7 @@ pub fn answer_mcp(route: Route, req: http.Request, own: str, realm: std.sync.Sha
         // Listed in the settings' own order.
         let rows = nako_agent.tools.Servers.list(own)
         let servers: Vec<std.json.Value> = []
-        let config = if own == "" { model_config()? } else { own_servers(own_vault(member_home(site.home, own)?), own)? ?? fail Refused { status: 500, message: "Your MCP servers couldn't be read" } }
+        let config = servers_config(own, site)?
         let mine = nako_agent.mcp.managed_name(config) ?? ""
         for c in nako_agent.mcp.read_servers(config) {
             if c.name == mine { continue }

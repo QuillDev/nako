@@ -108,9 +108,9 @@ test "a search finds tools when some words are missing, and full matches come fi
         made("secret_prompt", "Ask the user to store a secret in the vault through a secure card.", none),
         made("user_input", "Ask a question and wait for the answer. Not for secrets.", none), made("calendar_list", "List calendars", none),
     ])
-    assert found(r#"["vault secret prompt","secret answer","github"]"#, on, turn_in(false)) == "secret_prompt,browser_vault,secret_request,secret_list,user_input|user_input,secret_list,secret_prompt,secret_request,browser_vault|"
+    assert found(r#"["vault secret prompt","secret answer","github"]"#, on, turn_in(false)) == "secret_prompt,browser_vault,secret_request,secret_list,mcp_manage|user_input,secret_list,secret_prompt,secret_request,browser_vault|"
     // A word in the name counts for more than one in the description.
-    assert found(r#"["user calendar"]"#, on, turn_in(false)) == "calendar_list,user_input,mcp_signin,secret_prompt,secret_request"
+    assert found(r#"["user calendar"]"#, on, turn_in(false)) == "calendar_list,user_input,mcp_manage,mcp_signin,secret_prompt"
 }
 
 test "a connected tool that the sender's own login replaces can't be found or called, and one switched off can't either" {

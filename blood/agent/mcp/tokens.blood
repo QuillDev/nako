@@ -5,6 +5,11 @@ pub struct SignInFailed { pub why: str }
 
 priv fn token_file(home: str, name: str, kind: str) -> str { "$home/mcp-tokens/$name$kind.json" }
 
+/// Forgets a server's login, so a new server of that name can't get it.
+pub fn forget_login(home: str, name: str) needs { std.sys.Fs } {
+    for kind in ["", ".client", ".meta"] { let _ = try std.sys.Fs.remove(token_file(home, name, kind)) }
+}
+
 priv fn read_saved(path: str) -> std.json.Value needs { std.sys.Fs } {
     std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
 }

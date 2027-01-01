@@ -105,7 +105,7 @@ priv fn hear_name(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Ch
             .Event { route, event: .Text { text } } => n.heard.push(text),
             .Event { route, event: .Usage { usage } } => nako_agent.db.record_usage(nako_agent.db.Usage {
                 session_id: n.session.id.clone(), model: n.routes[route].model.clone(), provider: n.routes[route].provider.clone(), input: usage.input, output: usage.output,
-                cache_read: usage.cache_read, cache_write: usage.cache_write ?? 0, reasoning: usage.reasoning ?? 0, cacheable: false,
+                cache_read: usage.cache_read, cache_write: usage.cache_write ?? 0, reasoning: usage.reasoning ?? 0, cacheable: false, person: "owner", personal: n.routes[route].personal,
             })?,
             .ReplyEnded { error: .Some(e) } => { std.sys.Stdio.eprintln("agent: a new chat couldn't be named: ${e.message}"); return true }
             .ReplyEnded { .. } => {

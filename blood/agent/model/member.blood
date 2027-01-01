@@ -230,7 +230,7 @@ priv fn own_custom_route(reach: Reach, home: str, provider: str, model: str) -> 
     let .Some(p) = all.find({ p => p.slug == provider }) else { return stuck(provider, model, "Reconnect your provider") }
     if !reach.secure.on { return stuck(provider, model, "Custom providers aren't available on this server yet") }
     if !is_member_address(p.base_url) { return stuck(provider, model, "Use a public HTTPS URL for a custom provider.") }
-    Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: p.base_url.clone(), key: custom_key(home, p)?, secure: reach.secure.clone(), context_window: context_window_for(model), guarded: true }
+    Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: p.base_url.clone(), key: custom_key(home, p)?, secure: reach.secure.clone(), context_window: context_window_for(model), guarded: true, personal: true }
 }
 
 /// How one of the member's own logins answers. Nothing of the owner's or of this machine's is used, not even as a fallback.
@@ -238,7 +238,7 @@ priv fn own_route(reach: Reach, home: str, provider: str, model: str) -> Route
     needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
 {
     if provider.starts_with("custom-") { return own_custom_route(reach, home, provider, model)? }
-    let route = Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: "", key: "", secure: reach.secure.clone(), context_window: context_window_for(model) }
+    let route = Route { provider: provider.clone(), model: model.clone(), wire: .Chat, base_url: "", key: "", secure: reach.secure.clone(), context_window: context_window_for(model), personal: true }
     if provider == "claude-subscription" {
         let logins = [ClaudeLogin { member: true, ..l.clone() } for l in folder_logins(home, .Null)]
         if logins.len() == 0 { return stuck(provider, model, "Reconnect your provider") }

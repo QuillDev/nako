@@ -53,6 +53,8 @@ pub struct TurnOptions {
     pub work: Option<nako_agent.tools.WorkContext> = .None,
     /// Its timings leave out what its tools were asked and why they failed.
     pub private_tools: bool = false,
+    /// Who its tokens are counted for, as in `Usage.person`.
+    pub person: str = "",
 }
 
 pub struct Steer { pub id: str = "", pub text: str, pub images: Option<str> = .None, pub timestamp: Option<f64> = .None, pub sender: Option<nako_agent.db.Sender> = .None,
@@ -372,7 +374,7 @@ priv fn hear_event(mut t: Turn, route: u64, event: nako_agent.model.StreamEvent)
             let began = std.sys.Clock.now()
             TurnStore.count(mut t.saved, nako_agent.db.Usage {
                 session_id: t.options.session.clone(), model: from.model, provider: from.provider, input: usage.input, output: usage.output,
-                cache_read: usage.cache_read, cache_write: usage.cache_write ?? 0, reasoning: usage.reasoning ?? 0, cacheable: !summary,
+                cache_read: usage.cache_read, cache_write: usage.cache_write ?? 0, reasoning: usage.reasoning ?? 0, cacheable: !summary, person: t.options.person.clone(), personal: from.personal,
             })?
             count_write(mut t.trace, began)
             if !summary {

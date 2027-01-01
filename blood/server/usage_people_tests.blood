@@ -1,0 +1,17 @@
+/// Shared usage by person.
+namespace nako_server
+
+priv fn used(person: str, output: i64) -> nako_agent.db.PersonUsage {
+    nako_agent.db.PersonUsage { person: person.clone(), provider: "openai-codex", calls: 1, input_tokens: 100, output_tokens: output, cache_read_tokens: 60, cache_write_tokens: 0 }
+}
+
+test "someone's chat accounts and Portal account count as one person, and nobody else's do" {
+    let all = PortalUsers {
+        users: [PortalUser { account_id: "default", name: "Olive", role: "owner", status: "active", invite_connection: .None }, PortalUser { account_id: "a1", name: "Ann", role: "user", status: "active", invite_connection: .None }],
+        connections: [ShownLink { account_id: "a1", platform: "slack", user_id: "UANN", label: .None }],
+        contacts: [ShownContact { platform: "slack", user_id: "UBEN", name: "Ben", drive: .None }],
+    }
+    let rows = people_rows([used("owner", 1), used("slack:UOWN", 2), used("portal:a1", 10), used("slack:UANN", 20), used("slack:UBEN", 300), used("cron", 4000)], all, ["slack:UOWN"], { id => id.clone() })
+    assert [(r.name.clone(), r.output) for r in rows] == [("Olive", 3), ("Ann", 30), ("Ben", 300), ("Scheduled jobs", 4000)]
+    assert rows[1].calls == 2 && rows[1].input == 80 && rows[1].cached == 120
+}

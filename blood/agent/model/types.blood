@@ -166,6 +166,8 @@ pub struct Route {
     pub secure: Secure = Secure {},
     /// The address came from a member, so only a public one may be dialed and nothing it says in an error is repeated.
     pub guarded: bool = false,
+    /// It uses a login of the person who asks, not a shared one.
+    pub personal: bool = false,
     /// Why this route can't be called, or "".
     pub problem: str = "",
     /// Set when the reply comes from the `claude` command instead of an address.

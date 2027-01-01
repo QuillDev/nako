@@ -88,6 +88,8 @@ Members can connect providers under Settings → My models, and see their limits
 
 For new chats without a personal setup, Portal can use an explicitly configured shared HTTP API model, not the owner's personal subscription. Disconnecting a subscription doesn't move its chats. Slack, Discord and scheduled jobs use the shared accounts under Admin → Shared models and count toward Shared usage.
 
+Shared usage also lists how many tokens each person used of the shared accounts. A turn counts for whoever asked, and work it starts counts for them too. Linked Slack and Discord accounts count as the same person. Scheduled jobs and the checks that decide whether to answer a message have rows of their own. Personal accounts are left out. Counting starts with the version that added it, and deleting a chat keeps its count.
+
 The owner has My models and My usage too. Chats the owner starts, and the threads those start, use the owner's personal account for a provider first. If it can't answer, the shared account for that provider does. The default model stays under Shared models, because Slack and scheduled jobs start on it.
 
 ### GitHub and other services

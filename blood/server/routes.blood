@@ -16,7 +16,7 @@ pub enum Route {
     Providers, SaveCustom, SetProviderKey, RemoveProvider, RemoveAccount,
     ChatDesktops, Desktops, CreateDesktop, StartDesktop, StopDesktop, PurgeDesktop, ViewDesktop, VideoDesktop,
     Machines, PairMachine, PollMachine, PublishMachine, ReportMachine, StopMachine, ForgetMachine, ViewMachine, VideoMachine,
-    Modules, SetModule, ModuleAccount, Usage, UseReset,
+    Modules, SetModule, ModuleAccount, Usage, UsagePeople, UseReset,
     Dictation, UpdateDictation, Transcribe, LiveSpeech, SendSpoken, CreateSpoken,
     LiveStart, LivePoll, LiveStop,
     Mcp, McpCatalog, McpInstall, McpAdd, McpEnabled, McpRemove, McpTools, McpTest, McpSignIn, McpFlow, McpCancel, McpCallback,
@@ -28,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 240] = [
+priv const ROUTES: [(http.Method, str, Route); 241] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -182,6 +182,7 @@ priv const ROUTES: [(http.Method, str, Route); 240] = [
     (.Post, "/api/modules/{name}/account", .ModuleAccount),
     (.Post, "/api/modules/{name}/speak", .ModuleSpeak),
     (.Get, "/api/usage", .Usage),
+    (.Get, "/api/usage/people", .UsagePeople),
     (.Post, "/api/usage/reset", .UseReset),
     (.Get, "/api/dictation", .Dictation),
     (.Post, "/api/dictation", .UpdateDictation),
@@ -535,6 +536,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Requests | .RequestCount | .RequestLines | .AnswerRequest | .InstructRequest => .Reply(answer_requests(route, req, realm, site)?),
         .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .SlackJudge | .SetSlackJudge | .CommentJudge | .SetCommentJudge => .Reply(answer_model(route, req, by.account.account_id, realm, site)?),
         .Experiments | .SetExperiments => .Reply(answer_experiments(route, req)?),
+        .UsagePeople => .Reply(people_reply(req)?),
         .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, models_account(req, by.account)?, realm, site)?),
         .SetProviderKey | .RemoveProvider | .RemoveAccount => .Reply(answer_provider(route, req, models_account(req, by.account)?, realm, site)?),
         .Mcp | .McpCatalog | .McpInstall | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpFlow | .McpCancel => .Reply(answer_mcp(route, req, realm, site)?),

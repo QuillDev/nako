@@ -193,7 +193,7 @@ priv fn tell_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, row: nako_agent
 
 /// Queues what a private worker found for the chat that asked.
 priv fn return_findings(desk: std.sync.Shared<std.sync.Mutex<Desk>>, worker: str, route: str, outcome: str, text: str) needs { sql.Db } {
-    if text == "" { return }
+    if text == "" && outcome != "success" { return }
     let message = worker_report(worker, route, nako_gateway.findings_text(worker, outcome, text)) ?? return
     queue_work(desk, message)
 }

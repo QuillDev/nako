@@ -22,7 +22,7 @@ pub struct TurnOptions {
     pub turn_note: str = "",
     pub coworker: bool = false,
     pub shared: Option<SharedChat> = .None,
-    /// A passive listener may end without a reply.
+    /// A passive listener may end without a reply. Any other turn is asked once whether it is really done.
     pub allow_silent: bool = false,
     /// Deferred ones are found through tool_search instead of being sent. An isolated turn is sent all of them.
     pub tools: Vec<nako_agent.tools.ToolSpec> = [],
@@ -140,6 +140,8 @@ pub struct Turn {
     /// The summary being written was asked for with `/compact`.
     compacting: bool = false,
     recovered: bool = false,
+    /// The model was asked about a blank reply.
+    blank_checked: bool = false,
     used: nako_agent.model.TokenUse = nako_agent.model.TokenUse {},
     measured: i64 = 0,
     sent_through: i64 = 0,
@@ -481,7 +483,13 @@ priv fn reply_ended(mut t: Turn, error: Option<nako_agent.model.ModelError>) nee
     if t.stale { switch_over(mut t)?; return }
     let h = t.heard.clone()
     if h.calls.len() == 0 && nako_agent.text.is_blank(h.text) {
-        if !t.options.allow_silent || (h.reason != "stop" && h.reason != "end_turn") { give_up(mut t, "The model returned no answer or tool call"); return }
+        if h.reason != "stop" && h.reason != "end_turn" { give_up(mut t, "The model returned no answer or tool call"); return }
+        if !t.options.allow_silent && !t.blank_checked && t.waiting.len() == 0 {
+            t.blank_checked = true
+            save_steer(mut t, Steer { text: nako_agent.prompts.prompt(t.options.prompts, "agent.blank_reply"), hidden: true, sender: .Some(nako_agent.db.Sender { kind: "agent", id: .None }) }, true)?
+            begin_round(mut t)?
+            return
+        }
         h.text = ""
     }
     t.last_text = h.text.clone()

@@ -19,7 +19,7 @@ priv fn slack_parent(data: AccessData, worker: str) -> Option<str> needs { Acces
 
 /// Saves a finished worker's answer for the Slack chat that started it.
 pub fn return_to_slack(worker: str, outcome: str, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
-    if text.len() == 0 { return }
+    if text == "" && outcome != "success" { return }
     let parent = provide { OriginRows.Db, AccessRows.Db } { slack_parent(AccessData {}, worker)? } ?? return
     nako_agent.db.set_kv("$WORKER_RETURN$worker:${std.sys.Clock.now()}", json_object(["worker", "session", "text"], [json_str(worker), json_str(parent), json_str(findings_text(worker, outcome, text))]).encode())?
 }

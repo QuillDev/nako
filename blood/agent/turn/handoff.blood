@@ -2,7 +2,7 @@
 namespace nako_agent.turn
 
 pub const HANDOFF_KIND: str = "handoff"
-/// Rows the chat doesn't draw: the note request, and copies of messages already shown above.
+/// Rows the chat doesn't draw: the note request, the question about a blank reply, and copies of messages already shown above.
 pub const HANDOFF_HIDDEN: str = "handoff_hidden"
 priv const HANDOFF_TOOL: str = "thread_handoff"
 /// Room kept for the reply on top of the prompt.

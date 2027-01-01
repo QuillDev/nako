@@ -3,7 +3,7 @@ namespace nako_server
 test "the prompts used for models, skills, turns, gateway and Portal ship with text" {
     let used = [
         "accounts.blocked", "accounts.connected", "accounts.exception", "accounts.github", "accounts.google", "accounts.google_expired",
-        "accounts.google_tools", "accounts.service", "accounts.shared", "accounts.tools", "agent.default_voice", "agent.lookup",
+        "accounts.google_tools", "accounts.service", "accounts.shared", "accounts.tools", "agent.blank_reply", "agent.default_voice", "agent.lookup",
         "agent.name_chat", "agent.skill_loaded", "agent.skills", "agent.summarize", "antigravity.nako_tools", "antigravity.native_tools",
         "discord.sender", "dive.active_request", "dive.background", "dive.blocked_keyboard", "dive.blocked_pointer", "dive.call",
         "dive.call_started", "dive.call_usage", "dive.computer", "dive.directing", "dive.driver", "dive.driver_usage", "dive.guidance",

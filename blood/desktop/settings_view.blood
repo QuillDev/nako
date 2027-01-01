@@ -753,13 +753,44 @@ priv fn draw_mcp_installed(s: State, mut v: ui.View<Msg>) needs { Theme } {
 
 priv fn draw_mcp_custom(s: State, mut v: ui.View<Msg>) needs { Theme } {
     v.col("list", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        typed_field(s, mut v, "mcp-name", "Server name")
-        typed_field(s, mut v, "mcp-url", "https://... (for HTTP MCP)")
         // Commands run on the server, so only the owner adds those.
-        if is_owner(s) { typed_field(s, mut v, "mcp-command", "Command + args (for stdio MCP)") }
-        typed_field(s, mut v, "mcp-token", "Optional bearer token")
-        v.row("send", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => submit_button(mut v, "add", "Add server", !s.set.busy, .AddMcp) }
-        if is_owner(s) { words_in(mut v, "note", "Provide either an HTTP URL or a stdio command.", 11.0, SANS, MUTED) }
+        typed_field(s, mut v, "mcp-paste", if is_owner(s) { "Paste a URL, a command or JSON" } else { "Paste a URL or JSON" })
+        let forms = s.set.mcp_forms
+        for i in 0..forms.len() {
+            if i > 0 { rule(mut v, "rule-$i") }
+            draw_mcp_form(s, mut v, i, forms[i])
+        }
+        if forms.len() > 0 {
+            v.row("send", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => submit_button(mut v, "add", if forms.len() > 1 { "Add ${forms.len()} servers" } else { "Add server" }, !s.set.busy, .AddMcp) }
+        }
+    }
+}
+
+priv fn mcp_field(mut v: ui.View<Msg>, at: u64, field: str, label: str, value: str) needs { Theme } {
+    field_in(mut v, field, label, value) { move text => Msg.EditMcp { at, field: field.clone(), text } }
+}
+
+priv fn draw_mcp_form(s: State, mut v: ui.View<Msg>, at: u64, f: McpForm) needs { Theme } {
+    v.col("form-$at", ui.Box { gap: 8.0 }) { mut v =>
+        mcp_field(mut v, at, "name", "Server name", f.name)
+        if f.runs {
+            mcp_field(mut v, at, "line", "Command", f.line)
+            for e in f.env { mcp_field(mut v, at, "env:${e.0}", e.0, e.1) }
+            mcp_field(mut v, at, "extra", "Optional key, as NAME=value", f.extra)
+            return
+        }
+        mcp_field(mut v, at, "url", "URL", f.url)
+        mcp_field(mut v, at, "token", "Optional token", f.token)
+        for h in f.headers { mcp_field(mut v, at, "header:${h.0}", h.0, h.1) }
+        mcp_field(mut v, at, "extra", "Optional header, as Name: value", f.extra)
+        mcp_field(mut v, at, "app_id", "Optional app ID", f.app_id)
+        if f.app_id.len() == 0 { return }
+        mcp_field(mut v, at, "app_secret", "App secret", f.app_secret)
+        let back = "${s.origin}/api/mcp/oauth/callback"
+        v.row("back", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            line_in(mut v, "text", "Redirect URL: $back", 12.0, ui.FACE_MONO, MUTED)
+            icon_button(s, mut v, "copy", if s.copied == back { "check_green" } else { "copy" }, "Copy redirect URL", .Copy(back.clone()))
+        }
     }
 }
 
@@ -800,6 +831,7 @@ priv fn draw_mcp_server(s: State, mut v: ui.View<Msg>, m: McpServer) needs { The
             }
             line_in(mut v, "where", if m.url.len() > 0 { m.url } else { m.command }, 12.0, ui.FACE_MONO, MUTED)
         }
+        if m.can_sign_in { submit_button(mut v, "sign-in", "Sign in", !s.set.busy, .SignInMcp(m.name.clone())) }
         ghost_button(mut v, "test", if s.set.testing == m.name { "Testing..." } else { "Test" }, s.set.testing.len() == 0 && !changing, .TestMcp(m.name.clone()))
         switch_in(mut v, "switch", "Enable ${m.name}", m.enabled, .Post { path: "$base/enabled", body: "{\"enabled\":${!m.enabled}}" })
         draw_remove(s, mut v, "mcp ${m.name}", "$base/remove")

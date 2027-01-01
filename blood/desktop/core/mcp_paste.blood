@@ -1,0 +1,331 @@
+/// Reads what a server's setup page says to copy: an address, a command, the JSON other apps keep, or a `claude mcp add` line.
+namespace nako_desktop
+
+/// One MCP server to add, as the form shows it. One that `runs` has its command in `line`, as typed in a shell.
+pub struct McpForm {
+    pub runs: bool = false,
+    pub name: str = "", pub url: str = "", pub line: str = "", pub sse: bool = false, pub token: str = "",
+    pub env: Vec<(str, str)> = [], pub headers: Vec<(str, str)> = [], pub app_id: str = "", pub app_secret: str = "", pub scope: str = "",
+    /// One more variable or header, as `NAME=value` or `Name: value`.
+    pub extra: str = "",
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Splits a command the way a shell does. A backslash alone goes on with the next line.
+pub fn split_command(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if c == '\\' && quote == '"' && i < b.len() && (b[i] == '"' || b[i] == '\\') { word.push_byte(b[i]); i += 1 }
+            else { word.push_byte(c) }
+        } else if c == '"' || c == '\'' { quote = c; open = true }
+        else if c == '\\' {
+            if i < b.len() && !is_blank(b[i]) { word.push_byte(b[i]); open = true; i += 1 }
+            else if i < b.len() && open { word.push_byte(b[i]); i += 1 }
+        } else if is_blank(c) { if open { out.push(std.text.from_utf8_lossy(word.view_of())); word.clear(); open = false } }
+        else { word.push_byte(c); open = true }
+    }
+    if open { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// The same words as one line, quoted where they need it.
+pub fn join_command(words: Vec<str>) -> str {
+    let out = ""
+    for w in words {
+        if out.len() > 0 { out.push(" ") }
+        let plain = w.len() > 0
+        for c in std.bytes.of_str(w) { if is_blank(c) || c == '"' || c == '\'' || c == '\\' { plain = false } }
+        if plain { out.push(w) } else { out.push("\"${w.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+    }
+    out
+}
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+
+priv fn first_text(v: std.json.Value, keys: Vec<str>) -> str {
+    for key in keys { if part(v, key).as_str() is .Some(s) { return s.clone() } }
+    ""
+}
+
+priv fn texts(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if (v.at(i) ?? std.json.Value.Null).as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+priv fn pairs_of(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys.get(i).clone(), values.get(i).as_str() ?? values.get(i).encode())) } }
+    out
+}
+
+/// A value the setup page means you to replace.
+priv fn is_stand_in(value: str) -> bool {
+    let v = std.text.lower(value)
+    v.starts_with("<") || v.starts_with("***") || v.starts_with("...") || v.starts_with("$${input:") || ["your", "xxx", "_here", "replace"].any({ w => v.contains(w) })
+}
+
+priv fn cleared(all: Vec<(str, str)>) -> Vec<(str, str)> { [(p.0.clone(), if is_stand_in(p.1) { "" } else { p.1.clone() }) for p in all] }
+
+/// Cuts at the first `mark`. None without one.
+priv fn cut(s: str, mark: str) -> Option<(str, str)> {
+    let at = (try s.find(mark)).ok() ?? return .None
+    .Some((s[..at].trim().clone(), s[at + mark.len()..].trim().clone()))
+}
+
+priv fn is_url(s: str) -> bool { s.starts_with("https://") || s.starts_with("http://") }
+
+priv fn is_variable(s: str) -> bool {
+    let at = (try s.find("=")).ok() ?? return false
+    if at == 0 { return false }
+    for c in std.bytes.of_str(s[..at]) { if !(std.text.is_ascii_alnum(c) || c == '_') { return false } }
+    true
+}
+
+/// Letters a server's name may have.
+priv fn tidy_name(s: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(s) {
+        if c < 128 && std.text.is_ascii_alnum(c) { out.push_byte(c) }
+        else if out.len() > 0 && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.len() > 64 { out[..64].clone() } else if out.len() == 0 { "server" } else { out }
+}
+
+priv fn name_of_url(url: str) -> str {
+    let rest = url[((try url.find("://")).ok() ?? return "server") + 3..].clone()
+    let host = rest[..std.text.skip_bytes(rest, 0, { c => c != '/' && c != ':' && c != '?' && c != '#' })].clone()
+    let words = [w.clone() for w in host.split(".")]
+    if words.len() == 1 { return tidy_name(host) }
+    words = words.slice(0, words.len() - 1)
+    words.retain { w => !["mcp", "www", "api", "app", "ai", "co", "com", "remote", "server"].any({ x => x == w }) }
+    if words.len() == 0 || words.any({ w => w.len() > 0 && std.bytes.of_str(w)[0] >= '0' && std.bytes.of_str(w)[0] <= '9' && words.len() == 3 }) { return "server" }
+    tidy_name(words[words.len() - 1])
+}
+
+priv fn name_of_command(words: Vec<str>) -> str {
+    let found = ""
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        if w.starts_with("-") || is_variable(w) || is_url(w) || ["run", "x", "exec", "dlx", "tool"].any({ x => x == w }) { continue }
+        // Docker's own options come before its image, which has a slash.
+        if words[0] == "docker" && !w.contains("/") { continue }
+        found = w
+        break
+    }
+    if found == "" { found = if words.len() > 0 { words[0].clone() } else { "server" } }
+    let scope = ""
+    let at = (try found.rfind("/")).ok()
+    if at is .Some(n) { scope = found[..n].clone().replace("@", "").clone(); found = found[n + 1..].clone() }
+    for mark in ["@", ":"] { if cut(found, mark) is .Some(two) && two.0.len() > 0 { found = two.0.clone() } }
+    for end in [".js", ".ts", ".py", ".mjs", "-mcp-server", "-mcp", "-server"] { if found.ends_with(end) && found.len() > end.len() { found = found[..found.len() - end.len()].clone() } }
+    for start in ["mcp-server-", "server-", "mcp-"] { if found.starts_with(start) && found.len() > start.len() { found = found[start.len()..].clone() } }
+    tidy_name(if (found == "mcp" || found == "server" || found == "mcp-server") && scope.len() > 0 { scope } else { found })
+}
+
+/// Moves a bearer login out of the headers into the token.
+priv fn lift_token(mut f: McpForm) {
+    for h in f.headers {
+        if std.text.lower(h.0) != "authorization" { continue }
+        let value = h.1.trim()
+        if std.text.lower(value).starts_with("bearer ") { f.token = value[7..].trim().clone() } else if is_stand_in(value) { f.token = "" } else { return }
+        if is_stand_in(f.token) { f.token = "" }
+    }
+    f.headers.retain { h => std.text.lower(h.0) != "authorization" }
+}
+
+priv fn with_values(text: str, env: Vec<(str, str)>) -> str {
+    let out = text.clone()
+    for e in env { out = out.replace("$${${e.0}}", e.1) }
+    out
+}
+
+/// A command that only passes messages on to a web address. Nako can go there itself.
+priv fn read_bridge(words: Vec<str>, env: Vec<(str, str)>) -> Option<McpForm> {
+    if !words.any({ w => w == "mcp-remote" || w.starts_with("mcp-remote@") }) { return .None }
+    let f = McpForm {}
+    let i: u64 = 0
+    while i < words.len() {
+        if is_url(words[i]) && f.url == "" { f.url = words[i].clone() }
+        if words[i] == "--header" && i + 1 < words.len() { i += 1; if cut(with_values(words[i], env), ":") is .Some(two) { f.headers.push(two.clone()) } }
+        if words[i] == "--transport" && i + 1 < words.len() { i += 1; f.sse = words[i].starts_with("sse") }
+        i += 1
+    }
+    if f.url == "" { .None } else { .Some(f) }
+}
+
+/// A server from its command's words, its variables first if the line starts with them.
+priv fn form_of_words(all: Vec<str>, given: Vec<(str, str)>) -> McpForm {
+    let env = given.clone()
+    let words = all.clone()
+    while words.len() > 1 && is_variable(words[0]) { if cut(words[0], "=") is .Some(two) { env.push(two.clone()) }; words = words.slice(1, words.len()) }
+    if read_bridge(words, env) is .Some(f) { return f.clone() }
+    McpForm { runs: true, name: name_of_command(words), line: join_command(words), env }
+}
+
+priv fn finished(f: McpForm, name: str) -> McpForm {
+    let out = f.clone()
+    if name.len() > 0 { out.name = name.clone() }
+    if out.name.len() == 0 { out.name = name_of_url(out.url) }
+    lift_token(mut out)
+    out.headers = cleared(out.headers)
+    out.env = cleared(out.env)
+    out
+}
+
+/// One server as some app's settings hold it. None when it isn't one.
+priv fn form_of_entry(v: std.json.Value, name: str) -> Option<McpForm> {
+    if !v.is_object() { return .None }
+    let env = pairs_of(part(v, "env"))
+    if env.len() == 0 { env = pairs_of(part(v, "environment")) }
+    let url = first_text(v, ["url", "serverUrl", "httpUrl", "server_url"])
+    if url != "" {
+        let auth = part(v, "auth")
+        if !auth.is_object() { auth = part(v, "oauth") }
+        let scope = first_text(auth, ["scope", "scopes"])
+        if scope == "" { scope = std.text.join(texts(part(auth, "scopes")), " ") }
+        let headers = pairs_of(part(v, "headers"))
+        if headers.len() == 0 { headers = pairs_of(part(v, "http_headers")) }
+        let id = first_text(auth, ["client_id", "clientId", "CLIENT_ID"])
+        let secret = first_text(auth, ["client_secret", "clientSecret", "CLIENT_SECRET"])
+        return .Some(finished(McpForm {
+            url: url.trim(), headers, scope, sse: first_text(v, ["type", "transport"]) == "sse",
+            app_id: if is_stand_in(id) { "" } else { id }, app_secret: if is_stand_in(secret) { "" } else { secret },
+        }, name))
+    }
+    let command = part(v, "command")
+    let words: Vec<str> = if command.is_array() { texts(command) } else if command.is_object() { [first_text(command, ["path"])] } else { [command.as_str() ?? ""] }
+    if words.len() == 0 || words[0] == "" { return .None }
+    words.append_move(texts(part(if command.is_object() { command } else { v }, "args")))
+    if command.is_object() && env.len() == 0 { env = pairs_of(part(command, "env")) }
+    .Some(finished(form_of_words(words, env), name))
+}
+
+priv fn forms_of_json(v: std.json.Value) -> Vec<McpForm> {
+    for key in ["mcpServers", "mcp_servers", "servers", "context_servers", "mcp"] { let inner = part(v, key); if inner.is_object() && form_of_entry(inner, "").is_none() { return forms_of_json(inner) } }
+    if form_of_entry(v, "") is .Some(f) { return [f.clone()] }
+    let out: Vec<McpForm> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { if form_of_entry(values.get(i), keys.get(i)) is .Some(f) { out.push(f.clone()) } } }
+    out
+}
+
+/// `claude mcp add`, and the same of other apps.
+priv fn read_add(words: Vec<str>) -> Vec<McpForm> {
+    if words[2] == "add-json" {
+        if words.len() < 5 { return [] }
+        return if form_of_entry(std.json.Value.parse(words[4]) ?? std.json.Value.Null, words[3]) is .Some(f) { [f.clone()] } else { [] }
+    }
+    let name = ""
+    let f = McpForm {}
+    let env: Vec<(str, str)> = []
+    let i: u64 = 3
+    while i < words.len() {
+        let w = words[i].clone()
+        let next: str = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        i += 1
+        match w {
+            "--" => break,
+            "-e" | "--env" => while i < words.len() && is_variable(words[i]) { if cut(words[i], "=") is .Some(two) { env.push(two.clone()) }; i += 1 },
+            "-H" | "--header" => { if cut(next, ":") is .Some(two) { f.headers.push(two.clone()) }; i += 1 }
+            "-t" | "--transport" => { f.sse = next == "sse"; i += 1 }
+            "--url" => { f.url = next; i += 1 }
+            "--client-id" => { f.app_id = if is_stand_in(next) { "" } else { next }; i += 1 }
+            "-s" | "--scope" | "--callback-port" | "--bearer-token-env-var" => i += 1,
+            _ => if w.starts_with("-") { continue } else if name == "" { name = w } else { i -= 1; break },
+        }
+    }
+    let rest = words.slice(i, words.len())
+    if name == "" { return [] }
+    if f.url == "" && rest.len() > 0 && is_url(rest[0]) {
+        f.url = rest[0].clone()
+        // Options may follow the address.
+        for k in 1..rest.len() { if (rest[k] == "-H" || rest[k] == "--header") && k + 1 < rest.len() && cut(rest[k + 1], ":") is .Some(two) { f.headers.push(two.clone()) } }
+    }
+    if f.url != "" { return [finished(f, name)] }
+    if rest.len() == 0 { [] } else { [finished(form_of_words(rest, env), name)] }
+}
+
+/// The servers in what someone pasted, or none when it isn't any of those.
+pub fn read_mcp(pasted: str) -> Vec<McpForm> {
+    let text = pasted.trim().clone()
+    if text.starts_with("$ ") { text = text[2..].trim().clone() }
+    if text.starts_with("{") || text.starts_with("\"") {
+        while text.ends_with(",") { text = text[..text.len() - 1].trim().clone() }
+        let whole = (try std.json.Value.parse(text)).ok()
+        // Setup pages often show only the inside.
+        if whole is .Some(v) && v.is_object() { return forms_of_json(v) }
+        return forms_of_json(std.json.Value.parse("{$text}") ?? std.json.Value.Null)
+    }
+    let words = split_command(text)
+    if words.len() == 0 { return [] }
+    if words.len() == 1 && is_url(words[0]) { return if words[0].len() > 8 { [finished(McpForm { url: words[0].clone() }, "")] } else { [] } }
+    if words.len() > 3 && words[1] == "mcp" && words[2].starts_with("add") { return read_add(words) }
+    if text.starts_with("http") || (words.len() == 1 && !words[0].contains("/")) { return [] }
+    [finished(form_of_words(words, []), "")]
+}
+
+priv fn push_pairs(mut body: str, key: str, all: Vec<(str, str)>) {
+    let some = [p.clone() for p in all if p.1.trim().len() > 0]
+    if some.len() == 0 { return }
+    body.push(",\"$key\":{")
+    for i in 0..some.len() {
+        if i > 0 { body.push(",") }
+        body.push("${std.json.encode<str>(some[i].0)}:${std.json.encode<str>(some[i].1.trim())}")
+    }
+    body.push("}")
+}
+
+/// What to send the server for a form.
+pub fn mcp_body(f: McpForm) -> str {
+    let body = "{\"name\":${std.json.encode<str>(f.name.trim())}"
+    if !f.runs {
+        body.push(",\"url\":${std.json.encode<str>(f.url.trim())}")
+        if f.sse { body.push(",\"transport\":\"sse\"") }
+        if f.token.trim().len() > 0 { body.push(",\"token\":${std.json.encode<str>(f.token.trim())}") }
+        let headers = f.headers.clone()
+        if cut(f.extra, ":") is .Some(two) { headers.push(two.clone()) }
+        push_pairs(mut body, "headers", headers)
+        if f.app_id.trim().len() > 0 {
+            body.push(",\"auth\":{\"type\":\"oauth\",\"client_id\":${std.json.encode<str>(f.app_id.trim())}")
+            if f.app_secret.trim().len() > 0 { body.push(",\"client_secret\":${std.json.encode<str>(f.app_secret.trim())}") }
+            if f.scope.len() > 0 { body.push(",\"scope\":${std.json.encode<str>(f.scope)}") }
+            body.push("}")
+        }
+    } else {
+        let words = split_command(f.line)
+        if words.len() > 0 { body.push(",\"command\":${std.json.encode<str>(words[0])},\"args\":${std.json.encode(words.slice(1, words.len()))}") }
+        let env = f.env.clone()
+        if cut(f.extra, "=") is .Some(two) { env.push(two.clone()) }
+        push_pairs(mut body, "env", env)
+    }
+    body.push("}")
+    body
+}
+
+/// Changes one field. A variable or header is named after a colon.
+pub fn edit_mcp(mut f: McpForm, field: str, text: str) {
+    match field {
+        "name" => f.name = text.clone(),
+        "url" => f.url = text.clone(),
+        "line" => f.line = text.clone(),
+        "token" => f.token = text.clone(),
+        "app_id" => f.app_id = text.clone(),
+        "app_secret" => f.app_secret = text.clone(),
+        "extra" => f.extra = text.clone(),
+        _ => {
+            for e in mut f.env { if field == "env:${e.0}" { e.1 = text.clone() } }
+            for h in mut f.headers { if field == "header:${h.0}" { h.1 = text.clone() } }
+        }
+    }
+}

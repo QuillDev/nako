@@ -136,6 +136,8 @@ pub enum News {
     /// A settings change went through.
     Changed { tab: str },
     Tested { name: str, result: McpTest },
+    /// An MCP server's sign-in page to open.
+    McpPage { tab: str, url: str },
     MasterSaved { error: str },
     LogRead { turn: u64, more: bool, page: Option<LogPage>, error: str },
     FiltersRead { filters: Option<LogFilters>, error: str },

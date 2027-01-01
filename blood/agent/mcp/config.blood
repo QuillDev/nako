@@ -12,6 +12,8 @@ pub struct ServerConfig {
     pub enabled: bool = true,
     /// Some(false) names another kind of sign-in. None signs in only when tokens are saved.
     pub oauth: Option<bool> = .None,
+    /// Named as speaking the older SSE transport. Others fall back to it by themselves.
+    pub old: bool = false,
     /// The sign-in settings as saved, in JSON.
     pub auth: str = "",
     pub timeout_ms: u64 = 120_000,
@@ -101,6 +103,7 @@ pub fn read_servers(config: std.json.Value) -> Vec<ServerConfig> {
             out.push(ServerConfig {
                 name: keys.get(i).clone(), command: nako_agent.tools.arg_text(v, "command"), args: strings(part(v, "args")), env: pairs(part(v, "env")),
                 url: nako_agent.tools.arg_text(v, "url"), headers: pairs(part(v, "headers")), enabled: part(v, "enabled").as_bool() ?? true,
+                old: nako_agent.tools.arg_text(v, "transport") == "sse" || nako_agent.tools.arg_text(v, "type") == "sse",
                 oauth: if auth.is_null() { .None } else { .Some(kind == "oauth") }, auth: if auth.is_object() { auth.encode() } else { "" },
                 timeout_ms: millis(v, "timeout", 120_000), connect_ms: millis(v, "connect_timeout", 30_000), deferred: part(v, "deferred").as_bool() ?? true,
                 tools: strings(part(v, "tools")), disabled_tools: strings(part(v, "disabled_tools")),
@@ -110,17 +113,18 @@ pub fn read_servers(config: std.json.Value) -> Vec<ServerConfig> {
     out
 }
 
-/// Replaces `${NAME}` with its value in `env`, or nothing when it has none. The last entry for a name wins.
+/// Replaces `${NAME}` or `${env:NAME}` with its value in `env`, or nothing when it has none. The last entry for a name wins.
 pub fn fill_in(value: str, env: Vec<(str, str)>) -> str {
     let out = ""
     let at: u64 = 0
     while at < value.len() {
         if value[at..].starts_with("$${") {
-            let end = std.text.skip_bytes(value, at + 2, { c => std.text.is_ascii_alnum(c) || c == '_' })
-            let digit = value[at + 2..].len() > 0 && std.bytes.of_str(value)[at + 2] >= '0' && std.bytes.of_str(value)[at + 2] <= '9'
-            if end > at + 2 && !digit && value[end..].starts_with("}") {
+            let from = if value[at + 2..].starts_with("env:") { at + 6 } else { at + 2 }
+            let end = std.text.skip_bytes(value, from, { c => std.text.is_ascii_alnum(c) || c == '_' })
+            let digit = value[from..].len() > 0 && std.bytes.of_str(value)[from] >= '0' && std.bytes.of_str(value)[from] <= '9'
+            if end > from && !digit && value[end..].starts_with("}") {
                 let found = ""
-                for pair in env { if pair.0 == value[at + 2..end] { found = pair.1.clone() } }
+                for pair in env { if pair.0 == value[from..end] { found = pair.1.clone() } }
                 out.push(found)
                 at = end + 1
                 continue

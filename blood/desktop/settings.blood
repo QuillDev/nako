@@ -187,7 +187,10 @@ pub struct SecretInfo { pub name: str, pub note: str, pub updated_at: f64, pub w
 pub struct SecretValue { pub name: str, pub value: str }
 
 @derive(std.Json)
-pub struct McpServer { pub name: str, pub url: str, pub command: str, pub enabled: bool, pub status: str, pub error: str }
+pub struct McpServer { pub name: str, pub url: str, pub command: str, pub enabled: bool, pub status: str, pub error: str, pub can_sign_in: bool = false }
+
+@derive(std.Json)
+pub struct McpFlow { pub authorization_url: Option<str> }
 
 @derive(std.Json)
 pub struct McpList { pub servers: Vec<McpServer> }
@@ -253,6 +256,8 @@ pub enum TabAsk {
     /// Posts a change, then loads the page again.
     Post { tab: str, path: str, body: str },
     Test { name: str, own: bool },
+    /// Asks for an MCP server's sign-in page.
+    SignInMcp { tab: str, name: str, own: bool },
     /// Uses up a usage reset. `key` is its button.
     Reset { key: str, body: str },
     /// `more` adds to the rows already on show.
@@ -316,6 +321,8 @@ pub struct Settings {
     pub secret_copied: bool = false,
     pub mcp: Option<McpList> = .None,
     pub catalog: Vec<McpEntry> = [],
+    /// The servers about to be added, read from what was pasted.
+    pub mcp_forms: Vec<McpForm> = [],
     pub tests: Map<str, McpTest> = Map.new(),
     pub testing: str = "",
     pub modules: Option<Vec<ModuleInfo>> = .None,
@@ -627,6 +634,10 @@ pub fn answer_tabs(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync
                 .Test { name, own } => {
                     let said = call(server, http.ClientRequest.post("${server.url}${mcp_path(own)}/servers/${segment(name)}/test").with_json_body("{}"))?
                     News.Tested { name: name.clone(), result: std.json.decode<McpTest>(said)? }
+                },
+                .SignInMcp { tab, name, own } => {
+                    let said = call(server, http.ClientRequest.post("${server.url}${mcp_path(own)}/servers/${segment(name)}/signin").with_json_body("{}"))?
+                    News.McpPage { tab: tab.clone(), url: std.json.decode<McpFlow>(said)?.authorization_url.clone() ?? "" }
                 },
                 .Log { turn, path, more } => {
                     try { News.LogRead { turn, more, page: .Some(read<LogPage>(server, path)?), error: "" } } catch { Refused { message } => News.LogRead { turn, more, page: .None, error: message } }

@@ -238,6 +238,9 @@ pub enum Msg {
     PostTyped { path: str, name: str, key: str },
     Read { part: str, path: str },
     AddMcp,
+    /// Changes one field of a server about to be added.
+    EditMcp { at: u64, field: str, text: str },
+    SignInMcp(str),
     TestMcp(str),
     /// Turns one tool of a server on or off. `body` is every tool and the ones left on.
     SetTools { server: str, body: str, tool: str },
@@ -1416,6 +1419,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Changed { tab } => {
             s.set.busy = false
             if tab == s.tab && s.set.doing.len() > 0 { let key = s.set.doing.clone(); settle(mut s, key, "") } else { s.set.error = "" }
+            if tab == s.tab && s.set.mcp_forms.len() > 0 { s.set.mcp_forms = []; s.set.typed = Map.new() }
             if tab == s.tab { access_changed(mut s); if tab != "environments" { s.set.unfolded = "" }; load_tab(mut s) }
             if tab == "general" { return [Ask.Me] }
         },
@@ -1435,6 +1439,11 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .AccountFound { turn, field, account, error } => account_found(mut s, turn, field, account, error),
         .PresetsChanged { turn, picks, error } => presets_changed(mut s, turn, picks, error),
         .SecretMade { turn, field, name } => secret_made(mut s, turn, field, name),
+        .McpPage { tab, url } => if tab == s.tab {
+            s.set.busy = false
+            // The server's word alone doesn't open anything but a web page.
+            if url.starts_with("https://") || url.starts_with("http://") { s.link = .Some(url) } else { s.set.error = "The server didn't give a sign-in page" }
+        },
         .Tested { name, result } => { s.set.testing = ""; s.set.tests.insert(name, result) },
         .Desktops { of, rows, active, shots } => {
             if of != s.desks.of { return [] }
@@ -1663,7 +1672,7 @@ priv fn is_saving(s: State, key: str) -> bool {
     if !s.set.busy { return false }
     if key.starts_with("secret-") { return !(s.modal is .None) }
     if s.tab == "general" { return key == "name" }
-    on_mcp(s) && (key == "mcp-name" || key == "mcp-url" || key == "mcp-command" || key == "mcp-token")
+    on_mcp(s) && key == "mcp-paste"
 }
 
 /// Applies one user action. Returns what to ask for next.
@@ -1900,6 +1909,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             if is_saving(s, key) { return [] }
             if key == s.set.wrong_at { s.set.wrong_at = ""; s.set.error = "" }
             if key.starts_with("find-") { s.set.at = 0; s.set.stepped = false; s.set.follow = true }
+            if key == "mcp-paste" { s.set.mcp_forms = read_mcp(text) }
             s.set.typed.insert(key, text)
         },
         .DesktopMenu { name, x, y } => s.menu = Menu { desk: name, x, y },
@@ -2000,19 +2010,19 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             if s.tab == "general" { s.set.doing = move key } else { let _ = s.set.typed.remove(key) }
         },
         .Read { part, path } => s.tab_asks.push(.Read { part, path }),
+        .EditMcp { at, field, text } => if !s.set.busy && at < s.set.mcp_forms.len() { edit_mcp(mut s.set.mcp_forms[at], field, text) },
         .AddMcp => {
-            let name = typed_in(s, "mcp-name").trim()
-            if name.len() == 0 { s.set.error = "Enter a server name."; return [] }
-            let body = "{\"name\":${std.json.encode<str>(name)}"
-            let url = typed_in(s, "mcp-url").trim()
-            if url.len() > 0 { body.push(",\"url\":${std.json.encode<str>(url)}") }
-            let words = [w.clone() for w in typed_in(s, "mcp-command").split(" ") if w.len() > 0]
-            if words.len() > 0 { body.push(",\"command\":${std.json.encode<str>(words[0])},\"args\":${std.json.encode(words.slice(1, words.len()))}") }
-            let token = typed_in(s, "mcp-token").trim()
-            if token.len() > 0 { body.push(",\"token\":${std.json.encode<str>(token)}") }
-            body.push("}")
-            post_tab(mut s, "${mcp_path(own_accounts(s))}/servers", body)
-            s.set.typed = Map.new()
+            if s.set.busy { return [] }
+            if s.set.mcp_forms.any({ f => f.name.trim().len() == 0 }) { s.set.error = "Enter a server name."; return [] }
+            s.set.busy = true
+            s.set.error = ""
+            for f in s.set.mcp_forms { s.tab_asks.push(.Post { tab: s.tab.clone(), path: "${mcp_path(own_accounts(s))}/servers", body: mcp_body(f) }) }
+        },
+        .SignInMcp(name) => {
+            if s.set.busy { return [] }
+            s.set.busy = true
+            s.set.error = ""
+            s.tab_asks.push(.SignInMcp { tab: s.tab.clone(), name, own: own_accounts(s) })
         },
         .TestMcp(name) => { s.set.testing = name.clone(); s.tab_asks.push(.Test { name, own: own_accounts(s) }) },
         .SetTools { server, body, tool } => {

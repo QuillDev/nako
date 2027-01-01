@@ -19,7 +19,7 @@ pub enum Route {
     Modules, SetModule, ModuleAccount, Usage, UsagePeople, UseReset,
     Dictation, UpdateDictation, Transcribe, LiveSpeech, SendSpoken, CreateSpoken,
     LiveStart, LivePoll, LiveStop,
-    Mcp, McpCatalog, McpInstall, McpAdd, McpEnabled, McpRemove, McpTools, McpTest, McpSignIn, McpFlow, McpCancel, McpCallback,
+    Mcp, McpCatalog, McpInstall, McpAdd, McpEnabled, McpRemove, McpTools, McpTest, McpSignIn, McpFlow, McpCancel, McpCallback, McpClient,
     VaultLogins, SaveLogin, EditLogin, LoginSecret, LoginCode, RemoveLogin, ImportLogins, AgentPasskeys, SaveAgentPasskey, AssertPasskey, ProofOptions, ProvenSave, ProvenAssert, RemoveAgentPasskey,
     MasterStatus, SetMaster, VaultUnlock, VaultLock, VaultSave, VaultAssert, VaultSuggestions, VaultFill,
     Users, UserPrompt, InviteUser, ChangeRole, RevokeUser, ConnectUser, DisconnectUser, MyConnections, ClaimConnection, DisconnectMe,
@@ -28,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 250] = [
+priv const ROUTES: [(http.Method, str, Route); 252] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -215,6 +215,8 @@ priv const ROUTES: [(http.Method, str, Route); 250] = [
     (.Get, "/api/mcp/signin/{flow}", .McpFlow),
     (.Post, "/api/mcp/signin/{flow}/cancel", .McpCancel),
     (.Get, "/api/mcp/oauth/callback/{name}", .McpCallback),
+    (.Get, nako_agent.mcp.CALLBACK, .McpCallback),
+    (.Get, nako_agent.mcp.CLIENT_PAGE, .McpClient),
     (.Get, "/api/vault-logins", .VaultLogins),
     (.Post, "/api/vault-logins", .SaveLogin),
     (.Post, "/api/vault-logins/{id}/edit", .EditLogin),
@@ -511,6 +513,8 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
     needs { nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     if route is .Health { return .Reply(ok_reply()) }
+    // Sign-in servers read this, so it needs no login.
+    if route is .McpClient { return .Reply(json_reply(nako_agent.mcp.client_page(site.web_origin()))) }
     if route is .DriveChanged { return .Reply(answer_drive_change(req, realm)?) }
     if route is .DriveEvent {
         if !has_token(req, token) { fail Refused { status: 404, message: "" } }

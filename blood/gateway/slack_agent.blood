@@ -434,7 +434,7 @@ priv fn launch(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>,
     let model = if answers { plan_model(c, setup.reach, plan) ?? nako_agent.model.TurnModel { routes: [] } } else { plan_model(c, setup.reach, plan)? }
     if model.routes.len() == 0 && !answers { fail Refused { why: NO_MODEL.clone() } }
     let key = random_hex(16) ?? fail Refused { why: "Couldn't start the turn" }
-    let tools = if plan.app is .Some(_) { nako_agent.tools.ToolState.connected_specs() } else if plan.isolated { [] } else { nako_agent.tools.request_specs(true, plan.replaced) }
+    let tools = if plan.app is .Some(_) { nako_agent.tools.ToolState.connected_specs("") } else if plan.isolated { [] } else { nako_agent.tools.request_specs(true, plan.replaced) }
     let notes = if plan.owner && !plan.isolated { owner_layers(c.root, setup.reach.home) } else { [] }
     let prompt = plan_system(c, setup.reach.home, row, plan)?
     let handoff = if answers || plan.isolated { Option<nako_agent.turn.HandoffOptions>.None } else { slack_handoff(c, setup, plan, row, model.routes[0].model, prompt.stale)? }

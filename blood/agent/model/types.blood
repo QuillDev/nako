@@ -170,4 +170,6 @@ pub struct Route {
     pub claude: Option<ClaudePlan> = .None,
     /// Set when the reply comes from the `agy` command.
     pub agy: Option<AgyPlan> = .None,
+    /// Set when this chat lets Codex keep the thread and use its own tools.
+    pub native: Option<ClaudeNative> = .None,
 }

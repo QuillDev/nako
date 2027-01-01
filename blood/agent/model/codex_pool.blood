@@ -91,23 +91,29 @@ priv fn pick_codex(route: Route, r: Request, available: Vec<ClaudeLogin>, cancel
     picked ?? available[0].clone()
 }
 
+priv fn ask_chatgpt(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
+{
+    if route.native is .Some(n) && n.token != "" { ask_codex(route, n, r, cancel) { e => emit(e) }? } else { stream_once(route, r, cancel) { e => emit(e) }? }
+}
+
 /// One request on one login, which is renewed first when it is about to expire, and once more when it is refused.
 priv fn stream_login(route: Route, reach: Reach, chosen: Login, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
 {
     let login = try { ready_login(reach, chosen)? } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => fail signed_out(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
-    let refused: Option<ModelError> = try { stream_once(Route { key: login.key.clone(), account: login.account.clone(), ..route.clone() }, r, cancel) { e => emit(e) }?; .None } catch {
+    let refused: Option<ModelError> = try { ask_chatgpt(Route { key: login.key.clone(), account: login.account.clone(), ..route.clone() }, r, cancel) { e => emit(e) }?; .None } catch {
         ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
     }
     let .Some(e) = refused else { return }
     if e.status != 401 || !can_renew(reach, login) { fail e.clone() }
     let next = try { renew_codex(reach, login)? } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => fail signed_out(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
-    stream_once(Route { key: next.key.clone(), account: next.account.clone(), ..route.clone() }, r, cancel) { e => emit(e) }?
+    ask_chatgpt(Route { key: next.key.clone(), account: next.account.clone(), ..route.clone() }, r, cancel) { e => emit(e) }?
 }
 
 /// Picks a login and asks it once.
 priv fn try_codex(route: Route, reach: Reach, r: Request, available: Vec<ClaudeLogin>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> Attempt
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool }
 {
     let pick = pick_codex(route, r, available, cancel) { e => emit(e) }
     if cancel.is_cancelled() { return Attempt { login: .Some(pick), started: false, error: .Some(stopped_error()) } }
@@ -123,7 +129,7 @@ priv fn try_codex(route: Route, reach: Reach, r: Request, available: Vec<ClaudeL
 
 /// Streams one reply with the home's ChatGPT logins.
 priv fn stream_codex(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool } fails { ModelError }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } fails { ModelError }
 {
     let home = route.login_home.clone()
     let reach = Reach { home: home.clone(), proxy: route.proxy.clone(), secure: route.secure.clone(), renews: route.renews }

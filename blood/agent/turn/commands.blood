@@ -23,7 +23,7 @@ pub fn native_on(session: str) -> bool needs { sql.Db } fails { sql.Error } { na
 /// What `/native` leaves the thread on, its answer, and whether it was refused.
 priv fn native_choice(asked: str, now: bool) -> (bool, str, bool) {
     match std.text.lower(asked) {
-        "on" => (true, "native mode is on for this thread. it's experimental and only changes claude for now. use /native off to go back.", false),
+        "on" => (true, "native mode is on for this thread. it's experimental and works with claude and chatgpt. use /native off to go back.", false),
         "off" => (false, "native mode is off for this thread.", false),
         "" => (now, "native mode is ${if now { "on" } else { "off" }} for this thread. use /native on or /native off.", false),
         _ => (now, "use /native on or /native off.", true),
@@ -55,7 +55,7 @@ pub fn read_command(reach: nako_agent.model.Reach, config: std.json.Value, row: 
             let model = if routes.len() > 0 { "${routes[0].model} via ${routes[0].provider}" } else { "none configured" }
             return .Some(.Status { model, messages: nako_agent.db.get_messages(row.id, true)?.len() })
         }
-        if routes.len() > 0 && routes[0].claude.is_some() && native_on(row.id)? { return .None }
+        if routes.len() > 0 && (routes[0].claude.is_some() || routes[0].provider == "openai-codex") && native_on(row.id)? { return .None }
         if routes.len() == 0 { return .Some(.Say { text: "no model configured to summarize history.", failed: true }) }
         let window = nako_agent.model.model_options(reach, config, routes[0].provider, routes[0].model)?.context_window
         .Some(.Compact { routes, window })

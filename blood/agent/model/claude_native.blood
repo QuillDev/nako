@@ -15,12 +15,12 @@ pub struct NativeSession {
     pub prints: Vec<str> = [], pub calls: Vec<str> = [], pub answer: str = "",
 }
 
-pub fn native_key(home: str, session: str) -> str { nako_agent.db.pair_key("claude_native", home, session) }
+priv fn native_key(session: str) -> str { "claude_native:$session" }
 
 pub fn read_native(raw: str) -> Option<NativeSession> { if raw == "" { .None } else { (try std.json.decode<NativeSession>(raw)).ok() } }
 
 /// Whether the provider keeps and shortens the conversation itself.
-pub fn Route.compacts_itself(r: Route) -> bool { r.claude is .Some(plan) && plan.native.is_some() }
+pub fn Route.compacts_itself(r: Route) -> bool { r.native.is_some() || (r.claude is .Some(plan) && plan.native.is_some()) }
 
 /// The messages the session hasn't read. None when it can't go on: history changed, or another model used tools since.
 priv fn native_unseen(s: NativeSession, messages: Vec<ChatMessage>, prints: Vec<str>) -> Option<Vec<ChatMessage>> {
@@ -122,10 +122,10 @@ priv fn hear_native(mut talk: NativeTalk, mut d: Decoder, frame: std.json.Value,
     out
 }
 
-priv fn native_note(home: str, session: str, s: NativeSession) -> StreamEvent { .Note { note: .Cache { key: native_key(home, session), value: std.json.encode(s) } } }
+priv fn native_note(session: str, s: NativeSession) -> StreamEvent { .Note { note: .Cache { key: native_key(session), value: std.json.encode(s) } } }
 
 /// Reads the whole reply, tools and all. False when the session to go on with isn't there.
-priv fn read_native_reply(mut child: std.sys.IoChild, mut lines: Lines, home: str, r: Request, mut talk: NativeTalk, resume: bool, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> bool
+priv fn read_native_reply(mut child: std.sys.IoChild, mut lines: Lines, r: Request, mut talk: NativeTalk, resume: bool, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> bool
     needs { std.tasks.Tasks } fails { ModelError }
 {
     let d = Decoder.new("claude-subscription", .Anthropic)
@@ -135,9 +135,9 @@ priv fn read_native_reply(mut child: std.sys.IoChild, mut lines: Lines, home: st
         if field(frame, "type") == "result" { result = .Some(frame); break }
         for e in hear_native(mut talk, mut d, frame, r.tools)? {
             // From here on the session holds what it was sent, even if the reply is cut off.
-            if !talk.begun { talk.begun = true; emit(native_note(home, r.session, talk.session)) }
+            if !talk.begun { talk.begun = true; emit(native_note(r.session, talk.session)) }
             emit(e)
-            if e is .ToolStart { .. } { emit(native_note(home, r.session, talk.session)) }
+            if e is .ToolStart { .. } { emit(native_note(r.session, talk.session)) }
         }
     }
     if cancel.is_cancelled() { fail stopped_error() }
@@ -154,7 +154,7 @@ priv fn read_native_reply(mut child: std.sys.IoChild, mut lines: Lines, home: st
     let read = count(u, "cache_read_input_tokens")
     let write = count(u, "cache_creation_input_tokens")
     emit(.Usage { usage: TokenUse { input: count(u, "input_tokens") + read + write, output: count(u, "output_tokens"), cache_read: .Some(read), cache_write: .Some(write) } })
-    emit(native_note(home, r.session, talk.session))
+    emit(native_note(r.session, talk.session))
     emit(.Done { reason: "stop" })
     true
 }
@@ -195,7 +195,7 @@ priv fn ask_native(route: Route, plan: ClaudePlan, n: ClaudeNative, r: Request, 
         let talk = NativeTalk { session }
         let found = try {
             load_history(mut child, mut lines, claude_frames(history.messages), cancel)?
-            read_native_reply(mut child, mut lines, plan.home, r, mut talk, resume, cancel) { e => emit(e) }?
+            read_native_reply(mut child, mut lines, r, mut talk, resume, cancel) { e => emit(e) }?
         } catch {
             ModelError { kind, message, status, body, retry_after, limit_bytes } => {
                 std.sys.IoChild.abort(move child)
@@ -229,22 +229,29 @@ priv fn hide_result(e: StreamEvent, secrets: Vec<nako_agent.vault.Secret>) -> St
     e.clone()
 }
 
-/// Streams one reply from Claude Code itself. `context` is where Nako's tools run for this turn.
-pub fn stream_claude_native(route: Route, plan: ClaudePlan, r: Request, context: nako_agent.tools.ToolContext, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, ClaudePool, AgyDesk } fails { ModelError }
+/// Streams one reply from Claude Code or Codex itself. `context` is where Nako's tools run for this turn.
+pub fn stream_native(route: Route, r: Request, context: nako_agent.tools.ToolContext, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, ClaudePool, AgyDesk } fails { ModelError }
 {
     // Read up front, so a vault that can't be opened stops the reply instead of letting a secret through.
     let secrets = nako_agent.vault.read_secrets(context.root_home) ?? fail claude_error("The saved secrets can't be read")
-    let key = "claude-${nako_agent.tools.random_name()}"
+    let key = "native-${nako_agent.tools.random_name()}"
     let token = std.text.to_hex(std.sys.Random.bytes(32) ?? fail claude_error("No random token for Nako's tools"))
     let asked = Request { tools: nako_agent.tools.without_local(r.tools, context.connected, context.replaced), ..r.clone() }
-    let saved = match plan.native { .Some(n) => n.saved.clone(), .None => "" }
-    let ready = ClaudePlan { native: .Some(ClaudeNative { saved, address: AgyDesk.address(), token: token.clone(), cwd: context.cwd.clone() }), ..plan.clone() }
+    let held = match route.claude { .Some(plan) => plan.native.clone(), .None => route.native.clone() } ?? ClaudeNative {}
+    let ready = route.clone()
+    ready.native = .Some(ClaudeNative { saved: held.saved.clone(), address: AgyDesk.address(), token: token.clone(), cwd: context.cwd.clone() })
     AgyDesk.set_bridge(token, AgyBridge { tools: asked.tools.clone(), turn: .Some(AgyTurn { tools: asked.tools.clone(), context: native_context(context, key) }) })
-    let failed: Option<ModelError> = try { stream_claude(route, ready, asked, cancel) { e => emit(hide_result(e, secrets)) }?; .None } catch {
+    let failed: Option<ModelError> = try { stream_ready(ready, asked, cancel) { e => emit(hide_result(e, secrets)) }?; .None } catch {
         ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
     }
     nako_agent.tools.ToolState.stop(key)
     AgyDesk.drop_bridge(token)
     if failed is .Some(e) { fail e.clone() }
+}
+
+priv fn stream_ready(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } fails { ModelError }
+{
+    if route.claude is .Some(plan) { stream_claude(route, ClaudePlan { native: route.native.clone(), ..plan.clone() }, r, cancel) { e => emit(e) }? } else { stream_codex(route, r, cancel) { e => emit(e) }? }
 }

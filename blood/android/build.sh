@@ -58,11 +58,12 @@ cp "$native_cached" dist/lib/libnako_native.so
 
 # Cache Java/Kotlin DEX and compiled resources, building misses alongside Blood.
 fields=../nako-native/platform/android/view/src/moe/quill/nativeui
+java_sources=("$fields"/{Fields,FieldMenu,Fingers}.java ../nako-native/platform/android/stream/src/moe/quill/platform/StreamHost.java)
 stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
 dex_key=$({
   printf '%s\n' "$api" "$tools" "$jar" "$stdlib"
   stat -c '%n %s %Y' "$jar" "$stdlib" "$tools/d8" "$(readlink -f "$(command -v javac)")" "$(readlink -f "$(command -v kotlinc)")"
-  printf '%s\n' build.sh "$fields"/{Fields,FieldMenu,Fingers}.java ../nako-native/platform/android/view/kotlin/*.kt src/bot/nako/blood/*.kt | LC_ALL=C sort | xargs -d '\n' sha256sum
+  printf '%s\n' build.sh media.sha256 "${java_sources[@]}" ../nako-native/platform/android/view/kotlin/*.kt src/bot/nako/blood/*.kt | LC_ALL=C sort | xargs -d '\n' sha256sum
 } | sha256sum | cut -d' ' -f1)
 res_key=$({
   stat -c '%n %s %Y' "$tools/aapt2"
@@ -76,10 +77,29 @@ res_cached=$cache/res-$res_key.zip
     work=$(mktemp -d "$cache/.prep.XXXXXX"); trap 'rm -rf "$work"' EXIT
     if [[ ! -d $dex_cached ]]; then
       mkdir -p "$work/java" "$work/dex"
-      javac --release 11 -cp "$jar" -d "$work/java" "$fields"/{Fields,FieldMenu,Fingers}.java
+      # StreamHost needs Media3 and its runtime dependencies. Only use the code from each AAR.
+      media=()
+      classpath=$jar
+      while read -r sha path; do
+        file=$deps/${path##*/}
+        if [[ ! -f $file ]] || ! echo "$sha  $file" | sha256sum --status -c -; then
+          base=https://dl.google.com/dl/android/maven2
+          if [[ $path == com/google/* ]]; then base=https://repo.maven.apache.org/maven2; fi
+          curl -fsSL --max-time 120 -o "$work/download" "$base/$path"
+          echo "$sha  $work/download" | sha256sum --quiet -c -
+          mv "$work/download" "$file"
+        fi
+        if [[ $file == *.aar ]]; then
+          unzip -p "$file" classes.jar >"$work/${file##*/}.jar"
+          file=$work/${file##*/}.jar
+        fi
+        media+=("$file")
+        classpath+=:$file
+      done < media.sha256
+      javac --release 11 -cp "$classpath:$stdlib" -d "$work/java" "${java_sources[@]}"
       (cd "$work/java" && zip -q -r "$work/java.jar" .)
-      kotlinc -cp "$jar:$work/java.jar" -jvm-target 11 -d "$work/classes.jar" ../nako-native/platform/android/view/kotlin/*.kt src/bot/nako/blood/*.kt
-      "$tools/d8" --release --lib "$jar" --min-api $api --output "$work/dex" "$work/classes.jar" "$work/java.jar" "$stdlib" 2>"$work/d8.log" || { cat "$work/d8.log"; exit 1; }
+      kotlinc -cp "$classpath:$work/java.jar" -jvm-target 11 -d "$work/classes.jar" ../nako-native/platform/android/view/kotlin/*.kt src/bot/nako/blood/*.kt
+      "$tools/d8" --release --lib "$jar" --min-api $api --output "$work/dex" "$work/classes.jar" "$work/java.jar" "$stdlib" "${media[@]}" 2>"$work/d8.log" || { cat "$work/d8.log"; exit 1; }
       mv "$work/dex" "$dex_cached" 2>/dev/null || [[ -d $dex_cached ]]
       ls -1dt "$cache"/dex-* 2>/dev/null | tail -n +3 | xargs -r rm -rf
     fi

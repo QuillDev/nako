@@ -1,181 +1,204 @@
 package bot.nako.blood
 
-import android.graphics.SurfaceTexture
-import android.media.MediaDataSource
-import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
-import android.view.Surface
-import android.view.TextureView
-import android.view.ViewGroup
+import android.view.SurfaceView
+import android.view.View
 import android.widget.FrameLayout
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.function.Consumer
 import kotlin.math.roundToInt
+import moe.quill.platform.StreamHost
+import org.json.JSONObject
 
-/** The system player sees only this read-only source, not the server URL or login. */
-private class Source(private val key: Long, private val length: Long) : MediaDataSource() {
-    override fun getSize() = length
-    override fun close() {}
-    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (position !in 0 until length) return -1
-        if (size == 0) return 0
-        return Phone.readMovie(key, position, buffer, offset, minOf(size, 262144, (length - position).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()))
+/** The player gets a seekable attachment, never the server URL or login. */
+@UnstableApi
+private class Source(private val key: Long, private val size: Long) : BaseDataSource(true) {
+    private var uri: Uri? = null
+    private var position = 0L
+    private var remaining = 0L
+    // The extractor sometimes reads just a few bytes. Don't cross into the range worker for each one.
+    private val chunk = ByteBuffer.allocate(64 * 1024)
+
+    override fun getUri() = uri
+
+    override fun open(spec: DataSpec): Long {
+        transferInitializing(spec)
+        if (spec.position > size) throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        uri = spec.uri
+        position = spec.position
+        remaining = size - position
+        chunk.limit(0)
+        if (spec.length != C.LENGTH_UNSET.toLong()) remaining = minOf(remaining, spec.length)
+        transferStarted(spec)
+        return if (spec.length == C.LENGTH_UNSET.toLong()) remaining else spec.length
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (!chunk.hasRemaining()) {
+            if (remaining == 0L) return C.RESULT_END_OF_INPUT
+            val count = minOf(remaining, chunk.capacity().toLong()).toInt()
+            if (Phone.readMovie(key, position, chunk.array(), 0, count) != count) throw IOException("Attachment read failed")
+            chunk.rewind().limit(count)
+            position += count
+            remaining -= count
+            bytesTransferred(count)
+        }
+        val n = minOf(length, chunk.remaining())
+        chunk.get(buffer, offset, n)
+        return n
+    }
+
+    override fun close() {
+        if (uri != null) transferEnded()
+        uri = null
     }
 }
 
-/** UI thread only, except the status snapshot polled by the app's playback worker. */
-internal object Movie {
-    private val ui = Handler(Looper.getMainLooper())
-    private var player: MediaPlayer? = null
-    private var texture: TextureView? = null
-    private var ready = false
-    private var playing = false
-    private var buffering = true
-    private var rendered = false
-    private var ended = false
-    @Volatile var status = report(0)
+/** Each open has its own status, so late events can't reach the next attachment. */
+@UnstableApi
+private class Playback(private val key: Long, private val size: Long) : DataSource.Factory {
+    override fun createDataSource(): DataSource = Source(key, size)
+
+    @Volatile var status = ByteArray(12)
         private set
 
-    private fun report(state: Int, at: Int = 0, duration: Int = 0) = ByteBuffer.allocate(12)
-        .order(ByteOrder.LITTLE_ENDIAN).putInt(state).putInt(at).putInt(duration).array()
+    fun report(state: Int, at: Int = 0, duration: Int = 0) {
+        status = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(state).putInt(at).putInt(duration).array()
+    }
+}
 
-    private fun update(p: MediaPlayer) {
-        if (player !== p || !ready) return
-        val state = when {
-            ended -> 3
-            !playing -> 1
-            buffering || !rendered -> 0
-            else -> 2
+/** One StreamHost per open attachment. The existing Blood controls own the window. */
+@UnstableApi
+private class Attachment(val activity: BloodActivity, val playback: Playback) : StreamHost.App {
+    private val surface = SurfaceView(activity).apply { setZOrderMediaOverlay(true) }
+    val player = StreamHost(surface, this, ::event)
+    private var duration = 0
+    private var aspect = 0f
+    private val resize = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fit() }
+
+    override fun data(): DataSource.Factory = playback
+    override fun resolve(source: String, positionMs: Long, answer: StreamHost.Answer): Runnable {
+        answer.found(StreamHost.Found(Uri.parse(source), false, 0, true, null))
+        return Runnable {}
+    }
+    override fun captions(source: String, track: String, answer: Consumer<ByteArray?>): Runnable {
+        answer.accept(null)
+        return Runnable {}
+    }
+    override fun retry(problem: StreamHost.Problem) = -1L
+    override fun explain(problem: StreamHost.Problem) = "Can't play attachment"
+    override fun fullscreen() {}
+    override fun aspect(ratio: Float) { aspect = ratio; fit() }
+
+    // Leave the header and shared controls uncovered. Touches go through to BloodView.
+    private fun fit() {
+        val window = activity.view
+        if (aspect <= 0 || window.width == 0 || surface.parent == null) return
+        val scale = activity.resources.displayMetrics.density * 1.15f
+        val room = (window.height - 82 * scale).coerceAtLeast(1f)
+        val w = minOf(window.width, (room * aspect).roundToInt())
+        val h = minOf(room.roundToInt(), (window.width / aspect).roundToInt())
+        surface.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = (40 * scale + (room - h) / 2).roundToInt()
         }
-        texture?.alpha = if (state == 0) 0f else 1f
-        status = report(state, p.currentPosition.coerceAtLeast(0), p.duration.coerceAtLeast(0))
     }
 
-    private val tick = object : Runnable {
-        override fun run() {
-            val p = player ?: return
-            update(p)
-            if (playing && !ended) ui.postDelayed(this, 80)
+    fun open(audio: Boolean) {
+        if (!audio) {
+            activity.frame.addView(surface, FrameLayout.LayoutParams(1, 1))
+            activity.view.addOnLayoutChangeListener(resize)
+        }
+        // The range probe can finish after the user has left the activity.
+        if (!activity.started) player.stop()
+        player.order("""{"op":"open","id":1,"source":"attachment:/media","playing":false}""")
+    }
+
+    fun close() {
+        activity.view.removeOnLayoutChangeListener(resize)
+        player.close()
+        activity.frame.removeView(surface)
+    }
+
+    fun order(op: String, value: Double = 0.0) {
+        player.order("""{"op":"$op","id":1,"value":$value}""")
+    }
+
+    private fun event(message: String) {
+        val event = JSONObject(message)
+        val state = when {
+            event.has("error") -> 4
+            event.optBoolean("ended") -> 3
+            event.optBoolean("buffering") -> 0
+            event.optBoolean("playing") -> 2
+            else -> 1
+        }
+        // StreamHost releases the decoder at the end and stops reporting duration.
+        if (event.has("duration")) duration = (event.getDouble("duration") * 1000).roundToInt()
+        val at = (event.optDouble("position", 0.0) * 1000).roundToInt()
+        playback.report(state, at, duration)
+    }
+}
+
+/** The playback worker sends orders and polls status. Only the UI thread touches the player. */
+@UnstableApi
+internal object Movie {
+    private val ui = Handler(Looper.getMainLooper())
+    private var current: Attachment? = null
+    @Volatile private var requested = Playback(0, 0)
+    val status get() = requested.status
+
+    fun start(activity: BloodActivity) { current?.takeIf { it.activity === activity }?.player?.start() }
+    fun stop(activity: BloodActivity) { current?.takeIf { it.activity === activity }?.player?.stop() }
+    fun destroy(activity: BloodActivity) {
+        val old = current ?: return
+        if (old.activity === activity) {
+            close()
+            old.playback.report(4)
         }
     }
 
     private fun close() {
-        ui.removeCallbacks(tick)
-        val old = player
-        player = null
-        old?.release()
-        texture?.let { (it.parent as? ViewGroup)?.removeView(it) }
-        texture = null
-        ready = false; playing = false; rendered = false; buffering = true; ended = false
-    }
-
-    fun stop(activity: BloodActivity) {
-        if (texture?.context === activity) fail() else if (texture == null) command(1, 0, 0)
-    }
-
-    private fun fail() { close(); status = report(4) }
-
-    // Leave the header and shared controls uncovered. The view ignores touches, which go to BloodView.
-    private fun fit(activity: BloodActivity, p: MediaPlayer, view: TextureView) {
-        if (p.videoWidth <= 0 || p.videoHeight <= 0) return
-        val window = activity.view
-        val scale = activity.resources.displayMetrics.density * 1.15f
-        val height = (window.height - 82 * scale).coerceAtLeast(1f)
-        val by = minOf(window.width.toFloat() / p.videoWidth, height / p.videoHeight)
-        view.layoutParams = FrameLayout.LayoutParams((p.videoWidth * by).roundToInt(), (p.videoHeight * by).roundToInt(), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = (40 * scale + (height - p.videoHeight * by) / 2).roundToInt()
-        }
-    }
-
-    private fun open(key: Long, size: Long, sound: Boolean) {
-        close()
-        val p = MediaPlayer()
-        player = p
-        p.setOnErrorListener { _, _, _ -> if (player === p) fail(); true }
-        p.setOnPreparedListener {
-            if (player === p) {
-                ready = true; buffering = false
-                if (playing) p.start()
-                update(p)
-            }
-        }
-        p.setOnInfoListener { _, code, _ ->
-            if (player === p) {
-                when (code) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> buffering = true
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> buffering = false
-                    MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> { rendered = true; buffering = false }
-                }
-                update(p)
-            }
-            false
-        }
-        p.setOnCompletionListener { if (player === p) { ended = true; playing = false; update(p) } }
-        if (sound) {
-            rendered = true
-            p.setDataSource(Source(key, size))
-            p.prepareAsync()
-        } else show(key, size, p)
-    }
-
-    private fun show(key: Long, size: Long, p: MediaPlayer) {
-        val activity = Phone.activity ?: return fail()
-        val view = TextureView(activity)
-        texture = view
-        view.alpha = 0f
-        view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, w: Int, h: Int) {
-                if (player !== p) return
-                val surface = Surface(texture)
-                try {
-                    p.setSurface(surface)
-                    p.setDataSource(Source(key, size))
-                    p.prepareAsync()
-                } catch (_: Exception) { fail() } finally { surface.release() }
-            }
-            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, w: Int, h: Int) {}
-            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
-                if (player === p && !rendered) { rendered = true; update(p) }
-            }
-            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                if (player === p) ui.post { if (player === p) fail() }
-                return true
-            }
-        }
-        p.setOnVideoSizeChangedListener { _, _, _ -> if (player === p) fit(activity, p, view) }
-        activity.frame.addView(view)
-        val resize = android.view.View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (player === p && ready) fit(activity, p, view)
-        }
-        activity.view.addOnLayoutChangeListener(resize)
-        view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: android.view.View) {}
-            override fun onViewDetachedFromWindow(v: android.view.View) { activity.view.removeOnLayoutChangeListener(resize) }
-        })
+        current?.close()
+        current = null
     }
 
     fun command(code: Int, a: Long, b: Long) {
-        if (code >= 5) status = report(0)
+        if (code == 5 || code == 6) requested = Playback(a, b)
+        val playback = requested
         ui.post {
             try {
-                if (code == 0) { close(); return@post }
-                if (code >= 5) { open(a, b, code == 6); return@post }
-                val p = player ?: return@post
                 when (code) {
-                    1 -> {
-                        playing = a != 0L
-                        ui.removeCallbacks(tick)
-                        if (playing) { ended = false; if (ready) p.start(); ui.post(tick) }
-                        else if (ready) p.pause()
+                    0 -> close()
+                    1 -> current?.order(if (a != 0L) "play" else "pause")
+                    2 -> current?.order("seek", a / 1e9)
+                    3 -> current?.order("rate", a / 1000.0)
+                    4 -> current?.order("volume", a / 1000.0)
+                    5, 6 -> {
+                        close()
+                        val activity = Phone.activity ?: return@post playback.report(4)
+                        val next = Attachment(activity, playback)
+                        current = next
+                        next.open(code == 6)
                     }
-                    2 -> if (ready) { ended = false; p.seekTo(a / 1000000, MediaPlayer.SEEK_CLOSEST) }
-                    3 -> if (ready) { p.playbackParams = p.playbackParams.setSpeed(a / 1000f); if (!playing) p.pause() }
-                    4 -> p.setVolume(a / 1000f, a / 1000f)
                 }
-                update(p)
-            } catch (_: Exception) { fail() }
+            } catch (_: Exception) {
+                close()
+                playback.report(4)
+            }
         }
     }
 }

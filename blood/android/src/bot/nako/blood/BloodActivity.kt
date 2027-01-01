@@ -70,6 +70,15 @@ class BloodActivity : Activity() {
         Phone.light(!dark(c))
     }
 
+    internal var started = false
+        private set
+
+    override fun onStart() {
+        super.onStart()
+        started = true
+        Movie.start(this)
+    }
+
     override fun onResume() {
         super.onResume()
         Phone.front(true)
@@ -109,12 +118,14 @@ class BloodActivity : Activity() {
     }
 
     override fun onStop() {
+        started = false
         Movie.stop(this)
         Phone.front(false)
         super.onStop()
     }
 
     override fun onDestroy() {
+        Movie.destroy(this)
         if (Phone.activity === this) Phone.activity = null
         super.onDestroy()
     }

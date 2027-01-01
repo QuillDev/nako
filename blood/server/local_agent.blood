@@ -326,13 +326,20 @@ priv fn owner_instruction(row: nako_agent.db.Session, sender: nako_agent.db.Send
     if sender.kind == "user" && (sender.id ?? "") == "owner" { .Some(nako_gateway.TurnAsk { session: row.clone(), requester: "owner", text: text.clone(), row: id, event: .None }) } else { .None }
 }
 
+/// Who a turn in one of the owner's Portal chats is counted for. What the owner types there is always theirs.
+priv fn turn_person(session: str, sender: nako_agent.db.Sender) -> str needs { sql.Db } fails { sql.Error, nako_gateway.Refused } {
+    if sender.kind == "user" && (sender.id ?? "") == "owner" { "owner" } else { nako_gateway.chat_person(session)? }
+}
+
 /// Saves the message and starts its turn.
 priv fn begin(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, chat: str, mut prompt: Prompt, sender: nako_agent.db.Sender, claim: Option<nako_agent.db.Claim>, seat: Option<MachineSeat>, dive: Option<DiveSeat>) -> nako_agent.db.Message
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, nako_gateway.Refused, std.sys.IoError }
 {
     let trace = nako_agent.turn.TurnTrace.new(row.id, if sender.kind == "process" { "process" } else { "message" })
     let preparing = std.sys.Clock.now()
-    let turn = nako_agent.turn.Turn.new(match seat { .Some(s) => desktop_options(setup, row, chat, s)?, .None => turn_options(setup, row, chat, sender, prompt.text, dive)? })
+    let options = match seat { .Some(s) => desktop_options(setup, row, chat, s)?, .None => turn_options(setup, row, chat, sender, prompt.text, dive)? }
+    options.person = turn_person(row.id, sender)?
+    let turn = nako_agent.turn.Turn.new(options)
     trace.step("build prompt", preparing)
     let saving = std.sys.Clock.now()
     let saved = nako_agent.db.append_message(nako_agent.db.NewMessage {
@@ -755,7 +762,9 @@ priv fn open_next_thread(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std
             desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat: chat.clone(), outcome: "success" }) }
             return
         }
-        let turn = nako_agent.turn.Turn.new(turn_options(setup, live, chat, sender, "", move_dive(realm, chat, from, live.id, sender)?)?)
+        let options = turn_options(setup, live, chat, sender, "", move_dive(realm, chat, from, live.id, sender)?)?
+        options.person = turn_person(live.id, sender)?
+        let turn = nako_agent.turn.Turn.new(options)
         turn.trace = handoff.trace.clone()
         provide { nako_agent.turn.TurnStore.Db } { turn.begin()? }
         desk.with_mutex { mut d => d.news.push(AgentEvent.SessionsChanged); d.news.push(AgentEvent.TurnStarted { chat: chat.clone() }) }
@@ -1128,7 +1137,9 @@ priv fn start_saved(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.
             if nako_gateway.is_machine_chat(chat) { fail nako_gateway.Refused { why: "Desktop no longer shared. Reopen the desktop viewer." } }
             nako_gateway.assert_trusted_origin(session, .Work)?
         }
-        let turn = nako_agent.turn.Turn.new(turn_options(setup, row, chat, sender, "", .None)?)
+        let options = turn_options(setup, row, chat, sender, "", .None)?
+        options.person = turn_person(session, sender)?
+        let turn = nako_agent.turn.Turn.new(options)
         turn.trace = nako_agent.turn.TurnTrace.new(session, if resumed { "resume" } else { "message" })
         provide { nako_agent.turn.TurnStore.Db } { turn.begin()? }
         let _ = settle(desk, jobs, session, nako_gateway.Run { session: session.clone(), turn: turn, with: Live { account: row.account_id.clone(), chat: chat.clone(), reply_id: new_id(), sender: sender.clone(), claim: claim.clone() } })?

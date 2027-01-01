@@ -194,7 +194,7 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
         .Used { session, used } => for u in used {
             nako_agent.db.record_usage(nako_agent.db.Usage {
                 session_id: session.clone(), model: u.model.clone(), provider: u.provider.clone(), input: u.tokens.input, output: u.tokens.output,
-                cache_read: u.tokens.cache_read, cache_write: u.tokens.cache_write ?? 0, reasoning: u.tokens.reasoning ?? 0, cacheable: false,
+                cache_read: u.tokens.cache_read, cache_write: u.tokens.cache_write ?? 0, reasoning: u.tokens.reasoning ?? 0, cacheable: false, person: "checks",
             })?
         },
         .MayAsk { file } => return .Removed { yes: nako_gateway.drive_chat(nako_gateway.get_config()?, file).is_some() },

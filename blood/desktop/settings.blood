@@ -107,6 +107,35 @@ pub struct UsageProvider { pub provider: str, pub label: str, pub accounts: Vec<
 @derive(std.Json)
 pub struct Usage { pub providers: Vec<UsageProvider> }
 
+/// What one person used of one provider's shared accounts, in tokens. `input` leaves out what came from the cache.
+@derive(std.Json)
+pub struct PersonUse { pub name: str, pub provider: str, pub label: str, pub calls: i64, pub input: i64, pub cached: i64, pub output: i64 }
+
+@derive(std.Json)
+pub struct PeopleUse { pub rows: Vec<PersonUse> }
+
+/// The spans the people table can show, in days.
+pub const PEOPLE_DAYS: [u64; 3] = [1, 7, 30]
+
+/// The table of people on Shared usage. `by` is the sorted column, and `only` the one provider shown, or "".
+pub struct PeopleTable { pub used: Option<PeopleUse> = .None, pub days: u64 = 7, pub by: u64 = 5, pub up: bool = false, pub only: str = "" }
+
+/// The rows to show, sorted.
+pub fn people_shown(t: PeopleTable) -> Vec<PersonUse> {
+    let .Some(all) = t.used else { return [] }
+    let rows = [r.clone() for r in all.rows if t.only.len() == 0 || r.provider == t.only]
+    rows.sort_by { a, b =>
+        let order = match t.by {
+            0 => std.text.cmp(lower(a.name), lower(b.name)), 1 => std.text.cmp(a.label, b.label),
+            2 => a.calls.cmp(b.calls), 3 => a.input.cmp(b.input), 4 => a.cached.cmp(b.cached), _ => a.output.cmp(b.output),
+        }
+        if t.up { order } else { match order { .Less => .Greater, .Greater => .Less, .Equal => .Equal } }
+    }
+    rows
+}
+
+pub fn people_path(t: PeopleTable) -> str { "/api/usage/people?days=${t.days}" }
+
 @derive(std.Json)
 pub struct ProviderAccount { pub id: str, pub label: str, pub email: str, pub plan: str, pub signed_in: bool, pub removable: bool = true }
 
@@ -166,6 +195,7 @@ pub enum TabPart {
     Turns(TurnPage),
     Timeline(Timeline),
     Usage(Usage),
+    People(PeopleUse),
     Providers(Vec<Provider>),
     Secrets(Vec<SecretInfo>),
     Mcp(McpList),
@@ -235,6 +265,7 @@ pub struct Settings {
     pub all_turns: bool = false,
     pub timeline: Option<Timeline> = .None,
     pub usage: Option<Usage> = .None,
+    pub people: PeopleTable = PeopleTable {},
     pub providers: Option<Vec<Provider>> = .None,
     pub secrets: Option<Vec<SecretInfo>> = .None,
     pub provider: ProviderForm = ProviderForm {},
@@ -307,7 +338,8 @@ priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
         "performance" => [.Read { part: "turns", path: turns_path(s) }],
         "connections" => [.Services, .Links, .Read { part: "secrets", path: secrets_path(true) }],
         "users" => [.Read { part: "users", path: "/api/users" }],
-        "usage" | "shared-usage" => [.Read { part: "usage", path: "${usage_path(own_accounts(s))}?provider=list" }],
+        "usage" => [.Read { part: "usage", path: "${usage_path(true)}?provider=list" }],
+        "shared-usage" => [.Read { part: "usage", path: "${usage_path(false)}?provider=list" }, .Read { part: "people", path: people_path(s.set.people) }],
         "secrets" | "system-secrets" => [.Read { part: "secrets", path: secrets_path(own_secrets(s)) }],
         "mcp" => [.Read { part: "mcp", path: "/api/mcp" }, .Read { part: "catalog", path: "/api/mcp/catalog" }],
         "modules" => [.Read { part: "modules", path: "/api/modules" }, .Read { part: "voice", path: "/api/voice" }, .Read { part: "dictation", path: "/api/dictation" }],
@@ -468,6 +500,7 @@ pub fn take_part(mut s: State, move part: TabPart, older: bool) needs { std.sys.
         },
         .Timeline(x) => s.set.timeline = .Some(x),
         .Usage(x) => show_usage(mut s, x),
+        .People(x) => s.set.people.used = .Some(x),
         .Providers(x) => { note_provider_icons(mut s, x); s.set.providers = .Some(x) },
         .Secrets(x) => {
             let all = x.clone()
@@ -509,6 +542,7 @@ priv fn read_part(server: Server, part: str, path: str) -> TabPart
         "turns" => .Turns(read<TurnPage>(server, path)?),
         "timeline" => .Timeline(read<Timeline>(server, path)?),
         "usage" => .Usage(read<Usage>(server, path)?),
+        "people" => .People(read<PeopleUse>(server, path)?),
         "providers" => .Providers(read<Vec<Provider>>(server, path)?),
         "secrets" => .Secrets(read<Vec<SecretInfo>>(server, path)?),
         "mcp" => .Mcp(read<McpList>(server, path)?),

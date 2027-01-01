@@ -299,7 +299,7 @@ priv fn plan_member(setup: AgentSetup, row: nako_agent.db.Session, text: str, sa
         tools.append_move(erp)
     }
     let turn = nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions {
-        session: row.id.clone(), key: new_id(), routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), system: plan.instructions.clone(), work: nako_gateway.work_context(config, plan, member.sent),
+        person: nako_gateway.usage_person(plan), session: row.id.clone(), key: new_id(), routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), system: plan.instructions.clone(), work: nako_gateway.work_context(config, plan, member.sent),
         tools: match seat { .Some(s) => machine_specs(s.terminal), .None => tools }, isolated: true, private_tools: seat.is_some(), platform: row.source.clone(), chat_id: row.chat_id.clone() ?? "",
         max_rounds: nako_gateway.json_get(nako_gateway.json_get(nako_gateway.get_config()?.root, "agent"), "max_turns").as_u64() ?? 60,
     })
@@ -329,7 +329,7 @@ priv fn plan_workspace(setup: AgentSetup, row: nako_agent.db.Session, base: Memb
     tools.append_move(own)
     tools.retain { t => !plan.disabled.contains(t.name) }
     let turn = nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions {
-        session: row.id.clone(), key: new_id(), routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), system: nako_gateway.workspace_system(setup.home, row, plan)?,
+        person: nako_gateway.usage_person(plan), session: row.id.clone(), key: new_id(), routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), system: nako_gateway.workspace_system(setup.home, row, plan)?,
         layers: plan.layers.clone(), coworker: true, prompts: nako_agent.prompts.own_prompts(config), work: nako_gateway.work_context(settings, plan, member.sent), tools, disabled: plan.disabled.clone(), connected: true, replaced: plan.replaced.clone(), root_home: setup.home.clone(), cwd, platform: row.source.clone(), chat_id: row.chat_id.clone() ?? "",
         max_rounds: nako_gateway.json_get(nako_gateway.json_get(config, "agent"), "max_turns").as_u64() ?? 60,
     })

@@ -463,7 +463,7 @@ priv fn prepare_run(setup: SlackSetup, c: Config, l: Launch, key: str, model: na
         session: row.id.clone(), key: key.clone(), routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), disabled: plan.disabled.clone(), connected: !plan.isolated, replaced: plan.replaced.clone(), prompts: nako_agent.prompts.own_prompts(c.root), system: prompt.clone(), layers, turn_note: l.note.clone(), coworker: !plan.owner && !plan.isolated, isolated: plan.isolated, shared: match plan.shared { .Some(s) => .Some(nako_agent.turn.SharedChat { owner: s.owner.clone() }), .None => .None },
         tools, root_home: setup.reach.home.clone(), cwd, platform: row.source.clone(), chat_id: (row.chat_id ?? "").clone(),
         max_rounds: json_get(json_get(c.root, "agent"), "max_turns").as_u64() ?? 60, command: l.command.clone(), work: work_context(c, plan, l.sent),
-        handoff: handoff.clone(),
+        handoff: handoff.clone(), person: usage_person(plan),
     })
     turn.next_speaker = l.waiting.len() > 0
     turn.trace = l.trace.clone() ?? nako_agent.turn.TurnTrace.new(row.id, l.started_by)

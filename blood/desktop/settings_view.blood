@@ -602,6 +602,81 @@ priv fn draw_usage(s: State, mut v: ui.View<Msg>) needs { Theme } {
     }
 }
 
+/// "1.2M".
+priv fn short_count(n: i64) -> str {
+    let x = std.num.max(n, 0).to_f64()
+    let (part, unit) = if x >= 999_950_000.0 { (x / 1_000_000_000.0, "B") } else if x >= 999_950.0 { (x / 1_000_000.0, "M") } else if x >= 1000.0 { (x / 1000.0, "K") } else { return "$n" }
+    let tenths = (part * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}$unit"
+}
+
+priv fn people_cell(mut v: ui.View<Msg>, at: u64, room: f32, text: str, rgb: u32) needs { Theme } {
+    if at == 0 { line_in(mut v, "c0", text, 13.0, SANS, rgb); return }
+    if at == 1 { v.row("c1", ui.Box { w: .Fixed(people_w(at, room)) }) { mut v => line_in(mut v, "text", text, 13.0, SANS, rgb) }; return }
+    v.row("c$at", ui.Box { w: .Fixed(people_w(at, room)), justify: .End }) { mut v => words_in(mut v, "text", text, 13.0, SANS, rgb) }
+}
+
+/// How wide a column is. The name takes what is left.
+priv fn people_w(at: u64, room: f32) -> f32 { if at == 1 { if room < 480.0 { 52.0 } else { 128.0 } } else { 56.0 } }
+
+/// Who used the shared accounts, and how much.
+priv fn draw_people(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let t = s.set.people.clone()
+    let room = page_room(s, v.width())
+    v.col("people", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+            line_in(mut v, "title", "People", 14.0, SANS_MEDIUM, TEXT)
+            draw_segments(s, mut v, "days", 190.0, [("24 hours", ""), ("7 days", ""), ("30 days", "")], PEOPLE_DAYS.to_vec().find_index({ d => d == t.days }) ?? 1) { i => Msg.PeopleDays(PEOPLE_DAYS[i]) }
+        }
+        let .Some(all) = t.used else {
+            draw_loading(s, mut v, 4, false, 4.0)
+            return
+        }
+        if all.rows.len() == 0 { quiet(mut v, "none", "No usage recorded yet."); return }
+        let providers: Vec<(str, str)> = [("", "All")]
+        for r in all.rows { if !providers.any({ p => p.0 == r.provider }) { providers.push((r.provider.clone(), r.label.clone())) } }
+        if providers.len() > 2 {
+            let rows: Vec<Vec<(str, str)>> = [[]]
+            let used: f32 = 0.0
+            for p in providers {
+                let w = v.measure_text(p.1, ui.Font.sized(13.0, SANS)) + 34.0
+                if used > 0.0 && used + w > room { rows.push([]); used = 0.0 }
+                used += w
+                let last = rows.len() - 1
+                rows[last].push(p.clone())
+            }
+            for i in 0..rows.len() {
+                v.row("only-$i", ui.Box { gap: 6.0 }) { mut v =>
+                    for p in rows[i] { pill_button(mut v, "p-${p.0}", p.1, p.0 == t.only, true, .PeopleOf(p.0.clone())) }
+                }
+            }
+        }
+        v.row("columns", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            let names = ["Person", "Account", "Calls", "New in", "Cached", "Output"]
+            for i in 0..names.len() {
+                let on = t.by == i
+                let look = ui.Style { focus_look: .Button, radius: 4.0 }
+                nako.ui.press(mut v, "h$i", "Sort by ${lower(names[i])}", ui.Box { w: if i == 0 { .Fill } else { .Fixed(people_w(i, room)) }, h: .Fixed(24.0), gap: 2.0, align: .Center, justify: if i < 2 { .Start } else { .End } }, look, true, .SortPeople(i)) { mut v =>
+                    words_in(mut v, "text", "${names[i]}${if !on { "" } else if t.up { " ↑" } else { " ↓" }}", 11.0, SANS, if on { TEXT } else { MUTED })
+                }
+            }
+        }
+        let rows = people_shown(t)
+        for i in 0..rows.len() {
+            let r = rows[i].clone()
+            v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                people_cell(mut v, 0, room, r.name, TEXT)
+                let mark = provider_mark(r.provider)
+                if room < 480.0 && mark != "plug" { v.row("c1", ui.Box { w: .Fixed(people_w(1, room)) }) { mut v => icon_in(s, mut v, "mark", mark, 16.0, 1.0) } } else { people_cell(mut v, 1, room, r.label, MUTED) }
+                people_cell(mut v, 2, room, short_count(r.calls), TEXT)
+                people_cell(mut v, 3, room, short_count(r.input), TEXT)
+                people_cell(mut v, 4, room, short_count(r.cached), TEXT)
+                people_cell(mut v, 5, room, short_count(r.output), TEXT)
+            }
+        }
+    }
+}
+
 priv fn reset_key(provider: str, r: UsageResets) -> str { "reset $provider ${r.account}" }
 
 priv fn draw_resets(s: State, mut v: ui.View<Msg>, provider: str, r: UsageResets) needs { Theme } {
@@ -855,7 +930,8 @@ priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
         "models" | "shared-models" => draw_models(s, mut v),
         "errors" => draw_errors(s, mut v),
         "performance" => draw_performance(s, mut v),
-        "usage" | "shared-usage" => draw_usage(s, mut v),
+        "usage" => draw_usage(s, mut v),
+        "shared-usage" => { draw_usage(s, mut v); rule(mut v, "people-rule"); draw_people(s, mut v) },
         "secrets" | "system-secrets" => draw_secrets(s, mut v),
         "mcp" => draw_mcp(s, mut v),
         "modules" => draw_modules(s, mut v),

@@ -71,7 +71,7 @@ priv fn begin_cron(mut t: CronTurns, jobs: std.sync.Channel<nako_agent.turn.Job>
         rules: .Some(nako_agent.model.HostRules { native: json_get(job, "enabled_toolsets").is_null() }),
         system: nako_agent.skills.session_prompt(config, at.row.id, at.row.account_id, setup.reach.home, nako_agent.prompts.prompt(config, "agent.lookup"))?.text, layers: owner_layers(config, setup.reach.home), root_home: setup.reach.home.clone(), cwd, platform: said.source.clone(), chat_id: said.chat.clone(), prompts: nako_agent.prompts.own_prompts(config),
         max_rounds: json_get(json_get(config, "agent"), "max_turns").as_u64() ?? 60,
-        allow_silent: true,
+        allow_silent: true, person: "cron",
     }
     t.runner.build = setup.build.clone()
     t.runner.start(jobs, at, options, preparing, CronJob {})?

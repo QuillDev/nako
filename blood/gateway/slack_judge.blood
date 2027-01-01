@@ -134,7 +134,7 @@ priv fn record_judge_usage(session: str, used: Vec<ModelUse>) needs { sql.Db, st
     for u in used {
         nako_agent.db.record_usage(nako_agent.db.Usage {
             session_id: session.clone(), model: u.model.clone(), provider: u.provider.clone(), input: u.tokens.input, output: u.tokens.output,
-            cache_read: u.tokens.cache_read, cache_write: u.tokens.cache_write ?? 0, reasoning: u.tokens.reasoning ?? 0, cacheable: false,
+            cache_read: u.tokens.cache_read, cache_write: u.tokens.cache_write ?? 0, reasoning: u.tokens.reasoning ?? 0, cacheable: false, person: "checks",
         })?
     }
 }

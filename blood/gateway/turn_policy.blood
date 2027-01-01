@@ -257,6 +257,9 @@ priv fn owner_plan(data: AccessData, c: Config, ask: TurnAsk) -> TurnPlan needs 
     }
 }
 
+/// Who a turn's tokens are counted for. A teammate with a Portal account is the same person in every app.
+pub fn usage_person(p: TurnPlan) -> str { if p.owner { "owner" } else { p.actor.split(" via ")[0].clone() } }
+
 /// The rules every teammate's turn opens with. The same for everyone.
 priv fn workspace_instructions(home: str, c: Config) -> str needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
     hide_secrets(home, workspace_rules(c, shared_voice(c, home)))?

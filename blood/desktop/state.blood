@@ -243,6 +243,9 @@ pub enum Msg {
     SetTools { server: str, body: str, tool: str },
     ShowShell(bool),
     AllTurns(bool),
+    PeopleDays(u64),
+    SortPeople(u64),
+    PeopleOf(str),
     CloseTurn,
     /// Shows or hides the thread a request came from.
     OpenThread(str),
@@ -2017,6 +2020,9 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             post_tab(mut s, "/api/mcp/servers/${segment(server)}/tools", move body)
         },
         .ShowShell(on) => { s.set.shell = on; s.set.errors = .None; load_tab(mut s) },
+        .PeopleDays(days) => { s.set.people.days = days; s.set.people.used = .None; s.tab_asks.push(.Read { part: "people", path: people_path(s.set.people) }) },
+        .SortPeople(by) => { s.set.people.up = if s.set.people.by == by { !s.set.people.up } else { by < 2 }; s.set.people.by = by },
+        .PeopleOf(provider) => s.set.people.only = provider,
         .AllTurns(on) => { s.set.all_turns = on; s.set.turns = .None; load_tab(mut s) },
         .OpenThread(id) => {
             s.set.thread = .None

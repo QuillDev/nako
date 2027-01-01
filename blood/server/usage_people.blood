@@ -1,0 +1,55 @@
+/// Settings > Shared usage: how much of the shared accounts each person used.
+namespace nako_server
+
+@derive(std.Json)
+priv struct PersonRow { name: str, provider: str, label: str, calls: i64, input: i64, cached: i64, output: i64 }
+
+@derive(std.Json)
+priv struct PeoplePage { rows: Vec<PersonRow> }
+
+/// The one id of a person's uses. Their linked chat accounts count as their Portal account, and `mine` are the owner's own.
+priv fn one_person(person: str, links: Vec<ShownLink>, mine: Vec<str>) -> str {
+    if mine.contains(person) { return "owner" }
+    for l in links { if person == "${l.platform}:${l.user_id}" { return if nako_agent.db.is_owners(l.account_id) { "owner" } else { "portal:${l.account_id}" } } }
+    person.clone()
+}
+
+priv fn person_name(person: str, all: PortalUsers) -> str {
+    match person { "" => return "Unknown", "cron" => return "Scheduled jobs", "checks" => return "Reply checks", _ => {} }
+    for u in all.users { if person == "portal:${u.account_id}" || (person == "owner" && u.role == "owner") { return if u.name == "" { "Owner" } else { u.name.clone() } } }
+    for c in all.contacts { if person == "${c.platform}:${c.user_id}" { return c.name.clone() } }
+    person.clone()
+}
+
+priv fn people_rows(used: Vec<nako_agent.db.PersonUsage>, all: PortalUsers, mine: Vec<str>, label: str -> str) -> Vec<PersonRow> {
+    let out: Vec<PersonRow> = []
+    let ids: Vec<str> = []
+    for u in used {
+        let person = one_person(u.person, all.connections, mine)
+        let id = "$person ${u.provider}"
+        let at = ids.find_index({ i => i == id }) ?? ids.len()
+        if at == ids.len() {
+            ids.push(id)
+            out.push(PersonRow { name: person_name(person, all), provider: u.provider.clone(), label: label(u.provider), calls: 0, input: 0, cached: 0, output: 0 })
+        }
+        out[at].calls += u.calls
+        // Providers count what came from the cache as input too.
+        out[at].input += std.num.max(u.input_tokens - u.cache_read_tokens, 0)
+        out[at].cached += u.cache_read_tokens
+        out[at].output += u.output_tokens
+    }
+    out
+}
+
+pub fn people_reply(req: http.Request) -> http.Response needs { sql.Db, PortalStore, std.sys.Clock } fails { sql.Error, Refused } {
+    let days = std.num.parse_i64(query_value(req, "days") ?? "7") ?? fail refuse("Invalid number of days")
+    if days < 1 || days > 366 { fail refuse("Invalid number of days") }
+    let config = try { nako_gateway.get_config()? } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }
+    let mine: Vec<str> = ["portal:default"]
+    if nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? is .Some(id) { mine.push("portal:$id") }
+    for platform in ["slack", "discord"] { if config.my_account(platform) is .Some(id) { mine.push("$platform:$id") } }
+    let custom = nako_agent.model.custom_providers(config.root)
+    json_reply(PeoplePage { rows: people_rows(nako_agent.db.shared_use(days * 24)?, user_directory()?, mine, { id =>
+        if custom.find({ p => p.slug == id }) is .Some(p) { p.label.clone() } else if nako_agent.model.all_providers().find({ p => p.id == id }) is .Some(p) { p.label.clone() } else { id.clone() }
+    }) })
+}

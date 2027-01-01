@@ -115,6 +115,34 @@ pub fn owner_began(session: str) -> bool needs { sql.Db } fails { sql.Error } {
     false
 }
 
+/// Who the work in this chat is counted for, as in `Usage.person`: whoever began the chat, or the work that led to it.
+pub fn chat_person(session: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let seen: Vec<str> = []
+    let id = session.clone()
+    while id != "" && !seen.contains(id) {
+        seen.push(id.clone())
+        let row = nako_agent.db.get_session(id)? ?? return ""
+        if row.source == "cron" { return "cron" }
+        if row.source == "portal" && !is_owner_session(row) { return "portal:${row.account_id}" }
+        // Only the owner's own turns in Slack or Discord may start a thread, whoever else speaks in that chat.
+        if row.source != "portal" { return "owner" }
+        if read_task_origin(id)? is .Some(o) {
+            let asked = request_target(o, o.reply_to.starts_with("request:"))
+            if asked != "" && request_row(asked)? is .Some(r) {
+                let from = read_request_origin(r.origin)?
+                return if from.source == "portal" { "portal:${from.account}" } else { "${from.source}:${from.user}" }
+            }
+        }
+        let first = sql"SELECT sender_type, sender_id FROM messages WHERE session_id = $id AND role = 'user' ORDER BY id LIMIT 1".query_opt<FirstSender>()?
+        id = match row.parent_session_id { .Some(up) if up != "" => up.clone(), _ => match first {
+            .Some(f) if (f.sender_type ?? "") == "thread" => f.sender_id.clone() ?? "",
+            .Some(f) if (f.sender_type ?? "") == "cron" => return "cron",
+            _ => return "owner",
+        } }
+    }
+    ""
+}
+
 priv fn owner_context(c: Config, account: str, a: WorkAccounts, message: str) -> Option<nako_agent.tools.WorkContext> {
     let revisions = a.scope()
     if revisions == "" { return .None }

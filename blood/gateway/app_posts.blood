@@ -1,13 +1,18 @@
 /// Posts from apps the owner lists for a channel in `slack.app_posts`, such as Sentry's alerts. An app is not a person: its chat is keyed
-/// by its bot id, runs under nobody's permissions and has only the read-only tools listed for that channel.
+/// by its bot id, runs under nobody's permissions and has only the read-only tools listed for that channel. Where the owner allows it, it may also
+/// propose a draft PR.
 namespace nako_gateway
 
 /// The scope of an app's chat.
 pub const BOT_SCOPE: str = "bot"
 pub const THREAD_TOOL: str = "read_thread"
+pub const FIX_TOOL: str = "draft_fix"
+priv const FIX_ABOUT: str = "Open one draft PR with a small fix for what this thread is about. A separate author writes it from your description alone, in existing source files, and can't run code. Returns the PR link. One per thread. It is never merged or deployed from here."
+priv const FIX_SCHEMA: str = r#"{"type":"object","properties":{"fix":{"type":"string","minLength":20,"maxLength":4000,"description":"The cause, the files and lines, and the exact change to make. No customer data."}},"required":["fix"],"additionalProperties":false}"#
 
 /// What a channel's setting allows. `tools` are connected servers' tools by exact name. `ref` is the branch of `repo` its turns may read.
-pub struct AppPosts { pub bots: Vec<str>, pub tools: Vec<str>, pub repo: str, pub ref: str }
+/// `draft` is where they may propose a fix, as in `slack.draft_channels`, or null.
+pub struct AppPosts { pub bots: Vec<str>, pub tools: Vec<str>, pub repo: str, pub ref: str, pub draft: std.json.Value = std.json.Value.Null }
 
 pub struct BotChat { pub channel: str, pub thread: str, pub bot: str }
 
@@ -24,7 +29,7 @@ pub fn app_posts(c: Config, channel: str, bot: str) -> Option<AppPosts> {
     let bots = string_list(json_get(v, "bots")) ?? []
     if !bots.contains(bot) { return .None }
     let repo = json_get(v, "repo")
-    .Some(AppPosts { bots, tools: string_list(json_get(v, "tools")) ?? [], repo: json_text(repo, "path") ?? "", ref: json_text(repo, "ref") ?? "" })
+    .Some(AppPosts { bots, tools: string_list(json_get(v, "tools")) ?? [], repo: json_text(repo, "path") ?? "", ref: json_text(repo, "ref") ?? "", draft: json_get(v, "draft") })
 }
 
 /// Whether the app is still listed for its chat's channel.
@@ -99,7 +104,7 @@ priv fn app_plan(c: Config, ask: TurnAsk, who: Teammate, voice: str, secrets: Ve
     let app = app_posts(c, b.channel, b.bot) ?? fail gone
     if !ask.continues && (ask.row <= 0 || !is_slack_ask(ask, default_team(c) ?? "")) { fail Refused { why: "Missing verified message" } }
     let place: str = before(json_text(json_get(c.slack(), "channel_prompts"), b.channel) ?? "", OWNER_ONLY_MARK).clone()
-    let rules = join_filled([voice.clone(), slack_rules(c, [shared_notes(platform_notes(c, "slack")), place]), c.prompt("slack.app_post")], "\n\n")
+    let rules = join_filled([voice.clone(), slack_rules(c, [shared_notes(platform_notes(c, "slack")), place]), c.prompt("slack.app_post"), if app.draft.is_object() { c.prompt("slack.app_fix") } else { "" }], "\n\n")
     TurnPlan {
         owner: false, isolated: true, app: .Some(app), adds: [], disabled: COWORKER_DISABLED.split(" "), replaced: [], accounts: WorkAccounts.none(), account_id: .None, actor: "slack:${b.bot}",
         preset: .Some(team_preset(c, "slack") ?? fail gone), instructions: nako_agent.vault.redact(rules, secrets), layers: [], ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
@@ -111,7 +116,16 @@ priv fn app_tools(a: AppPosts, available: Vec<nako_agent.tools.ToolSpec>) -> Vec
     let out: Vec<nako_agent.tools.ToolSpec> = [t.clone() for t in available if t.source != "" && a.tools.contains(t.name)]
     out.push(nako_agent.tools.ToolSpec { name: THREAD_TOOL.clone(), description: "Read this Slack thread as it is now, with replies posted since you started.", schema: r#"{"type":"object","properties":{},"additionalProperties":false}"# })
     if a.repo != "" { out.push(nako_agent.tools.repo_spec()) }
+    if a.draft.is_object() { out.push(nako_agent.tools.ToolSpec { name: FIX_TOOL.clone(), description: FIX_ABOUT.clone(), schema: FIX_SCHEMA.clone() }) }
     out
+}
+
+/// Where an app's chat may propose a fix, by the settings now. Only for the workspace its event came from.
+priv fn app_draft(c: Config, chat: str, event: Option<ChatEvent>) -> Option<std.json.Value> {
+    let b = bot_chat(chat) ?? return .None
+    let a = app_posts(c, b.channel, b.bot) ?? return .None
+    let e = event ?? return .None
+    if json_text(a.draft, "team") == .Some(e.team.clone()) { .Some(a.draft.clone()) } else { .None }
 }
 
 /// The repository an app's chat may read, by the settings now.

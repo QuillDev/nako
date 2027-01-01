@@ -72,6 +72,7 @@ nako config set slack.app_posts '{"CEXAMPLE":{"bots":["BEXAMPLE"],"tools":["mcp_
 
 - Each new post, and each thread reply the app also sends to the channel, goes to the Slack judge with that channel's instructions. If the judge can't decide, the post is skipped. Answers go in the post's thread.
 - The turn belongs to the bot ID, not to a person. It has no owner, team or personal permissions or accounts, and no terminal, files or messaging. It can call only the connected tools in `tools`, by exact name, read its own thread and read the committed code of `repo` on `ref`. List only tools that read.
+- Add `draft`, with the same fields as a [draft channel](slack-and-github.md), to let it open one draft PR per thread for a small bug it confirmed. A separate author edits existing files under `roots`, can't run code and asks GitHub to skip CI. Nothing is merged or deployed.
 - Other bots, other channels and Nako's own posts stay ignored. Removing the bot ID stops running work and unsent answers.
 
 ## Share a thread

@@ -90,7 +90,7 @@ priv fn slack_rule() -> Rule {
     let profile: Rule = .Object { extra: .Refuse, fields: [must("team", pattern(TEAM)), must("permissions", .Trimmed { min: 1, max: 8000 })] }
     let repo: Rule = .Object { extra: .Refuse, fields: [must("path", pattern("/.+")), must("ref", pattern("origin/[A-Za-z0-9_][A-Za-z0-9_./-]*"))] }
     let app_channel: Rule = .Object { extra: .Refuse, fields: [
-        must("bots", list_of(pattern("B[A-Z0-9]+"), 1, NO_LIMIT)), opt("tools", list_of(pattern("mcp__[A-Za-z0-9_-]+"), 0, NO_LIMIT)), opt("repo", move repo),
+        must("bots", list_of(pattern("B[A-Z0-9]+"), 1, NO_LIMIT)), opt("tools", list_of(pattern("mcp__[A-Za-z0-9_-]+"), 0, NO_LIMIT)), opt("repo", move repo), opt("draft", draft_rule()),
     ] }
     let channel_model: Rule = .Object { extra: .Strip, fields: [must("provider", .Text), must("model", .Text), opt("effort", .Text), opt("speed", .Text)] }
     .Object { extra: .Keep, fields: [

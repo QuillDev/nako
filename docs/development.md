@@ -32,6 +32,10 @@ Read the [architecture](architecture.md) first. The [agent](../blood/agent/) cal
 
 Owner chats accept files up to 5 GiB each. Keep small files in the message form. For larger files, send consecutive pieces of at most 8 MiB to `POST /api/upload?size=<bytes>&at=<offset>`. Pass the returned ticket as `id` on later pieces and as the contents of a multipart `upload` part with the original filename. The server links a complete file into `attachments` on send. All server instances use the same private `attaching` folder. The next new upload clears abandoned files older than a day. Team uploads and preview limits are separate.
 
+### Pictures in chats
+
+A message names its pictures and never holds them. Pictures from tools, Slack, Discord and team uploads are saved in `chat-images/<thread>` under the home folder, and an owner's Portal upload stays in `attachments`. A worker reads them just before it calls the model. One whose file is gone is sent as "[This image is no longer saved.]". Deleting a chat deletes its `chat-images`. Messages from before this still hold their pictures in base64, and both kinds work.
+
 ### Context
 
 [Context search](../blood/gateway/context_search.blood) exposes `search_context` over local chats, cached documents and logged Slack, Discord and GitHub PR events within the reader's scope. For a new source, log eligible records through the shared event log, register the source and check that both text search and SQL return the original source link for an authorized reader.

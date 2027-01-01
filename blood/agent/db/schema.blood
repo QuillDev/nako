@@ -52,6 +52,8 @@ pub const SPOKEN_INDEX: str = r#"CREATE INDEX IF NOT EXISTS idx_messages_spoken 
 /// Who wrote in each chat, and the names people went by, for the Users page. Without them it reads every Slack and Discord message.
 pub const SENDER_INDEX: str = r#"CREATE INDEX IF NOT EXISTS idx_messages_senders ON messages(session_id, sender_type, sender_id) WHERE role = 'user'"#
 pub const NAME_INDEX: str = r#"CREATE INDEX IF NOT EXISTS idx_platform_events_names ON platform_events(platform, user_id, at, id, user_name, profile) WHERE kind = 'message'"#
+/// The channels and bots the Context page filters by. Without it each visit reads the whole log.
+pub const PLACE_INDEX: str = r#"CREATE INDEX IF NOT EXISTS idx_platform_events_places ON platform_events(platform, channel, kind, user_id, profile)"#
 
 /// Table, column and definition of each column added after the first release.
 pub const ADDED_COLUMNS: [(str, str, str); 16] = [

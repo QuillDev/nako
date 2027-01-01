@@ -152,6 +152,8 @@ pub struct Turn {
     /// How many code calls the running round has, and how many of them were handed out.
     code_calls: u64 = 0,
     code_sent: u64 = 0,
+    /// The chat's live rows as last read, so each step reads only what was saved since.
+    read: Vec<nako_agent.db.Message> = [],
     pub trace: TurnTrace = TurnTrace {},
     pub saved: Saved = Saved {},
 }
@@ -225,10 +227,22 @@ pub fn Turn.start(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Er
     begin_round(mut t)?
 }
 
+priv fn live_rows(mut t: Turn) -> Vec<nako_agent.db.Message> needs { TurnStore } fails { sql.Error } {
+    let last: i64 = if t.read.len() > 0 { t.read[t.read.len() - 1].id } else { 0 }
+    t.read.append_move(TurnStore.rows_after(t.saved, t.options.session, last)?)
+    t.read.clone()
+}
+
+/// Puts a summary in place of older rows.
+priv fn compact_rows(mut t: Turn, plan: Plan, summary: str) needs { TurnStore } fails { sql.Error } {
+    TurnStore.compact(mut t.saved, t.options.session, plan, summary)?
+    t.read = []
+}
+
 priv fn save_context(mut t: Turn, with_note: bool) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let o = t.options.clone()
     let layers = [l.clone() for l in o.layers if nako_agent.text.trim(l.text) != ""]
-    let rows = if layers.len() > 0 { TurnStore.rows(t.saved, o.session, true)? } else { [] }
+    let rows = if layers.len() > 0 { live_rows(mut t)? } else { [] }
     for l in layers {
         let id = "$CONTEXT_SENDER:${l.key}"
         let wrapped = wrap_context(nako_agent.text.trim(l.text))
@@ -270,7 +284,7 @@ priv fn start_compaction(mut t: Turn, forced_by: Option<nako_agent.model.ModelEr
     if t.options.compaction.off || t.routes.len() == 0 || (forced_by.is_none() && t.routes[0].compacts_itself()) { return false }
     t.trace.round = t.trace.earlier + t.rounds
     t.trace.compaction = open_span(t.trace, "check compaction")
-    let rows = TurnStore.rows(t.saved, t.options.session, true)?
+    let rows = live_rows(mut t)?
     let window = t.options.compaction.context_window ?? t.routes[0].context_window
     let options = t.options.compaction.clone()
     if forced_by is .Some(e) && e.limit_bytes > 0 { window = std.num.min(window, (e.limit_bytes / 4).to_i64()); options.keep = 0.0 }
@@ -301,7 +315,7 @@ priv fn queue(mut t: Turn, work: Work) {
 
 priv fn ask(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let loading = open_span(t.trace, "load history")
-    let rows = TurnStore.rows(t.saved, t.options.session, true)?
+    let rows = live_rows(mut t)?
     t.sent_through = if rows.len() > 0 { rows[rows.len() - 1].id } else { 0 }
     t.heard = Heard {}
     t.answered = .None
@@ -490,7 +504,7 @@ priv fn summary_ended(mut t: Turn, plan: Plan, forced_by: Option<nako_agent.mode
     end_compaction(mut t.trace)
     let summary = nako_agent.text.trim(t.heard.text)
     if !failed && summary != "" {
-        TurnStore.compact(mut t.saved, t.options.session, plan, summary)?
+        compact_rows(mut t, plan, summary)?
         t.measured = 0
         TurnStore.drop_key(mut t.saved, measured_key(t.options.session))?
         t.trace.spans.push(TraceSpan { name: "compacted", round: t.trace.round, start: trace_ms(t.trace), ms: 0.0, attrs: .Some(attr_object([("tokensBefore", nako_agent.tools.int(plan.before)), ("forced", nako_agent.tools.yes_no(forced_by.is_some()))])) })

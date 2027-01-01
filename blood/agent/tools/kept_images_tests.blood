@@ -1,0 +1,6 @@
+namespace nako_agent.tools
+
+test "a message can only name a chat's own picture or an attachment" {
+    for file in ["chat-images/20270101_211835_60620ef8/ab12.png", "attachments/0a1b2c3d-photo of a cat.png"] { assert is_image_name(file) }
+    for file in ["", "/etc/passwd", ".env", "attachments", "attachments/", "attachments/../.env", "attachments/slack/one.png", "chat-images/../attachments/one.png", "chat-images/one/../../.env", "chat-images//one.png", "images/one.png"] { assert !is_image_name(file) }
+}

@@ -14,7 +14,7 @@ pub service HostTools {
     fn desktop(name: str, ctx: ToolContext) -> DesktopClaim;
     fn let_go(move hold: DesktopHold);
     /// The sender's own login for one use, read after checking that their turn may still go on. Slow, like `call`.
-    fn login(_service: str, _ctx: ToolContext) -> Option<HeldLogin> { .None }
+    fn login(_service: str, _revision: str, _ctx: ToolContext) -> Option<HeldLogin> { .None }
     /// The secrets the sender saved for themselves, read after the same check. Slow, like `call`.
     fn own_secrets(_ctx: ToolContext) -> Vec<nako_agent.vault.Secret> { [] }
     /// The tools of the sender's own ERP login. Asks the ERP once a turn, so it is slow.

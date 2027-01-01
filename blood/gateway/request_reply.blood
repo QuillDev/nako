@@ -12,7 +12,7 @@ priv fn reply_rules(voice: str, secrets: Vec<nako_agent.vault.Secret>, c: Config
     if own_login(a.github) { own.push("github") }
     if own_login(a.erp) { own.push("erp") }
     let slack = source == "slack"
-    let services = service_words(c, a, .None)
+    let services = service_words(c, a, [], "")
     let work = join_filled([if services.len() > 0 { services } else { c.prompt("team.tools") }, c.prompt("team.deliverables"), uploads.clone()], "\n")
     let place: str = before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()
     let team = join_filled([

@@ -1,0 +1,28 @@
+/// How several accounts of one service are read and named.
+namespace nako_gateway
+
+test "accounts connected later are read after the first, and a turn notices when they change" {
+    provide { AccessRows.Memory } {
+        let data = test_access()
+        let (one, two) = ("3b589d2d-d601-4d78-a48b-1a07af6750b6", "3b589d2d-d601-4d78-a48b-1a07af6750b7")
+        data.values.insert("portal:work:ann:github", one.clone())
+        let before = accounts_from(data, "ann")?
+        assert before.more_github.len() == 0
+        data.values.insert("portal:work:ann:github:more", two.clone())
+        let after = accounts_from(data, "ann")?
+        assert after.github == Option<str>.Some(one.clone()) && after.more_github == [two.clone()] && after.scope() != before.scope()
+        data.values.insert("portal:work:ann:github:more", "$two,nonsense")
+        let broken: Option<WorkAccounts> = try accounts_from(data, "ann")
+        assert broken is .None
+    }
+}
+
+test "a private Google chat stays with the account it was opened with" {
+    assert google_chat_revision("google-private-b-123", ["a", "b"]) == Option<str>.Some("b")
+    assert google_chat_revision("google-private-c-123", ["a", "b"]) is .None
+}
+
+test "a chat is told the number of each GitHub account after the default" {
+    let words = more_github_words(read_config(TEST_CONFIG)?, ["@ann", "@ann-work", "@ann-oss"])
+    assert words.contains("@ann is the default") && words.contains("@ann-work is number 2, @ann-oss is number 3")
+}

@@ -118,13 +118,14 @@ priv fn hide_secrets(home: str, text: str) -> str needs { std.sys.Fs, std.sys.Cl
     nako_agent.vault.redact(text, nako_agent.vault.read_secrets(home) ?? fail Refused { why: "The vault can't be read" })
 }
 
-/// `google` names the connected account when it could be read.
-priv fn service_words(c: Config, a: WorkAccounts, google: Option<GoogleAccount>) -> str {
+/// `google` has the connected accounts that could be read, and `github` is from `github_words`.
+priv fn service_words(c: Config, a: WorkAccounts, google: Vec<GoogleAccount>, github: str) -> str {
     if a.scope().len() == 0 { return "" }
     let out: Vec<str> = [c.prompt("accounts.tools")]
     if a.github is .Some(_) { out.push(c.prompt("accounts.github")) }
+    if github != "" { out.push(github.clone()) }
     if a.erp is .Some(_) { out.push(c.prompt("accounts.service", [("service", "erp")])) }
-    if own_login(a.google) { out.push(match google { .Some(g) => c.prompt("accounts.google_tools", [("account", describe_google(g)), ("label", g.label.clone())]), .None => c.prompt("accounts.google_expired") }) }
+    if own_login(a.google) { let (detail, label) = name_google(google); out.push(if google.len() > 0 { c.prompt("accounts.google_tools", [("account", detail), ("label", label)]) } else { c.prompt("accounts.google_expired") }) }
     if a.secrets is .Some(_) { out.push(c.prompt("accounts.secrets")) }
     for name in ["github", "erp"] {
         let revision = if name == "github" { a.github.clone() } else { a.erp.clone() }
@@ -135,13 +136,13 @@ priv fn service_words(c: Config, a: WorkAccounts, google: Option<GoogleAccount>)
 }
 
 /// What the sender's own logins change about the rules, for the context.
-priv fn own_words(c: Config, a: WorkAccounts, google: Option<GoogleAccount>) -> str {
+priv fn own_words(c: Config, a: WorkAccounts, google: Vec<GoogleAccount>) -> str {
     let own: Vec<str> = []
     if own_login(a.github) { own.push("github") }
     if own_login(a.erp) { own.push("erp") }
     let detail: str = "their connected Google account"
     let label: str = "<email>"
-    if google is .Some(g) { detail = describe_google(g); label = g.label.clone() }
+    if google.len() > 0 { let named = name_google(google); detail = named.0.clone(); label = named.1.clone() }
     join_filled([
         if own.len() > 0 { c.prompt("accounts.exception", [("services", std.text.join(own, ", "))]) } else { "" },
         if own_login(a.google) { c.prompt("accounts.google", [("account", detail), ("label", label)]) } else { "" },
@@ -204,7 +205,7 @@ priv fn slack_rules(c: Config, notes: Vec<str>) -> str {
 }
 
 /// Who is speaking, where, and what the owner lets them do.
-priv fn sender_context(c: Config, p: Profile, a: WorkAccounts, google: Option<GoogleAccount>, user: str, channel: str, source: str, dm: bool, shared: bool, manager: bool) -> str {
+priv fn sender_context(c: Config, p: Profile, a: WorkAccounts, google: Vec<GoogleAccount>, github: str, user: str, channel: str, source: str, dm: bool, shared: bool, manager: bool) -> str {
     join_filled([
         person_head(c, user, shared),
         identity_line(c, p, source, user, channel, dm),
@@ -213,7 +214,7 @@ priv fn sender_context(c: Config, p: Profile, a: WorkAccounts, google: Option<Go
         context_line(c, p),
         untrusted_line(c, "person.follow_request"),
         own_words(c, a, google),
-        service_words(c, a, google),
+        service_words(c, a, google, github),
     ], "\n\n")
 }
 
@@ -285,12 +286,13 @@ priv fn is_discord_ask(ask: TurnAsk, dm: bool) -> bool {
 priv fn team_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
     let drafts = draft_access(c, ask, who)? is .Some(_)
     if who.draft_only { return draft_only_plan(c, home, ask, who)? }
-    let google = google_account(home, who.account_id, who.accounts ?? WorkAccounts.none())?
+    let google = google_accounts(home, who.account_id, who.accounts ?? WorkAccounts.none())?
+    let github = github_words(c, home, who.account_id, who.accounts ?? WorkAccounts.none())?
     let secrets = nako_agent.vault.read_secrets(home) ?? fail Refused { why: "The vault can't be read" }
-    provide { AccessRows.Db } { team_plan_from(AccessData {}, c, ask, who, drafts, shared_voice(c, home), google, secrets)? }
+    provide { AccessRows.Db } { team_plan_from(AccessData {}, c, ask, who, drafts, shared_voice(c, home), google, github, secrets)? }
 }
 
-priv fn team_plan_from(data: AccessData, c: Config, ask: TurnAsk, who: Teammate, drafts: bool, voice: str, google: Option<GoogleAccount>, secrets: Vec<nako_agent.vault.Secret>) -> TurnPlan needs { AccessRows } fails { sql.Error, Refused } {
+priv fn team_plan_from(data: AccessData, c: Config, ask: TurnAsk, who: Teammate, drafts: bool, voice: str, google: Vec<GoogleAccount>, github: str, secrets: Vec<nako_agent.vault.Secret>) -> TurnPlan needs { AccessRows } fails { sql.Error, Refused } {
     let source: str = ask.session.source.clone()
     let p = who.profile ?? fail Refused { why: "Workspace unavailable" }
     if !who.team_workspace { fail Refused { why: "Workspace unavailable" } }
@@ -318,7 +320,7 @@ priv fn team_plan_from(data: AccessData, c: Config, ask: TurnAsk, who: Teammate,
         owner: false, drafts, links, note: if drafts { answered_note(c, ask) } else { "" }, adds, disabled, replaced: replaced_sources(c, a), accounts: a.clone(), account_id: who.account_id.clone(), actor,
         preset: team_preset(c, source), instructions: nako_agent.vault.redact(workspace_rules(c, voice), secrets), layers: [
             nako_agent.turn.ContextLayer { key: "place", text: if source == "slack" { nako_agent.vault.redact(slack_rules(c, [shared_notes(platform_notes(c, "slack")), before(json_text(json_get(c.slack(), "channel_prompts"), channel) ?? "", OWNER_ONLY_MARK).clone()]), secrets) } else if source == "drive" { nako_agent.vault.redact(drive_rules(c), secrets) } else { "" } },
-            nako_agent.turn.ContextLayer { key: "person:$user", text: nako_agent.vault.redact(join_filled([sender_context(c, p, a, google, user, channel, source, if source == "slack" { channel.starts_with("D") } else { who.scope == "dm" }, is_shared_key(source, chat), manager), if drafts { c.prompt("draft.guidance") } else { "" }], "\n\n"), secrets) },
+            nako_agent.turn.ContextLayer { key: "person:$user", text: nako_agent.vault.redact(join_filled([sender_context(c, p, a, google, github, user, channel, source, if source == "slack" { channel.starts_with("D") } else { who.scope == "dm" }, is_shared_key(source, chat), manager), if drafts { c.prompt("draft.guidance") } else { "" }], "\n\n"), secrets) },
         ],
         ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
     }

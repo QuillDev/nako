@@ -6,24 +6,58 @@ pub struct GoogleAccount { pub label: str, pub products: Vec<str>, pub write: bo
 
 priv const ERP_CHANGE_NS: u64 = 30_000_000_000
 
-/// Read from disk only. A message that needs no Google must never renew its login.
-priv fn google_account(home: str, account: Option<str>, a: WorkAccounts) -> Option<GoogleAccount> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    let .Some(id) = account else { return .None }
-    let .Some(revision) = a.google else { return .None }
-    if !own_login(a.google) || !is_member(id)? { return .None }
-    let generation = nako_agent.db.get_kv("portal:credential-generation:$id")? ?? "initial"
+/// What a connected account's login says. Read from disk only: a message that needs no login must never renew one.
+priv fn connected_login(home: str, account: str, service: str, revision: str) -> Option<std.json.Value> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !is_member(account)? { return .None }
+    let generation = nako_agent.db.get_kv("portal:credential-generation:$account")? ?? "initial"
     if generation != "initial" && !is_uuid_v4(generation) { return .None }
-    let raw = (nako_agent.vault.read_secret("$home/member-providers/${sha256_hex(id)}/$generation/work", "google_${revision.replace("-", "")}") ?? return .None) ?? return .None
-    let login = std.json.Value.parse(raw) ?? return .None
+    let raw = (nako_agent.vault.read_secret("$home/member-providers/${sha256_hex(account)}/$generation/work", "${service}_${revision.replace("-", "")}") ?? return .None) ?? return .None
+    .Some(std.json.Value.parse(raw) ?? return .None)
+}
+
+priv fn google_account(home: str, account: str, revision: str) -> Option<GoogleAccount> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let login = connected_login(home, account, "google", revision)? ?? return .None
     let grant = json_get(login, "google")
     let label = json_text(login, "label") ?? ""
     if label == "" || !grant.is_object() { return .None }
     .Some(GoogleAccount { label, products: string_list(json_get(grant, "products")) ?? return .None, write: json_flag(grant, "write") })
 }
 
+/// The Google accounts that could be read.
+priv fn google_accounts(home: str, account: Option<str>, a: WorkAccounts) -> Vec<GoogleAccount> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let out: Vec<GoogleAccount> = []
+    let .Some(id) = account else { return out }
+    if !own_login(a.google) { return out }
+    for revision in with_more(a.google ?? "", a.more_google) { if google_account(home, id, revision)? is .Some(g) { out.push(g) } }
+    out
+}
+
+/// What a chat is told about the GitHub accounts after the first, which commands use only when told to. "" without any.
+priv fn github_words(c: Config, home: str, account: Option<str>, a: WorkAccounts) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Some(id) = account else { return "" }
+    if a.more_github.len() == 0 { return "" }
+    let names: Vec<str> = []
+    for revision in with_more(a.github ?? "", a.more_github) {
+        let label = match connected_login(home, id, "github", revision)? { .Some(login) => json_text(login, "label") ?? "", .None => "" }
+        names.push(if label == "" { "an expired account" } else { label })
+    }
+    more_github_words(c, names)
+}
+
+/// `names` has the default account first. The others are numbered from 2, as their variables are.
+priv fn more_github_words(c: Config, names: Vec<str>) -> str {
+    let others = ["${names[i]} is number ${i + 1}" for i in 1..names.len()]
+    c.prompt("accounts.more_github", [("account", names[0].clone()), ("others", std.text.join(others, ", "))])
+}
+
 priv fn describe_google(g: GoogleAccount) -> str {
     let access = ["$p ${if g.write && p != "gmail" { "read and write" } else { "read-only" }}" for p in g.products]
     "${g.label} (${std.text.join(access, ", ")})"
+}
+
+/// How several accounts are named, and what follows --account.
+priv fn name_google(all: Vec<GoogleAccount>) -> (str, str) {
+    (std.text.join([describe_google(g) for g in all], " and "), if all.len() == 1 { all[0].label.clone() } else { "<email>" })
 }
 
 /// Names the ERP's tools as its shared connection would.
@@ -43,7 +77,7 @@ pub fn work_context(c: Config, p: TurnPlan, sent: SentMessage) -> Option<nako_ag
     if p.owner || revisions == "" || is_machine_chat(s.chat_id ?? "") { return .None }
     let own = nako_agent.tools.WorkContext { account: p.account_id.clone() ?? "", scope: sha256_hex("${p.actor}:$revisions"), revisions, erp: p.accounts.erp.clone() ?? "", erp_prefix: erp_prefix(c), erp_name: erp_name(c), actor: p.actor.clone(), event: human_event(p, sent) }
     // A guest runs nothing on this machine, so only the ERP's tools use a login.
-    if !is_guest_plan(p) { own.github = p.accounts.github.clone() ?? ""; own.google = p.accounts.google.clone() ?? ""; own.secrets = p.accounts.secrets is .Some(_) }
+    if !is_guest_plan(p) { own.github = p.accounts.github.clone() ?? ""; own.google = p.accounts.google.clone() ?? ""; own.more_github = p.accounts.more_github.clone(); own.more_google = p.accounts.more_google.clone(); own.secrets = p.accounts.secrets is .Some(_) }
     .Some(own)
 }
 
@@ -58,7 +92,7 @@ pub fn owner_work(c: Config, home: str, message: str) -> Option<OwnerWork> needs
     let account = nako_agent.db.get_kv(OWNER_ACCOUNT)? ?? return .None
     let a = work_accounts(account)?
     let work = owner_context(c, account, a, message) ?? return .None
-    .Some(OwnerWork { work, words: owner_words(c, a, google_account(home, .Some(account), a)?) })
+    .Some(OwnerWork { work, words: owner_words(c, a, google_accounts(home, .Some(account.clone()), a)?, github_words(c, home, .Some(account), a)?) })
 }
 
 /// Whether the owner began this chat, or the work that led to it. A thread that Slack, Discord or a schedule started uses Nako's accounts.
@@ -87,7 +121,7 @@ priv fn owner_context(c: Config, account: str, a: WorkAccounts, message: str) ->
     let actor = "portal:$account"
     // The ERP's tools get names of their own, so the shared ones stay.
     .Some(nako_agent.tools.WorkContext {
-        account: account.clone(), scope: sha256_hex("$actor:$revisions"), revisions, github: a.github.clone() ?? "", erp: if erp_on(c.root) { a.erp.clone() ?? "" } else { "" }, google: a.google.clone() ?? "", secrets: a.secrets is .Some(_),
+        account: account.clone(), scope: sha256_hex("$actor:$revisions"), revisions, github: a.github.clone() ?? "", erp: if erp_on(c.root) { a.erp.clone() ?? "" } else { "" }, google: a.google.clone() ?? "", more_github: a.more_github.clone(), more_google: a.more_google.clone(), secrets: a.secrets is .Some(_),
         erp_prefix: "mcp__my_erp__", erp_name: "my_erp", event: owner_event(account, message), actor, beside: true,
     })
 }
@@ -95,11 +129,12 @@ priv fn owner_context(c: Config, account: str, a: WorkAccounts, message: str) ->
 /// Names the owner's message for a change that may only be made once.
 pub fn owner_event(account: str, message: str) -> str { json_strings(["portal:$account", message.clone()]).encode() }
 
-priv fn owner_words(c: Config, a: WorkAccounts, google: Option<GoogleAccount>) -> str {
+priv fn owner_words(c: Config, a: WorkAccounts, google: Vec<GoogleAccount>, github: str) -> str {
     let out: Vec<str> = [c.prompt("accounts.owner")]
     if own_login(a.github) { out.push(c.prompt("accounts.owner_github")) }
+    if github != "" { out.push(github.clone()) }
     if own_login(a.erp) && erp_on(c.root) { out.push(c.prompt("accounts.owner_erp")) }
-    if google is .Some(g) { out.push(c.prompt("accounts.owner_google", [("account", describe_google(g)), ("label", g.label.clone())])) }
+    for g in google { out.push(c.prompt("accounts.owner_google", [("account", describe_google(g)), ("label", g.label.clone())])) }
     if a.secrets is .Some(_) { out.push(c.prompt("accounts.secrets")) }
     std.text.join(out, "\n")
 }
@@ -127,15 +162,20 @@ pub fn guest_erp_specs(c: Config, p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec>
 
 pub fn is_google_chat(chat: str) -> bool { chat.starts_with("google-private-") }
 
-/// Whether a private Google chat still belongs to the Google login it was opened with. A chat never moves to a newer one.
+/// The Google login a private Google chat was opened with, while it is still connected. A chat never moves to another one.
+pub fn google_chat_revision(chat: str, connected: Vec<str>) -> Option<str> {
+    for r in connected { if chat.starts_with("google-private-$r-") { return .Some(r.clone()) } }
+    .None
+}
+
 pub fn google_chat_open(s: nako_agent.db.Session) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    let .Some(revision) = work_revision(s.account_id, "google")? else { return false }
-    (s.chat_id ?? "").starts_with("google-private-$revision-")
+    google_chat_revision(s.chat_id ?? "", work_revisions(s.account_id, "google")?) is .Some(_)
 }
 
 /// The same, with a login still saved. Whether Google takes it is only known once a message is sent.
 pub fn google_chat_active(home: str, s: nako_agent.db.Session) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
-    google_chat_open(s)? && google_account(home, .Some(s.account_id.clone()), work_accounts(s.account_id)?)? is .Some(_)
+    let .Some(revision) = google_chat_revision(s.chat_id ?? "", work_revisions(s.account_id, "google")?) else { return false }
+    google_account(home, s.account_id, revision)? is .Some(_)
 }
 
 // The database thread

@@ -1,6 +1,6 @@
 /// A member's connected accounts: GitHub, the ERP and Google. Ported from `workRoutes` in portal/server/routes/services.ts and agent/src/providers/work.ts.
 /// Workers talk to the services. The database thread keeps the attempts, checks who may finish one, and makes the change that counts:
-/// the revision at `portal:work:<account>:<service>`. The login itself is in the member's vault, named after that revision.
+/// the revision at `portal:work:<account>:<service>`, and at `:more` after it those of the accounts connected later. Each login is in the member's vault, named after its revision.
 namespace nako_server
 
 priv const WORK_SECONDS: f64 = 600.0
@@ -12,8 +12,9 @@ priv const WORK_FAILED: str = "/?services=failed"
 priv struct WorkBrowser { login: str, nonce: str, state: str, client_id: str, verifier: str }
 
 /// One attempt to connect or disconnect. `home` and `previous` are what the account had when it started.
+/// `target` is the connected account it is about, or "" for another one.
 priv struct WorkFlow {
-    id: u64, service: str, account: str, home: str, previous: Option<str>, login: str, expires: f64,
+    id: u64, service: str, account: str, home: str, previous: Vec<str>, target: str, login: str, expires: f64,
     launch: str = "", products: Vec<str> = [], browser: Option<WorkBrowser> = .None,
 }
 
@@ -21,12 +22,12 @@ priv struct WorkTicket { account: str, proof: Proof }
 
 /// What a worker asks the database thread. `Leave` and `Return` are the two visits of a sign-in's browser.
 priv enum WorkStep {
-    Begin { ticket: WorkTicket, service: str, products: Vec<str>, launch: bool },
+    Begin { ticket: WorkTicket, service: str, target: Option<str>, products: Vec<str>, launch: bool },
     Leave { service: str, launch: str, cookie: Option<str> },
     Page { flow: WorkFlow, browser: WorkBrowser },
     Return { service: str, state: str, nonce: str, cookie: Option<str> },
-    /// `next` is "" when no revision is left.
-    Commit { flow: WorkFlow, next: str },
+    /// `next` has every revision after the change.
+    Commit { flow: WorkFlow, next: Vec<str> },
     Chat { ticket: WorkTicket, home: str, revision: str },
 }
 
@@ -49,20 +50,25 @@ priv struct WorkStatus {
     @std.Json(omit_empty: true) site: Option<str> = .None,
 }
 
+/// `more` has the accounts after the first of each service, apart because older clients expect one of each.
 @derive(std.Json)
-priv struct WorkList { services: Vec<WorkStatus> }
+priv struct WorkList { services: Vec<WorkStatus>, more: Vec<WorkStatus> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct SelectService { service: str, products: Option<Vec<str>> }
+/// `revision` picks a connected account, and "" adds one. Older clients leave it out and mean the first.
+priv struct SelectService { service: str, products: Option<Vec<str>>, revision: Option<str> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct GoogleAccess { products: Vec<str> }
+priv struct GoogleAccess { products: Vec<str>, revision: Option<str> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct GithubToken { token: str }
+priv struct GithubToken { token: str, revision: Option<str> }
+
+@derive(std.Json)
+priv struct GoogleChatStart { revision: Option<str> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
@@ -120,14 +126,25 @@ priv fn flow_holds(realm: std.sync.Shared<std.sync.Mutex<Realm>>, f: WorkFlow) -
     match now.browser { .Some(b) => logged_in(b.login, f.account)?, .None => true }
 }
 
-/// Whether the account still has the access, the home and the login it had.
-priv fn is_unchanged(root: str, account: str, service: str, home: str, revision: Option<str>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+/// Whether the account still has the access, the home and the logins it had.
+priv fn is_unchanged(root: str, account: str, service: str, home: str, revisions: Vec<str>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
     if !nako_gateway.is_member(account)? || member_home(root, account)? != home { return false }
-    saved_revision(account, service)? == revision
+    saved_revisions(account, service)? == revisions
 }
 
-priv fn saved_revision(account: str, service: str) -> Option<str> needs { sql.Db } fails { sql.Error, Refused } {
-    try { nako_gateway.work_revision(account, service)? } catch { nako_gateway.Refused { .. } => fail work_broke(), err => fail err }
+priv fn saved_revisions(account: str, service: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    try { nako_gateway.work_revisions(account, service)? } catch { nako_gateway.Refused { .. } => fail work_broke(), err => fail err }
+}
+
+/// The revisions once `added` has the place of the first of `gone`, or the last place when none go. "" adds nothing.
+priv fn next_revisions(before: Vec<str>, gone: Vec<str>, added: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let placed = added == ""
+    for r in before {
+        if !gone.contains(r) { out.push(r.clone()) } else if !placed { out.push(added.clone()); placed = true }
+    }
+    if !placed { out.push(added.clone()) }
+    out
 }
 
 priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: WorkStep, site: Site, token: str) -> WorkTold
@@ -135,12 +152,15 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
 {
     let failed = WorkTold.Go { place: WORK_FAILED.clone() }
     match step {
-        .Begin { ticket, service, products, launch } => {
+        .Begin { ticket, service, target, products, launch } => {
             still_member(ticket, token)?
             let now = nako_agent.db.now()
+            let previous = saved_revisions(ticket.account, service)?
+            let chosen: str = match target { .Some(r) => r.clone(), .None => if previous.len() > 0 { previous[0].clone() } else { "" } }
+            if chosen != "" && !previous.contains(chosen) { fail work_broke() }
             let flow = WorkFlow {
                 id: realm.with_mutex { mut r => r.work.number() }, service: service.clone(), account: ticket.account.clone(), home: member_home(site.home, ticket.account)?,
-                previous: saved_revision(ticket.account, service)?, login: ticket.proof.login.clone(), expires: now + WORK_SECONDS,
+                previous, target: chosen, login: ticket.proof.login.clone(), expires: now + WORK_SECONDS,
                 launch: if launch { new_uuid()? } else { "" }, products: products.clone(),
             }
             // A newer attempt cancels even one whose code is being exchanged.
@@ -185,7 +205,9 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
             sql.tx_write { mut tx =>
                 provide { sql.InTx(tx.id()) } {
                     if !is_unchanged(site.home, flow.account, flow.service, flow.home, flow.previous)? { fail work_broke() }
-                    if next != "" { nako_agent.db.set_kv("portal:work:${flow.account}:${flow.service}", next)? } else if flow.previous is .Some(_) { nako_agent.db.delete_kv("portal:work:${flow.account}:${flow.service}")? }
+                    let key = "portal:work:${flow.account}:${flow.service}"
+                    if next.len() > 0 { nako_agent.db.set_kv(key, next[0])? } else { nako_agent.db.delete_kv(key)? }
+                    if next.len() > 1 { nako_agent.db.set_kv("$key:more", std.text.join(next[1..].to_vec(), ","))? } else { nako_agent.db.delete_kv("$key:more")? }
                 }
             }?
             .Done
@@ -193,7 +215,7 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
         .Chat { ticket, home, revision } => {
             still_member(ticket, token)?
             if !Gateway.online() { fail offline() }
-            if !is_unchanged(site.home, ticket.account, "google", home, .Some(revision.clone()))? { fail refuse("Connect Google first") }
+            if !nako_gateway.is_member(ticket.account)? || member_home(site.home, ticket.account)? != home || !saved_revisions(ticket.account, "google")?.contains(revision) { fail refuse("Connect Google first") }
             let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("google-private-$revision-${new_uuid()?}"), user_id: .Some("member"), account_id: ticket.account.clone(), title: .Some("Private Google chat") })?
             changed(realm)
             .Chat { session: row.id.clone() }
@@ -270,7 +292,7 @@ priv fn write_work(home: str, service: str, revision: str, login: Option<WorkLog
 
 /// What the shared database says now, read on a connection of its own.
 /// `vaults` are where a secret the person names is looked for, in order. The owner may name one of the system's.
-priv struct WorkState { owner: bool, vaults: Vec<str>, member: bool, home: str, revision: Option<str>, config: std.json.Value }
+priv struct WorkState { owner: bool, vaults: Vec<str>, member: bool, home: str, revisions: Vec<str>, config: std.json.Value }
 
 priv fn work_state(site: Site, account: str, service: str) -> WorkState needs { nako_sqlite.C } fails { ServiceDown } {
     try {
@@ -279,12 +301,12 @@ priv fn work_state(site: Site, account: str, service: str) -> WorkState needs { 
             let home = member_home(site.home, account)?
             let vaults: Vec<str> = [own_vault(home)]
             if owner { vaults.push(site.home.clone()) }
-            WorkState { owner, vaults, member: nako_gateway.is_member(account)?, home, revision: saved_revision(account, service)?, config: model_config()? }
+            WorkState { owner, vaults, member: nako_gateway.is_member(account)?, home, revisions: saved_revisions(account, service)?, config: model_config()? }
         }
     } catch { _ => fail ServiceDown {} }
 }
 
-priv fn WorkState.is(s: WorkState, home: str, revision: Option<str>) -> bool { s.member && s.home == home && s.revision == revision }
+priv fn WorkState.holds(s: WorkState, home: str, revision: str) -> bool { s.member && s.home == home && s.revisions.contains(revision) }
 
 /// The Google app the owner set up. With `back`, it must allow that address too.
 priv fn google_client(site: Site, config: std.json.Value, back: str) -> GoogleClient needs { std.sys.Fs, std.sys.Clock } fails { LoginRefused } {
@@ -347,8 +369,7 @@ priv fn held_login(site: Site, account: str, service: str, revision: str) -> Wor
 {
     let state = work_state(site, account, service)?
     let home = state.home.clone()
-    let mine: Option<str> = .Some(revision.clone())
-    if !state.is(home, mine) { fail LoginRefused {} }
+    if !state.holds(home, revision) { fail LoginRefused {} }
     if service == "erp" { check_erp(state.config)? }
     let login = read_work(home, service, revision)? ?? fail LoginRefused {}
     let client: Option<GoogleClient> = .None
@@ -366,13 +387,13 @@ priv fn held_login(site: Site, account: str, service: str, revision: str) -> Wor
     let next = try { renew_work(site, state.vaults, service, login, client, state.config)? } catch {
         LoginRefused {} => {
             // One with named secrets stays, so correcting those is enough to sign in again.
-            if login.secrets is .None && work_state(site, account, service)?.is(home, mine) { write_work(home, service, revision, .None)? }
+            if login.secrets is .None && work_state(site, account, service)?.holds(home, revision) { write_work(home, service, revision, .None)? }
             fail LoginRefused {}
         }
         ServiceDown {} => fail ServiceDown {},
     }
     let still = work_state(site, account, service)?
-    if !still.is(home, mine) { fail LoginRefused {} }
+    if !still.holds(home, revision) { fail LoginRefused {} }
     let dead = match next.expires { .Some(at) => at <= work_now(), .None => false }
     // Named secrets may hold another application by now.
     if (next.id != login.id && login.secrets is .None) || dead { write_work(home, service, revision, .None)?; fail LoginRefused {} }
@@ -381,42 +402,64 @@ priv fn held_login(site: Site, account: str, service: str, revision: str) -> Wor
     next
 }
 
-priv fn work_status(site: Site, account: str, service: str) -> WorkStatus
+/// Every account of one service, or one line that says there is none.
+priv fn work_statuses(site: Site, account: str, service: str) -> Vec<WorkStatus>
     needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
 {
-    try {
-        let revision = work_state(site, account, service)?.revision ?? return WorkStatus { service: service.clone(), status: "shared" }
-        let login = active_login(site, account, service, revision)?
-        let shown = WorkStatus { service: service.clone(), status: "connected", label: .Some(login.label.clone()) }
-        match login.google {
-            .Some(g) => { shown.revision = .Some(revision); shown.products = .Some(g.products.clone()); shown.write = g.write; shown.regular = .Some(g.disclosure == Option<i64>.Some(2)) }
-            .None => shown.application = .Some(login.application.is_some()),
-        }
-        shown
-    } catch { _ => WorkStatus { service: service.clone(), status: "reconnect" } }
+    let state = work_state(site, account, service) ?? return [WorkStatus { service: service.clone(), status: "reconnect" }]
+    if state.revisions.len() == 0 { return [WorkStatus { service: service.clone(), status: "shared" }] }
+    [work_status(site, account, service, r) for r in state.revisions]
 }
 
-/// Makes `login` the account's login, or none. The new one is saved before the revision names it, and the old one goes after.
+priv fn work_status(site: Site, account: str, service: str, revision: str) -> WorkStatus
+    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+{
+    let shown = WorkStatus { service: service.clone(), status: "reconnect", revision: .Some(revision.clone()) }
+    let login = active_login(site, account, service, revision) ?? return shown
+    shown.status = "connected"
+    shown.label = .Some(login.label.clone())
+    match login.google {
+        .Some(g) => { shown.products = .Some(g.products.clone()); shown.write = g.write; shown.regular = .Some(g.disclosure == Option<i64>.Some(2)) }
+        .None => shown.application = .Some(login.application.is_some()),
+    }
+    shown
+}
+
+/// Which connected accounts a new login takes the place of: the same account's, and the chosen one when its login is gone. The ERP only ever has one.
+priv fn replaced_by(flow: WorkFlow, login: WorkLogin) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    if flow.service == "erp" { return flow.previous.clone() }
+    let gone: Vec<str> = []
+    for r in flow.previous {
+        let held: Option<WorkLogin> = read_work(flow.home, flow.service, r) ?? .None
+        if match held { .Some(l) => l.id == login.id, .None => r == flow.target } { gone.push(r.clone()) }
+    }
+    gone
+}
+
+/// Connects `login`, or without one disconnects the chosen account. The new login is saved before a revision names it, and the old ones go after.
 priv fn switch_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, flow: WorkFlow, login: Option<WorkLogin>)
     needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LoginRefused, ServiceDown, Refused }
 {
     in_turn(site.home, flow.account, flow.service) {
         let state = work_state(site, flow.account, flow.service)?
-        if !state.is(flow.home, flow.previous) { fail LoginRefused {} }
+        if !state.member || state.home != flow.home || state.revisions != flow.previous { fail LoginRefused {} }
         if login is .Some(l) && l.expires is .Some(at) && at <= work_now() { fail LoginRefused {} }
-        // Disconnecting also gets a new revision, so the account never falls back to the shared login. The owner's does.
-        let next = if login.is_none() && (state.owner || flow.previous.is_none()) { "" } else { new_uuid() ?? fail ServiceDown {} }
-        if login.is_some() { write_work(flow.home, flow.service, next, login)? }
+        let gone: Vec<str> = match login { .Some(l) => replaced_by(flow, l), .None => [flow.target.clone()] }
+        // Disconnecting the last one also gets a new revision, so the account never falls back to the shared login. The owner's does.
+        let last = next_revisions(flow.previous, gone, "").len() == 0
+        let added = if login.is_none() && (state.owner || !last || flow.previous.len() == 0) { "" } else { new_uuid() ?? fail ServiceDown {} }
+        let next = next_revisions(flow.previous, gone, added)
+        if login.is_some() { write_work(flow.home, flow.service, added, login)? }
         try { let _ = ask_step(realm, .Commit { flow: flow.clone(), next: next.clone() })? } catch {
             Refused { status, message } => {
-                if login.is_some() { write_work(flow.home, flow.service, next, .None)? }
+                if login.is_some() { write_work(flow.home, flow.service, added, .None)? }
                 fail Refused { status, message }
             }
             // Whether it was saved isn't known, so both logins stay.
             ServiceDown {} => fail ServiceDown {},
         }
         // The change is made by now, so an old login that can't be removed doesn't undo it.
-        if flow.previous is .Some(old) { let _ = (try write_work(flow.home, flow.service, old, .None)).ok() }
+        for old in gone { if old != "" { let _ = (try write_work(flow.home, flow.service, old, .None)).ok() } }
     }?
 }
 
@@ -460,26 +503,26 @@ priv fn answer_return(service: str, req: http.Request, realm: std.sync.Shared<st
     work_cookie(go_to("/?services=connected"), service, "", 0)
 }
 
-priv fn read_service(req: http.Request) -> str fails { Refused } {
+priv fn read_service(req: http.Request) -> SelectService fails { Refused } {
     let body = read_body<SelectService>(req, "Invalid request body")?
     if !(body.service == "github" || body.service == "erp" || body.service == "google") || (body.products ?? []).any({ p => !is_google_product(p) }) { fail refuse("Invalid request body") }
-    body.service
+    body
 }
 
-priv fn begin_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: WorkTicket, service: str, products: Vec<str>, launch: bool) -> WorkFlow needs { std.sys.Clock } fails { Refused, ServiceDown } {
-    match ask_step(realm, .Begin { ticket: ticket.clone(), service: service.clone(), products: products.clone(), launch })? { .Flow { flow } => flow.clone(), _ => fail ServiceDown {} }
+priv fn begin_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: WorkTicket, service: str, target: Option<str>, products: Vec<str>, launch: bool) -> WorkFlow needs { std.sys.Clock } fails { Refused, ServiceDown } {
+    match ask_step(realm, .Begin { ticket: ticket.clone(), service: service.clone(), target: target.clone(), products: products.clone(), launch })? { .Flow { flow } => flow.clone(), _ => fail ServiceDown {} }
 }
 
 priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
     needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused }
 {
     if route is .ConnectGithub {
-        let given = read_body<GithubToken>(req, "")?.token
-        let flow = begin_work(realm, ticket, "github", [], false)?
-        return switch_work(realm, site, flow, .Some(github_login(site.reach, nako_agent.text.trim(given))?))?
+        let given = read_body<GithubToken>(req, "")?
+        let flow = begin_work(realm, ticket, "github", given.revision, [], false)?
+        return switch_work(realm, site, flow, .Some(github_login(site.reach, nako_agent.text.trim(given.token))?))?
     }
     let given = read_body<ServiceApplication>(req, "")?
-    let flow = begin_work(realm, ticket, "erp", [], false)?
+    let flow = begin_work(realm, ticket, "erp", .None, [], false)?
     let state = work_state(site, flow.account, "erp")?
     let h = erp_home(state.config)?
     let login = if given.secrets is .Some(names) { own_secret_login(site, h, state.vaults, names)? } else {
@@ -503,37 +546,46 @@ pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.syn
     try {
         match route {
             .Services => {
-                let services = [work_status(site, ticket.account, s) for s in ["github", "erp", "google"]]
+                let services: Vec<WorkStatus> = []
+                let more: Vec<WorkStatus> = []
+                for s in ["github", "erp", "google"] {
+                    let all = work_statuses(site, ticket.account, s)
+                    for i in 0..all.len() { if i == 0 { services.push(all[i].clone()) } else { more.push(all[i].clone()) } }
+                }
                 let ready = (try google_client(site, work_state(site, ticket.account, "google")?.config, work_callback(site, "google"))).is_ok()
                 services.retain { s => s.service != "google" || s.status != "shared" || ready }
                 let web = web_origin_of(nako_gateway.json_text(nako_gateway.json_get(saved_module(work_state(site, ticket.account, "erp")?.config, "erp"), "settings"), "web_url") ?? "")
                 if web != "" { for i in 0..services.len() { if services[i].service == "erp" { services[i].site = .Some(web.clone()) } } }
-                json_reply(WorkList { services })
+                json_reply(WorkList { services, more })
             }
             .StartService => {
-                let service = read_service(req)?
+                let service = read_service(req)?.service.clone()
                 if service == "google" { fail refuse("Update your Portal client before connecting Google.") }
                 fail refuse(if service == "erp" { "Update your Portal client before connecting the ERP." } else { "GitHub requires a personal access token." })
             }
             .StartGoogle => {
-                let products = read_body<GoogleAccess>(req, "Invalid request body")?.products
+                let body = read_body<GoogleAccess>(req, "Invalid request body")?
+                let products = body.products.clone()
                 if products.any({ p => !is_google_product(p) }) { fail refuse("Invalid request body") }
                 let chosen: Set<str> = Set.new()
                 for p in products { let _ = chosen.insert(p.clone()) }
                 if products.len() == 0 || chosen.len() != products.len() { fail refuse("Choose Google services") }
                 let _ = google_client(site, work_state(site, ticket.account, "google")?.config, work_callback(site, "google")) ?? fail refuse("Google isn't configured for this Portal")
-                json_reply(WorkLink { url: "${work_callback(site, "google")}?launch=${begin_work(realm, ticket, "google", products, true)?.launch}" })
+                json_reply(WorkLink { url: "${work_callback(site, "google")}?launch=${begin_work(realm, ticket, "google", body.revision, products, true)?.launch}" })
             }
             .GoogleChat => {
                 let none = "Connect Google first"
                 let state = work_state(site, ticket.account, "google")?
                 if state.owner { fail refuse("Private Google chats are for teammates") }
-                let revision = state.revision.clone() ?? fail refuse(none)
+                let wanted = read_body<GoogleChatStart>(req, "Invalid request body")?.revision
+                if state.revisions.len() == 0 { fail refuse(none) }
+                let revision = wanted ?? state.revisions[0].clone()
                 let _ = active_login(site, ticket.account, "google", revision) ?? fail refuse(none)
                 match ask_step(realm, .Chat { ticket, home: state.home.clone(), revision })? { .Chat { session } => json_reply(WorkChat { session: session.clone() }), _ => fail work_broke() }
             }
             _ => {
-                let flow = begin_work(realm, ticket, read_service(req)?, [], false)?
+                let body = read_service(req)?
+                let flow = begin_work(realm, ticket, body.service, body.revision, [], false)?
                 switch_work(realm, site, flow, .None)?
                 ok_reply()
             }

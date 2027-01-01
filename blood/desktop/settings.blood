@@ -565,7 +565,7 @@ pub fn answer_tabs(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync
                     try { let _ = call(server, http.ClientRequest.post("${server.url}$MASTER").with_json_body(body))?; News.MasterSaved { error: "" } } catch { Refused { message } => News.MasterSaved { error: message } }
                 },
                 .Services => {
-                    try { News.Services { services: read<WorkServices>(server, "/api/me/services")?.services.clone(), error: "" } } catch {
+                    try { News.Services { services: read<WorkServices>(server, "/api/me/services")?.all(), error: "" } } catch {
                         // A server without them has no services to connect.
                         Refused { message } => News.Services { services: [], error: if message == MISSING { "" } else { "Couldn’t load services. Refresh to try again." } },
                     }

@@ -78,8 +78,12 @@ priv fn member_from(data: AccessData, account: str) -> bool needs { AccessRows }
     role == "user" || role == "admin" || role == "owner"
 }
 
-pub fn work_revision(account: str, service: str) -> Option<str> needs { sql.Db } fails { sql.Error, Refused } {
-    provide { AccessRows.Db } { revision_from(AccessData {}, account, service)? }
+/// Every account of one service, the default one first.
+pub fn work_revisions(account: str, service: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    provide { AccessRows.Db } {
+        let .Some(first) = revision_from(AccessData {}, account, service)? else { return [] }
+        with_more(first, more_from(AccessData {}, account, service)?)
+    }
 }
 
 priv fn revision_from(data: AccessData, account: str, service: str) -> Option<str> needs { AccessRows } fails { sql.Error, Refused } {
@@ -88,12 +92,27 @@ priv fn revision_from(data: AccessData, account: str, service: str) -> Option<st
     .Some(value)
 }
 
+priv fn with_more(first: str, more: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = [first.clone()]
+    for r in more { all.push(r.clone()) }
+    all
+}
+
+/// The accounts connected after the first, oldest first. They have a key of their own, so older servers still read the first.
+priv fn more_from(data: AccessData, account: str, service: str) -> Vec<str> needs { AccessRows } fails { sql.Error, Refused } {
+    let .Some(value) = AccessRows.get(data, "portal:work:$account:$service:more")? else { return [] }
+    let all = value.split(",")
+    if all.any({ r => !is_uuid_v4(r) }) { fail Refused { why: "Invalid connected account" } }
+    all
+}
+
 pub fn work_accounts(account: str) -> WorkAccounts needs { sql.Db } fails { sql.Error, Refused } {
     provide { AccessRows.Db } { accounts_from(AccessData {}, account)? }
 }
 
 priv fn accounts_from(data: AccessData, account: str) -> WorkAccounts needs { AccessRows } fails { sql.Error, Refused } {
-    WorkAccounts { github: revision_from(data, account, "github")?, erp: revision_from(data, account, "erp")?, google: revision_from(data, account, "google")?, secrets: revision_from(data, account, "secrets")? }
+    WorkAccounts { github: revision_from(data, account, "github")?, erp: revision_from(data, account, "erp")?, google: revision_from(data, account, "google")?, secrets: revision_from(data, account, "secrets")?,
+        more_github: more_from(data, account, "github")?, more_google: more_from(data, account, "google")? }
 }
 
 /// Self-service links must agree with the owner's own assignments in both directions.

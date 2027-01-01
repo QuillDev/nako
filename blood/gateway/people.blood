@@ -14,7 +14,8 @@ pub struct Profile {
     pub json: std.json.Value,
 }
 
-pub struct WorkAccounts { pub github: Option<str>, pub erp: Option<str>, pub google: Option<str>, pub secrets: Option<str> = .None }
+/// `more_github` and `more_google` are the accounts connected after the first.
+pub struct WorkAccounts { pub github: Option<str>, pub erp: Option<str>, pub google: Option<str>, pub secrets: Option<str> = .None, pub more_github: Vec<str> = [], pub more_google: Vec<str> = [] }
 
 pub fn WorkAccounts.none() -> WorkAccounts { WorkAccounts { github: .None, erp: .None, google: .None } }
 
@@ -23,6 +24,8 @@ pub fn WorkAccounts.scope(a: WorkAccounts) -> str {
     let all: Vec<std.json.Value> = [json_opt(a.github), json_opt(a.erp), json_opt(a.google)]
     // Left out without any, so chats from before secrets existed keep their scope.
     if a.secrets is .Some(_) { all.push(json_opt(a.secrets)) }
+    // Left out the same way while each service has one account.
+    if a.more_github.len() + a.more_google.len() > 0 { all.push(json_strings(a.more_github)); all.push(json_strings(a.more_google)) }
     sha256_hex(json_list(all).encode())
 }
 

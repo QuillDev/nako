@@ -26,11 +26,11 @@ test "a file's turn can look things up and answer comments, but has no tool that
         let c = drive_config()?
         let ask = drive_turn_ask(drive_chat(c, "deck") ?? "", "deck")
         let .Team { who } = platform_audience(test_access(), c, ask)? else { fail bad_origin() }
-        let plan = team_plan_from(test_access(), c, ask, who, false, "", .None, [])?
+        let plan = team_plan_from(test_access(), c, ask, who, false, "", [], "", [])?
         assert !plan.owner && offers_tool(plan, ANSWER_TOOL)
         for name in ["send_message", "cronjob_manage", "spawn_thread", "secret_share", "mcp__erp__write"] { assert plan.disabled.contains(name) }
         for name in ["terminal", "search_context", "web_search", "mcp__erp__read"] { assert !plan.disabled.contains(name) }
-        let mixed: Option<TurnPlan> = try team_plan_from(test_access(), c, drive_turn_ask("deck:comments", "another"), who, false, "", .None, [])
+        let mixed: Option<TurnPlan> = try team_plan_from(test_access(), c, drive_turn_ask("deck:comments", "another"), who, false, "", [], "", [])
         assert mixed is .None
     }
 }
@@ -41,8 +41,8 @@ test "the owner's extra rules reach a file's turn, and without any it gets only 
         let ruled = read_config(TEST_CONFIG.replace("\"modules\":{", "\"modules\":{\"drive_comments\":{\"enabled\":true,\"settings\":{\"extra_rules\":\" Never quote prices. \"}},"))?
         let ask = drive_turn_ask(drive_chat(ruled, "deck") ?? "", "deck")
         let .Team { who } = platform_audience(test_access(), ruled, ask)? else { fail bad_origin() }
-        let told = team_plan_from(test_access(), ruled, ask, who, false, "", .None, [])?.layers[0].text.clone()
-        let shipped = team_plan_from(test_access(), plain, ask, who, false, "", .None, [])?.layers[0].text.clone()
+        let told = team_plan_from(test_access(), ruled, ask, who, false, "", [], "", [])?.layers[0].text.clone()
+        let shipped = team_plan_from(test_access(), plain, ask, who, false, "", [], "", [])?.layers[0].text.clone()
         assert shipped == plain.prompt("drive.place") && told == "$shipped\n\nNever quote prices."
     }
 }

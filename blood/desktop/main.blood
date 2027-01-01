@@ -160,6 +160,13 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
             s.look.full = .Some(s.images.upload(mut lw.sh, move p))
             changed = true
         }
+        // A cancelled drag has no final slider message.
+        if s.player is .Some(had) && had.scrub.is_some() && !lw.session.scene.is_dragging() {
+            let p = had.clone()
+            p.scrub = .None
+            s.player = .Some(p)
+            changed = true
+        }
         if std.mem.replace(mut s.film_px, .None) is .Some(f) && s.player is .Some(had) {
             let p = had.clone()
             let old = if p.picture is .Some(x) { x.id } else { ui.ImageId.none() }
@@ -671,7 +678,7 @@ pub fn sheet_grip(s: State, mut r: ui.app.Runner<Win, Msg>) -> Grip {
 /// Passes on Back and swipes, and tells the phone when a box wants its keyboard.
 priv fn turn_phone(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut a: Apps, mut k: PhoneKeys) needs { ui.WindowHost, std.sys.Clock, nako.native.Mobile } {
     a.main.hidden = nako.native.Mobile.front() == 0
-    let direct = a.main.modal is .Picture { .. }
+    let direct = a.main.modal is .Picture { .. } || a.main.modal is .Player
     if direct != k.direct { k.direct = direct; nako.native.Mobile.direct_touch(if direct { 1 } else { 0 }) }
     let typing = editing_text(a.main)
     if typing != k.typing { k.typing = typing; let _ = nako.native.Mobile.typing(if typing { 1 } else { 0 }) }

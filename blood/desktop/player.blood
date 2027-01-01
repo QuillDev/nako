@@ -12,6 +12,7 @@ pub struct Player {
     pub reel: Vec<FileRef> = [],
     pub at: u64 = 0,
     pub now: Heading = Heading {},
+    pub scrub: Option<i64> = .None,
     /// Whether its file is still on the way, and whether it can't be played.
     pub fetching: bool = true,
     pub failed: bool = false,
@@ -90,8 +91,14 @@ pub fn act_player(mut s: State, op: PlayOp) needs { std.sys.Clock } {
         .Toggle => { p.on = !p.on; s.media_asks.push(.Play(p.on)) },
         .Seek { part, done } => {
             if p.now.len <= 0 { return }
-            p.now.pos = (part.to_f64() * p.now.len.to_f64()).to_i64()
-            s.media_asks.push(.Seek { at: p.now.pos, exact: done })
+            let at = (part.to_f64() * p.now.len.to_f64()).to_i64()
+            if s.on_phone && !done {
+                p.scrub = .Some(at)
+            } else {
+                p.scrub = .None
+                p.now.pos = at
+                s.media_asks.push(.Seek { at, exact: done })
+            }
         },
         .Loud(at) => { p.loud = at; p.muted = false; s.media_asks.push(.Loud { at: (at * 1000.0).to_u32(), muted: false }) },
         .Mute => {
@@ -188,7 +195,9 @@ priv fn clock_of(ns: i64) -> str {
     "${all / 60}:${if secs < 10 { "0" } else { "" }}$secs"
 }
 
-priv fn part_of(p: Player) -> f32 { if p.now.len > 0 { std.num.clamp((p.now.pos.to_f64() / p.now.len.to_f64()).to_f32(), 0.0, 1.0) } else { 0.0 } }
+priv fn Player.position(p: Player) -> i64 { p.scrub ?? p.now.pos }
+
+priv fn part_of(p: Player) -> f32 { if p.now.len > 0 { std.num.clamp((p.position().to_f64() / p.now.len.to_f64()).to_f32(), 0.0, 1.0) } else { 0.0 } }
 
 priv fn play_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } { icon_button(s, mut v, key, icon, label, move msg, 1.0, false, .Auto, true, 34.0) }
 
@@ -200,7 +209,7 @@ priv fn draw_slider(mut v: ui.View<Msg>, key: str, w: f32, part: f32, send: |f32
 priv fn draw_play_bar(s: State, mut v: ui.View<Msg>, p: Player, sound: bool) needs { Theme } {
     v.row("controls", ui.Box { h: .Fixed(42.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
         play_button(s, mut v, "play", if p.on { "pause" } else { "play" }, if p.on { "Pause" } else { "Play" }, .Play(.Toggle))
-        let told = if p.now.len > 0 { "${clock_of(p.now.pos)} / ${clock_of(p.now.len)}" } else { "Loading…" }
+        let told = if p.now.len > 0 { "${clock_of(p.position())} / ${clock_of(p.now.len)}" } else { "Loading…" }
         v.row("time", ui.Box { w: .Fixed(74.0), align: .Center }) { mut v => words_in(mut v, "text", told, 11.0, SANS, MUTED) }
         if sound { v.spacer("room", .Fill, .Fixed(1.0)); play_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(p.file.clone())) } else {
             draw_slider(mut v, "seek", std.num.max(v.width() - 304.0, 40.0), part_of(p)) { part, done => Msg.Play(.Seek { part, done }) }
@@ -268,7 +277,7 @@ priv fn draw_buffering(mut v: ui.View<Msg>) {
 priv fn draw_film(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
     let w = v.width()
     let h = v.height()
-    let ready = !p.failed && (p.picture.is_some() || (!p.fetching && p.now.state != LOADING))
+    let ready = !p.failed && (p.picture.is_some() || (s.on_phone && p.now.len > 0) || (!p.fetching && p.now.state != LOADING))
     let buffering = p.fetching || p.now.state == LOADING || (p.on && p.picture is .None && !s.on_phone)
     let room = ui.Size { w, h: std.num.max(h - 40.0 - if ready { 42.0 } else { 0.0 }, 1.0) }
     v.stack("film", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: ink(BG) }) }) { mut v =>

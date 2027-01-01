@@ -2,7 +2,8 @@
 namespace nako_agent.model
 
 /// Off unless the owner turned it on. `test_ca` trusts one more authority, for tests, and then nothing but this machine is dialed.
-pub struct Secure { pub on: bool = false, pub test_ca: str = "" }
+/// `public_only` refuses this machine and its network, for addresses someone other than the owner chose.
+pub struct Secure { pub on: bool = false, pub test_ca: str = "", pub public_only: bool = false }
 
 priv fn is_this_machine(host: str) -> bool { host == "localhost" || host == "127.0.0.1" }
 

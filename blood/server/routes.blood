@@ -28,7 +28,7 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 241] = [
+priv const ROUTES: [(http.Method, str, Route); 250] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
     (.Post, "/modules/drive_comments/events", .DriveEvent),
@@ -132,6 +132,15 @@ priv const ROUTES: [(http.Method, str, Route); 241] = [
     (.Post, "/api/me/providers/{slug}/accounts/{account}/remove", .RemoveAccount),
     (.Post, "/api/me/model/refresh", .RefreshModels),
     (.Get, "/api/me/usage", .Usage),
+    (.Get, "/api/me/mcp", .Mcp),
+    (.Post, "/api/me/mcp/servers", .McpAdd),
+    (.Post, "/api/me/mcp/servers/{name}/enabled", .McpEnabled),
+    (.Post, "/api/me/mcp/servers/{name}/remove", .McpRemove),
+    (.Post, "/api/me/mcp/servers/{name}/tools", .McpTools),
+    (.Post, "/api/me/mcp/servers/{name}/test", .McpTest),
+    (.Post, "/api/me/mcp/servers/{name}/signin", .McpSignIn),
+    (.Get, "/api/me/mcp/signin/{flow}", .McpFlow),
+    (.Post, "/api/me/mcp/signin/{flow}/cancel", .McpCancel),
     (.Get, "/api/sessions/{session}/processes", .Processes),
     (.Get, "/api/sessions/{session}/processes/{process}/log", .ProcessLog),
     (.Get, "/api/environments", .Environments),
@@ -483,7 +492,7 @@ priv fn who_is(caller: Option<Caller>, site: Site) -> Me needs { sql.Db, PortalS
     let attaches = !owner && me.connected && (try { nako_gateway.portal_team_workspace(nako_gateway.get_config()?, by.account.account_id) } catch { _ => false })
     Me {
         name: .Some(by.account.name.clone()), account_id: .Some(by.account.account_id.clone()), role: .Some(by.account.role.clone()),
-        attachments: .Some(attaches), environments: .Some(owner && site.environments.is_some()), machine_load: .Some(owner), ..me
+        attachments: .Some(attaches), own_mcp: .Some((owner && by.account.person != "") || attaches), environments: .Some(owner && site.environments.is_some()), machine_load: .Some(owner), ..me
     }
 }
 
@@ -495,7 +504,7 @@ pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error
     if by.account.role == "owner" { return }
     let role = nako_agent.db.get_kv("portal:role:${by.account.account_id}")? ?? ""
     if role != by.account.role { fail Refused { status: 403, message: "Account access changed" } }
-    if !(member_chats(route) || is_work_route(route) || route is .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret | .SiteLink | .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .LiveSpeech | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
+    if !(member_chats(route) || is_work_route(route) || route is .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret | .SiteLink | .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .LiveSpeech | .MyConnections | .ClaimConnection | .DisconnectMe | .Mcp | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpTest | .McpSignIn | .McpFlow | .McpCancel) { fail Refused { status: 403, message: "Owner access required" } }
 }
 
 priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
@@ -539,7 +548,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .UsagePeople => .Reply(people_reply(req)?),
         .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, models_account(req, by.account)?, realm, site)?),
         .SetProviderKey | .RemoveProvider | .RemoveAccount => .Reply(answer_provider(route, req, models_account(req, by.account)?, realm, site)?),
-        .Mcp | .McpCatalog | .McpInstall | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpFlow | .McpCancel => .Reply(answer_mcp(route, req, realm, site)?),
+        .Mcp | .McpCatalog | .McpInstall | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpFlow | .McpCancel => .Reply(answer_mcp(route, req, mcp_account(req, by.account)?, realm, site)?),
         .Users | .UserPrompt | .InviteUser | .ChangeRole | .RevokeUser | .ConnectUser | .DisconnectUser | .MyConnections | .ClaimConnection | .DisconnectMe => .Reply(answer_users(route, req, by.account, realm, site)?),
         .VideoMachine => stream_machine(req, request_id, by, realm)?,
         .PublishMachine => publish_machine(req, by, realm, site)?,
@@ -633,6 +642,8 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
         let path = thumb_path(req, by.account.account_id, realm, site)?
         if path != "" { realm.with_mutex { mut r => r.thumbs.insert(request_id, path.clone()) } }
     }
+    // The worker can't ask the database whose server it is.
+    if route is .McpTest | .McpSignIn { let whose = mcp_account(req, by.account)?; realm.with_mutex { mut r => r.askers.insert(request_id, whose.clone()) } }
     if route is .Providers { admit_providers(realm, request_id, models_account(req, by.account)?, site)? }
     if route is .StartSignIn | .FinishSignIn | .StartDevice { admit_signin(realm, request_id, models_account(req, by.account)?, site)? }
     if route is .AddCommentWatch { admit_watch(realm, request_id, Proof.of(req, site)) }

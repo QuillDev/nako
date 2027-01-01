@@ -187,6 +187,7 @@ priv fn revoke_user(account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>,
     let _ = sql"UPDATE sessions SET hidden = 1 WHERE account_id = $account AND source = 'portal' AND (chat_id LIKE 'google-private-%' OR EXISTS (SELECT 1 FROM kv WHERE key = 'portal:google-history:' || sessions.account_id || ':' || sessions.chat_id))".exec()?
     let old = member_home(site.home, account)?
     nako_agent.db.set_kv("portal:credential-generation:$account", new_uuid()?)?
+    nako_agent.db.delete_kv("$OWN_SERVERS$account")?
     let _ = try { nako_gateway.change_links(.Clear { account: account.clone() })? } catch { nako_gateway.Refused { .. } => fail bad_links(), err => fail err }
     nako_gateway.forget_drive_choice(account, "")?
     for p in PortalStore.passkeys(account)? { realm.with_mutex { mut r => close_credential(mut r, p.id) } }

@@ -239,7 +239,7 @@ pub fn stream_native(route: Route, r: Request, context: nako_agent.tools.ToolCon
     let secrets = nako_agent.vault.read_secrets(context.root_home) ?? fail claude_error("The saved secrets can't be read")
     let key = "native-${nako_agent.tools.random_name()}"
     let token = std.text.to_hex(std.sys.Random.bytes(32) ?? fail claude_error("No random token for Nako's tools"))
-    let asked = Request { tools: nako_agent.tools.without_local(r.tools, context.connected, context.replaced), ..r.clone() }
+    let asked = Request { tools: nako_agent.tools.without_local(r.tools, context.connected, context.replaced, context.servers_of), ..r.clone() }
     let held = match route.claude { .Some(plan) => plan.native.clone(), .None => route.native.clone() } ?? ClaudeNative {}
     let ready = route.clone()
     ready.native = .Some(ClaudeNative { saved: held.saved.clone(), address: AgyDesk.address(), token: token.clone(), cwd: context.cwd.clone() })

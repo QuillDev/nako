@@ -52,8 +52,8 @@ pub shareable service ToolState {
     fn jobs() -> Vec<Job>;
     fn todos(session: str) -> str;
     fn set_todos(session: str, list: str);
-    /// Tools of the connected servers.
-    fn connected_specs() -> Vec<ToolSpec>;
+    /// Tools of the shared servers, and of those `own` connected for themselves.
+    fn connected_specs(own: str) -> Vec<ToolSpec>;
     /// Replaces every tool of one server.
     fn set_connected(source: str, specs: Vec<ToolSpec>);
     /// Asks a turn's running tools and model call to stop.
@@ -196,6 +196,8 @@ priv fn drop_memory(move all: std.sync.Mutex<Remembered>) {
     Vec.drain_with(move running, { move w => drop_watched(move w) })
 }
 
+priv fn specs_for(all: Vec<ToolSpec>, own: str) -> Vec<ToolSpec> { [s.clone() for s in all if s.person == "" || s.person == own] }
+
 pub layer ToolState.Memory(move env: Vec<str>): ToolState {
     fn env() -> Vec<str> { env.clone() }
     let held: std.sync.Mutex<Remembered> = std.sync.Mutex.new(Remembered { spare: 1_000, code: [], rounds: [], closing: false, calls: Calls { count: 0, stops: Set.new(), running: Vec.new_linear() }, seen: Map.new(), shells: Map.new(), jobs: [], count: 0, todos: Map.new(), connected: [] })
@@ -215,7 +217,7 @@ pub layer ToolState.Memory(move env: Vec<str>): ToolState {
         list
     }
     fn set_todos(session: str, list: str) { held.with { mut m => m.todos.insert(session.clone(), list.clone()) } }
-    fn connected_specs() -> Vec<ToolSpec> { held.with { mut m => m.connected.clone() } }
+    fn connected_specs(own: str) -> Vec<ToolSpec> { held.with { mut m => specs_for(m.connected, own) } }
     fn set_connected(source: str, specs: Vec<ToolSpec>) { held.with { mut m => m.connected.retain { s => s.source != source }; m.connected.append_cloned(specs) } }
     fn stop(turn: str) { held.with { mut m => stop_calls(mut m.calls, turn) } }
     fn go_on(turn: str) { held.with { mut m => let _ = m.calls.stops.remove(turn) } }

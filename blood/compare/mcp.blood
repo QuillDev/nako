@@ -44,7 +44,7 @@ fn run_mcp(program: str, script: str)
 
 /// The same, against a server over HTTP.
 fn run_mcp_http(url: str)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { std.sys.IoError }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { std.sys.IoError }
 {
     let r = nako_agent.mcp.Remote { url: "$url/mcp", headers: [("X-Own", "yes")], token: "made-up" }
     let first = nako_agent.mcp.send_remote(nako_agent.model.Secure {}, r, .Some(0), "initialize", nako_agent.mcp.hello(), "", 5000)

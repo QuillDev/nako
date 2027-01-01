@@ -44,6 +44,8 @@ pub struct Me {
     @std.Json(omit_empty: true) pub account_id: Option<str> = .None,
     @std.Json(omit_empty: true) pub role: Option<str> = .None,
     @std.Json(omit_empty: true) pub attachments: Option<bool> = .None,
+    /// Whether they may add MCP servers of their own.
+    @std.Json(omit_empty: true) pub own_mcp: Option<bool> = .None,
 }
 
 @derive(std.Json)

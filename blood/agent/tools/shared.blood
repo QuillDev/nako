@@ -17,6 +17,8 @@ pub struct ToolContext {
     pub disabled: Vec<str> = [],
     /// Whether this chat may use the owner's connected servers. Off unless a chat asks for it, so shared chats never reach them.
     pub connected: bool = false,
+    /// The account whose own servers it may use too, or "" for none.
+    pub servers_of: str = "",
     /// Connected sources the sender's own accounts replace. None of their tools can be found or called.
     pub replaced: Vec<str> = [],
     /// When code that called this runs out of time. The call ends with it.

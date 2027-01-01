@@ -252,7 +252,7 @@ pub enum TabAsk {
     Read { part: str, path: str },
     /// Posts a change, then loads the page again.
     Post { tab: str, path: str, body: str },
-    Test { name: str },
+    Test { name: str, own: bool },
     /// Uses up a usage reset. `key` is its button.
     Reset { key: str, body: str },
     /// `more` adds to the rows already on show.
@@ -376,7 +376,8 @@ priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
         "usage" | "shared-usage" => [.Read { part: "usage", path: "${usage_path(own_accounts(s))}?provider=list" }],
         "shared-people" => [.Read { part: "people", path: people_path(s.set.people) }],
         "secrets" | "system-secrets" => [.Read { part: "secrets", path: secrets_path(own_secrets(s)) }],
-        "mcp" => [.Read { part: "mcp", path: "/api/mcp" }, .Read { part: "catalog", path: "/api/mcp/catalog" }],
+        "mcp" => [.Read { part: "mcp", path: mcp_path(true) }],
+        "shared-mcp" => [.Read { part: "mcp", path: mcp_path(false) }, .Read { part: "catalog", path: "/api/mcp/catalog" }],
         "modules" => [.Read { part: "modules", path: "/api/modules" }, .Read { part: "voice", path: "/api/voice" }, .Read { part: "dictation", path: "/api/dictation" }],
         "requests" => [.Read { part: "inbox", path: "/api/owner-requests" }],
         "environments" => [.Read { part: "environments", path: "/api/environments" }],
@@ -623,8 +624,8 @@ pub fn answer_tabs(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync
                     let said = call(server, http.ClientRequest.post("${server.url}/api/users/invite").with_json_body(body))?
                     News.Invited { url: std.json.decode<InviteLink>(said)?.url.clone() }
                 },
-                .Test { name } => {
-                    let said = call(server, http.ClientRequest.post("${server.url}/api/mcp/servers/${segment(name)}/test").with_json_body("{}"))?
+                .Test { name, own } => {
+                    let said = call(server, http.ClientRequest.post("${server.url}${mcp_path(own)}/servers/${segment(name)}/test").with_json_body("{}"))?
                     News.Tested { name: name.clone(), result: std.json.decode<McpTest>(said)? }
                 },
                 .Log { turn, path, more } => {

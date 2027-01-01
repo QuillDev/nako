@@ -93,10 +93,16 @@ pub fn run_job(job: Job, news: std.sync.Channel<News>)
     match job.work {
         .Stop => nako_agent.tools.ToolState.stop(job.turn),
         .CountServers => {
-            let all = nako_agent.tools.Servers.list()
             let connected: u64 = 0
-            for i in 0..all.len() { if nako_agent.tools.arg_text(all.at(i) ?? std.json.Value.Null, "status") == "connected" { connected += 1 } }
-            tell(news, job, .ServersCounted { connected, total: all.len() })
+            let total: u64 = 0
+            let whose: Vec<str> = [""]
+            if job.context.servers_of != "" { whose.push(job.context.servers_of.clone()) }
+            for owner in whose {
+                let all = nako_agent.tools.Servers.list(owner)
+                total += all.len()
+                for i in 0..all.len() { if nako_agent.tools.arg_text(all.at(i) ?? std.json.Value.Null, "status") == "connected" { connected += 1 } }
+            }
+            tell(news, job, .ServersCounted { connected, total })
         }
         .Tool { index, call } => {
             let result = nako_agent.tools.call_tool(call.name, call.arguments, job.context)

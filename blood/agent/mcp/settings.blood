@@ -95,9 +95,9 @@ priv fn server_row(s: Status, home: str) -> ServerRow needs { std.sys.Fs } {
     let names: Vec<str> = []
     for e in c.env { names.push(e.0.clone()) }
     ServerRow {
-        name: c.name.clone(), url: c.url.clone(), command: c.command.clone(), args: c.args.clone(), env: names, auth: auth.clone(), enabled: c.enabled, plugin: "",
+        name: shown_name(c.name), url: c.url.clone(), command: c.command.clone(), args: c.args.clone(), env: names, auth: auth.clone(), enabled: c.enabled, plugin: "",
         status: match s.state { .Connected => "connected", .Connecting => "connecting", .Disabled => "disabled", .Failed | .NeedsAuth => "failed", .Stopped => "configured" },
-        error: s.error.clone(), signed_in: auth != "oauth" || s.state == .Connected || (std.sys.Fs.exists(token_file(home, c.name, "")) ?? false),
+        error: s.error.clone(), signed_in: auth != "oauth" || s.state == .Connected || (std.sys.Fs.exists(token_file(place_of(c, home), c.name, "")) ?? false),
         picked: c.tools.len() > 0 || c.disabled_tools.len() > 0, codex: "", installing: false,
     }
 }

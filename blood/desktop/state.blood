@@ -1233,7 +1233,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         "model.changed" => if f.session == s.open { return [Ask.ChatModel { session: f.session.clone() }] },
         "secrets.changed" => if s.tab == "secrets" || s.tab == "system-secrets" { load_tab(mut s) },
         "providers.changed" => if on_models(s) { read_models(mut s) },
-        "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
+        "mcp.changed" => if on_mcp(s) { load_tab(mut s) },
         "alert" => {
             hear_news(mut s, f.session, f.title, f.body)
             // A phone hears its alerts in the background, also while the app is closed.
@@ -1663,7 +1663,7 @@ priv fn is_saving(s: State, key: str) -> bool {
     if !s.set.busy { return false }
     if key.starts_with("secret-") { return !(s.modal is .None) }
     if s.tab == "general" { return key == "name" }
-    s.tab == "mcp" && (key == "mcp-name" || key == "mcp-url" || key == "mcp-command" || key == "mcp-token")
+    on_mcp(s) && (key == "mcp-name" || key == "mcp-url" || key == "mcp-command" || key == "mcp-token")
 }
 
 /// Applies one user action. Returns what to ask for next.
@@ -2011,16 +2011,16 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
             let token = typed_in(s, "mcp-token").trim()
             if token.len() > 0 { body.push(",\"token\":${std.json.encode<str>(token)}") }
             body.push("}")
-            post_tab(mut s, "/api/mcp/servers", body)
+            post_tab(mut s, "${mcp_path(own_accounts(s))}/servers", body)
             s.set.typed = Map.new()
         },
-        .TestMcp(name) => { s.set.testing = name.clone(); s.tab_asks.push(.Test { name }) },
+        .TestMcp(name) => { s.set.testing = name.clone(); s.tab_asks.push(.Test { name, own: own_accounts(s) }) },
         .SetTools { server, body, tool } => {
             if s.set.busy || s.set.testing == server { return [] }
             flip_tool(mut s, server, tool)
             s.set.wrong_at = ""
             s.set.doing = tool_key(server, tool)
-            post_tab(mut s, "/api/mcp/servers/${segment(server)}/tools", move body)
+            post_tab(mut s, "${mcp_path(own_accounts(s))}/servers/${segment(server)}/tools", move body)
         },
         .ShowShell(on) => { s.set.shell = on; s.set.errors = .None; load_tab(mut s) },
         .PeopleDays(days) => { s.set.people.days = days; s.set.people.used = .None; s.tab_asks.push(.Read { part: "people", path: people_path(s.set.people) }) },

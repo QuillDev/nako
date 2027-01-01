@@ -58,7 +58,7 @@ priv fn page_of(slug: str) -> str {
     match slug {
         "nako" | "providers" => "models",
         "logs" | "gateway-log" => "context",
-        "general" | "notifications" | "account" | "models" | "shared-models" | "errors" | "performance" | "usage" | "shared-usage" | "shared-people" | "experimental" | "context" | "secrets" | "system-secrets" | "mcp" | "modules" | "environments" => slug.clone(),
+        "general" | "notifications" | "account" | "models" | "shared-models" | "errors" | "performance" | "usage" | "shared-usage" | "shared-people" | "experimental" | "context" | "secrets" | "system-secrets" | "mcp" | "shared-mcp" | "modules" | "environments" => slug.clone(),
         _ => "",
     }
 }

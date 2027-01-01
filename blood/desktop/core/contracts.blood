@@ -148,7 +148,7 @@ pub struct Retiring { pub instance: str, pub version: str, pub threads: Vec<Reti
 pub struct RetiringThread { pub id: str, pub title: str, pub platform: str, pub tools: Vec<str> }
 
 @derive(std.Json)
-pub struct Me { pub signed_in: bool, pub connected: bool, pub environments: bool = false, pub machine_load: bool = false, pub name: str = "", pub role: str = "", pub account_id: str = "", pub attachments: Option<bool> = .None }
+pub struct Me { pub signed_in: bool, pub connected: bool, pub environments: bool = false, pub machine_load: bool = false, pub name: str = "", pub role: str = "", pub account_id: str = "", pub attachments: Option<bool> = .None, pub own_mcp: Option<bool> = .None }
 
 @derive(std.Json)
 pub struct CommandResult { pub output: Option<str>, pub sent: bool }

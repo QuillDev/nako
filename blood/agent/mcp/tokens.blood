@@ -107,7 +107,7 @@ priv fn token_request(url: str, form: str, basic: str) -> http.ClientRequest fai
 
 /// Asks the sign-in server for tokens. Redirects aren't followed, since the form carries the login.
 priv fn ask_tokens(secure: nako_agent.model.Secure, meta: std.json.Value, client: std.json.Value, given: Vec<(str, str)>) -> std.json.Value
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
 {
     let url = nako_agent.tools.arg_text(meta, "token_endpoint")
     let refused = dial_refusal(secure, url, "Sign-in servers")
@@ -122,7 +122,7 @@ priv fn ask_tokens(secure: nako_agent.model.Secure, meta: std.json.Value, client
     defer std.tasks.CancelSource.close(move cancel)
     try {
         let q = token_request(url, form_body(fields), if method == "client_secret_basic" { "$id:$secret" } else { "" }) ?? fail SignInFailed { why: "The client login can't be sent" }
-        let s = http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout {}), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel.token())?
+        let s = provide { nako_agent.model.HostsFor(secure.public_only) } { http.HttpStream.open_with_cancel(q.with_timeout(http.ClientTimeout {}), http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel.token())? }
         defer http.HttpStream.close(move s)
         let body = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel.token())?)
         let said = std.json.Value.parse(body) ?? std.json.Value.Null
@@ -152,7 +152,7 @@ pub fn renew_login(secure: nako_agent.model.Secure, home: str, name: str, refuse
     if !needs_renewal(read_saved(token_file(home, name, "")), refused, wall_seconds()) { return }
     let meta = read_saved(token_file(home, name, ".meta"))
     let client = read_saved(token_file(home, name, ".client"))
-    if !meta.is_object() || !client.is_object() { fail SignInFailed { why: "Cannot refresh $name: missing ${if meta.is_object() { "client" } else { "metadata" }} file" } }
+    if !meta.is_object() || !client.is_object() { fail SignInFailed { why: "Cannot refresh ${shown_name(name)}: missing ${if meta.is_object() { "client" } else { "metadata" }} file" } }
     let refresh = nako_agent.tools.arg_text(read_saved(token_file(home, name, "")), "refresh_token")
     let said = ask_tokens(secure, meta, client, [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())])?
     try { save_tokens(home, name, said, refresh)? } catch { std.sys.IoError { kind, .. } => fail SignInFailed { why: "The renewed login couldn't be saved: $kind" } }

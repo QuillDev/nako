@@ -166,7 +166,8 @@ priv fn exchange_all(r: Remote, body: str, id: Option<i64>, timeout_ms: u64, can
 }
 
 /// Why this address can't be asked, or "".
-priv fn dial_refusal(secure: nako_agent.model.Secure, url: str, what: str) -> str {
+priv fn dial_refusal(secure: nako_agent.model.Secure, url: str, what: str) -> str needs { std.sys.Fs } {
+    if secure.public_only && !nako_agent.model.is_member_address(url) { return "$what need a public https address" }
     if nako_agent.model.may_dial(secure, url) { return "" }
     if url.starts_with("https://") && !secure.on { return "$what can't be reached over https while it is turned off on this server" }
     "This address for $what can't be used"
@@ -174,11 +175,11 @@ priv fn dial_refusal(secure: nako_agent.model.Secure, url: str, what: str) -> st
 
 /// One request to the server, or a notification when there is no `id`. Stopping `turn` ends it.
 pub fn send_remote(secure: nako_agent.model.Secure, r: Remote, id: Option<i64>, method: str, params: std.json.Value, turn: str, timeout_ms: u64) -> Reply
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let refused = dial_refusal(secure, r.url, "MCP servers")
     if refused != "" { return failed(refused) }
-    send_over(r, id, method, params, turn, timeout_ms)
+    provide { nako_agent.model.HostsFor(secure.public_only) } { send_over(r, id, method, params, turn, timeout_ms) }
 }
 
 /// The same over whatever TLS the caller gives. The caller has checked the address.

@@ -120,3 +120,9 @@ test "a connected tool that the sender's own login replaces can't be found or ca
     for name in ["mcp__alpha__peek", "mcp__beta__peek"] { assert planned(name, "{\"a\":1}", on, ctx) == "refused: Unknown tool \"$name\"" }
     assert planned("mcp__gamma__peek", "{\"a\":1}", on, ctx) == "server: {\"a\":1}"
 }
+
+test "tools of a person's own server are only offered to that person" {
+    let all: Vec<ToolSpec> = [served("shared", "look", "", "{}"), ToolSpec { person: "ann", ..served("personal_notes", "look", "", "{}") }]
+    assert [s.name.clone() for s in specs_for(all, "ann")] == ["mcp__shared__look", "mcp__personal_notes__look"]
+    for other in ["", "bob"] { assert [s.name.clone() for s in specs_for(all, other)] == ["mcp__shared__look"] }
+}

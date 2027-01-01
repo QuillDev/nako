@@ -104,6 +104,12 @@ Reporting → Usage by person lists how many tokens each person used of the shar
 
 The owner has My models and My usage too. Chats the owner starts, and the threads those start, use the owner's personal account for a provider first. If it can't answer, the shared account for that provider does. The default model stays under Shared models, because Slack and scheduled jobs start on it.
 
+### MCP servers
+
+Settings → My MCP servers holds servers only you can use, with their keys and logins. They work in Portal chats you start and the threads those start, beside the shared ones. Their tools start with `mcp__personal_`. Nobody else can see them in Nako or call their tools, but a host administrator can still reach them. Slack, Discord and scheduled jobs use only the servers under Admin → Shared MCP servers.
+
+Members of the shared workspace can add a server by its public HTTPS address. Only the owner can add one that runs a command, since it runs on the host. Revoking a member deletes their servers.
+
 ### GitHub and other services
 
 Members can connect their own accounts in Settings → Connected accounts. In Portal and linked Slack chats, for actions entirely inside a connected service, use only the member's selected login or app. That service authorizes the action instead of the owner's shared-account permissions and approval process. On denial, expiry or disconnection, stop and ask the member to reconnect. Never fall back to the owner. Discord can't use these connections. Other services keep their own rules.

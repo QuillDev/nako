@@ -74,16 +74,47 @@ pub struct AgentError {
 pub struct ErrorPage { pub errors: Vec<AgentError>, pub before: Option<i64> }
 
 @derive(std.Json)
-pub struct Turn { pub id: i64, pub session: str, pub title: Option<str>, pub ms: f64, pub model: Option<str>, pub rounds: i64 }
+pub struct Turn {
+    pub id: i64, pub session: str, pub title: Option<str>, pub source: str = "", pub at: f64 = 0.0, pub ms: f64, pub model: Option<str>, pub rounds: i64, pub outcome: str = "",
+    pub phases: Map<str, f64> = Map.new(), pub when: str = ""
+}
 
 @derive(std.Json)
 pub struct TurnPage { pub turns: Vec<Turn>, pub before: Option<f64> }
 
 @derive(std.Json)
-pub struct TurnStep { pub round: i64, pub phase: str, pub ms: f64, pub tool: str = "" }
+pub struct TurnStep { pub round: i64, pub phase: str, pub ms: f64, pub tool: str = "", pub detail: str = "", pub failed: bool = false, pub error: str = "" }
+
+/// What the phases the server reports are called here, in the order shown. Phases with one name are added together.
+pub const TIME_PARTS: [(str, str); 13] = [
+    ("waiting behind an earlier turn", "Queued"), ("nako setup", "Setup"), ("starting the model", "Setup"),
+    ("waiting for the model to answer", "Waiting for the model"), ("model before its first token", "Waiting for the model"), ("model thinking", "Thinking"),
+    ("model writing a tool call", "Writing"), ("model writing text", "Writing"), ("model writing", "Writing"),
+    ("tools nako ran", "Tools"), ("tools the model's own CLI ran", "Tools"), ("sleeping or polling", "Sleeping or polling"), ("other", "Other"),
+]
+
+pub fn time_part(phase: str) -> str {
+    for p in TIME_PARTS { if p.0 == phase { return p.1.clone() } }
+    phase.clone()
+}
+
+/// How long each part of a turn took, without those that would show as 0.0s.
+pub fn time_parts(phases: Map<str, f64>) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for p in TIME_PARTS {
+        let ms = phases.lookup(p.0) ?? 0.0
+        if ms <= 0.0 { continue }
+        if out.find_index({ o => o.0 == p.1 }) is .Some(i) { out[i].1 += ms } else { out.push((p.1.clone(), ms)) }
+    }
+    out.retain { o => o.1 >= 50.0 }
+    out
+}
 
 @derive(std.Json)
-pub struct Timeline { pub id: i64, pub ms: f64, pub model: Option<str>, pub steps: Vec<TurnStep> }
+pub struct Timeline {
+    pub id: i64, pub title: Option<str>, pub at: f64 = 0.0, pub ms: f64, pub model: Option<str>, pub error: Option<str>,
+    pub phases: Map<str, f64> = Map.new(), pub steps: Vec<TurnStep>, pub when: str = ""
+}
 
 /// `reset` and `pace` are worked out here from `resets_at`; `pace` is how far through its window the limit is, or below zero.
 @derive(std.Json)
@@ -263,6 +294,10 @@ pub struct Settings {
     pub shell: bool = false,
     pub turns: Option<TurnPage> = .None,
     pub all_turns: bool = false,
+    /// Timings lists the slowest turns of this many days, or the newest when 0.
+    pub slow_days: u64 = 0,
+    /// Whether an open turn lists its steps in order instead of the slowest first.
+    pub in_order: bool = false,
     pub timeline: Option<Timeline> = .None,
     pub usage: Option<Usage> = .None,
     pub people: PeopleTable = PeopleTable {},
@@ -353,7 +388,10 @@ priv fn parts_of(s: State, tab: str) -> Vec<TabAsk> {
 pub fn errors_path(s: State) -> str { if s.set.shell { "/api/errors" } else { "/api/errors?shell=0" } }
 
 pub fn turns_path(s: State) -> str {
-    if s.set.all_turns || s.open.len() == 0 { "/api/timings" } else { "/api/timings?session=${segment(s.open)}" }
+    let asks: Vec<str> = []
+    if !s.set.all_turns && s.open.len() > 0 { asks.push("session=${segment(s.open)}") }
+    if s.set.slow_days > 0 { asks.push("sort=slowest&days=${s.set.slow_days}") }
+    if asks.len() == 0 { "/api/timings" } else { "/api/timings?${std.text.join(asks, "&")}" }
 }
 
 /// Adds a page's `before` cursor to a path that may already have a query.
@@ -495,10 +533,10 @@ pub fn take_part(mut s: State, move part: TabPart, older: bool) needs { std.sys.
         },
         .Turns(x) => {
             let all: Vec<Turn> = if older && s.set.turns is .Some(had) { had.turns.clone() } else { [] }
-            all.append_cloned(x.turns)
+            for t in x.turns { let row = t.clone(); row.when = date_time(t.at); all.push(move row) }
             s.set.turns = .Some(TurnPage { turns: all, before: x.before })
         },
-        .Timeline(x) => s.set.timeline = .Some(x),
+        .Timeline(x) => { let t = x.clone(); t.when = date_time(t.at); s.set.timeline = .Some(t) },
         .Usage(x) => show_usage(mut s, x),
         .People(x) => s.set.people.used = .Some(x),
         .Providers(x) => { note_provider_icons(mut s, x); s.set.providers = .Some(x) },

@@ -247,6 +247,8 @@ pub enum Msg {
     SortPeople(u64),
     PeopleOf(str),
     CloseTurn,
+    SlowTurns(u64),
+    StepsInOrder(bool),
     /// Shows or hides the thread a request came from.
     OpenThread(str),
     /// Opens or closes the message box under a request.
@@ -1404,6 +1406,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             if part is .Secrets(_) && path != secrets_path(own_secrets(s)) { return [] }
             if part is .Providers(_) && path != providers_path(own_accounts(s)) { return [] }
             if part is .Usage(_) && !path.starts_with("${usage_path(own_accounts(s))}?") { return [] }
+            if part is .Turns(_) && !path.starts_with(turns_path(s)) { return [] }
             let _ = s.set.failed.remove(path)
             if part is .Prompt(x) { take_prompt(mut s, path, x); return [] }
             take_part(mut s, move part, path.contains("before="))
@@ -2031,6 +2034,8 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         },
         .ReplyTo(id) => toggle_reply(mut s, move id),
         .CloseTurn => s.set.timeline = .None,
+        .SlowTurns(days) => { s.set.slow_days = days; s.set.turns = .None; load_tab(mut s) },
+        .StepsInOrder(on) => s.set.in_order = on,
         .Confirm => {
             let modal = std.mem.replace(mut s.modal, .None)
             match move modal {

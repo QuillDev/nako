@@ -412,7 +412,7 @@ priv fn duration(ms: f64) -> str {
     let tenths = (ms / 100.0 + 0.5).to_u64()
     if ms < 10_000.0 { return "${tenths / 10}.${tenths % 10}s" }
     let secs = (ms / 1000.0 + 0.5).to_u64()
-    if secs < 60 { "${secs}s" } else { "${secs / 60}m ${secs % 60}s" }
+    if secs < 60 { "${secs}s" } else if secs < 3600 { "${secs / 60}m ${secs % 60}s" } else { "${secs / 3600}h ${secs % 3600 / 60}m" }
 }
 
 /// A bar filled to `part` of `w`, with a tick at `pace` when it isn't below zero.
@@ -430,48 +430,81 @@ priv fn bar(mut v: ui.View<Msg>, key: str, w: f32, part: f64, rgb: u32, pace: f6
     }
 }
 
-priv fn draw_performance(s: State, mut v: ui.View<Msg>) needs { Theme } {
-    let room = page_room(s, v.width())
-    v.col("page", ui.Box { gap: 14.0 }) { mut v =>
-        if s.set.timeline is .Some(t) {
-            v.col("turn", ui.Box { gap: 10.0 }) { mut v =>
-                v.row("head", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
-                    line_in(mut v, "title", "Turn #${t.id} · ${duration(t.ms)} (${t.model ?? "unknown"})", 13.0, SANS_MEDIUM, TEXT)
-                    ghost_button(mut v, "close", "Close", true, .CloseTurn)
+/// The most steps an open turn lists. Long ones have about a thousand.
+priv const STEPS_SHOWN: u64 = 100
+/// What Timings can list: the newest turns, or the slowest of this many days.
+priv const SLOW_DAYS: [u64; 4] = [0, 1, 7, 30]
+
+priv fn draw_turn(s: State, mut v: ui.View<Msg>, t: Timeline, room: f32) needs { Theme } {
+    v.col("turn", ui.Box { gap: 14.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            icon_button(s, mut v, "back", "arrow_left", "Back to timings", .CloseTurn)
+            line_in(mut v, "title", t.title ?? "", 13.0, SANS_MEDIUM, TEXT)
+            words_in(mut v, "time", duration(t.ms), 13.0, SANS_MEDIUM, TEXT)
+        }
+        line_in(mut v, "about", "${t.when} · ${t.model ?? "unknown"}", 11.0, SANS, MUTED)
+        if t.error is .Some(why) { v.row("error", ui.Box {}) { mut v => words_in(mut v, "text", why, 13.0, SANS, DANGER) } }
+        v.col("parts", ui.Box { gap: 4.0 }) { mut v =>
+            for p in time_parts(t.phases) {
+                v.row("part-${p.0}", ui.Box { h: .Fixed(24.0), gap: 12.0, align: .Center }) { mut v =>
+                    v.row("name", ui.Box { w: .Fixed(140.0) }) { mut v => line_in(mut v, "text", p.0, 13.0, SANS, TEXT) }
+                    bar(mut v, "bar", std.num.max(room - 228.0, 40.0), if t.ms > 0.0 { std.num.min(p.1 / t.ms, 1.0) } else { 0.0 }, PRIMARY, -1.0)
+                    v.row("time", ui.Box { w: .Fixed(64.0), justify: .End }) { mut v => words_in(mut v, "text", duration(p.1), 13.0, SANS, MUTED) }
                 }
-                v.col("steps", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
-                    for i in 0..t.steps.len() {
-                        let step = t.steps[i].clone()
-                        v.col_ix(i, ui.Box { h: .Fixed(28.5) }) { mut v =>
-                            v.row("words", ui.Box { h: .Fixed(19.0), align: .Center }) { mut v =>
-                                line_in(mut v, "label", "r${step.round} · ${step.phase}${if step.tool.len() > 0 { " · ${step.tool}" } else { "" }}", 13.0, SANS, TEXT)
-                                words_in(mut v, "time", duration(step.ms), 13.0, SANS, MUTED)
-                            }
-                            bar(mut v, "bar", room, if t.ms > 0.0 { std.num.max(step.ms / t.ms, 0.02) } else { 0.02 }, PRIMARY, -1.0)
-                        }
-                    }
-                }
-                rule(mut v, "rule")
             }
         }
+        rule(mut v, "rule")
+        draw_segments(s, mut v, "order", 190.0, [("Slowest steps", ""), ("In order", "")], if s.set.in_order { 1 } else { 0 }) { i => Msg.StepsInOrder(i == 1) }
+        let steps = t.steps.clone()
+        if !s.set.in_order { steps.sort_by { a, b => if a.ms > b.ms { .Less } else if a.ms < b.ms { .Greater } else { .Equal } } }
+        v.col("steps", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..std.num.min(steps.len(), STEPS_SHOWN) {
+                let step = steps[i].clone()
+                let more = if step.failed && step.error.len() > 0 { step.error.clone() } else { step.detail.clone() }
+                v.col_ix(i, ui.Box {}) { mut v =>
+                    v.row("words", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                        line_in(mut v, "label", if step.tool.len() == 0 { time_part(step.phase) } else if step.phase == "model writing a tool call" { "Writing ${step.tool}" } else { step.tool }, 13.0, SANS, if step.failed { DANGER } else { TEXT })
+                        words_in(mut v, "time", duration(step.ms), 13.0, SANS, MUTED)
+                    }
+                    if more.len() > 0 { line_in(mut v, "detail", more.replace("\n", " "), 11.0, ui.FACE_MONO, FAINT) }
+                }
+            }
+            if steps.len() > STEPS_SHOWN { quiet(mut v, "rest", "${steps.len() - STEPS_SHOWN} more steps") }
+        }
+    }
+}
+
+priv fn draw_performance(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let room = page_room(s, v.width())
+    if s.set.timeline is .Some(t) { draw_turn(s, mut v, t, room); return }
+    v.col("page", ui.Box { gap: 10.0 }) { mut v =>
         if s.open.len() > 0 { draw_segments(s, mut v, "from", 162.0, [("This chat", ""), ("All chats", "")], if s.set.all_turns { 1 } else { 0 }) { i => Msg.AllTurns(i == 1) } }
+        draw_segments(s, mut v, "sort", std.num.min(room, 420.0), [("Newest", ""), ("Slowest 24h", ""), ("Slowest 7d", ""), ("Slowest 30d", "")], SLOW_DAYS.to_vec().find_index({ d => d == s.set.slow_days }) ?? 0) { i => Msg.SlowTurns(SLOW_DAYS[i]) }
         let .Some(page) = s.set.turns else {
-            draw_loading(s, mut v, 6, false, 0.0)
+            draw_loading(s, mut v, 6, true, 0.0)
             return
         }
         v.col("list", ui.Box { gap: 2.0 }) { mut v =>
             if page.turns.len() == 0 { quiet(mut v, "none", "No turn timings recorded yet.") }
             for t in page.turns {
-                v.row("turn-${t.id}", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                let parts = time_parts(t.phases)
+                let most: (str, f64) = ("", 0.0)
+                for p in parts { if p.1 > most.1 { most = p.clone() } }
+                v.col("turn-${t.id}", ui.Box { h: .Fixed(46.0), justify: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
                     v.on_click(.Read { part: "timeline", path: "/api/timings/${t.id}" })
-                    let title = t.title ?? ""
-                    line_in(mut v, "title", if title.len() > 0 { title } else { t.session }, 13.0, SANS, TEXT)
-                    words_in(mut v, "model", t.model ?? "", 11.0, SANS, MUTED)
-                    words_in(mut v, "rounds", "${t.rounds}r", 11.0, SANS, FAINT)
-                    words_in(mut v, "time", duration(t.ms), 12.0, ui.FACE_MONO, TEXT)
+                    v.row("top", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                        let title = t.title ?? ""
+                        line_in(mut v, "title", if title.len() > 0 { title } else { t.session }, 13.0, SANS, TEXT)
+                        if t.outcome == "failure" || t.outcome == "cancelled" { words_in(mut v, "outcome", if t.outcome == "failure" { "Failed" } else { "Stopped" }, 11.0, SANS, if t.outcome == "failure" { DANGER } else { MUTED }) }
+                        words_in(mut v, "time", duration(t.ms), 13.0, SANS, TEXT)
+                    }
+                    v.row("under", ui.Box { h: .Fixed(16.0), gap: 8.0, align: .Center }) { mut v =>
+                        line_in(mut v, "about", "${t.when} · ${t.source} · ${t.model ?? "unknown"}", 11.0, SANS, MUTED)
+                        if most.1 > 0.0 { words_in(mut v, "most", "${most.0} ${duration(most.1)}", 11.0, SANS, MUTED) }
+                    }
                 }
             }
-            if page.before is .Some(before) { v.row("more", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => small_button(mut v, "older", "Load older", true, .Read { part: "turns", path: older_path(turns_path(s), "$before") }) } }
+            if page.before is .Some(before) { v.row("more", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => small_button(mut v, "older", "Load more", true, .Read { part: "turns", path: older_path(turns_path(s), "$before") }) } }
         }
     }
 }

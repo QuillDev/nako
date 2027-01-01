@@ -21,27 +21,41 @@ pub layer DraftGate.Desk(calls: std.sync.Channel<HostCall>, ctx: nako_agent.tool
 priv fn drafting_turn(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> Option<TurnPlan> {
     turns.with_mutex { mut t =>
         let found: Option<TurnPlan> = .None
-        for l in t.runner.live.values_view() { if l.turn.options.key == key && l.with.plan.drafts && !l.with.plan.owner && !l.with.plan.ask.continues { found = .Some(l.with.plan.clone()) } }
+        for l in t.runner.live.values_view() { if l.turn.options.key == key && (l.with.plan.drafts || l.with.plan.app is .Some(_)) && !l.with.plan.owner && !l.with.plan.ask.continues { found = .Some(l.with.plan.clone()) } }
         found
     }
+}
+
+/// Where the turn may propose a change: what its sender asked for, or a fix for an app's post.
+priv fn turn_target(c: Config, p: TurnPlan) -> Option<std.json.Value> {
+    let chat = p.ask.session.chat_id ?? ""
+    if p.app is .Some(_) { app_draft(c, chat, p.ask.event) } else { draft_target(c, chat, p.ask.event) }
 }
 
 priv fn may_draft(ctx: nako_agent.tools.ToolContext, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool needs { sql.Db } {
     if ctx.platform != "slack" { return false }
     let p = drafting_turn(turns, ctx.turn) ?? return false
-    try { may_go_on(p) && draft_target(get_config()?, p.ask.session.chat_id ?? "", p.ask.event) is .Some(_) } catch { _ => false }
+    try { may_go_on(p) && turn_target(get_config()?, p) is .Some(_) } catch { _ => false }
+}
+
+/// What the author is told to change. A person's request is their own message. An app asks for nothing, so its fix is the turn's own finding.
+priv fn draft_words(p: TurnPlan, fix: str) -> Option<EventDraft> {
+    let e = p.ask.event ?? return .None
+    if p.app is .None { return e.draft.clone() }
+    let b = bot_chat(p.ask.session.chat_id ?? "") ?? return .None
+    if nako_agent.text.is_blank(fix) { .None } else { .Some(EventDraft { channel: b.channel.clone(), target: "", text: fix.clone() }) }
 }
 
 /// Starts a draft, or answers at once: with this thread's earlier one, or because nobody's current message asks for it.
-priv fn start_draft(ctx: nako_agent.tools.ToolContext, up: HostUp, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer
+priv fn start_draft(args: std.json.Value, ctx: nako_agent.tools.ToolContext, up: HostUp, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let p = drafting_turn(turns, ctx.turn) ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
     if !may_draft(ctx, turns) { return .Done { value: tool_error(DRAFT_FAILED) } }
     let c = get_config()?
-    let target = draft_target(c, p.ask.session.chat_id ?? "", p.ask.event) ?? return .Done { value: tool_error(DRAFT_FAILED) }
+    let target = turn_target(c, p) ?? return .Done { value: tool_error(DRAFT_FAILED) }
     let e = p.ask.event ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
-    let d = e.draft ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
+    let d = draft_words(p, json_text(args, "fix") ?? "") ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
     let (thread, busy, done) = turns.with_mutex { mut t =>
         let found: (str, bool, Option<std.json.Value>) = ("", false, .None)
         for l in t.runner.live.values_view() { if l.turn.options.key == ctx.turn { found = ((l.with.sent.thread ?? l.with.sent.id).clone(), l.with.drafting, l.with.drafted.clone()) } }
@@ -54,7 +68,7 @@ priv fn start_draft(ctx: nako_agent.tools.ToolContext, up: HostUp, turns: std.sy
     if busy { return match done { .Some(said) => .Done { value: said.clone() }, .None => .Wait { platform: "draft", id: ctx.turn.clone() } } }
     let model = team_model(c, up.reach, "slack", json_text(target, "preset"), false)?
     turns.with_mutex { mut t => for id in t.runner.live.keys() { let _ = t.runner.live.modify(id) { mut l => if l.turn.options.key == ctx.turn { l.with.drafting = true } } } }
-    .Draft { job: DraftJob { rules: c.prompt("draft.author"), key, target, task: d.text.clone(), root: d.root.clone(), clarification: d.clarification.clone(), retry: p.retry.clone(), actor: p.actor.clone(), session: ctx.session.clone(), routes: model.routes.clone(), effort: model.effort.clone() } }
+    .Draft { job: DraftJob { rules: c.prompt(if p.app is .Some(_) { "draft.fix_author" } else { "draft.author" }), key, target, task: d.text.clone(), root: d.root.clone(), clarification: d.clarification.clone(), retry: p.retry.clone(), actor: p.actor.clone(), session: ctx.session.clone(), routes: model.routes.clone(), effort: model.effort.clone() } }
 }
 
 priv fn take_draft(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, turn: str) -> HostAnswer {

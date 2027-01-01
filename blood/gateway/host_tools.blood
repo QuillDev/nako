@@ -390,7 +390,7 @@ priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolCo
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     if host_read(name, ctx, may_call(ctx, slack, discord, drive, news)?)? { return .Read }
-    if name == DRAFT_TOOL { return start_draft(ctx, up, slack)? }
+    if name == DRAFT_TOOL || name == FIX_TOOL { return start_draft(args, ctx, up, slack)? }
     if name == THREAD_TOOL { return .Wait { platform: "slack", id: queue_send(plan_thread(ctx)?, "slack", news, slack, discord) } }
     if name == LINKS_TOOL { return start_links(args, ctx, up, news, slack, discord)? }
     if ctx.added.any({ s => s.name == name }) { return .Wait { platform: "own", id: ask_own(name, args, ctx, slack, discord, drive, news) } }

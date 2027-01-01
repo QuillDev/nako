@@ -4,6 +4,7 @@ test "an app's turn can call only its listed tools, its own thread and the repos
     provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed, AccessRows.Memory } {
         let base = read_config(TEST_CONFIG)?
         let setting = parse_json(r#"{"C1":{"bots":["BSENTRY"],"tools":["mcp__notes__look"],"repo":{"path":"/srv/api","ref":"origin/main"}}}"#)?
+        let allowed = json_with(json_get(setting, "C1"), "draft", json_get(json_get(base.slack(), "draft_channels"), "C1"))
         let slack = json_with(json_with(base.slack(), "app_posts", setting), "channel_prompts", parse_json(r#"{"C1":"ALERT-RULES<!-- owner only below -->PRIVATE-RULES"}"#)?)
         let c = read_config(json_with(base.root, "slack", slack).encode())?
         let row = chat_row("s", "slack", "C1:17.1:bot:team:BSENTRY")
@@ -19,9 +20,14 @@ test "an app's turn can call only its listed tools, its own thread and the repos
         let model = nako_agent.model.TurnModel { routes: [sample_route("openai", "team-model")], effort: "low" }
         let offered = nako_agent.tools.builtin_specs()
         for server in ["notes", "github"] { offered.push(connected_look(server)) }
-        let live = prepare_run(shared_setup(), c, Launch { task: "t", row, plan, sent, offer: .None, route: "", worker: false }, "turn", model, "", offered, [], .None)
+        let live = prepare_run(shared_setup(), c, Launch { task: "t", row, plan: plan.clone(), sent, offer: .None, route: "", worker: false }, "turn", model, "", offered, [], .None)
         let names = [t.name.clone() for t in live.turn.options.tools]
         assert live.turn.options.isolated && names == ["mcp__notes__look", "read_thread", "read_repo"]
+        let on = read_config(json_with(c.root, "slack", json_with(c.slack(), "app_posts", json_object(["C1"], [allowed]))).encode())?
+        let fixer = app_plan(on, ask, who, "VOICE", [])?
+        assert turn_target(c, plan) is .None && turn_target(on, fixer) is .Some(_) && turn_target(c, fixer) is .None
+        assert [t.name.clone() for t in app_tools(fixer.app ?? fail Refused { why: "no app" }, [])] == ["read_thread", "read_repo", "draft_fix"]
+        assert draft_words(fixer, "") is .None && draft_words(fixer, "guard the null") is .Some(w) && w.text == "guard the null"
         assert app_repo(c, "C1:17.1:bot:team:BOTHER") is .None && app_repo(c, "C1:17.1:shared") is .None
     }
 }

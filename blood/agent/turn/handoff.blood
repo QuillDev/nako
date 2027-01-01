@@ -110,7 +110,7 @@ priv fn pending_messages(o: TurnOptions, h: HandoffOptions, talk: Vec<nako_agent
 /// Asks for the note when the chat is nearly full, or when a handoff was asked for. False when it isn't time.
 priv fn start_note(mut t: Turn) -> bool needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let .Some(h) = t.options.handoff.clone() else { return false }
-    if t.note_tried || t.routes.len() == 0 { return false }
+    if t.note_tried || t.routes.len() == 0 || (t.note_reason.is_none() && t.routes[0].compacts_itself()) { return false }
     let rows = TurnStore.rows(t.saved, t.options.session, true)?
     let split = split_rows(rows)
     let window = (t.options.compaction.context_window ?? t.routes[0].context_window).to_f64()

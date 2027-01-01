@@ -9,6 +9,8 @@ pub struct ClaudePlan {
     /// What was saved for this chat: the login it uses, and how long its cache lives.
     pub login: str = "",
     pub cache: str = "",
+    /// Set when this thread lets Claude Code keep the session and use its own tools.
+    pub native: Option<ClaudeNative> = .None,
 }
 
 /// Something about a chat's Claude use to save. Workers can't write to the database.
@@ -25,12 +27,16 @@ pub fn save_claude_note(note: ClaudeNote) needs { sql.Db } fails { sql.Error } {
 pub fn recall_claude(mut routes: Vec<Route>, session: str) needs { sql.Db } fails { sql.Error } {
     if session == "" { return }
     for r in mut routes {
+        if r.native.is_some() { r.native = .Some(ClaudeNative { saved: nako_agent.db.get_kv("codex_native:$session")? ?? "" }) }
         if r.wire == .Codex && r.login_home != "" { r.pinned = nako_agent.db.get_kv(nako_agent.db.pair_key("codex_account", r.login_home, session))? ?? "" }
+        let agy = r.agy.clone()
+        if agy is .Some(plan) && plan.native.is_some() { r.agy = .Some(AgyPlan { native: .Some(nako_agent.db.get_kv("agy_native:$session")? ?? ""), ..plan.clone() }) }
         let held = r.claude.clone()
         if held is .Some(plan) {
             let next = plan.clone()
             next.login = nako_agent.db.get_kv(nako_agent.db.pair_key("claude_account", plan.home, session))? ?? ""
             next.cache = nako_agent.db.get_kv(nako_agent.db.pair_key("claude_cache", plan.home, session))? ?? ""
+            if next.native.is_some() { next.native = .Some(ClaudeNative { saved: nako_agent.db.get_kv(native_key(session))? ?? "" }) }
             r.claude = .Some(next)
         }
     }
@@ -347,6 +353,7 @@ priv fn let_leave(move child: std.sys.IoChild, mut lines: Lines) needs { std.sys
 priv fn ask_login(route: Route, plan: ClaudePlan, r: Request, login: ClaudeLogin, life: str, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError, std.sys.IoError }
 {
+    if plan.native is .Some(n) && n.token != "" { ask_native(route, plan, n, r, login, cancel) { e => emit(e) }?; return }
     let history = to_anthropic(r.messages)
     if history.messages.len() == 0 || history.messages[history.messages.len() - 1].role != "user" { fail claude_error("Claude needs a user message or a tool result") }
     let env = login_env(login, nako_agent.tools.ToolState.env(), r.max_tokens)

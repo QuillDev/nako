@@ -26,6 +26,8 @@ pub struct ModelChoice {
     pub speed: Option<str>,
     pub overridden: bool = false,
     pub providers: Option<Vec<ProviderModels>>,
+    /// Whether the provider compacts this chat itself.
+    pub native: bool = false,
 }
 
 /// How hard and how fast a model can be asked to work.

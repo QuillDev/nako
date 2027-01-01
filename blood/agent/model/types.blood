@@ -35,6 +35,8 @@ pub fn Content.parts(c: Content) -> Vec<Part> {
 pub struct HostRules {
     /// Its own file and shell tools are allowed, each asking first.
     pub native: bool = false,
+    /// Its own tools run without asking anyone.
+    pub unasked: bool = false,
     /// Someone can answer its questions.
     pub can_ask: bool = false,
     /// The owner's own chat, where a file may be allowed for the whole conversation.
@@ -170,4 +172,6 @@ pub struct Route {
     pub claude: Option<ClaudePlan> = .None,
     /// Set when the reply comes from the `agy` command.
     pub agy: Option<AgyPlan> = .None,
+    /// Set when this chat lets Codex keep the thread and use its own tools.
+    pub native: Option<ClaudeNative> = .None,
 }

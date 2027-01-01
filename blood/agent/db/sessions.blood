@@ -110,7 +110,7 @@ pub fn create_session(new: NewSession) -> Session needs { sql.Db, std.sys.Clock,
 }
 
 /// Settings saved per thread as `<key>:<session id>` that a handoff carries over.
-priv const CARRIED: [str; 3] = ["session_effort", "session_speed", "session_preset"]
+priv const CARRIED: [str; 4] = ["session_effort", "session_speed", "session_preset", "session_native"]
 priv const CARRIED_SCOPE: [str; 3] = ["task_origin", "portal:work-scope", "team-drive-reference"]
 
 /// How a handoff treats the work scope: keep the old thread's, or start with this one.

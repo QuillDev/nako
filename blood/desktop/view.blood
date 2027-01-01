@@ -464,7 +464,7 @@ priv fn draft_hint(s: State) -> str {
 priv fn draw_controls(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let ready = can_send(s)
     v.row("controls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-        if s.speech.phase is .Recording { draw_recording(s, mut v) } else { if can_attach(s) { icon_button(s, mut v, "attach", "paperclip", "Attach files", .Attach) }; draw_model_button(s, mut v); if s.open.len() == 0 && s.replying.len() == 0 && s.me.role == "owner" { draw_temporary(s, mut v) } }
+        if s.speech.phase is .Recording { draw_recording(s, mut v) } else { if can_attach(s) { icon_button(s, mut v, "attach", "paperclip", "Attach files", .Attach) }; draw_model_button(s, mut v); if s.open.len() > 0 && s.replying.len() == 0 && choice_of(s) is .Some(c) && c.native { words_in(mut v, "native", "native compaction", 11.0, SANS, FAINT) }; if s.open.len() == 0 && s.replying.len() == 0 && s.me.role == "owner" { draw_temporary(s, mut v) } }
         v.spacer("space", .Fill, .Fixed(1.0))
         if box_running(s) {
             let stop = v.style(ui.Style { focus_look: .Button, radius: 15.0, bg: ink(SECOND), border_w: 1.0, border: veil(0.14), hover_bg: ink(STOP_HOVER) })

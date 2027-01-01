@@ -552,6 +552,7 @@ pub fn apply_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, e: AgentEvent,
         },
         .SessionsChanged => changed(realm),
         .SecretsChanged => realm.with_mutex { mut r => r.hub.broadcast(Frame.SecretsChanged) },
+        .ModelChanged(session) => realm.with_mutex { mut r => r.hub.broadcast(Frame.ModelChanged { session: session.clone() }) },
         .Settled(id) => realm.with_mutex { mut r => r.hub.settle(id) },
         .Draft { chat, text } => {
             let now = std.sys.Clock.now()

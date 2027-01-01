@@ -1,0 +1,270 @@
+/// ChatGPT through Codex's app server, with its own thread, tools and compaction, for chats that opted in. Like claude_native.blood,
+/// Nako still saves every message and starts a new thread from those when the old one can't go on.
+namespace nako_agent.model
+
+/// Nothing of the owner's own Codex setup is read: its home is a folder of Nako's, and the login is only in the environment.
+priv fn codex_args(route: Route, self_path: str) -> Vec<str> {
+    let args: Vec<str> = ["app-server"]
+    let set: Vec<(str, std.json.Value)> = [
+        ("model_provider", t("nako")), ("model_providers.nako.name", t("OpenAI")), ("model_providers.nako.base_url", t(route.base_url)), ("model_providers.nako.env_key", t("NAKO_CODEX_KEY")),
+        ("model_providers.nako.wire_api", t("responses")), ("model_providers.nako.supports_websockets", .Bool { value: false }),
+        ("mcp_servers.nako.command", t(self_path)), ("mcp_servers.nako.args", list([t(AGY_TOOLS)])), ("mcp_servers.nako.env_vars", list([t("NAKO_TOOL_ENDPOINT"), t("NAKO_TOOL_TOKEN")])),
+        ("mcp_servers.nako.tool_timeout_sec", std.json.Value.from_i64(86_400)), ("mcp_servers.nako.default_tools_approval_mode", t("approve")),
+        // Commands must not see the login.
+        ("shell_environment_policy.exclude", list([t("NAKO_CODEX_KEY"), t("NAKO_TOOL_*")])),
+    ]
+    if route.account != "" { set.push(("model_providers.nako.http_headers.ChatGPT-Account-ID", t(route.account))) }
+    for s in set { args.push("-c"); args.push("${s.0}=${s.1.encode()}") }
+    args
+}
+
+priv struct CodexTalk { native: NativeTalk, turn: str = "", total: TokenUse = TokenUse {}, before: TokenUse = TokenUse {}, done: bool = false, next: i64 = 1 }
+
+priv fn codex_call(item: std.json.Value) -> Option<nako_agent.db.ToolCall> {
+    let (name, args) = match field(item, "type") {
+        "commandExecution" => ("shell", obj([("command", at(item, "command"))])),
+        "fileChange" => ("apply_patch", obj([("changes", at(item, "changes"))])),
+        "mcpToolCall" => (field(item, "tool"), at(item, "arguments")),
+        "webSearch" => ("web_search", obj([("query", at(item, "query"))])),
+        "imageView" => ("view_image", obj([("path", at(item, "path"))])),
+        _ => return .None,
+    }
+    .Some(nako_agent.db.ToolCall { id: field(item, "id"), name, arguments: if args.is_object() { args } else { obj([]) } })
+}
+
+priv fn codex_result(item: std.json.Value) -> str {
+    match field(item, "type") {
+        "commandExecution" => {
+            let code = count(item, "exitCode")
+            if code == 0 { field(item, "aggregatedOutput") } else { "${field(item, "aggregatedOutput")}\n[exit code $code]" }
+        }
+        "mcpToolCall" => if at(item, "error").is_null() { result_body(at(item, "result")) } else { field(at(item, "error"), "message") },
+        "webSearch" => if at(item, "results").is_null() { "searched" } else { at(item, "results").encode() },
+        _ => field(item, "status"),
+    }
+}
+
+priv fn codex_tokens(u: std.json.Value) -> TokenUse {
+    TokenUse { input: count(u, "inputTokens"), output: count(u, "outputTokens"), cache_read: .Some(count(u, "cachedInputTokens")), cache_write: .Some(count(u, "cacheWriteInputTokens")), reasoning: .Some(count(u, "reasoningOutputTokens")) }
+}
+
+priv fn use_since(now: TokenUse, before: TokenUse) -> TokenUse {
+    TokenUse {
+        input: now.input - before.input, output: now.output - before.output, cache_read: .Some((now.cache_read ?? 0) - (before.cache_read ?? 0)),
+        cache_write: .Some((now.cache_write ?? 0) - (before.cache_write ?? 0)), reasoning: .Some((now.reasoning ?? 0) - (before.reasoning ?? 0)),
+    }
+}
+
+/// Codex's reason for a failed turn, as the errors the login pool and the turn already know.
+priv fn codex_failed(error: std.json.Value) -> ModelError {
+    let why = field(error, "message")
+    let status: i64 = match field(error, "codexErrorInfo") {
+        "usageLimitExceeded" | "rateLimitExceeded" => 429, "unauthorized" => 401, "serverOverloaded" => 503, "internalServerError" => 500,
+        "contextWindowExceeded" => return http_error("openai-codex", 400, "context_length_exceeded: $why", .None),
+        "modelNotFound" => return http_error("openai-codex", 400, "model_not_found: $why", .None),
+        _ => 0,
+    }
+    if status > 0 { http_error("openai-codex", status, why, .None) } else { claude_error(if why == "" { "Codex did not complete the request" } else { why }) }
+}
+
+/// The events of one notification.
+priv fn hear_codex(mut talk: CodexTalk, frame: std.json.Value) -> Vec<StreamEvent> fails { ModelError } {
+    let out: Vec<StreamEvent> = []
+    let p = at(frame, "params")
+    let item = at(p, "item")
+    // Codex's helpers have threads of their own, and one that ends doesn't end the reply.
+    if field(p, "threadId") != "" && field(p, "threadId") != talk.native.session.id { return out }
+    match field(frame, "method") {
+        "turn/started" => talk.turn = field(at(p, "turn"), "id"),
+        "item/agentMessage/delta" => { talk.native.session.answer.push(field(p, "delta")); out.push(.Text { text: field(p, "delta") }) }
+        "item/reasoning/summaryTextDelta" => out.push(.Reasoning { text: field(p, "delta") }),
+        "item/started" => {
+            if field(item, "type") == "agentMessage" && talk.native.session.answer != "" { talk.native.session.answer.push("\n\n"); out.push(.Text { text: "\n\n" }) }
+            if codex_call(item) is .Some(call) { talk.native.open.push(call.clone()); talk.native.session.calls.push(call.id.clone()); talk.native.session.answer = ""; out.push(.ToolStart { call: call.clone() }) }
+        }
+        "item/completed" => {
+            if field(item, "type") == "contextCompaction" { talk.native.compacted = true }
+            if talk.native.open.find_index({ c => c.id == field(item, "id") }) is .Some(i) {
+                let _ = (try talk.native.open.remove(i)).ok()
+                // A search only knows what it asked for once it is over.
+                if codex_call(item) is .Some(call) { out.push(.ToolEnd { call: call.clone(), content: codex_result(item), failed: field(item, "status") == "failed" || field(item, "status") == "declined" }) }
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            let now = codex_tokens(at(at(p, "tokenUsage"), "total"))
+            // A resumed thread first repeats what earlier turns used.
+            if talk.turn == "" || field(p, "turnId") != talk.turn { talk.before = now.clone() }
+            talk.total = now
+        }
+        "turn/completed" => {
+            let turn = at(p, "turn")
+            if field(turn, "status") != "completed" { fail codex_failed(at(turn, "error")) }
+            talk.done = true
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Sends a request and waits for its answer, hearing what comes before it.
+priv fn call_codex(mut child: std.sys.IoChild, mut lines: Lines, mut talk: CodexTalk, method: str, params: std.json.Value, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> std.json.Value
+    needs { std.tasks.Tasks } fails { ModelError }
+{
+    let id = talk.next
+    talk.next += 1
+    let _ = send_line(mut child, mut lines, "${obj([("id", std.json.Value.from_i64(id)), ("method", t(method)), ("params", params.clone())]).encode()}\n", cancel)?
+    while true {
+        let frame = next_codex(mut child, mut lines, cancel)?
+        if field(frame, "method") == "" {
+            if count_opt(frame, "id") != .Some(id) { continue }
+            if frame.get_view("error").is_some() { fail claude_error("Codex refused $method: ${field(at(frame, "error"), "message")}") }
+            return at(frame, "result")
+        }
+        for e in hear_codex(mut talk, frame)? { emit(e) }
+    }
+    .Null
+}
+
+/// The next message that isn't a question. Nothing needs approval here, so every question is refused.
+priv fn next_codex(mut child: std.sys.IoChild, mut lines: Lines, cancel: std.tasks.CancelToken) -> std.json.Value needs { std.tasks.Tasks } fails { ModelError } {
+    while true {
+        let frame = std.json.Value.parse(next_line(mut child, mut lines, cancel)? ?? fail claude_error("Codex closed without an answer")) ?? continue
+        if field(frame, "method") == "" || frame.get_view("id").is_none() { return frame }
+        let no = obj([("id", at(frame, "id")), ("error", obj([("code", std.json.Value.from_i64(-32601)), ("message", t("Not available"))]))])
+        let _ = send_line(mut child, mut lines, "${no.encode()}\n", cancel)?
+    }
+    .Null
+}
+
+priv fn codex_input(m: ChatMessage) -> std.json.Value {
+    list([match p { .Text { text } => obj([("type", t("text")), ("text", t(text))]), .Image { mime, data } => obj([("type", t("image")), ("url", t(data_url(mime, data)))]) } for p in m.content.parts()])
+}
+
+/// Codex needs the type that the API lets a message leave out.
+priv fn codex_items(input: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..input.len() {
+        let item = input.at(i) ?? std.json.Value.Null
+        out.push(if field(item, "type") == "" { with_field(item, "type", t("message")) } else { item })
+    }
+    list(out)
+}
+
+priv fn codex_note(session: str, s: NativeSession) -> StreamEvent { .Note { note: .Cache { key: "codex_native:$session", value: std.json.encode(s) } } }
+
+/// The last reply's process holds the thread until it has left, which takes it a few seconds.
+priv const CODEX_LEAVES_NS: u64 = 15_000_000_000
+
+/// Loads a saved thread. False when it can't be.
+priv fn resume_codex(mut child: std.sys.IoChild, mut lines: Lines, mut talk: CodexTalk, params: std.json.Value, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks } fails { ModelError }
+{
+    let until = std.sys.Clock.now() + CODEX_LEAVES_NS
+    while true {
+        let why = try { let _ = call_codex(mut child, mut lines, mut talk, "thread/resume", params, cancel) { e => emit(e) }?; "" } catch {
+            ModelError { kind, message, .. } => { if kind == .Interrupted || lines.ended { fail ModelError { kind, message } }; message }
+        }
+        if why == "" { return true }
+        if !why.contains("active writer") || std.sys.Clock.now() >= until { return false }
+        if cancel.wait_timeout(100_000_000) { fail stopped_error() }
+    }
+    false
+}
+
+/// The whole reply on a running app server.
+priv fn run_codex(mut child: std.sys.IoChild, mut lines: Lines, mut talk: CodexTalk, route: Route, n: ClaudeNative, r: Request, held: Option<NativeSession>, unseen: Option<Vec<ChatMessage>>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Clock, std.tasks.Tasks } fails { ModelError }
+{
+    let hello = obj([("clientInfo", obj([("name", t("nako")), ("title", t("Nako")), ("version", t("1"))])), ("capabilities", obj([("experimentalApi", .Bool { value: true })]))])
+    let _ = call_codex(mut child, mut lines, mut talk, "initialize", hello, cancel) { e => emit(e) }?
+    let _ = send_line(mut child, mut lines, "{\"method\":\"initialized\"}\n", cancel)?
+    let setup: Vec<(str, std.json.Value)> = [("model", t(route.model)), ("cwd", t(n.cwd)), ("approvalPolicy", t("never")), ("sandbox", t("danger-full-access")), ("developerInstructions", t(r.system))]
+    if route.speed != "" { setup.push(("serviceTier", t(route.speed))) }
+    let sent = r.messages.clone()
+    if held is .Some(old) && unseen is .Some(rest) {
+        let again = setup.clone()
+        again.push(("threadId", t(old.id)))
+        again.push(("excludeTurns", .Bool { value: true }))
+        let found = resume_codex(mut child, mut lines, mut talk, obj(again), cancel) { e => emit(e) }?
+        if found { talk.native.session.id = old.id.clone(); talk.native.session.file = old.file.clone(); sent = rest.clone() }
+    }
+    if talk.native.session.id == "" {
+        let made = at(call_codex(mut child, mut lines, mut talk, "thread/start", obj(setup), cancel) { e => emit(e) }?, "thread")
+        talk.native.session.id = field(made, "id")
+        talk.native.session.file = field(made, "path")
+        if talk.native.session.id == "" { fail claude_error("Codex returned no thread") }
+    }
+    let thread = t(talk.native.session.id)
+    if sent.len() == 0 || sent[sent.len() - 1].role != "user" { sent.push(ChatMessage { role: "user", content: .Text { text: "[The last reply was cut off. Go on from where it stopped.]" } }) }
+    let last = sent[sent.len() - 1].clone()
+    let earlier = Request { messages: sent.slice(0, sent.len() - 1) }
+    if earlier.messages.len() > 0 {
+        let items = codex_items(at(responses_body(Route { wire: .Responses, ..route.clone() }, earlier), "input"))
+        let _ = call_codex(mut child, mut lines, mut talk, "thread/inject_items", obj([("threadId", thread.clone()), ("items", items)]), cancel) { e => emit(e) }?
+    }
+    // From here on the thread holds what it was sent, even if the reply is cut off.
+    emit(codex_note(r.session, talk.native.session))
+    if nako_agent.text.trim(last.content.plain()) == "/compact" {
+        let _ = call_codex(mut child, mut lines, mut talk, "thread/compact/start", obj([("threadId", thread.clone())]), cancel) { e => emit(e) }?
+    } else {
+        let ask: Vec<(str, std.json.Value)> = [("threadId", thread.clone()), ("input", codex_input(last)), ("summary", t("auto"))]
+        if r.effort != "" { ask.push(("effort", t(r.effort))) }
+        let _ = call_codex(mut child, mut lines, mut talk, "turn/start", obj(ask), cancel) { e => emit(e) }?
+    }
+    while !talk.done {
+        for e in hear_codex(mut talk, next_codex(mut child, mut lines, cancel)?)? {
+            emit(e)
+            if e is .ToolStart { .. } { emit(codex_note(r.session, talk.native.session)) }
+        }
+    }
+    if talk.native.session.answer == "" && talk.native.compacted { talk.native.session.answer = "compacted older turns into a summary."; emit(.Text { text: talk.native.session.answer.clone() }) }
+    emit(.Usage { usage: use_since(talk.total, talk.before) })
+    emit(codex_note(r.session, talk.native.session))
+    emit(.Done { reason: "stop" })
+}
+
+/// Starts an app server with a home of Nako's own. Only its environment holds the login.
+priv fn start_codex(route: Route, n: ClaudeNative) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState } fails { ModelError } {
+    let codex = nako_agent.tools.which("codex")
+    if codex == "" { fail claude_error("Native mode needs the codex command, which isn't installed. Use /native off to go back.") }
+    let home = "${route.login_home}/cache/codex-native"
+    std.sys.Fs.make_dir_all(home) ?? fail claude_error("The Codex folder can't be made")
+    let env = nako_agent.tools.ToolState.env()
+    env.retain { e => !["CODEX_", "OPENAI_", "NAKO_CODEX_KEY=", "NAKO_TOOL_"].any({ k => e.starts_with(k) }) }
+    for e in ["CODEX_HOME=$home", "NAKO_CODEX_KEY=${route.key}", "NAKO_TOOL_ENDPOINT=${n.address}", "NAKO_TOOL_TOKEN=${n.token}"] { env.push(e.clone()) }
+    let cmd = std.sys.command(codex)
+    for a in codex_args(route, std.sys.Process.self_path() ?? fail claude_error("Nako's own program can't be found")) { std.sys.arg(mut cmd, a) }
+    cmd.cwd = n.cwd.clone()
+    cmd.env = .Some(env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.detached = true
+    options.own_group = true
+    std.sys.spawn_io(cmd, options) ?? fail claude_error("Codex couldn't be started")
+}
+
+/// One reply on one ChatGPT login, whose key and account `route` holds.
+priv fn ask_codex(route: Route, n: ClaudeNative, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
+{
+    let prints = [agy_print(m) for m in r.messages]
+    let held = read_native(n.saved)
+    let unseen: Option<Vec<ChatMessage>> = .None
+    // What Codex compacted can only be read by the account it was made with.
+    if held is .Some(s) && s.source == route.account && s.cwd == n.cwd { unseen = native_unseen(s, r.messages, prints) }
+    let talk = CodexTalk { native: NativeTalk { session: NativeSession { id: "", source: route.account.clone(), cwd: n.cwd.clone(), file: "", prints } } }
+    let child = start_codex(route, n)?
+    let lines = Lines { raw: std.bytes.Bytes.new() }
+    try { run_codex(mut child, mut lines, mut talk, route, n, r, held, unseen, cancel) { e => emit(e) }? } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => {
+            std.sys.IoChild.abort(move child)
+            for c in talk.native.open { emit(.ToolEnd { call: c.clone(), content: message.clone(), failed: true }) }
+            fail ModelError { kind, message, status, body, retry_after, limit_bytes }
+        }
+    }
+    child.close_stdin()
+    let_leave(move child, mut lines)
+    // The thread this one replaces is never read again.
+    if held is .Some(old) && old.id != talk.native.session.id && old.file.ends_with(".jsonl") { let _ = (try std.sys.Fs.remove_tree(old.file)).ok() }
+}

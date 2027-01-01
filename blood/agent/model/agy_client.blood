@@ -4,7 +4,13 @@ namespace nako_agent.model
 /// With `member`, `home` is a member's folder and only the login in it is used.
 pub struct AgyPlan { pub command: str, pub home: str, pub member: bool = false,
     /// The owner's own prompt wording, from `own_prompts`.
-    pub prompts: std.json.Value = std.json.Value.Null }
+    pub prompts: std.json.Value = std.json.Value.Null,
+    /// Set when this chat keeps its conversation for good and lets Antigravity compact it. Holds the one last saved.
+    pub native: Option<str> = .None }
+
+/// A conversation to go on with once its process has gone.
+@derive(std.Json)
+priv struct AgySaved { id: str, key: str, seen: AgySeen }
 
 /// A warm process holds about 300 MB, so idle ones go.
 priv const AGY_IDLE_NS: u64 = 900_000_000_000
@@ -53,19 +59,27 @@ priv fn ask_agy_once(o: AgyOpen, messages: Vec<ChatMessage>, host: Option<AgyHos
 }
 
 /// Sends what the conversation hasn't read, and remembers what it holds afterwards.
-priv fn go_on_agy(mut w: AgyWarm, messages: Vec<ChatMessage>, prints: Vec<str>, host: Option<AgyHost>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+priv fn go_on_agy(mut w: AgyWarm, messages: Vec<ChatMessage>, prints: Vec<str>, native: bool, host: Option<AgyHost>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk } fails { ModelError }
 {
     let live = AgyLive { images: w.images.clone() }
     if host is .Some(h) && h.rules.steerable { live.turn = h.context.turn.clone() }
-    let prompt = agy_prompt(messages, mut live.images)
-    if w.seen.prints.len() > 0 { check_agy_size(prompt, "")? }
     let next = AgySeen { prints: prints.clone() }
+    let prompt: Vec<AgyPart> = []
+    let compact = native && messages.len() > 0 && nako_agent.text.trim(messages[messages.len() - 1].content.plain()) == "/compact"
+    if compact {
+        if w.seen.prints.len() == 0 { fail claude_error("Antigravity has no conversation to compact yet. Send a message first.") }
+        // It only knows a command that stands alone, so the rest waits for the next message.
+        for i in 0..messages.len() - 1 { next.owed.push(agy_print(messages[i])) }
+        prompt.push(AgyPart { text: "/compact" })
+    } else { prompt = agy_prompt(messages, mut live.images) }
+    if w.seen.prints.len() > 0 { check_agy_size(prompt, "")? }
     prompt_agy(mut w.session, prompt, host, mut live, cancel) { e =>
         if e is .ToolStart { call } { next.own_calls.push(call.id.clone()); next.own_answer = "" }
         if e is .Text { text } { next.own_answer.push(text) }
         emit(e)
     }?
+    if compact && next.own_answer == "" { next.own_answer = "compacted older turns into a summary."; emit(.Text { text: next.own_answer.clone() }) }
     next.steers = live.steers.clone()
     w.images = live.images.clone()
     w.seen = next
@@ -77,7 +91,7 @@ priv fn agy_alive(mut s: AgySession) -> bool { !s.lines.ended && (s.child.try_wa
 /// The chat's conversation when it can go on, with what it hasn't read. Otherwise a new one that is sent everything.
 priv linear struct AgyReady { warm: AgyWarm, messages: Vec<ChatMessage> }
 
-priv fn ready_agy(move held: Option<AgyWarm>, o: AgyOpen, key: str, messages: Vec<ChatMessage>, prints: Vec<str>, cancel: std.tasks.CancelToken) -> AgyReady
+priv fn ready_agy(move held: Option<AgyWarm>, o: AgyOpen, key: str, messages: Vec<ChatMessage>, prints: Vec<str>, saved: str, cancel: std.tasks.CancelToken) -> AgyReady
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, AgyDesk } fails { ModelError }
 {
     match move held {
@@ -87,6 +101,16 @@ priv fn ready_agy(move held: Option<AgyWarm>, o: AgyOpen, key: str, messages: Ve
             close_warm(move w)
         }
         .None => {}
+    }
+    if (try std.json.decode<AgySaved>(saved)).ok() is .Some(old) && old.key == key && agy_unseen(old.seen, messages, prints) is .Some(rest) && rest.len() > 0 {
+        let s = open_agy(AgyOpen { resume: old.id.clone(), ..o.clone() }, cancel)?
+        if s.id == old.id {
+            // Later pictures go on counting from the ones it has.
+            let images: Vec<AgyImage> = []
+            let _ = agy_prompt(messages.slice(0, old.seen.prints.len()), mut images)
+            return AgyReady { warm: AgyWarm { key: key.clone(), session: move s, seen: old.seen.clone(), images, until: 0 }, messages: rest.clone() }
+        }
+        close_agy(move s)
     }
     let none: Vec<AgyImage> = []
     check_agy_size(agy_prompt(messages, mut none), o.system)?
@@ -157,13 +181,16 @@ pub fn stream_agy(route: Route, plan: AgyPlan, r: Request, context: nako_agent.t
         .Free { warm } => {
             let prints: Vec<str> = []
             for m in r.messages { prints.push(agy_print(m)) }
-            let found = try ready_agy(move warm, o, agy_key(o, native), r.messages, prints, cancel)
+            let found = try ready_agy(move warm, o, agy_key(o, native), r.messages, prints, plan.native.clone() ?? "", cancel)
             match move found {
                 .Err(e) => { AgyDesk.give_back(r.session, .None); fail e }
                 .Ok(ready) => {
                     let AgyReady { warm: w, messages } = move ready
-                    let failed: Option<ModelError> = try { go_on_agy(mut w, messages, prints, host, cancel) { e => emit(e) }?; .None } catch {
+                    let failed: Option<ModelError> = try { go_on_agy(mut w, messages, prints, plan.native.is_some(), host, cancel) { e => emit(e) }?; .None } catch {
                         ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
+                    }
+                    if failed.is_none() && plan.native.is_some() {
+                        emit(.Note { note: .Cache { key: "agy_native:${r.session}", value: std.json.encode(AgySaved { id: w.session.id.clone(), key: w.key.clone(), seen: w.seen.clone() }) } })
                     }
                     let .Some(e) = failed else { AgyDesk.give_back(r.session, .Some(move w)); return }
                     // The chat is free before the old process has left.
@@ -174,4 +201,14 @@ pub fn stream_agy(route: Route, plan: AgyPlan, r: Request, context: nako_agent.t
             }
         }
     }
+}
+
+/// The same for a chat that opted in: its tools run without asking, and saved secrets are hidden in what Nako keeps of their results.
+pub fn stream_agy_native(route: Route, plan: AgyPlan, r: Request, context: nako_agent.tools.ToolContext, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, AgyDesk, ClaudePool } fails { ModelError }
+{
+    let secrets = nako_agent.vault.read_secrets(context.root_home) ?? fail claude_error("The saved secrets can't be read")
+    let asked = r.clone()
+    if r.rules is .Some(rules) { asked.rules = .Some(HostRules { unasked: true, ..rules.clone() }) }
+    stream_agy(route, plan, asked, context, cancel) { e => emit(hide_result(e, secrets)) }?
 }

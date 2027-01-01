@@ -140,7 +140,7 @@ priv fn spawn_worker(mut all: SlackTurns, turn: str, args: std.json.Value) -> st
 }
 
 /// What a worker found, as the chat that asked reads it.
-pub fn findings_text(worker: str, outcome: str, text: str) -> str needs { sql.Db } { prompt_settings().prompt("worker.result", [("worker", worker.clone()), ("outcome", outcome.clone()), ("findings", text.clone())]) }
+pub fn findings_text(worker: str, outcome: str, text: str) -> str needs { sql.Db } { prompt_settings().prompt("worker.result", [("worker", worker.clone()), ("outcome", outcome.clone()), ("findings", if text == "" { "It ended without a reply." } else { text.clone() })]) }
 
 /// The chat queued work is for, and the one it runs in.
 pub struct WorkPlace { pub parent: nako_agent.db.Session, pub row: nako_agent.db.Session }
@@ -176,7 +176,7 @@ priv fn back_to(route: str) -> Option<SlackBack> {
 
 /// Queues what a worker found for the chat that asked.
 priv fn return_findings(mut all: SlackTurns, live: Run<SlackLive>, outcome: str, text: str) needs { sql.Db } {
-    if text.len() == 0 { return }
+    if text == "" && outcome != "success" { return }
     all.count += 1
     all.queue.push(SlackNext {
         id: "work-${all.count}", session: live.with.plan.ask.session.id.clone(), route: live.with.route.clone(), from: live.session.clone(),

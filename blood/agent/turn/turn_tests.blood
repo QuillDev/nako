@@ -206,11 +206,11 @@ test "the same failure three times ends the turn, and so does the round limit" {
     }
 }
 
-test "only a listener may answer nothing, and only when the model finished" {
+test "a listener may answer nothing, and a reply that was cut off is an error" {
     provide { TurnStore.Memory, std.sys.Clock.Fixed } {
         let s = Saved {}
         let o = begin(mut s, "noise")?
-        for c in [(false, "stop", "error"), (true, "", "error"), (true, "length", "error"), (true, "stop", "completed")] {
+        for c in [(false, "", "error"), (false, "length", "error"), (true, "", "error"), (true, "length", "error"), (true, "stop", "completed")] {
             let t = turn_on(TurnOptions { allow_silent: c.0, ..o.clone() }, s)
             t.start()?
             let _ = answer(mut t, [done(c.1)], .None)?
@@ -218,6 +218,24 @@ test "only a listener may answer nothing, and only when the model finished" {
             assert r.status == c.2 && (c.2 == "completed" || r.error.contains("no answer or tool call"))
         }
         assert rows_of(s, o.session)? == "user///noise"
+    }
+}
+
+test "a blank reply is questioned once, so unfinished work goes on and finished work ends quietly" {
+    provide { TurnStore.Memory, std.sys.Clock.Fixed } {
+        let s = Saved {}
+        let o = begin(mut s, "remind me if the build is green")?
+        let t = turn_on(o, s)
+        t.start()?
+        let _ = answer(mut t, [done("stop")], .None)?
+        let asked = answer(mut t, [call("a", "check", "{}"), done("tool_use")], .None)?
+        assert asked.messages[asked.messages.len() - 1].content.plain().contains("blank")
+        let _ = run(mut t, nako_agent.tools.text("green"))?
+        let _ = answer(mut t, [done("stop")], .None)?
+        let r = result_of(mut t)
+        assert r.status == "completed" && r.text == "" && r.error == ""
+        assert t.take_jobs().len() == 0
+        for row in TurnStore.rows(t.saved, o.session, false)? { assert !(row.content ?? "").contains("blank") || row.display_kind == .Some(HANDOFF_HIDDEN) }
     }
 }
 

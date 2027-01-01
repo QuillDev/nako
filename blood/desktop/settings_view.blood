@@ -12,6 +12,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     user.push(TabInfo { id: "secrets", icon: "key_round", label: "My secrets" })
     user.push(TabInfo { id: "models", icon: "sparkles", label: "My models" })
     user.push(TabInfo { id: "usage", icon: "chart_line", label: "My usage" })
+    if s.me.own_mcp ?? false { user.push(TabInfo { id: "mcp", icon: "blocks", label: "My MCP servers" }) }
     if is_owner(s) { user.push(TabInfo { id: "experimental", icon: "flask", label: "Experimental" }) }
     let out: Vec<(str, Vec<TabInfo>)> = [("User", user)]
     // The rest is the owner's.
@@ -20,7 +21,7 @@ priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
     if is_owner(s) { admin.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
     for tab in [
         TabInfo { id: "shared-models", icon: "sparkles", label: "Shared models" }
-        TabInfo { id: "context", icon: "library", label: "Context" }, TabInfo { id: "system-secrets", icon: "key_round", label: "System secrets" }, TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
+        TabInfo { id: "context", icon: "library", label: "Context" }, TabInfo { id: "system-secrets", icon: "key_round", label: "System secrets" }, TabInfo { id: "shared-mcp", icon: "blocks", label: "Shared MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
     ] { admin.push(tab.clone()) }
     if s.me.environments { admin.push(TabInfo { id: "environments", icon: "boxes", label: "Environments" }) }
     out.push(("Admin", admin))
@@ -569,7 +570,7 @@ priv fn account_loading(mut v: ui.View<Msg>, room: f32) needs { Theme } {
 /// Whether the server has no route for the open page, so nothing will ever load.
 priv fn page_missing(s: State) -> bool {
     if s.set.error != MISSING { return false }
-    match s.tab { "secrets" | "system-secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, "experimental" => s.set.experiments is .None, _ => false }
+    match s.tab { "secrets" | "system-secrets" => s.set.secrets is .None, "mcp" | "shared-mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, "experimental" => s.set.experiments is .None, _ => false }
 }
 
 priv fn draw_usage_loading(s: State, mut v: ui.View<Msg>) needs { Theme } {
@@ -731,9 +732,11 @@ priv fn draw_resets(s: State, mut v: ui.View<Msg>, provider: str, r: UsageResets
 
 priv fn draw_mcp(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let picked = typed_in(s, "mcp-tab")
-    let ids: [str; 3] = ["", "catalog", "custom"]
-    let at: u64 = if picked == "catalog" { 1 } else if picked == "custom" { 2 } else { 0 }
-    draw_segments(s, mut v, "tabs", 297.0, [("Installed", ""), ("Catalog", ""), ("Add custom", "")], at) { i => Msg.TypeIn { key: "mcp-tab", text: ids[i].clone() } }
+    let own = own_accounts(s)
+    let ids: Vec<str> = if own { ["", "custom"] } else { ["", "catalog", "custom"] }
+    let labels: Vec<(str, str)> = if own { [("Installed", ""), ("Add custom", "")] } else { [("Installed", ""), ("Catalog", ""), ("Add custom", "")] }
+    let at: u64 = if picked == "catalog" { 1 } else if picked == "custom" { ids.len() - 1 } else { 0 }
+    draw_segments(s, mut v, "tabs", if own { 198.0 } else { 297.0 }, labels, at) { i => Msg.TypeIn { key: "mcp-tab", text: ids[i].clone() } }
     match picked { "catalog" => draw_mcp_catalog(s, mut v), "custom" => draw_mcp_custom(s, mut v), _ => draw_mcp_installed(s, mut v) }
 }
 
@@ -752,10 +755,11 @@ priv fn draw_mcp_custom(s: State, mut v: ui.View<Msg>) needs { Theme } {
     v.col("list", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         typed_field(s, mut v, "mcp-name", "Server name")
         typed_field(s, mut v, "mcp-url", "https://... (for HTTP MCP)")
-        typed_field(s, mut v, "mcp-command", "Command + args (for stdio MCP)")
+        // Commands run on the server, so only the owner adds those.
+        if is_owner(s) { typed_field(s, mut v, "mcp-command", "Command + args (for stdio MCP)") }
         typed_field(s, mut v, "mcp-token", "Optional bearer token")
         v.row("send", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => submit_button(mut v, "add", "Add server", !s.set.busy, .AddMcp) }
-        words_in(mut v, "note", "Provide either an HTTP URL or a stdio command.", 11.0, SANS, MUTED)
+        if is_owner(s) { words_in(mut v, "note", "Provide either an HTTP URL or a stdio command.", 11.0, SANS, MUTED) }
     }
 }
 
@@ -785,7 +789,7 @@ priv fn note_under(s: State, mut v: ui.View<Msg>, key: str, text: str) needs { T
 }
 
 priv fn draw_mcp_server(s: State, mut v: ui.View<Msg>, m: McpServer) needs { Theme } {
-    let base = "/api/mcp/servers/${segment(m.name)}"
+    let base = "${mcp_path(own_accounts(s))}/servers/${segment(m.name)}"
     let more = m.error.len() > 0 || s.set.tests.contains(m.name)
     let changing = s.set.doing.starts_with(tool_key(m.name, ""))
     v.row("server-${m.name}", ui.Box { h: .Fixed(if more { 56.0 } else { 60.0 }), gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: if more { 4.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
@@ -968,7 +972,7 @@ priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
         "usage" | "shared-usage" => draw_usage(s, mut v),
         "shared-people" => draw_people(s, mut v),
         "secrets" | "system-secrets" => draw_secrets(s, mut v),
-        "mcp" => draw_mcp(s, mut v),
+        "mcp" | "shared-mcp" => draw_mcp(s, mut v),
         "modules" => draw_modules(s, mut v),
         "environments" => draw_environments(s, mut v),
         _ => (),

@@ -173,6 +173,15 @@ pub layer PublicHosts: http.HostLookup needs { http.HostLookup, std.sys.Fs } {
     }
 }
 
+/// The same while `only` is set, and any address otherwise.
+pub layer HostsFor(only: bool): http.HostLookup needs { http.HostLookup, std.sys.Fs } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = http.HostLookup.resolve(host)?
+        if only && private_among(found, own_addresses()) is .Some(a) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: a } }
+        found
+    }
+}
+
 /// Whether a member may use this address: public, over HTTPS, and never this machine or its network.
 pub fn is_member_address(url: str) -> bool needs { std.sys.Fs } {
     let u = std.url.parse(url) ?? return false

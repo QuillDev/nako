@@ -134,6 +134,10 @@ pub fn providers_path(own: bool) -> str { if own { "/api/me/providers" } else { 
 
 pub fn usage_path(own: bool) -> str { if own { "/api/me/usage" } else { "/api/usage" } }
 
+pub fn mcp_path(own: bool) -> str { if own { "/api/me/mcp" } else { "/api/mcp" } }
+
+pub fn on_mcp(s: State) -> bool { s.tab == "mcp" || s.tab == "shared-mcp" }
+
 pub fn on_models(s: State) -> bool { s.tab == "models" || s.tab == "shared-models" }
 
 pub fn on_usage(s: State) -> bool { s.tab == "usage" || s.tab == "shared-usage" }

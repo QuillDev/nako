@@ -7,7 +7,7 @@ priv fn is_meta(name: str) -> bool { name == "tool_search" || name == "tool_desc
 pub struct Shelf { host: Vec<ToolSpec> = [], pub servers: Vec<ToolSpec> = [], work: Vec<ToolSpec> = [] }
 
 /// Without the ERP's, which are slow to ask for.
-priv fn shelf_of(connected: bool) -> Shelf needs { ToolState, HostTools } { Shelf { host: HostTools.specs(), servers: if connected { ToolState.connected_specs() } else { [] } } }
+priv fn shelf_of(connected: bool, own: str) -> Shelf needs { ToolState, HostTools } { Shelf { host: HostTools.specs(), servers: if connected { ToolState.connected_specs(own) } else { [] } } }
 
 /// The built-in tools and those of `servers`, without the sources in `replaced`. A built-in name always wins.
 priv fn own_specs(servers: Vec<ToolSpec>, replaced: Vec<str>) -> Vec<ToolSpec> {
@@ -25,7 +25,7 @@ priv fn all_specs(on: Shelf, owner: bool, replaced: Vec<str>) -> Vec<ToolSpec> {
 }
 
 /// What is sent to the model: every eager tool by name, then the three that find and call the rest.
-pub fn request_specs(connected: bool, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState } { sent_specs(if connected { ToolState.connected_specs() } else { [] }, replaced) }
+pub fn request_specs(connected: bool, replaced: Vec<str> = [], own: str = "") -> Vec<ToolSpec> needs { ToolState } { sent_specs(if connected { ToolState.connected_specs(own) } else { [] }, replaced) }
 
 priv fn sent_specs(servers: Vec<ToolSpec>, replaced: Vec<str>) -> Vec<ToolSpec> {
     let eager: Vec<ToolSpec> = []
@@ -48,8 +48,8 @@ pub fn added_tools(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
 pub const LOCAL_TOOLS: [str; 11] = ["read_file", "write_file", "patch", "search_files", "terminal", "process_manage", "web_search", "web_extract", "vision_analyze", "execute_code", "todo_list"]
 
 /// `specs` without the local ones. The three that find deferred tools go too when none are left to find.
-pub fn without_local(specs: Vec<ToolSpec>, connected: bool, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState, HostTools } {
-    let deferred = all_specs(shelf_of(connected), false, replaced).any({ s => s.deferred && !LOCAL_TOOLS.any({ n => n == s.name }) })
+pub fn without_local(specs: Vec<ToolSpec>, connected: bool, replaced: Vec<str> = [], own: str = "") -> Vec<ToolSpec> needs { ToolState, HostTools } {
+    let deferred = all_specs(shelf_of(connected, own), false, replaced).any({ s => s.deferred && !LOCAL_TOOLS.any({ n => n == s.name }) })
     let out = specs.clone()
     out.retain { s => !LOCAL_TOOLS.any({ n => n == s.name }) && (deferred || !is_meta(s.name)) }
     out
@@ -265,13 +265,13 @@ pub fn call_tool(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolState, CodeWorkers, Servers, HostTools }
 {
     if ctx.disabled.contains(name) { return error("Unknown tool \"$name\"") }
-    let on = shelf_of(ctx.connected)
+    let on = shelf_of(ctx.connected, ctx.servers_of)
     if erp_tool(ctx, name) != "" { on.work = HostTools.work_specs(ctx) }
     let ready: std.json.Value = .Null
     match plan_call(name, args, on, ctx, { s => is_address(s) }) {
         .Refused { why } => return error(why),
         .Host { args: given } => return HostTools.call(name, given, ctx),
-        .Server { args: given } => return Servers.call(name, given, ctx.turn),
+        .Server { args: given } => return Servers.call(name, given, ctx.turn, ctx.servers_of),
         .Here { args: given } => ready = given.clone(),
     }
     if name == "tool_call" {
@@ -302,7 +302,7 @@ pub fn call_tool(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.
             "skill_view" => skill_view(ready, ctx)?,
             "skill_manage" => skill_manage(ready, ctx)?,
             "todo_list" => todo_list(ready, ctx),
-            "mcp_signin" => mcp_signin(ready),
+            "mcp_signin" => mcp_signin(ready, ctx.servers_of),
             "secret_list" => secret_list(ctx)?,
             "vision_analyze" => vision_analyze(ready, ctx)?,
             "web_search" => web_search(ready, ctx),

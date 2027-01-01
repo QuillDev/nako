@@ -158,7 +158,7 @@ pub fn stream_agy(route: Route, plan: AgyPlan, r: Request, context: nako_agent.t
         let c = context.clone()
         let tools = r.tools.clone()
         if rules.native {
-            tools = nako_agent.tools.without_local(tools, c.connected, c.replaced)
+            tools = nako_agent.tools.without_local(tools, c.connected, c.replaced, c.servers_of)
             for name in nako_agent.tools.LOCAL_TOOLS { c.disabled.push(name.clone()) }
         }
         host = .Some(AgyHost { context: c, tools, rules: rules.clone() })

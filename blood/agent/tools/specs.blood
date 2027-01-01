@@ -9,6 +9,8 @@ pub struct ToolSpec {
     pub deferred: bool = false,
     /// The connected server it comes from, as `mcp:<name>`. Empty for built-in tools.
     pub source: str = "",
+    /// The account whose own server it comes from. Nobody else's turn can find or call it.
+    pub person: str = "",
     /// Only for the owner's own turns. Nobody else's can find, describe or call it.
     pub owner_only: bool = false,
 }

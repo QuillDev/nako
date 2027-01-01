@@ -93,7 +93,7 @@ priv fn read_app_token(raw: str, now: f64) -> Option<AppToken> {
 priv fn send_as(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, c: ServerConfig, r: Remote, id: Option<i64>, method: str, params: std.json.Value, turn: str, timeout_ms: u64) -> Reply
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    let .Some(app) = c.app else { return send_remote(secure_of(hub), r, id, method, params, turn, timeout_ms) }
+    let .Some(app) = c.app else { return send_remote(secure_for(hub, c), r, id, method, params, turn, timeout_ms) }
     if app.base == "" { return failed(APP_AWAY) }
     let mine = Remote { url: "${app.base}/erp-gpt/mcp", session: r.session.clone(), protocol: r.protocol.clone(), stays: true }
     let got = failed("")

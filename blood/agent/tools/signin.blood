@@ -20,8 +20,19 @@ priv fn query_of(address: str) -> str {
     url[from + 1..end].clone()
 }
 
-priv fn mcp_signin(args: std.json.Value) -> std.json.Value needs { Servers } {
-    let server = arg_text(args, "server")
+/// The server a name means to this person: their own before a shared one.
+priv fn named_server(name: str, own: str) -> str needs { Servers } {
+    if own == "" { return name.clone() }
+    let mine = Servers.list(own)
+    for i in 0..mine.len() { if arg_text(mine.at(i) ?? std.json.Value.Null, "name") == name { return nako_agent.mcp.own_key(own, name) } }
+    name.clone()
+}
+
+priv fn mcp_signin(args: std.json.Value, own: str) -> std.json.Value needs { Servers } {
+    let asked = arg_text(args, "server")
+    // Only `named_server` may name someone's own.
+    if asked.contains(":") { return error("No MCP server named \"$asked\"") }
+    let server = named_server(asked, own)
     let o = std.json.object()
     if arg_text(args, "action") == "start" {
         let started = Servers.sign_in(server, PASTE_BACK)

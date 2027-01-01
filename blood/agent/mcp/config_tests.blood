@@ -36,3 +36,20 @@ test "settings edits touch one server and keep everything else" {
     assert name == "erp" && next.encode() == "{\"mcp_servers\":{\"erp\":{\"enabled\":true,\"url\":\"http://e\",\"headers\":{\"Authorization\":\"Bearer made-up\"}}}}"
     for bad in ["{\"name\":\"../x\",\"url\":\"http://e\"}", "{\"name\":\"-x\",\"url\":\"http://e\"}", "{\"name\":\"x\"}"] { assert (try add_server(json("{}"), json(bad))) is .Err(_) }
 }
+
+test "a person's own servers never mix with shared ones, and only the owner's may run a command" {
+    let config = json("{\"mcp_servers\":{\"notes\":{\"url\":\"https://notes.example\"},\"local\":{\"command\":\"x\"},\"both\":{\"url\":\"https://b.example\",\"command\":\"x\"}}}")
+    let member = personal_servers(Personal { owner: "ann", home: "/ann", guarded: true, config: config.clone() })
+    assert [s.name.clone() for s in member] == ["ann:notes"] && member[0].owner == "ann" && member[0].guarded && place_of(member[0], "/shared") == "/ann"
+    let owner = personal_servers(Personal { owner: "quinn", home: "/quinn", guarded: false, config })
+    assert [s.name.clone() for s in owner] == ["quinn:notes", "quinn:local", "quinn:both"] && !owner[0].guarded
+    assert shown_name("ann:notes") == "notes" && key_owner("ann:notes") == "ann" && key_owner("notes") == ""
+    assert tool_name("ann:notes", "look") == "mcp__personal_notes__look" && tool_name("notes", "look") == "mcp__notes__look"
+    // Nobody can type a name that reads as someone else's server.
+    assert (try add_server(json("{}"), json("{\"name\":\"ann:notes\",\"url\":\"https://e\"}"))) is .Err(_)
+}
+
+test "a turn may use shared servers and its own person's, never another's" {
+    assert may_use("", "") && may_use("", "ann") && may_use("ann", "ann")
+    assert !may_use("ann", "") && !may_use("ann", "bob")
+}

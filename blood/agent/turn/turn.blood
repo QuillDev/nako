@@ -41,6 +41,8 @@ pub struct TurnOptions {
     pub compaction: CompactionOptions = CompactionOptions {},
     /// Whether the turn may use the owner's connected servers.
     pub connected: bool = false,
+    /// The account whose own servers it may use too, or "" for none.
+    pub servers_of: str = "",
     /// Connected sources the sender's own accounts replace.
     pub replaced: Vec<str> = [],
     /// For a provider that runs tools itself. None allows it nothing.
@@ -293,7 +295,7 @@ priv fn queue(mut t: Turn, work: Work) {
     if o.handoff.is_none() { o.disabled.push(HANDOFF_TOOL.clone()) }
     t.jobs.push(Job {
         turn: o.key.clone(), step: t.step, work: work.clone(),
-        context: nako_agent.tools.ToolContext { session: o.session, root_home: o.root_home, cwd: o.cwd, platform: o.platform, chat_id: o.chat_id, turn: o.key, disabled: o.disabled, connected: o.connected, replaced: o.replaced, code_place: place, coworker: o.coworker, own: if o.isolated { o.tools.clone() } else { [] }, added: if o.isolated { [] } else { nako_agent.tools.added_tools(o.tools) }, work: o.work },
+        context: nako_agent.tools.ToolContext { session: o.session, root_home: o.root_home, cwd: o.cwd, platform: o.platform, chat_id: o.chat_id, turn: o.key, disabled: o.disabled, connected: o.connected, servers_of: o.servers_of, replaced: o.replaced, code_place: place, coworker: o.coworker, own: if o.isolated { o.tools.clone() } else { [] }, added: if o.isolated { [] } else { nako_agent.tools.added_tools(o.tools) }, work: o.work },
     })
 }
 

@@ -1,4 +1,4 @@
-/// Settings > MCP servers: list, add, remove, turn on and off, choose tools, test and sign in.
+/// Settings > My MCP servers and Shared MCP servers: list, add, remove, turn on and off, choose tools, test and sign in.
 namespace nako_server
 
 @derive(std.Json)
@@ -33,9 +33,73 @@ priv fn read_server_form(req: http.Request) -> std.json.Value fails { Refused } 
     raw
 }
 
+/// Whose servers a request is about: a person's own under `/api/me`, else the shared ones, as "", for the owner.
+pub fn mcp_account(req: http.Request, by: Account) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    if !asks_own(req) {
+        if by.role != "owner" { fail Refused { status: 403, message: "Owner access required" } }
+        return ""
+    }
+    if by.person == "" || !may_keep_servers(by.person)? { fail Refused { status: 403, message: "MCP servers of your own need access to the shared workspace" } }
+    by.person.clone()
+}
+
+pub fn mcp_asker(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) -> str fails { Refused } { realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" } }
+
+priv fn is_owners_person(account: str) -> bool needs { sql.Db } fails { sql.Error } { nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? == .Some(account.clone()) }
+
+/// The owner, and members whose chats have the shared tools. A guest's chats have no connected servers at all.
+priv fn may_keep_servers(account: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if is_owners_person(account)? { return true }
+    let config = try { nako_gateway.get_config()? } catch { nako_gateway.Refused { .. } => return false, err => fail err }
+    nako_gateway.is_member(account)? && nako_gateway.portal_team_workspace(config, account)
+}
+
+/// A server's key from the address. A shared route never reaches someone's own.
+priv fn server_key(req: http.Request, own: str) -> str fails { Refused } {
+    let name = path_param(req)
+    if name.contains(":") { fail Refused { status: 404, message: "No such MCP server" } }
+    nako_agent.mcp.own_key(own, name)
+}
+
+priv const OWN_SERVERS: str = "portal:mcp:"
+
+/// A person's own servers as saved, sealed with the key of their own vault because they may hold tokens. None when they can't be opened.
+priv fn own_servers(home: str, account: str) -> Option<std.json.Value> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let sealed = nako_agent.db.get_kv("$OWN_SERVERS$account")? ?? return .Some(std.json.object().finish())
+    let key = std.sys.Fs.read_text("$home/agent-secrets/vault.key") ?? return .None
+    (try std.json.Value.parse((try nako_agent.vault.open_token(key, sealed)).ok() ?? return .None)).ok()
+}
+
+priv fn keep_own_servers(home: str, account: str, next: std.json.Value) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let sealed = try {
+        make_private_dirs(home)?
+        nako_agent.vault.seal_token(vault_key("$home/agent-secrets")?, next.encode())?
+    } catch { _ => fail Refused { status: 500, message: "Your MCP servers couldn't be saved" } }
+    nako_agent.db.set_kv("$OWN_SERVERS$account", sealed)?
+}
+
+/// Everyone's own servers, without those of people who lost access.
+priv fn personal_servers(site: Site) -> Vec<nako_agent.mcp.Personal> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let out: Vec<nako_agent.mcp.Personal> = []
+    for key in sql.column<str>(sql"SELECT key FROM kv WHERE key LIKE ${"$OWN_SERVERS%"} ORDER BY key")? {
+        let account = key[OWN_SERVERS.len()..].clone()
+        if !may_keep_servers(account)? { continue }
+        let home = own_vault(try { member_home(site.home, account)? } catch { Refused { .. } => continue, err => fail err })
+        let config = own_servers(home, account)? ?? continue
+        out.push(nako_agent.mcp.Personal { guarded: !is_owners_person(account)?, owner: account, home, config })
+    }
+    out
+}
+
+/// What someone other than the owner may add: a public address, and nothing that runs here.
+priv fn check_guarded(form: std.json.Value) needs { std.sys.Fs } fails { Refused } {
+    if nako_agent.tools.arg_text(form, "command") != "" { fail refuse("Only the owner can add a server that runs a command") }
+    if !nako_agent.model.is_member_address(nako_agent.text.trim(nako_agent.tools.arg_text(form, "url"))) { fail refuse("Use a public https address") }
+}
+
 /// Applies one edit to the saved settings and connects what changed. The write lock is taken before reading, so another server's edit isn't lost.
-priv fn save_servers(route: Route, name: str, req: http.Request, site: Site) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error, Refused } {
-    let (made, _) = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { edit_servers(route, name, req)? } }?
+priv fn save_servers(route: Route, name: str, req: http.Request, own: str, site: Site) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error, Refused } {
+    let (made, _) = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { edit_servers(route, name, req, own, site)? } }?
     follow_servers(site)?
     made
 }
@@ -43,18 +107,26 @@ priv fn save_servers(route: Route, name: str, req: http.Request, site: Site) -> 
 /// Picks up servers that were added, changed or removed elsewhere: by another server on a shared home, in Modules, or with the vault. The rest stay connected.
 pub fn follow_servers(site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error } {
     let config = try { nako_gateway.get_config()?.root } catch { nako_gateway.Refused { .. } => return, err => fail err }
-    if module_servers(site, config) is .Some(managed) { nako_agent.tools.Servers.use_settings(config, managed) }
+    if module_servers(site, config) is .Some(managed) { nako_agent.tools.Servers.use_settings(config, managed, personal_servers(site)?) }
 }
 
 priv fn check_owner(config: std.json.Value, name: str) fails { Refused } { if nako_agent.mcp.managed_name(config) == Option<str>.Some(name.clone()) { fail refuse(nako_agent.mcp.IN_MODULES) } }
 
-priv fn edit_servers(route: Route, name: str, req: http.Request) -> (str, std.json.Value) needs { sql.Db } fails { sql.Error, Refused } {
-    let config = model_config()?
-    if !(route is .McpAdd) { check_owner(config, name)? }
+priv fn edit_servers(route: Route, name: str, req: http.Request, own: str, site: Site) -> (str, std.json.Value) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let home = if own == "" { "" } else { own_vault(member_home(site.home, own)?) }
+    let config = if own == "" { model_config()? } else { own_servers(home, own)? ?? fail Refused { status: 500, message: "Your MCP servers couldn't be read" } }
+    if own == "" && !(route is .McpAdd) { check_owner(config, name)? }
     let made = name.clone()
     let next = try {
         match route {
-            .McpAdd => { let (all, id) = nako_agent.mcp.add_server(config, read_server_form(req)?)?; check_owner(config, id)?; made = id; all }
+            .McpAdd => {
+                let form = read_server_form(req)?
+                if own != "" && !is_owners_person(own)? { check_guarded(form)? }
+                let (all, id) = nako_agent.mcp.add_server(config, form)?
+                if own == "" { check_owner(config, id)? }
+                made = id
+                all
+            }
             .McpEnabled => nako_agent.mcp.enable_server(config, name, read_body<McpEnabled>(req, "Invalid request body")?.enabled)?,
             .McpTools => { let picks = read_body<McpPicks>(req, "bad tool list")?; nako_agent.mcp.choose_tools(config, name, picks.tools, picks.on)? }
             _ => nako_agent.mcp.remove_server(config, name)?,
@@ -62,7 +134,9 @@ priv fn edit_servers(route: Route, name: str, req: http.Request) -> (str, std.js
     } catch {
         nako_agent.mcp.BadServer { why } => fail refuse(why),
         Refused { status, message } => fail Refused { status, message },
+        err => fail err,
     }
+    if own != "" { keep_own_servers(home, own, next)?; return (made, next) }
     try { nako_gateway.put_config(next)? } catch {
         nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"),
         err => fail err,
@@ -70,17 +144,18 @@ priv fn edit_servers(route: Route, name: str, req: http.Request) -> (str, std.js
     (made, next)
 }
 
-pub fn answer_mcp(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error, Refused }
+/// `own` is the person whose servers these are, or "" for the shared ones.
+pub fn answer_mcp(route: Route, req: http.Request, own: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error, Refused }
 {
     if !Gateway.online() { fail offline() }
     if route is .McpCatalog { let none: Vec<McpName> = []; return json_reply(none) }
     if route is .McpInstall { fail refuse("Installing MCP servers isn't available here") }
     if route is .Mcp {
         // Listed in the settings' own order.
-        let rows = nako_agent.tools.Servers.list()
+        let rows = nako_agent.tools.Servers.list(own)
         let servers: Vec<std.json.Value> = []
-        let config = model_config()?
+        let config = if own == "" { model_config()? } else { own_servers(own_vault(member_home(site.home, own)?), own)? ?? fail Refused { status: 500, message: "Your MCP servers couldn't be read" } }
         let mine = nako_agent.mcp.managed_name(config) ?? ""
         for c in nako_agent.mcp.read_servers(config) {
             if c.name == mine { continue }
@@ -89,36 +164,44 @@ pub fn answer_mcp(route: Route, req: http.Request, realm: std.sync.Shared<std.sy
         return json_reply(McpList { servers, codex: false })
     }
     if route is .McpCancel {
+        let _ = flow_of(path_param(req), own)?
         nako_agent.tools.Servers.cancel_sign_in(path_param(req))
         realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) }
         return ok_reply()
     }
     if route is .McpFlow {
-        let flow = nako_agent.tools.Servers.sign_in_state(path_param(req))
-        if flow.is_null() { fail refuse("That sign-in expired. Start it again") }
-        return json_reply(flow)
+        return json_reply(flow_of(path_param(req), own)?)
     }
-    let name = save_servers(route, if route is .McpAdd { "" } else { path_param(req) }, req, site)?
+    let name = save_servers(route, if route is .McpAdd { "" } else { path_param(req) }, req, own, site)?
     realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) }
     if route is .McpAdd { json_reply(McpName { name }) } else { ok_reply() }
 }
 
+/// An open sign-in to one of `own`'s servers, with the name they gave it.
+priv fn flow_of(id: str, own: str) -> std.json.Value needs { nako_agent.tools.Servers } fails { Refused } {
+    let flow = nako_agent.tools.Servers.sign_in_state(id)
+    if flow.is_null() || nako_agent.mcp.key_owner(nako_agent.tools.arg_text(flow, "server_name")) != own { fail refuse("That sign-in expired. Start it again") }
+    shown_flow(flow)
+}
+
+priv fn shown_flow(flow: std.json.Value) -> std.json.Value { nako_agent.mcp.put(flow, "server_name", .Some(nako_agent.tools.text(nako_agent.mcp.shown_name(nako_agent.tools.arg_text(flow, "server_name"))))) }
+
 /// Runs on a worker, since a server may take as long as it likes.
-pub fn test_mcp(req: http.Request) -> http.Response needs { nako_agent.tools.Servers } fails { Refused } {
-    let said = nako_agent.tools.Servers.try_out(path_param(req))
+pub fn test_mcp(req: http.Request, own: str) -> http.Response needs { nako_agent.tools.Servers } fails { Refused } {
+    let said = nako_agent.tools.Servers.try_out(server_key(req, own)?)
     if said.get_view("ok").is_none() { fail refuse(nako_agent.tools.arg_text(said, "error")) }
     json_reply(said)
 }
 
 /// Also on a worker: it asks the sign-in server first.
-pub fn start_mcp_signin(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { nako_agent.tools.Servers } fails { Refused } {
-    let name = path_param(req)
+pub fn start_mcp_signin(req: http.Request, own: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { nako_agent.tools.Servers } fails { Refused } {
+    let name = server_key(req, own)?
     let back = "${site.web_origin()}/api/mcp/oauth/callback/"
     std.url.encode_component(mut back, name)
     let said = nako_agent.tools.Servers.sign_in(name, back)
     if said.get_view("flow_id").is_none() { fail refuse(nako_agent.tools.arg_text(said, "error")) }
     realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) }
-    json_reply(said)
+    json_reply(shown_flow(said))
 }
 
 /// Where the sign-in page sends the browser back.

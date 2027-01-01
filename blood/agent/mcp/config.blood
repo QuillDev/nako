@@ -21,6 +21,34 @@ pub struct ServerConfig {
     pub disabled_tools: Vec<str> = [],
     /// Set only by the ERP module, never read from `mcp_servers`. Every request then signs in as the application.
     pub app: Option<AppLogin> = .None,
+    /// The account it belongs to, or "" for one everyone shares. Only that person's turns see its tools.
+    pub owner: str = "",
+    /// Where its login and secrets are kept, or "" for the shared place.
+    pub home: str = "",
+    /// Someone other than the owner added it. It may only be a public address, and is never filled in from this server's environment.
+    pub guarded: bool = false,
+}
+
+/// One person's own servers. `config` holds them as the shared settings hold theirs.
+pub struct Personal { pub owner: str, pub home: str, pub guarded: bool, pub config: std.json.Value }
+
+/// What a person's own server is called among everyone's. No shared server's name can hold a colon.
+pub fn own_key(owner: str, name: str) -> str { if owner == "" { name.clone() } else { "$owner:$name" } }
+
+/// The account in a server's key, or "" for a shared one.
+pub fn key_owner(key: str) -> str { match (try key.find(":")).ok() { .Some(at) => key[..at].clone(), .None => "" } }
+
+/// A server's name as its owner typed it.
+pub fn shown_name(key: str) -> str { match (try key.find(":")).ok() { .Some(at) => key[at + 1..].clone(), .None => key.clone() } }
+
+pub fn personal_servers(p: Personal) -> Vec<ServerConfig> {
+    let out: Vec<ServerConfig> = []
+    for s in read_servers(p.config) {
+        // Commands run on this machine, so only the owner's do.
+        if p.guarded && (s.url == "" || s.command != "") { continue }
+        out.push(ServerConfig { name: own_key(p.owner, s.name), owner: p.owner.clone(), home: p.home.clone(), guarded: p.guarded, ..s.clone() })
+    }
+    out
 }
 
 /// A server a module looks after. It takes the place of the `mcp_servers` entry with its name, and without `server` there is none.
@@ -117,7 +145,10 @@ priv fn clean_name(s: str) -> str {
     out
 }
 
-pub fn tool_name(server: str, tool: str) -> str { "mcp__${clean_name(server)}__${clean_name(tool)}" }
+pub fn tool_name(server: str, tool: str) -> str {
+    let own = if key_owner(server) == "" { "" } else { "personal_" }
+    "mcp__$own${clean_name(shown_name(server))}__${clean_name(tool)}"
+}
 
 pub fn tool_allowed(c: ServerConfig, tool: str) -> bool { (c.tools.len() == 0 || c.tools.contains(tool)) && !c.disabled_tools.contains(tool) }
 

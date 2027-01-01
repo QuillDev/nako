@@ -251,7 +251,7 @@ priv fn turn_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str, s
     if handoff is .Some(h) { handoff = .Some(nako_agent.turn.HandoffOptions { literal, ..h.clone() }) }
     let rounds = nako_gateway.json_get(nako_gateway.json_get(config, "agent"), "max_turns").as_u64() ?? 60
     nako_agent.turn.TurnOptions {
-        session: row.id.clone(), key: new_id(), routes: picked.routes.clone(), effort: picked.effort.clone(), preset: picked.instructions.clone(), tools, disabled, connected: true,
+        session: row.id.clone(), key: new_id(), routes: picked.routes.clone(), effort: picked.effort.clone(), preset: picked.instructions.clone(), tools, disabled, connected: true, servers_of: if began { nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? ?? "" } else { "" },
         rules: .Some(nako_agent.model.HostRules { native: true, can_ask: true, steerable: true, owner_chat: row.source == "portal" && (row.user_id ?? "owner") == "owner" }),
         handoff, prompts: nako_agent.prompts.own_prompts(config), system: prompt.text.clone(), layers, allow_silent: match call { .Some(seat) => seat.silent, .None => false },
         root_home: setup.home.clone(), cwd, platform: row.source.clone(), chat_id: chat.clone(), max_rounds: rounds, work: match own { .Some(o) => .Some(o.work.clone()), .None => .None },

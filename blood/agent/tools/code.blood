@@ -62,7 +62,7 @@ priv fn start_worker(ctx: ToolContext, job: CodeJob) -> CodeWorker needs { std.s
     let helpers = std.json.Value.parse(HELPERS) ?? std.json.Value.Null
     let names: Vec<str> = []
     if job.page.is_some() { match helpers { .Object { keys, .. } => for i in 0..keys.len() { names.push(keys.get(i).clone()) }, _ => {} } }
-    o.push("params", if job.page.is_some() { helpers } else { param_names(shelf_of(ctx.connected), ctx) })
+    o.push("params", if job.page.is_some() { helpers } else { param_names(shelf_of(ctx.connected, ctx.servers_of), ctx) })
     o.push("globals", text_list(names))
     pipe.queue("${o.finish().encode()}\n")
     CodeWorker { child: std.sys.spawn_io(cmd, options)?, pipe, runs: 0 }

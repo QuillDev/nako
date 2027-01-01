@@ -335,8 +335,8 @@ priv fn answer_slow(meta: http.RequestMeta, req: http.Request, site: Site, realm
         if route_of(meta) is .LocalLocation { return .Reply(answer_locate(meta.request_id, realm)?) }
         if route_of(meta) is .LogFilters { return .Reply(answer_filters(meta.request_id, realm)?) }
         if is_desktop_route(route_of(meta)) { return answer_desktops(route_of(meta), req, meta.request_id, realm, site)? }
-        if route_of(meta) is .McpTest { return .Reply(test_mcp(req)?) }
-        if route_of(meta) is .McpSignIn { return .Reply(start_mcp_signin(req, realm, site)?) }
+        if route_of(meta) is .McpTest { return .Reply(test_mcp(req, mcp_asker(realm, meta.request_id)?)?) }
+        if route_of(meta) is .McpSignIn { return .Reply(start_mcp_signin(req, mcp_asker(realm, meta.request_id)?, realm, site)?) }
         if route_of(meta) is .McpCallback { return .Reply(finish_mcp_signin(req, realm)) }
         if takes_desk_token(route_of(meta)) { return .Reply(answer_desk_token(route_of(meta), req, meta.request_id, realm, site)?) }
         if route_of(meta) is .VaultUnlock | .SetMaster | .ImportLogins { return .Reply(answer_slow_vault(route_of(meta), req, realm, site)?) }

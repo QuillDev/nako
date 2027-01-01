@@ -61,7 +61,7 @@ pub fn Hub.new() -> Hub {
 
 /// The kinds of frame a member's window may get. A new kind is owner-only until it is added here.
 priv fn for_members(frame: Frame) -> bool {
-    frame is .HubConnected { .. } | .HubDisconnected | .StatusSynced | .SessionsChanged | .Status { .. } | .Alert { .. } | .Event { .. } | .ModelChanged(_) | .SessionMoved { .. }
+    frame is .HubConnected { .. } | .HubDisconnected | .StatusSynced | .SessionsChanged | .Status { .. } | .Alert { .. } | .Event { .. } | .ModelChanged(_) | .SessionMoved { .. } | .McpChanged
 }
 
 priv fn owe(mut h: Hub, clients: Vec<u64>, frame: Frame, about: Vec<str>) {

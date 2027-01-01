@@ -2,12 +2,12 @@
 namespace nako_agent.tools
 
 pub service Servers {
-    /// Runs a server's tool. `turn` names the turn that may stop it.
-    fn call(name: str, args: std.json.Value, turn: str) -> std.json.Value;
-    /// Takes the owner's settings as they are now, connecting what changed. `managed` are the servers modules look after.
-    fn use_settings(config: std.json.Value, managed: Vec<nako_agent.mcp.Managed>);
-    /// The servers as the settings page lists them.
-    fn list() -> std.json.Value;
+    /// Runs a tool of a shared server or one of `own`'s. `turn` names the turn that may stop it.
+    fn call(name: str, args: std.json.Value, turn: str, own: str) -> std.json.Value;
+    /// Takes the owner's settings as they are now, connecting what changed. `managed` are the servers modules look after, and `personal` those people added for themselves.
+    fn use_settings(config: std.json.Value, managed: Vec<nako_agent.mcp.Managed>, personal: Vec<nako_agent.mcp.Personal>);
+    /// The servers of one account, or the shared ones for "", as the settings page lists them. Everything below takes a server's `own_key`.
+    fn list(owner: str) -> std.json.Value;
     /// Starts a browser sign-in, coming back to `redirect`. Slow, like try_out.
     fn sign_in(name: str, redirect: str) -> std.json.Value;
     /// Null when there is no such sign-in anymore.
@@ -23,13 +23,13 @@ pub service Servers {
 
 /// For programs that connect to nothing.
 pub layer Servers.None: Servers {
-    fn call(name: str, _args: std.json.Value, _turn: str) -> std.json.Value { error("Unknown tool \"$name\"") }
-    fn use_settings(_config: std.json.Value, _managed: Vec<nako_agent.mcp.Managed>) {}
+    fn call(name: str, _args: std.json.Value, _turn: str, _own: str) -> std.json.Value { error("Unknown tool \"$name\"") }
+    fn use_settings(_config: std.json.Value, _managed: Vec<nako_agent.mcp.Managed>, _personal: Vec<nako_agent.mcp.Personal>) {}
     fn take_changed() -> bool { false }
     fn sign_in(name: str, _redirect: str) -> std.json.Value { error("No MCP server named \"$name\"") }
     fn sign_in_state(_flow: str) -> std.json.Value { .Null }
     fn cancel_sign_in(_flow: str) {}
     fn finish(_name: str, _code: str, _state: str, _error: str, _iss: str) -> str { "expired" }
-    fn list() -> std.json.Value { .List { items: std.buf.new() } }
+    fn list(_owner: str) -> std.json.Value { .List { items: std.buf.new() } }
     fn try_out(name: str) -> std.json.Value { error("No MCP server named \"$name\"") }
 }

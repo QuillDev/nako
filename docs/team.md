@@ -86,9 +86,9 @@ Permission prompts guide the model here too. They don't isolate people in a thre
 
 Members can connect providers under Settings → My models, and see their limits under My usage. Credentials live on the host. Use a trusted host and providers approved for the data. Personal custom endpoints require public HTTPS. Personal Antigravity chat requires Linux and `agy` 1.5.32 or later and runs without tools. Connecting a model grants no extra permissions.
 
-For new chats without a personal setup, Portal can use an explicitly configured shared HTTP API model, not the owner's personal subscription. Disconnecting a subscription doesn't move its chats. Slack, Discord and scheduled jobs use the shared accounts under Admin → Shared models and count toward Shared usage.
+For new chats without a personal setup, Portal can use an explicitly configured shared HTTP API model, not the owner's personal subscription. Disconnecting a subscription doesn't move its chats. Slack, Discord and scheduled jobs use the shared accounts under Admin → Shared models and count toward Reporting → Shared usage.
 
-Shared usage also lists how many tokens each person used of the shared accounts. A turn counts for whoever asked, and work it starts counts for them too. Linked Slack and Discord accounts count as the same person. Scheduled jobs and the checks that decide whether to answer a message have rows of their own. Personal accounts are left out. Counting starts with the version that added it, and deleting a chat keeps its count.
+Reporting → Usage by person lists how many tokens each person used of the shared accounts. A turn counts for whoever asked, and work it starts counts for them too. Linked Slack and Discord accounts count as the same person. Scheduled jobs and the checks that decide whether to answer a message have rows of their own. Personal accounts are left out. Counting starts with the version that added it, and deleting a chat keeps its count.
 
 The owner has My models and My usage too. Chats the owner starts, and the threads those start, use the owner's personal account for a provider first. If it can't answer, the shared account for that provider does. The default model stays under Shared models, because Slack and scheduled jobs start on it.
 

@@ -417,7 +417,7 @@ priv fn follow_speaker(mut l: Launch, on: Option<Run<SlackLive>>) {
 priv struct Launch { task: str, row: nako_agent.db.Session, plan: TurnPlan, sent: SentMessage, offer: Option<HelpOffer>, route: str, worker: bool, back: Option<SlackBack> = .None, uploads: Vec<str> = [], note: str = "", command: Option<nako_agent.turn.Command> = .None, waiting: Vec<SlackTask> = [], first_try: Option<bool> = .None, links: Vec<EventLinks> = [], started_by: str = "message", trace: Option<nako_agent.turn.TurnTrace> = .None }
 
 priv fn slack_tools(plan: TurnPlan, move available: Vec<nako_agent.tools.ToolSpec>) -> Vec<nako_agent.tools.ToolSpec> {
-    let tools = if plan.isolated { [] } else { move available }
+    let tools = if plan.app is .Some(app) { app_tools(app, available) } else if plan.isolated { [] } else { move available }
     tools.append_move(own_specs(plan))
     tools.retain { t => !plan.disabled.contains(t.name) }
     tools
@@ -434,7 +434,7 @@ priv fn launch(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>,
     let model = if answers { plan_model(c, setup.reach, plan) ?? nako_agent.model.TurnModel { routes: [] } } else { plan_model(c, setup.reach, plan)? }
     if model.routes.len() == 0 && !answers { fail Refused { why: NO_MODEL.clone() } }
     let key = random_hex(16) ?? fail Refused { why: "Couldn't start the turn" }
-    let tools = if plan.isolated { [] } else { nako_agent.tools.request_specs(true, plan.replaced) }
+    let tools = if plan.app is .Some(_) { nako_agent.tools.ToolState.connected_specs() } else if plan.isolated { [] } else { nako_agent.tools.request_specs(true, plan.replaced) }
     let notes = if plan.owner && !plan.isolated { owner_layers(c.root, setup.reach.home) } else { [] }
     let prompt = plan_system(c, setup.reach.home, row, plan)?
     let handoff = if answers || plan.isolated { Option<nako_agent.turn.HandoffOptions>.None } else { slack_handoff(c, setup, plan, row, model.routes[0].model, prompt.stale)? }
@@ -460,7 +460,7 @@ priv fn prepare_run(setup: SlackSetup, c: Config, l: Launch, key: str, model: na
     let layers = plan.layers.clone()
     if plan.owner && !plan.isolated { layers.append_move(move notes) }
     let turn = nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions {
-        session: row.id.clone(), key: key.clone(), routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), disabled: plan.disabled.clone(), connected: !plan.isolated, replaced: plan.replaced.clone(), prompts: nako_agent.prompts.own_prompts(c.root), system: prompt.clone(), layers, turn_note: l.note.clone(), coworker: !plan.owner && !plan.isolated, isolated: plan.isolated, shared: match plan.shared { .Some(s) => .Some(nako_agent.turn.SharedChat { owner: s.owner.clone() }), .None => .None },
+        session: row.id.clone(), key: key.clone(), routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), disabled: plan.disabled.clone(), connected: !plan.isolated || plan.app is .Some(_), replaced: plan.replaced.clone(), prompts: nako_agent.prompts.own_prompts(c.root), system: prompt.clone(), layers, turn_note: l.note.clone(), coworker: !plan.owner && !plan.isolated, isolated: plan.isolated, shared: match plan.shared { .Some(s) => .Some(nako_agent.turn.SharedChat { owner: s.owner.clone() }), .None => .None },
         tools, root_home: setup.reach.home.clone(), cwd, platform: row.source.clone(), chat_id: (row.chat_id ?? "").clone(),
         max_rounds: json_get(json_get(c.root, "agent"), "max_turns").as_u64() ?? 60, command: l.command.clone(), work: work_context(c, plan, l.sent),
         handoff: handoff.clone(), person: usage_person(plan),

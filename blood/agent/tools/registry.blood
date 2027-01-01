@@ -249,7 +249,7 @@ priv fn plan_call(name: str, args: std.json.Value, on: Shelf, ctx: ToolContext, 
     }
     let usual = builtin_specs().any({ s => s.name == name })
     // A turn that may run only a few tools can have built-in ones among them.
-    if ctx.own.find({ s => s.name == name }) is .Some(mine) && !usual {
+    if ctx.own.find({ s => s.name == name }) is .Some(mine) && !usual && mine.source == "" {
         let read = read_args(name, args, std.json.Value.parse(mine.schema) ?? std.json.Value.Null, is_url)
         return if read.problem is .Some(why) { .Refused { why: why.clone() } } else { .Host { args: read.value.clone() } }
     }

@@ -30,6 +30,8 @@ pub struct TurnPlan {
     who: Audience,
     /// The turn has only the tools in `adds`, and no other context.
     isolated: bool = false,
+    /// Set for an app's post, with what its turn may read.
+    app: Option<AppPosts> = .None,
     /// It may ask for a code change. `retry` is what this person already answered about one.
     drafts: bool = false, retry: Option<std.json.Value> = .None,
     /// It may ask for links to its sender's own Slack messages.
@@ -287,6 +289,7 @@ priv fn is_discord_ask(ask: TurnAsk, dm: bool) -> bool {
 }
 
 priv fn team_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    if who.scope == BOT_SCOPE { return app_plan(c, ask, who, shared_voice(c, home), nako_agent.vault.read_secrets(home) ?? fail Refused { why: "The vault can't be read" })? }
     let drafts = draft_access(c, ask, who)? is .Some(_)
     if who.draft_only { return draft_only_plan(c, home, ask, who)? }
     let google = google_accounts(home, who.account_id, who.accounts ?? WorkAccounts.none())?

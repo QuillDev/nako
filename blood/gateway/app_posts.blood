@@ -1,0 +1,134 @@
+/// Posts from apps the owner lists for a channel in `slack.app_posts`, such as Sentry's alerts. An app is not a person: its chat is keyed
+/// by its bot id, runs under nobody's permissions and has only the read-only tools listed for that channel.
+namespace nako_gateway
+
+/// The scope of an app's chat.
+pub const BOT_SCOPE: str = "bot"
+pub const THREAD_TOOL: str = "read_thread"
+
+/// What a channel's setting allows. `tools` are connected servers' tools by exact name. `ref` is the branch of `repo` its turns may read.
+pub struct AppPosts { pub bots: Vec<str>, pub tools: Vec<str>, pub repo: str, pub ref: str }
+
+pub struct BotChat { pub channel: str, pub thread: str, pub bot: str }
+
+/// An app's chat: `<channel>:<thread>:bot:team:<bot id>`.
+pub fn bot_chat(chat: str) -> Option<BotChat> {
+    let parts = chat.split(":")
+    if parts.len() != 5 || parts[2] != BOT_SCOPE || parts[3] != "team" || !is_platform_id(parts[0], "CG", 1, NO_LIMIT) || !is_message_id(parts[1]) || !is_platform_id(parts[4], "B", 1, NO_LIMIT) { return .None }
+    .Some(BotChat { channel: parts[0].clone(), thread: parts[1].clone(), bot: parts[4].clone() })
+}
+
+/// The channel's setting, when it lists this exact bot id.
+pub fn app_posts(c: Config, channel: str, bot: str) -> Option<AppPosts> {
+    let v = json_get(json_get(c.slack(), "app_posts"), channel)
+    let bots = string_list(json_get(v, "bots")) ?? []
+    if !bots.contains(bot) { return .None }
+    let repo = json_get(v, "repo")
+    .Some(AppPosts { bots, tools: string_list(json_get(v, "tools")) ?? [], repo: json_text(repo, "path") ?? "", ref: json_text(repo, "ref") ?? "" })
+}
+
+/// Whether the app is still listed for its chat's channel.
+priv fn bot_chat_open(data: AccessData, c: Config, b: BotChat, sender: str) -> bool needs { AccessRows } fails { sql.Error, Refused } {
+    b.bot == sender && c.module_enabled("slack") && app_posts(c, b.channel, sender) is .Some(_) && !list_from(data, "slack-blocked")?.contains(sender)
+}
+
+/// Slack's word on a sender. An app has no person behind it, so only the channel is asked about.
+pub fn sender_facts(me: SlackSelf, user: str, channel: str) -> SlackFacts needs { SlackWeb } fails { Refused } {
+    if is_platform_id(user, "B", 1, NO_LIMIT) { SlackFacts { user: user.clone(), ..slack_channel_facts(channel)? } } else { slack_facts(me, user, channel)? }
+}
+
+priv fn add_app_text(v: std.json.Value, mut out: Vec<str>) {
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(one) { add_app_text(one.to_owned(), mut out) } }; return }
+    if !v.is_object() || json_text(v, "type") == .Some("actions") { return }
+    for key in ["pretext", "title", "title_link", "text", "value", "fields", "elements", "blocks", "attachments"] {
+        let one = json_get(v, key)
+        if one.as_str() is .Some(said) { if !nako_agent.text.is_blank(said) && !out.contains(said) { out.push(said.clone()) } } else { add_app_text(one, mut out) }
+    }
+}
+
+/// Everything an app's post shows, since its details are often only in blocks or attachments. Buttons are left out.
+pub fn app_text(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    add_app_text(v, mut out)
+    nako_agent.text.head(std.text.join(out, "\n"), 8000)
+}
+
+pub struct AppPost { pub m: SlackMessage, pub name: str }
+
+/// Another app's new post in a channel, as the start of a thread of its own. A thread reply counts only when it was also sent to the channel,
+/// as Sentry does when an old alert gets worse. Never Nako's own, and nothing before Nako knows its own bot id.
+pub fn app_post(me: SlackSelf, own_bot: str, v: std.json.Value) -> Option<AppPost> {
+    for key in ["user", "bot_id", "text", "thread_ts", "subtype"] { if !text_or_missing(v, key) { return .None } }
+    let bot = json_text(v, "bot_id") ?? return .None
+    if json_text(v, "type") != .Some("message") || own_bot == "" || bot == own_bot || json_text(v, "user") == .Some(me.bot_user.clone()) || !is_platform_id(bot, "B", 1, NO_LIMIT) { return .None }
+    let channel = json_text(v, "channel") ?? ""
+    let channel_type = json_text(v, "channel_type") ?? ""
+    if !is_platform_id(channel, "CG", 1, NO_LIMIT) || (channel_type != "channel" && channel_type != "group") { return .None }
+    let ts = json_text(v, "ts") ?? return .None
+    let thread = json_text(v, "thread_ts") ?? ts
+    let subtype = json_text(v, "subtype") ?? ""
+    if !is_message_id(ts) || !is_message_id(thread) || !(subtype == "thread_broadcast" || (thread == ts && (subtype == "" || subtype == "bot_message"))) { return .None }
+    let raw = json_text(json_get(v, "bot_profile"), "name") ?? ""
+    let name = nako_agent.text.head(nako_agent.text.trim(replace_matches(raw, r"[<>\[\]\p{Cc}\x{2028}\x{2029}]", regex.PcreOptions {}, { _ => " " })), 80)
+    .Some(AppPost { name, m: SlackMessage { kind: "message", channel, channel_type, user: bot, ts, thread: .Some(thread), text: app_text(v), parent_user: "", files: [] } })
+}
+
+/// A listed app's post on its way to the judge. It is never a direct ask, whatever it says or tags.
+priv fn begin_app(mut book: SlackLedger, mut s: SlackState, team: str, event: std.json.Value) -> SlackAnswer needs { SlackRecords, AccessRows } fails { sql.Error, Refused } {
+    let post = app_post(s.me, s.bot_id, event) ?? return .No
+    let m = post.m.clone()
+    if team == "" || team != s.me.team || m.text == "" || has_google_answer(event) { return .No }
+    let chat = "${m.home()}:$BOT_SCOPE:team:${m.user}"
+    let b = bot_chat(chat) ?? return .No
+    if !bot_chat_open(book.data, config_from(book.data)?, b, m.user)? || mentions_link_from(book.data, event)? || !first_time(mut s, m) { return .No }
+    SlackRecords.log(mut book, LogEvent { platform: "slack", kind: "message", channel: m.channel.clone(), message_id: .Some(m.ts.clone()), thread_id: m.thread.clone(), user_id: .Some(m.user.clone()), user_name: .Some(post.name.clone()), text: .Some(m.text.clone()) })?
+    let origin = "[Slack: from app ${m.user} (${post.name}), not a person; sent ${SlackRecords.zone("").at(m.ts)}; thread ${b.thread} in channel ${m.channel}; you are <@${s.me.bot_user}>]\n"
+    s.count += 1
+    // Every post is judged by itself, even while an earlier one in its thread is still being looked into.
+    .Plan { plan: SlackPlan {
+        id: "slack-${s.count}", chat, kind: "thread", said: m.text.clone(), text: "$origin${m.text}", owner: false, command: false, direct: false, sheets: false, joins: "",
+        facts: SlackFacts { user: m.user.clone(), channel: m.channel.clone(), person: .None, member: false, channel_type: "" },
+        event: ChatEvent { team: team.clone(), internal: false, workspace: .None, draft: .None }, m,
+    } }
+}
+
+/// An app's turn: the channel's shared instructions and its listed tools, with no person, team or owner behind it.
+priv fn app_plan(c: Config, ask: TurnAsk, who: Teammate, voice: str, secrets: Vec<nako_agent.vault.Secret>) -> TurnPlan fails { Refused } {
+    let gone = Refused { why: "Chat unavailable" }
+    let b = bot_chat(ask.session.chat_id ?? "") ?? fail gone
+    let app = app_posts(c, b.channel, b.bot) ?? fail gone
+    if !ask.continues && (ask.row <= 0 || !is_slack_ask(ask, default_team(c) ?? "")) { fail Refused { why: "Missing verified message" } }
+    let place: str = before(json_text(json_get(c.slack(), "channel_prompts"), b.channel) ?? "", OWNER_ONLY_MARK).clone()
+    let rules = join_filled([voice.clone(), slack_rules(c, [shared_notes(platform_notes(c, "slack")), place]), c.prompt("slack.app_post")], "\n\n")
+    TurnPlan {
+        owner: false, isolated: true, app: .Some(app), adds: [], disabled: COWORKER_DISABLED.split(" "), replaced: [], accounts: WorkAccounts.none(), account_id: .None, actor: "slack:${b.bot}",
+        preset: .Some(team_preset(c, "slack") ?? fail gone), instructions: nako_agent.vault.redact(rules, secrets), layers: [], ask: ask.clone(), settings: work_settings(c), who: .Team(who.clone()),
+    }
+}
+
+/// The tools of an app's turn: the listed ones from connected servers, its own thread and the channel's repository.
+priv fn app_tools(a: AppPosts, available: Vec<nako_agent.tools.ToolSpec>) -> Vec<nako_agent.tools.ToolSpec> {
+    let out: Vec<nako_agent.tools.ToolSpec> = [t.clone() for t in available if t.source != "" && a.tools.contains(t.name)]
+    out.push(nako_agent.tools.ToolSpec { name: THREAD_TOOL.clone(), description: "Read this Slack thread as it is now, with replies posted since you started.", schema: r#"{"type":"object","properties":{},"additionalProperties":false}"# })
+    if a.repo != "" { out.push(nako_agent.tools.repo_spec()) }
+    out
+}
+
+/// The repository an app's chat may read, by the settings now.
+pub fn app_repo(c: Config, chat: str) -> Option<(str, str)> {
+    let b = bot_chat(chat) ?? return .None
+    let a = app_posts(c, b.channel, b.bot) ?? return .None
+    if a.repo == "" { .None } else { .Some((a.repo.clone(), a.ref.clone())) }
+}
+
+/// Asks a Slack worker for the turn's own thread. No other can be named.
+priv fn plan_thread(ctx: nako_agent.tools.ToolContext) -> HostSend fails { Refused } {
+    let b = bot_chat(ctx.chat_id) ?? fail Refused { why: "Chat unavailable" }
+    HostSend { id: "", turn: ctx.turn.clone(), from_chat: ctx.chat_id.clone(), chat: b.channel.clone(), thread: .Some(b.thread.clone()), text: "", blocks: [], action: "thread" }
+}
+
+priv fn thread_for_host(send: HostSend) -> std.json.Value needs { SlackWeb, SlackDesk, std.sys.Clock } fails { Refused } {
+    if !(SlackDesk.ask(.HostMay { id: send.id.clone() })? is .Yes) { fail Refused { why: "Slack chat unavailable" } }
+    let past = try { slack_past(send.chat, send.thread, 200, "9999999999.0")? } catch { SlackDenied { .. } => fail Refused { why: "Slack refused to show the thread" }, e => fail e }
+    json_object(["messages"], [json_list([json_object(["ts", "from", "text"], [json_str(p.ts), json_str(if p.user != "" { p.user.clone() } else { p.bot.clone() }), json_str(app_text(p.raw))]) for p in past])])
+}

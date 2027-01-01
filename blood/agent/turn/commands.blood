@@ -1,4 +1,4 @@
-/// `/status`, `/compact` and `/model`, which the server answers itself. Only the owner's own turns may be given one.
+/// `/status`, `/compact`, `/model` and `/native`, which the server answers itself. Only the owner's own turns may be given one.
 namespace nako_agent.turn
 
 pub enum Command {
@@ -14,10 +14,23 @@ pub fn command_name(body: str) -> str {
     let words = nako_agent.text.words(body)
     if words.len() == 0 { return "" }
     let first = if words[0] == "!model" { "/model" } else { words[0].clone() }
-    if first == "/status" || first == "/compact" || first == "/model" { first } else { "" }
+    if first == "/status" || first == "/compact" || first == "/model" || first == "/native" { first } else { "" }
 }
 
-/// Carries out `/model` and prepares the others. None for an ordinary message. Call it once the message is saved.
+/// Whether this thread opted in to its provider's own session, tools and compaction.
+pub fn native_on(session: str) -> bool needs { sql.Db } fails { sql.Error } { nako_agent.db.get_kv("session_native:$session")? == .Some("1") }
+
+/// What `/native` leaves the thread on, its answer, and whether it was refused.
+priv fn native_choice(asked: str, now: bool) -> (bool, str, bool) {
+    match std.text.lower(asked) {
+        "on" => (true, "native mode is on for this thread. it's experimental and only changes claude for now. use /native off to go back.", false),
+        "off" => (false, "native mode is off for this thread.", false),
+        "" => (now, "native mode is ${if now { "on" } else { "off" }} for this thread. use /native on or /native off.", false),
+        _ => (now, "use /native on or /native off.", true),
+    }
+}
+
+/// Carries out `/model` and `/native` and prepares the others. None for an ordinary message. Call it once the message is saved.
 pub fn read_command(reach: nako_agent.model.Reach, config: std.json.Value, row: nako_agent.db.Session, body: str) -> Option<Command>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error }
 {
@@ -29,12 +42,20 @@ pub fn read_command(reach: nako_agent.model.Reach, config: std.json.Value, row: 
             let (text, failed) = nako_agent.model.model_command(reach, config, row, std.text.join(words.slice(1, words.len()), " "))?
             return .Some(.Say { text, failed })
         }
+        if name == "/native" {
+            if row.source != "portal" || !nako_agent.db.is_owners(row.account_id) || (row.user_id ?? "") == "member" { return .Some(.Say { text: "native mode only works in your own portal chats.", failed: true }) }
+            let words = nako_agent.text.words(body)
+            let (on, text, failed) = native_choice(if words.len() > 1 { words[1].clone() } else { "" }, native_on(row.id)?)
+            nako_agent.db.set_kv("session_native:${row.id}", if on { "1" } else { "" })?
+            return .Some(.Say { text, failed })
+        }
         let pick = nako_agent.model.Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
         let routes = nako_agent.model.turn_routes(reach, config, pick)?
         if name == "/status" {
             let model = if routes.len() > 0 { "${routes[0].model} via ${routes[0].provider}" } else { "none configured" }
             return .Some(.Status { model, messages: nako_agent.db.get_messages(row.id, true)?.len() })
         }
+        if routes.len() > 0 && routes[0].claude.is_some() && native_on(row.id)? { return .None }
         if routes.len() == 0 { return .Some(.Say { text: "no model configured to summarize history.", failed: true }) }
         let window = nako_agent.model.model_options(reach, config, routes[0].provider, routes[0].model)?.context_window
         .Some(.Compact { routes, window })

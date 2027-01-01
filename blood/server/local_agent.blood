@@ -233,6 +233,9 @@ priv fn turn_options(setup: AgentSetup, row: nako_agent.db.Session, chat: str, s
         place = ""
         task = w.context.clone()
     }
+    if began && work.is_none() && call.is_none() && row.source == "portal" && nako_agent.turn.native_on(row.id)? {
+        for r in mut picked.routes { if r.claude is .Some(plan) { r.claude = .Some(nako_agent.model.ClaudePlan { native: .Some(nako_agent.model.ClaudeNative {}), ..plan.clone() }) } }
+    }
     let own = if began { nako_gateway.owner_work(settings, setup.home, "${last ?? 0}")? } else { Option<nako_gateway.OwnerWork>.None }
     if own is .Some(o) { place = nako_agent.text.trim("$place\n\n${o.words}") }
     let layers = portal_layers(row, place, task, nako_gateway.owner_layers(config, setup.home))

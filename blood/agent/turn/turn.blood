@@ -263,7 +263,7 @@ priv fn go_on(mut t: Turn) needs { TurnStore, std.sys.Clock } fails { sql.Error 
 
 /// Starts a summary when the chat is near its limit, or when a provider refused it as too long.
 priv fn start_compaction(mut t: Turn, forced_by: Option<nako_agent.model.ModelError>) -> bool needs { TurnStore, std.sys.Clock } fails { sql.Error } {
-    if t.options.compaction.off || t.routes.len() == 0 { return false }
+    if t.options.compaction.off || t.routes.len() == 0 || (forced_by.is_none() && t.routes[0].compacts_itself()) { return false }
     t.trace.round = t.trace.earlier + t.rounds
     t.trace.compaction = open_span(t.trace, "check compaction")
     let rows = TurnStore.rows(t.saved, t.options.session, true)?

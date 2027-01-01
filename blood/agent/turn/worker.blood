@@ -41,7 +41,13 @@ priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent
         for attempt in 0..3 {
             let started = false
             let failed: Option<nako_agent.model.ModelError> = try {
-                if routes[i].claude is .Some(plan) {
+                if routes[i].claude is .Some(own) && own.native.is_some() && asked.rules is .Some(rules) && rules.native {
+                    nako_agent.model.stream_claude_native(routes[i], own, asked, job.context, cancel) { e =>
+                        if !(e is .Note { .. }) { started = true }
+                        tell(news, job, .Event { route: i, event: e.clone() })
+                        if e is .Done { .. } { tell(news, job, .ReplyEnded { error: .None }) }
+                    }?
+                } else if routes[i].claude is .Some(plan) {
                     nako_agent.model.stream_claude(routes[i], plan, asked, cancel) { e =>
                         if !(e is .Note { .. }) { started = true }
                         tell(news, job, .Event { route: i, event: e.clone() })

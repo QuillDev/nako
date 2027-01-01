@@ -1,0 +1,26 @@
+namespace nako_agent.model
+
+priv fn native_said(role: str, text: str) -> ChatMessage { ChatMessage { role: role.clone(), content: .Text { text: text.clone() } } }
+
+test "a Claude session goes on with only what it hasn't read, and starts again when it can't know the history" {
+    let ran = nako_agent.db.ToolCall { id: "a", name: "Bash", arguments: nako_agent.db.parse_object("{}") }
+    let all: Vec<ChatMessage> = [
+        native_said("user", "one"), ChatMessage { tool_calls: [ran.clone()], ..native_said("assistant", "") }, ChatMessage { tool_call_id: "a", ..native_said("tool", "ok") },
+        native_said("assistant", "done"), native_said("assistant", "from another model"), native_said("user", "two"),
+    ]
+    let prints = [agy_print(m) for m in all]
+    let held = NativeSession { id: "s", source: "l", cwd: "/w", file: "", prints: [prints[0].clone()], calls: ["a"], answer: "done" }
+    let none: Vec<ChatMessage> = []
+    let fresh = native_unseen(held, all, prints) ?? none
+    assert fresh.len() == 2 && fresh.all({ m => m.role == "user" })
+    assert fresh[0].content.plain().ends_with("from another model") && fresh[1].content.plain() == "two"
+    assert native_unseen(NativeSession { calls: [], ..held.clone() }, all, prints).is_none()
+    assert native_unseen(NativeSession { prints: ["edited"], ..held.clone() }, all, prints).is_none()
+}
+
+test "a Claude thread is only left to compact itself once it opted in" {
+    let r = Route { provider: "claude-subscription", model: "m", wire: .Chat, base_url: "", key: "", claude: .Some(ClaudePlan { home: "/h", logins: [] }) }
+    assert !r.compacts_itself()
+    r.claude = .Some(ClaudePlan { home: "/h", logins: [], native: .Some(ClaudeNative {}) })
+    assert r.compacts_itself()
+}

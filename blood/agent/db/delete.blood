@@ -3,13 +3,13 @@ namespace nako_agent.db
 
 pub struct DeletedChat {
     pub ids: Vec<str>,
-    /// Attachments no message names anymore. The caller removes them.
+    /// Attachments no message names anymore, and Claude Code's copies. The caller removes them.
     pub files: Vec<str>,
 }
 
 /// Settings saved per thread as `<key>:<session id>`.
-priv const THREAD_KEYS: [str; 12] = [
-    "session_effort", "session_speed", "session_preset", "handoff_from", "context_measured", "resume_turn", "task_origin",
+priv const THREAD_KEYS: [str; 13] = [
+    "session_effort", "session_speed", "session_preset", "session_native", "handoff_from", "context_measured", "resume_turn", "task_origin",
     "portal:work-scope", "team-drive-reference", "member_personal_chat", "migrate:messages", "never_started",
 ]
 
@@ -62,6 +62,17 @@ priv fn names_file(name: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT id FROM messages WHERE id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $token) AND content LIKE $like LIMIT 1".scalar_opt<i64>()?.is_some()
 }
 
+/// The copies Claude Code keeps of these threads, for those that used its own session.
+priv fn native_files(ids: Vec<str>, root_home: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for id in ids {
+        let saved = std.json.Value.parse(get_kv(pair_key("claude_native", root_home, id))? ?? "null") ?? std.json.Value.Null
+        let file = (saved.get("file") ?? std.json.Value.Null).as_str() ?? ""
+        if file.ends_with(".jsonl") { out.push(file) }
+    }
+    out
+}
+
 pub fn delete_chat(session: Session, root_home: str) -> DeletedChat needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         provide { sql.InTx(tx.id()) } { delete_threads(session, root_home)? }
@@ -75,7 +86,7 @@ priv fn saved_keys(session: Session, ids: Vec<str>, root_home: str) -> Vec<str> 
     for id in ids {
         for key in THREAD_KEYS { keys.push("$key:$id") }
         for key in ["member_model", "nako_prompt"] { keys.push(pair_key(key, account, id)) }
-        for key in ["claude_cache", "claude_account", "codex_account"] { keys.push(pair_key(key, root_home, id)) }
+        for key in ["claude_cache", "claude_account", "claude_native", "codex_account"] { keys.push(pair_key(key, root_home, id)) }
     }
     if session.chat_id is .Some(chat) && chat != "" { for key in ["yolo:${session.source}:$account:$chat", "worker-origin:$chat", "voice-chat:$chat", "portal:google-history:$account:$chat"] { keys.push(key.clone()) } }
     keys
@@ -86,6 +97,7 @@ priv fn delete_threads(session: Session, root_home: str) -> DeletedChat needs { 
     let ids = threads_of_chat(session)?
     let dir = "$root_home/attachments"
     let attached = attachments_in(ids, dir)?
+    let files = native_files(ids, root_home)?
     let refs = ids.clone()
     if chat != "" { refs.push(chat.clone()) }
     for part in in_parts(saved_keys(session, ids, root_home)) { let _ = sql"DELETE FROM kv WHERE key IN ${sql.list(part)}".exec()? }
@@ -103,7 +115,6 @@ priv fn delete_threads(session: Session, root_home: str) -> DeletedChat needs { 
         let _ = sql"UPDATE platform_events SET session_id = NULL WHERE session_id IN $these".exec()?
         let _ = sql"DELETE FROM sessions WHERE id IN $these".exec()?
     }
-    let files: Vec<str> = []
     for path in attached { if !names_file(path[dir.len() + 1..])? { files.push(path.clone()) } }
     DeletedChat { ids, files: move files }
 }

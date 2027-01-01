@@ -1,0 +1,258 @@
+/// Claude Code with its own session, tools and compaction, for threads that opted in. Nako's tools reach it over MCP,
+/// and Nako still saves every message, so a session that is lost or out of date is started again from those.
+namespace nako_agent.model
+
+/// What Claude Code may use of its own. Nako keeps its terminal too, since a job left running here would end with the reply.
+priv const NATIVE_TOOLS: str = "Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,WebFetch,WebSearch"
+priv const KEPT_LOCAL: [str; 2] = ["terminal", "process_manage"]
+
+/// `saved` is the thread's session as it was last noted. The rest is set for one reply.
+pub struct ClaudeNative { pub saved: str = "", pub address: str = "", pub token: str = "", pub cwd: str = "" }
+
+/// A session on disk, and what it holds. It only goes on with the same login and folder.
+@derive(std.Json)
+pub struct NativeSession {
+    pub id: str, pub source: str, pub cwd: str, pub file: str,
+    pub prints: Vec<str> = [], pub calls: Vec<str> = [], pub answer: str = "",
+}
+
+pub fn native_key(home: str, session: str) -> str { nako_agent.db.pair_key("claude_native", home, session) }
+
+pub fn read_native(raw: str) -> Option<NativeSession> { if raw == "" { .None } else { (try std.json.decode<NativeSession>(raw)).ok() } }
+
+/// Whether the provider keeps and shortens the conversation itself.
+pub fn Route.compacts_itself(r: Route) -> bool { r.claude is .Some(plan) && plan.native.is_some() }
+
+/// The messages the session hasn't read. None when it can't go on: history changed, or another model used tools since.
+priv fn native_unseen(s: NativeSession, messages: Vec<ChatMessage>, prints: Vec<str>) -> Option<Vec<ChatMessage>> {
+    if prints.len() < s.prints.len() { return .None }
+    for i in 0..s.prints.len() { if prints[i] != s.prints[i] { return .None } }
+    let out: Vec<ChatMessage> = []
+    for i in s.prints.len()..messages.len() {
+        let m = messages[i].clone()
+        if m.role == "user" { out.push(m); continue }
+        if m.role == "tool" { if !s.calls.contains(m.tool_call_id) { return .None }; continue }
+        if m.tool_calls.len() > 0 { if !m.tool_calls.all({ c => s.calls.contains(c.id) }) { return .None }; continue }
+        let said = m.content.plain()
+        if said == s.answer || said == "" { continue }
+        out.push(ChatMessage { role: "user", content: .Text { text: "[Already said to the user in this chat]\n$said" } })
+    }
+    if out.len() == 0 { out.push(ChatMessage { role: "user", content: .Text { text: "[The last reply was cut off. Go on from where it stopped.]" } }) }
+    .Some(out)
+}
+
+/// Where Claude Code keeps a session of this folder.
+priv fn native_file(login: ClaudeLogin, env: Vec<str>, cwd: str, id: str) -> str {
+    let root = ""
+    if login.token == "" { root = std.path.parent(login.source) ?? "" }
+    else { for e in env { if e.starts_with("HOME=") { root = "${e[5..]}/.claude" } } }
+    let folder = ""
+    for b in std.bytes.of_str(cwd) { if std.text.is_ascii_alnum(b) { folder.push_byte(b) } else { folder.push("-") } }
+    "$root/projects/$folder/$id.jsonl"
+}
+
+priv fn native_args(route: Route, r: Request, system: Vec<str>, dir: str, n: ClaudeNative, id: str, resume: bool, command: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let words: Vec<str> = [r.system.clone()]
+    words.append_cloned(system)
+    words.retain { w => w != "" }
+    write_private("$dir/system.md", std.text.join(words, "\n\n"))?
+    let server = obj([("command", t(std.sys.Process.self_path()?)), ("args", list([t(AGY_TOOLS)])), ("env", obj([("NAKO_TOOL_ENDPOINT", t(n.address)), ("NAKO_TOOL_TOKEN", t(n.token))]))])
+    write_private("$dir/mcp.json", obj([("mcpServers", obj([("nako", server)]))]).encode())?
+    let args: Vec<str> = ["-p", "--model", route.model.clone(), "--append-system-prompt-file", "$dir/system.md", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--tools", NATIVE_TOOLS.clone(), "--strict-mcp-config", "--mcp-config", "$dir/mcp.json", "--setting-sources", "", "--permission-mode", "bypassPermissions", if resume { "--resume" } else { "--session-id" }, id.clone()]
+    // Its commands stay off, or a message that starts with a path would be taken for one.
+    if !command { args.push("--disable-slash-commands") }
+    if r.effort != "" { args.push("--effort"); args.push(r.effort.clone()) }
+    args
+}
+
+priv fn native_env(login: ClaudeLogin, max_tokens: Option<i64>) -> Vec<str> needs { nako_agent.tools.ToolState } {
+    let env = login_env(login, nako_agent.tools.ToolState.env(), max_tokens)
+    env.retain { e => !["DISABLE_AUTO_COMPACT=", "DISABLE_COMPACT=", "MCP_TOOL_TIMEOUT=", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="].any({ k => e.starts_with(k) }) }
+    // Nako's tools may take as long as they do elsewhere.
+    for e in ["MCP_TOOL_TIMEOUT=86400000", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1"] { env.push(e.clone()) }
+    env
+}
+
+priv fn result_body(block: std.json.Value) -> str {
+    let content = at(block, "content")
+    if content is .Str { value } { return value.clone() }
+    let out: Vec<str> = []
+    for i in 0..content.len() {
+        let p = content.at(i) ?? std.json.Value.Null
+        out.push(if field(p, "type") == "text" { field(p, "text") } else { "[${field(p, "type")}]" })
+    }
+    std.text.join(out, "\n")
+}
+
+/// What one reply has said so far.
+priv struct NativeTalk { open: Vec<nako_agent.db.ToolCall> = [], session: NativeSession, begun: bool = false, compacted: bool = false }
+
+/// The events of one line, apart from the last. `d` reads the model's own stream.
+priv fn hear_native(mut talk: NativeTalk, mut d: Decoder, frame: std.json.Value, tools: Vec<nako_agent.tools.ToolSpec>) -> Vec<StreamEvent> fails { ModelError } {
+    let out: Vec<StreamEvent> = []
+    let kind = field(frame, "type")
+    if kind == "system" && field(frame, "subtype") == "compact_boundary" { talk.compacted = true }
+    if kind == "assistant" {
+        let status: i64 = match field(frame, "error") { "authentication_failed" => 401, "billing_error" => 402, "rate_limit" => 429, _ => 0 }
+        if status > 0 { fail http_error("claude-subscription", status, field(frame, "error"), .None) }
+    }
+    if kind == "stream_event" {
+        for e in d.read(at(frame, "event").encode(), "")? {
+            match own_name(e, tools) {
+                .Call { call } => { talk.open.push(call.clone()); talk.session.calls.push(call.id.clone()); talk.session.answer = ""; out.push(.ToolStart { call }) }
+                .Text { text } => { talk.session.answer.push(text); out.push(.Text { text }) }
+                // A signature covers one round, and these are saved together.
+                .Signature { .. } => {}
+                other => out.push(other),
+            }
+        }
+    }
+    if kind == "user" {
+        let blocks = at(at(frame, "message"), "content")
+        for i in 0..blocks.len() {
+            let b = blocks.at(i) ?? std.json.Value.Null
+            if field(b, "type") != "tool_result" { continue }
+            let at_open = talk.open.find_index({ c => c.id == field(b, "tool_use_id") }) ?? continue
+            let call = talk.open.remove(at_open) ?? continue
+            out.push(.ToolEnd { call, content: result_body(b), failed: nako_agent.tools.arg_bool(b, "is_error") })
+        }
+    }
+    out
+}
+
+priv fn native_note(home: str, session: str, s: NativeSession) -> StreamEvent { .Note { note: .Cache { key: native_key(home, session), value: std.json.encode(s) } } }
+
+/// Reads the whole reply, tools and all. False when the session to go on with isn't there.
+priv fn read_native_reply(mut child: std.sys.IoChild, mut lines: Lines, home: str, r: Request, mut talk: NativeTalk, resume: bool, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> bool
+    needs { std.tasks.Tasks } fails { ModelError }
+{
+    let d = Decoder.new("claude-subscription", .Anthropic)
+    let result: Option<std.json.Value> = .None
+    while next_line(mut child, mut lines, cancel)? is .Some(line) {
+        let frame = read_frame(line)?
+        if field(frame, "type") == "result" { result = .Some(frame); break }
+        for e in hear_native(mut talk, mut d, frame, r.tools)? {
+            // From here on the session holds what it was sent, even if the reply is cut off.
+            if !talk.begun { talk.begun = true; emit(native_note(home, r.session, talk.session)) }
+            emit(e)
+            if e is .ToolStart { .. } { emit(native_note(home, r.session, talk.session)) }
+        }
+    }
+    if cancel.is_cancelled() { fail stopped_error() }
+    let last = result ?? fail claude_error(NOT_DONE)
+    if nako_agent.tools.arg_bool(last, "is_error") || field(last, "subtype") != "success" {
+        if resume && !talk.begun && field(last, "subtype") == "error_during_execution" && count(last, "num_turns") == 0 { return false }
+        let why = field(last, "result")
+        if std.text.lower(why).contains("prompt is too long") { fail http_error("claude-subscription", 400, why, .None) }
+        fail claude_error(if why == "" { NOT_DONE } else { why })
+    }
+    for c in talk.open { emit(.ToolEnd { call: c.clone(), content: "No result was reported", failed: true }) }
+    if talk.compacted && !talk.begun { talk.session.answer = "compacted older turns into a summary."; emit(.Text { text: talk.session.answer.clone() }) }
+    let u = at(last, "usage")
+    let read = count(u, "cache_read_input_tokens")
+    let write = count(u, "cache_creation_input_tokens")
+    emit(.Usage { usage: TokenUse { input: count(u, "input_tokens") + read + write, output: count(u, "output_tokens"), cache_read: .Some(read), cache_write: .Some(write) } })
+    emit(native_note(home, r.session, talk.session))
+    emit(.Done { reason: "stop" })
+    true
+}
+
+/// One reply on one login: going on with the thread's session when it can, otherwise starting one from Nako's messages.
+priv fn ask_native(route: Route, plan: ClaudePlan, n: ClaudeNative, r: Request, login: ClaudeLogin, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError, std.sys.IoError }
+{
+    let prints = [agy_print(m) for m in r.messages]
+    let env = native_env(login, r.max_tokens)
+    let held = read_native(n.saved)
+    let unseen: Option<Vec<ChatMessage>> = .None
+    if held is .Some(s) && s.source == login.source && s.cwd == n.cwd { unseen = native_unseen(s, r.messages, prints) }
+    for resume in [true, false] {
+        if resume && unseen.is_none() { continue }
+        let session = NativeSession { id: "", source: login.source.clone(), cwd: n.cwd.clone(), file: "", prints: prints.clone() }
+        if resume && held is .Some(s) { session.id = s.id.clone(); session.file = s.file.clone() }
+        else {
+            session.id = new_native_id()?
+            session.file = native_file(login, env, n.cwd, session.id)
+        }
+        let sent = if resume { unseen.clone() ?? [] } else { r.messages.clone() }
+        let command = sent.len() > 0 && nako_agent.text.trim(sent[sent.len() - 1].content.plain()) == "/compact"
+        let history = to_anthropic(sent)
+        if command {
+            // Claude Code only knows a command that stands alone.
+            let before = to_anthropic(sent.slice(0, sent.len() - 1))
+            before.messages.push(WireMessage { role: "user", blocks: [obj([("type", t("text")), ("text", t("/compact"))])] })
+            history = before
+        }
+        if history.messages.len() == 0 || history.messages[history.messages.len() - 1].role != "user" { fail claude_error("Claude needs a user message or a tool result") }
+        let dir = "${temp_root()}/nako-claude-${nako_agent.tools.random_name()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+        let args = native_args(route, r, history.system, dir, n, session.id, resume, command)?
+        let child = start_claude(args, env, n.cwd) ?? fail claude_error("Claude Code couldn't be started. Check that claude is installed.")
+        let lines = Lines { raw: std.bytes.Bytes.new() }
+        let talk = NativeTalk { session }
+        let found = try {
+            load_history(mut child, mut lines, claude_frames(history.messages), cancel)?
+            read_native_reply(mut child, mut lines, plan.home, r, mut talk, resume, cancel) { e => emit(e) }?
+        } catch {
+            ModelError { kind, message, status, body, retry_after, limit_bytes } => {
+                std.sys.IoChild.abort(move child)
+                for c in talk.open { emit(.ToolEnd { call: c.clone(), content: message.clone(), failed: true }) }
+                fail ModelError { kind, message, status, body, retry_after, limit_bytes }
+            }
+        }
+        let_leave(move child, mut lines)
+        if !found { continue }
+        // The session this one replaces is never read again.
+        if !resume && held is .Some(old) && old.file != "" { let _ = (try std.sys.Fs.remove_tree(old.file)).ok() }
+        return
+    }
+}
+
+priv fn new_native_id() -> str needs { std.sys.Random } fails { ModelError } {
+    let hex = std.text.to_hex(std.sys.Random.bytes(16) ?? fail claude_error("No random id for the Claude session"))
+    "${hex[..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+}
+
+/// Nako's tools for one reply: all but those Claude Code has its own version of.
+priv fn native_tools(r: Request, c: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec> needs { nako_agent.tools.ToolState, nako_agent.tools.HostTools } {
+    let out = nako_agent.tools.without_local(r.tools, c.connected, c.replaced)
+    for s in r.tools { if KEPT_LOCAL.any({ k => k == s.name }) { out.push(s.clone()) } }
+    out
+}
+
+priv fn native_context(context: nako_agent.tools.ToolContext, turn: str) -> nako_agent.tools.ToolContext {
+    let c = context.clone()
+    c.turn = turn.clone()
+    for name in nako_agent.tools.LOCAL_TOOLS { if !KEPT_LOCAL.any({ k => k == name }) { c.disabled.push(name.clone()) } }
+    c
+}
+
+/// Hides saved secrets in what Nako keeps and shows of a tool result.
+priv fn hide_result(e: StreamEvent, secrets: Vec<nako_agent.vault.Secret>) -> StreamEvent {
+    if e is .ToolEnd { call, content, failed } { return .ToolEnd { call: call.clone(), content: nako_agent.vault.redact(content, secrets), failed } }
+    e.clone()
+}
+
+/// Streams one reply from Claude Code itself. `context` is where Nako's tools run for this turn.
+pub fn stream_claude_native(route: Route, plan: ClaudePlan, r: Request, context: nako_agent.tools.ToolContext, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, ClaudePool, AgyDesk } fails { ModelError }
+{
+    // Read up front, so a vault that can't be opened stops the reply instead of letting a secret through.
+    let secrets = nako_agent.vault.read_secrets(context.root_home) ?? fail claude_error("The saved secrets can't be read")
+    let key = "claude-${nako_agent.tools.random_name()}"
+    let token = std.text.to_hex(std.sys.Random.bytes(32) ?? fail claude_error("No random token for Nako's tools"))
+    let asked = Request { tools: native_tools(r, context), ..r.clone() }
+    let saved = match plan.native { .Some(n) => n.saved.clone(), .None => "" }
+    let ready = ClaudePlan { native: .Some(ClaudeNative { saved, address: AgyDesk.address(), token: token.clone(), cwd: context.cwd.clone() }), ..plan.clone() }
+    AgyDesk.set_bridge(token, AgyBridge { tools: asked.tools.clone(), turn: .Some(AgyTurn { tools: asked.tools.clone(), context: native_context(context, key) }) })
+    let failed: Option<ModelError> = try { stream_claude(route, ready, asked, cancel) { e => emit(hide_result(e, secrets)) }?; .None } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
+    }
+    nako_agent.tools.ToolState.stop(key)
+    AgyDesk.drop_bridge(token)
+    if failed is .Some(e) { fail e.clone() }
+}

@@ -109,6 +109,8 @@ The owner has the Models and Usage pages too. Chats the owner starts, and the th
 
 Settings → MCP servers holds servers only you can use, with their keys and logins. They work in Portal chats you start and the threads those start, beside the shared ones. Their tools start with `mcp__personal_`. Nobody else can see them in Nako or call their tools, but a host administrator can still reach them. Slack, Discord and scheduled jobs use only the servers under Admin → Shared MCP servers.
 
+To add one, open **Add custom** and paste what its setup page says to copy: a URL, a command, the `mcpServers` JSON or a `claude mcp add` line. Fill in any keys it leaves empty. If a server asks for a sign-in, press **Sign in** beside it. Services that only accept apps they know, such as Slack or Asana, need the ID and secret of an app you register there with the redirect URL the form shows.
+
 Members of the shared workspace can add a server by its public HTTPS address. Only the owner can add one that runs a command, since it runs on the host. Revoking a member deletes their servers.
 
 ### GitHub and other services

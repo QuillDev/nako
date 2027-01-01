@@ -193,7 +193,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Nati
         defer std.sync.Shared.release_mutex(move realm)
         let build = own_build()
         realm.with_mutex { mut r => r.hub.build = .Some(build.clone()); r.handover.lease = lease; r.handover.hears = lease >= 0; r.handover.on = setup.background && setup.site.server != "" }
-        let hub = std.sync.Shared.new_mutex(nako_agent.mcp.Hub.new(setup.background && !waits, setup.site.reach.secure))
+        let hub = std.sync.Shared.new_mutex(nako_agent.mcp.Hub.new(setup.background && !waits, setup.site.reach.secure, setup.site.web_origin()))
         defer std.sync.Shared.release_with(move hub, { move m => nako_agent.mcp.drop_hub(std.sync.Mutex.into_inner(move m)) })
         let slack = nako_gateway.SlackLine.new()
         defer nako_gateway.SlackLine.release(move slack)

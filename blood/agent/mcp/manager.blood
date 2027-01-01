@@ -32,12 +32,13 @@ priv linear struct Entry {
 /// `renews` says whether this process renews logins. A refresh token often works only once, so one process per home may.
 /// `held` names the logins someone outside the list below is changing, whether or not such a server is set up.
 /// `managed` names the servers a module looks after.
-pub linear struct Hub { managed: Vec<str>, held: Vec<str>, entries: Vec<Entry>, rounds: u64, closing: bool, changed: bool, flows: Vec<Flow>, renews: bool, secure: nako_agent.model.Secure }
+/// `origin` is the portal's own web address, where sign-ins come back.
+pub linear struct Hub { managed: Vec<str>, held: Vec<str>, entries: Vec<Entry>, rounds: u64, closing: bool, changed: bool, flows: Vec<Flow>, renews: bool, secure: nako_agent.model.Secure, origin: str }
 
 /// A server process waiting for a task to run it.
 pub linear struct Launch { name: str, round: u64, config: ServerConfig, env: Vec<(str, str)>, asks: std.sync.Channel<Ask>, ended: std.sync.Sink<str> }
 
-pub fn Hub.new(renews: bool, secure: nako_agent.model.Secure) -> Hub { Hub { managed: [], held: [], entries: Vec.new_linear(), rounds: 0, closing: false, changed: false, flows: [], renews, secure: secure.clone() } }
+pub fn Hub.new(renews: bool, secure: nako_agent.model.Secure, origin: str = "") -> Hub { Hub { managed: [], held: [], entries: Vec.new_linear(), rounds: 0, closing: false, changed: false, flows: [], renews, secure: secure.clone(), origin: origin.clone() } }
 
 /// Starts or stops renewing logins here, when the home's work moves between two servers.
 pub fn Hub.set_renews(mut h: Hub, on: bool) { h.renews = on }
@@ -62,7 +63,7 @@ priv fn drop_entry(move e: Entry) {
 }
 
 pub fn drop_hub(move h: Hub) {
-    let Hub { managed: _, held: _, entries, rounds: _, closing: _, changed: _, flows: _, renews: _, secure: _ } = move h
+    let Hub { managed: _, held: _, entries, rounds: _, closing: _, changed: _, flows: _, renews: _, secure: _, origin: _ } = move h
     Vec.drain_with(move entries, { move e => drop_entry(move e) })
 }
 
@@ -207,6 +208,9 @@ priv fn filled(c: ServerConfig, env: Vec<(str, str)>) -> Vec<(str, str)> {
     out
 }
 
+/// Whether a browser sign-in could help: nobody typed a login in or chose another kind.
+priv fn may_sign_in(c: ServerConfig) -> bool { c.url != "" && c.app is .None && c.oauth != .Some(false) && !has_own_login(c.headers) }
+
 priv fn signs_in(c: ServerConfig, home: str) -> bool needs { std.sys.Fs } { c.oauth ?? (saved_token(place_of(c, home), c.name) != "") }
 
 pub fn read_tools(result: std.json.Value, mut out: Vec<ToolInfo>) {
@@ -253,6 +257,12 @@ priv fn greet_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, mut r
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let hi = send_as(hub, home, c, r, .Some(0), "initialize", hello(), CLOSING, c.connect_ms)
+    if !r.old && c.app is .None && may_be_old(hi.status) {
+        let old = send_as(hub, home, c, Remote { old: true, ..r.clone() }, .Some(0), "initialize", hello(), CLOSING, c.connect_ms)
+        // The first refusal says more when neither works, unless the older one asks for a login.
+        if old.answer.error == "" || old.status == 401 { r.old = true; hi = old }
+        else if old.status == 410 { return ("This address was retired. Try the one ending in /mcp", 410) }
+    }
     if hi.answer.error != "" { return (hi.answer.error.clone(), hi.status) }
     let bad = greeting_problem(hi.answer.result)
     if bad != "" { return (bad, 0) }
@@ -282,7 +292,7 @@ priv fn open_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, c: Ser
     let env = now_env(home, c)
     let at = place_of(c, home)
     let out = Opened { sent: filled(c, env) }
-    let r = Remote { url: fill_in(c.url, env), headers: out.sent.clone() }
+    let r = Remote { url: fill_in(c.url, env), headers: out.sent.clone(), old: c.old }
     let login = signs_in(c, home)
     let why = ""
     let tried = ""
@@ -299,7 +309,7 @@ priv fn open_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, c: Ser
         let (problem, status) = greet_remote(hub, home, mut r, c, mut out.tools)
         if problem == "" { out.state = .Connected; out.remote = .Some(r.clone()); return out }
         out.error = problem.clone()
-        if status == 401 && login { out.state = .NeedsAuth; out.error = "Sign-in needed" }
+        if status == 401 && (login || may_sign_in(c)) { out.state = .NeedsAuth; out.error = "Sign-in needed" }
         if again && !renews && status == 401 && r.token != "" { out.error = RENEWED_ELSEWHERE.clone() }
         if status != 401 || !login || again || (renews && !can_renew(at, c.name)) { break }
     }
@@ -417,7 +427,7 @@ priv fn test_server(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.syn
     if c.url != "" {
         // Renewed under the lock, since a refresh token often works only once.
         if signs_in(c, home) && (renew_at(at, name) ?? 1.0e18) <= wall_seconds() { let _ = renew_alone(hub, home, name, "") }
-        let r = Remote { url: "" }
+        let r = Remote { url: "", old: c.old }
         let env = now_env(home, c)
         r.url = fill_in(c.url, env)
         r.headers = filled(c, env)

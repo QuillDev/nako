@@ -10,6 +10,8 @@ pub struct Remote {
     pub protocol: str = "",
     /// Follows no redirect at all.
     pub stays: bool = false,
+    /// Speaks the older SSE transport, where answers come over a stream of their own.
+    pub old: bool = false,
 }
 
 /// `status` is the refusal's HTTP status, or 0. `challenge` is what a refusal says about signing in.
@@ -27,14 +29,23 @@ priv fn send_error(e: http.ClientError) -> str {
     }
 }
 
+/// Adds the owner's headers and the login.
+priv fn with_login(move q: http.ClientRequest, r: Remote) -> http.ClientRequest fails { http.InvalidHeader } {
+    let out = move q
+    if r.token != "" && !has_own_login(r.headers) { out = out.with_header("authorization", "Bearer ${r.token}")? }
+    for h in r.headers { out = out.with_header(h.0, h.1)? }
+    out
+}
+
+/// Whether someone typed a login in themselves.
+priv fn has_own_login(headers: Vec<(str, str)>) -> bool { headers.any({ h => std.text.lower(h.0) == "authorization" }) }
+
 priv fn build_request(r: Remote, url: str, body: str, resume: str, left_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
     let q = if resume == "" { http.ClientRequest.post(url).with_json_body(body).with_header("accept", "application/json, text/event-stream")? }
         else { http.ClientRequest.get(url).with_header("accept", "text/event-stream")?.with_header("last-event-id", resume)? }
-    let own = r.headers.clone()
-    if r.token != "" && !own.any({ h => std.text.lower(h.0) == "authorization" }) { q = q.with_header("authorization", "Bearer ${r.token}")? }
+    q = with_login(move q, r)?
     if r.session != "" { q = q.with_header("mcp-session-id", r.session)? }
     if r.protocol != "" { q = q.with_header("mcp-protocol-version", r.protocol)? }
-    for h in own { q = q.with_header(h.0, h.1)? }
     q.with_timeout(http.ClientTimeout { connect_ms: std.num.min(left_ms, 10_000), headers_ms: left_ms, total_ms: left_ms, idle_ms: left_ms })
 }
 
@@ -51,7 +62,8 @@ priv fn same_server(url: str, target: str) -> Option<str> {
     .None
 }
 
-priv struct Heard { answer: Option<Answer>, replies: Vec<str>, last_id: str }
+/// `endpoint` is where a server of the older transport takes messages. `stays` is for a stream that carries several answers, so nothing after one is dropped.
+priv struct Heard { answer: Option<Answer> = .None, replies: Vec<str> = [], last_id: str = "", endpoint: str = "", stays: bool = false }
 
 priv fn take_message(mut h: Heard, raw: str, id: Option<i64>) {
     let all = std.json.Value.parse(raw) ?? return
@@ -87,7 +99,7 @@ priv fn finish_line(mut p: http.SseParser, mut line: std.bytes.Bytes) -> Option<
 
 priv fn receive_events(mut stream: Events, chunk: [u8], mut heard: Heard, id: Option<i64>) fails { http.BadReply } {
     let at: u64 = 0
-    while at < chunk.len() && heard.answer.is_none() {
+    while at < chunk.len() && (heard.stays || heard.answer.is_none()) {
         if stream.after_cr {
             stream.after_cr = false
             if chunk[at] == 10 { at += 1; continue }
@@ -103,6 +115,7 @@ priv fn receive_events(mut stream: Events, chunk: [u8], mut heard: Heard, id: Op
         let .Some(e) = event else { continue }
         if e.id != "" { heard.last_id = e.id.clone() }
         if e.data != "" && e.event == "message" { take_message(mut heard, e.data, id) }
+        if e.event == "endpoint" && heard.endpoint == "" { heard.endpoint = e.data.clone() }
     }
 }
 
@@ -150,12 +163,12 @@ priv fn exchange_all(r: Remote, body: str, id: Option<i64>, timeout_ms: u64, can
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, http.Tls }
 {
     let until = std.sys.Clock.now() + timeout_ms * MS
-    let heard = Heard { answer: .None, replies: [], last_id: "" }
+    let heard = Heard {}
     let got = exchange(r, body, id, "", timeout_ms, cancel, mut heard)
     let session = got.session.clone()
     let waits: [u64; 2] = [1_000, 1_500]
     for wait in waits {
-        for reply in std.mem.take(mut heard.replies) { let side = Heard { answer: .None, replies: [], last_id: "" }; let _ = exchange(r, reply, .None, "", 10_000, cancel, mut side) }
+        for reply in std.mem.take(mut heard.replies) { let side = Heard {}; let _ = exchange(r, reply, .None, "", 10_000, cancel, mut side) }
         // Without an event id the server can't resume, and asking again could run the tool twice.
         if got.answer.error == "" || got.status != 0 || heard.last_id == "" || got.answer.error == TIMED_OUT || cancel.is_cancelled() { break }
         if std.sys.Clock.now() + wait * MS >= until || cancel.wait_timeout(wait * MS) { break }
@@ -164,6 +177,77 @@ priv fn exchange_all(r: Remote, body: str, id: Option<i64>, timeout_ms: u64, can
     if got.session == "" { got.session = session }
     got
 }
+
+/// The next answer on an older server's stream, or where it takes messages when there is no `id`. Its own questions are answered on the way.
+priv fn hear_old(mut s: http.HttpStream, r: Remote, id: Option<i64>, until: u64, cancel: std.tasks.CancelToken, mut stream: Events, mut heard: Heard) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, http.Tls } fails { http.ClientError }
+{
+    while if id.is_some() { heard.answer.is_none() } else { heard.endpoint == "" } {
+        if std.sys.Clock.now() >= until { return TIMED_OUT.clone() }
+        let .Some(chunk) = s.next_chunk_with_cancel(cancel)? else { return CLOSED.clone() }
+        if (try receive_events(mut stream, chunk, mut heard, id)) is .Err(e) { return "Invalid or oversized MCP event at byte ${e.at}" }
+        for reply in std.mem.take(mut heard.replies) { if id.is_some() { let _ = tell_old(r, heard.endpoint, reply, until, cancel) } }
+    }
+    ""
+}
+
+/// Posts one message to an older server, which answers on its stream.
+priv fn tell_old(r: Remote, endpoint: str, body: str, until: u64, cancel: std.tasks.CancelToken) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, http.Tls }
+{
+    let now = std.sys.Clock.now()
+    if now >= until { return failed(TIMED_OUT) }
+    let .Some(to) = same_server(r.url, endpoint) else { return failed("The MCP server takes messages at an address that can't be used") }
+    // No answer is expected here, so `id` is none.
+    let side = Heard {}
+    exchange(Remote { url: to, ..r.clone() }, body, .None, "", (until - now) / MS + 1, cancel, mut side)
+}
+
+/// One request to a server of the older transport. Each gets a stream and a greeting of its own, so a dropped stream costs nothing between calls.
+priv fn exchange_old(r: Remote, body: str, id: i64, method: str, timeout_ms: u64, cancel: std.tasks.CancelToken) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, http.Tls }
+{
+    let until = std.sys.Clock.now() + timeout_ms * MS
+    let at = r.clone()
+    for _ in 0..6 {
+        let request = old_request(at, timeout_ms) ?? return failed("A header for this MCP server can't be sent")
+        try {
+            let s = http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
+            defer http.HttpStream.close(move s)
+            let status = s.status()
+            if (status == 307 || status == 308) && same_server(at.url, s.header("location") ?? "") is .Some(next) { at.url = next.clone(); continue }
+            if !s.is_ok() { return Reply { answer: Answer { result: .Null, error: "SSE error: HTTP $status" }, status, challenge: s.header("www-authenticate") ?? "" } }
+            if !std.text.lower(s.header("content-type") ?? "").starts_with("text/event-stream") { return failed("SSE error: The server sent no event stream") }
+            let stream = Events {}
+            let heard = Heard { stays: true }
+            let wrong = hear_old(mut s, at, .None, until, cancel, mut stream, mut heard)?
+            if wrong != "" { return failed(wrong) }
+            if method != "initialize" {
+                let hi = tell_old(at, heard.endpoint, message(.Some(0), "initialize", hello()), until, cancel)
+                if hi.answer.error != "" { return hi }
+                wrong = hear_old(mut s, at, .Some(0), until, cancel, mut stream, mut heard)?
+                if wrong == "" && heard.answer is .Some(a) { wrong = a.error.clone() }
+                if wrong != "" { return failed(wrong) }
+                let ready = tell_old(at, heard.endpoint, message(.None, "notifications/initialized", .Null), until, cancel)
+                if ready.answer.error != "" { return ready }
+                heard.answer = .None
+            }
+            let told = tell_old(at, heard.endpoint, body, until, cancel)
+            if told.answer.error != "" { return told }
+            wrong = hear_old(mut s, at, .Some(id), until, cancel, mut stream, mut heard)?
+            return if wrong != "" { failed(wrong) } else { Reply { answer: heard.answer.clone() ?? Answer { result: .Null, error: CLOSED } } }
+        } catch { e => return failed(send_error(e)) }
+    }
+    failed("SSE error: Too many redirects")
+}
+
+priv fn old_request(r: Remote, left_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let q = http.ClientRequest.get(r.url).with_header("accept", "text/event-stream")?
+    with_login(move q, r)?.with_timeout(http.ClientTimeout { connect_ms: std.num.min(left_ms, 10_000), headers_ms: left_ms, total_ms: left_ms, idle_ms: left_ms })
+}
+
+/// Whether a refused greeting may come from a server that only knows the older transport.
+pub fn may_be_old(status: u16) -> bool { status >= 400 && status < 500 && status != 401 && status != 403 && status != 408 && status != 429 }
 
 /// Why this address can't be asked, or "".
 priv fn dial_refusal(secure: nako_agent.model.Secure, url: str, what: str) -> str needs { std.sys.Fs } {
@@ -190,6 +274,11 @@ pub fn send_over(r: Remote, id: Option<i64>, method: str, params: std.json.Value
     defer std.tasks.CancelSource.close(move call)
     let watched = if turn == "" { 0 } else { nako_agent.tools.ToolState.watch(turn, call) }
     defer nako_agent.tools.ToolState.unwatch(watched)
+    if r.old {
+        // Each request greets the server anew, so nothing else needs telling.
+        let .Some(n) = id else { return Reply { answer: Answer { result: .Null } } }
+        return exchange_old(r, message(id, method, params), n, method, timeout_ms, call.token())
+    }
     let got = exchange_all(r, message(id, method, params), id, timeout_ms, call.token())
     if id is .Some(n) && (got.answer.error == TIMED_OUT || got.answer.error == "Interrupted") {
         let o = std.json.object()

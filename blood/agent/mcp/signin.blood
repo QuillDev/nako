@@ -80,9 +80,44 @@ priv fn find_meta(secure: nako_agent.model.Secure, issuer: str) -> std.json.Valu
 
 priv fn redirects(client: std.json.Value) -> Vec<str> { strings(part(client, "redirect_uris")) }
 
+/// The sign-in server takes only apps it already knows.
+priv const NO_APP: str = "This service doesn't let Nako sign in by itself. Add the server again with a token, or with the ID and secret of an app you registered there"
+
+/// Where the portal describes this Nako to sign-in servers that read it there instead of registering it. The address is the client id.
+pub const CLIENT_PAGE: str = "/api/mcp/oauth/client"
+/// Where sign-ins of that client, and of apps someone registered by hand, come back.
+pub const CALLBACK: str = "/api/mcp/oauth/callback"
+
+/// What that page says. Chats can't be called back, so they use the local address people paste from.
+pub fn client_page(origin: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("client_id", nako_agent.tools.text("$origin$CLIENT_PAGE"))
+    o.push("client_name", nako_agent.tools.text("Nako"))
+    o.push("client_uri", nako_agent.tools.text(origin))
+    o.push("redirect_uris", nako_agent.tools.text_list(["$origin$CALLBACK", nako_agent.tools.PASTE_BACK.clone()]))
+    o.push("grant_types", nako_agent.tools.text_list(["authorization_code", "refresh_token"]))
+    o.push("response_types", nako_agent.tools.text_list(["code"]))
+    o.push("token_endpoint_auth_method", nako_agent.tools.text("none"))
+    o.finish()
+}
+
+/// Whether the sign-in server must read that page. One that registers clients still does, since it may not reach this portal.
+priv fn reads_client_page(meta: std.json.Value, origin: str) -> bool {
+    origin.starts_with("https://") && nako_agent.tools.arg_text(meta, "registration_endpoint") == "" && nako_agent.tools.arg_bool(meta, "client_id_metadata_document_supported")
+}
+
+/// What to ask for: the settings' own choice, else what the server lists. A login that can be renewed is asked for wherever the sign-in server offers one.
+priv fn scope_for(auth: std.json.Value, resource: std.json.Value, meta: std.json.Value) -> str {
+    let own = nako_agent.tools.arg_text(auth, "scope")
+    if own != "" { return own }
+    let all = strings(part(resource, "scopes_supported"))
+    if all.len() > 0 && !all.contains("offline_access") && strings(part(meta, "scopes_supported")).contains("offline_access") { all.push("offline_access") }
+    std.text.join(all, " ")
+}
+
 priv fn register_client(secure: nako_agent.model.Secure, issuer: str, meta: std.json.Value, redirect: str) -> std.json.Value needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed } {
     let url = if meta.is_null() { "${origin_of(issuer)}/register" } else { nako_agent.tools.arg_text(meta, "registration_endpoint") }
-    if url == "" { fail SignInFailed { why: "Incompatible auth server: does not support dynamic client registration" } }
+    if url == "" { fail SignInFailed { why: NO_APP } }
     let o = std.json.object()
     o.push("client_name", nako_agent.tools.text("Nako"))
     o.push("redirect_uris", nako_agent.tools.text_list([redirect.clone()]))
@@ -100,8 +135,10 @@ priv fn register_client(secure: nako_agent.model.Secure, issuer: str, meta: std.
     if redirects(got.body).len() == 0 { put(got.body, "redirect_uris", .Some(nako_agent.tools.text_list([redirect.clone()]))) } else { got.body.clone() }
 }
 
-/// A client the owner registered by hand, kept in the vault. Null when the settings name none.
+/// A client someone registered by hand, typed in or kept in the vault. Null when the settings name none.
 priv fn own_client(home: str, auth: std.json.Value, redirect: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { SignInFailed } {
+    let typed = nako_agent.tools.arg_text(auth, "client_id")
+    if typed != "" { return own_app(typed, nako_agent.tools.arg_text(auth, "client_secret"), redirect) }
     let name = nako_agent.tools.arg_text(auth, "client_id_secret")
     if name == "" { return .Null }
     let secret_name = nako_agent.tools.arg_text(auth, "client_secret_secret")
@@ -109,6 +146,10 @@ priv fn own_client(home: str, auth: std.json.Value, redirect: str) -> std.json.V
         (nako_agent.vault.read_secret(home, name)? ?? "", if secret_name == "" { "" } else { nako_agent.vault.read_secret(home, secret_name)? ?? "" })
     } catch { nako_agent.vault.BadToken { why } => fail SignInFailed { why } }
     if id == "" { fail SignInFailed { why: "Vault has no $name" } }
+    own_app(id, secret, redirect)
+}
+
+priv fn own_app(id: str, secret: str, redirect: str) -> std.json.Value {
     let o = std.json.object()
     o.push("client_id", nako_agent.tools.text(id))
     if secret != "" { o.push("client_secret", nako_agent.tools.text(secret)) }
@@ -126,7 +167,7 @@ priv fn random_word(bytes: u64) -> str needs { std.sys.Random } fails { SignInFa
 }
 
 /// Finds the sign-in server and makes the page address the owner opens.
-priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, server: str, portal: str) -> Flow
+priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, server: str, portal: str, origin: str) -> Flow
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
 {
     let far = dial_refusal(secure, server, "MCP servers")
@@ -146,12 +187,20 @@ priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, s
         if ways.is_array() && !strings(ways).contains("S256") { fail SignInFailed { why: "Incompatible auth server: does not support code challenge method S256" } }
     }
     let auth = std.json.Value.parse(c.auth) ?? std.json.Value.Null
-    let client = own_client(home, auth, portal)?
+    // One address for every server, so an app registered by hand needs only that one.
+    let fixed = if origin != "" && portal.starts_with("$origin/") { "$origin$CALLBACK" } else { portal.clone() }
+    let redirect = if nako_agent.tools.arg_text(auth, "client_id") != "" { fixed } else { portal.clone() }
+    let client = own_client(home, auth, redirect)?
     let own = !client.is_null()
-    let redirect = portal.clone()
     let fresh = own
-    if !own {
-        client = read_saved(token_file(home, c.name, ".client"))
+    if !own && reads_client_page(meta, origin) {
+        client = client_page(origin)
+        redirect = fixed
+        fresh = true
+    } else if !own {
+        // A client registered with another sign-in server means nothing to this one.
+        let before = nako_agent.tools.arg_text(read_saved(token_file(home, c.name, ".meta")), "issuer")
+        client = if before == "" || before == nako_agent.tools.arg_text(meta, "issuer") { read_saved(token_file(home, c.name, ".client")) } else { .Null }
         let known = redirects(client)
         // A client keeps the address it registered with, since the server may accept no other.
         if known.len() > 0 { if !known.contains(portal) { redirect = known[0].clone() } } else { client = register_client(secure, issuer, meta, portal)?; fresh = true }
@@ -163,9 +212,11 @@ priv fn open_flow(secure: nako_agent.model.Secure, home: str, c: ServerConfig, s
         ("response_type", "code"), ("client_id", nako_agent.tools.arg_text(client, "client_id")), ("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)),
         ("code_challenge_method", "S256"), ("redirect_uri", redirect.clone()), ("state", state.clone()),
     ]
-    let scope = if own { nako_agent.tools.arg_text(auth, "scope") } else { "" }
+    let scope = scope_for(auth, resource, meta)
     if scope != "" { fields.push(("scope", scope.clone())) }
     if scope.contains("offline_access") { fields.push(("prompt", "consent")) }
+    // Google gives a login that can be renewed only when asked its own way.
+    if page.starts_with("https://accounts.google.com/") { set_field(mut fields, "access_type", "offline"); set_field(mut fields, "prompt", "consent") }
     let about = nako_agent.tools.arg_text(resource, "resource")
     if about != "" { fields.push(("resource", about.clone())) }
     if own { for p in pairs(part(auth, "params")) { set_field(mut fields, p.0, p.1) } }
@@ -205,7 +256,7 @@ pub fn start_sign_in(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name:
     if c.url == "" { fail SignInFailed { why: "Servers run by a command sign in with keys, not a browser" } }
     let now = wall_seconds()
     if hub.with_mutex({ mut h => has_open_flow(mut h, name, now) }) { fail SignInFailed { why: "A sign-in for ${shown_name(name)} is already open" } }
-    let flow = open_flow(secure_for(hub, c), place_of(c, home), c, fill_in(c.url, now_env(home, c)), portal)?
+    let flow = open_flow(secure_for(hub, c), place_of(c, home), c, fill_in(c.url, now_env(home, c)), portal, hub.with_mutex({ mut h => h.origin.clone() }))?
     if !hub.with_mutex({ mut h => add_flow(mut h, flow, now) }) { fail SignInFailed { why: "A sign-in for ${shown_name(name)} is already open" } }
     view_flow(flow)
 }
@@ -219,12 +270,12 @@ priv fn cancel_flow(mut h: Hub, id: str) { for f in mut h.flows { if f.id == id 
 
 priv enum Taken { Expired, Rejected, Yours { flow: Flow } }
 
-/// Only the open flow whose one-time state matches takes the browser's return, and only once.
+/// `name` is "" when the browser came back to the address all servers share. Only the open flow whose one-time state matches takes the browser's return, and only once.
 priv fn take_flow(mut h: Hub, name: str, state: str, now: f64) -> Taken {
     h.flows.retain { f => f.started >= now - SIGN_IN_SECONDS }
     if state == "" || state.len() > 200 { return .Expired }
     for f in mut h.flows {
-        if f.name != name || !std.crypto.ct_eq(std.bytes.of_str(state), std.bytes.of_str(f.state)) { continue }
+        if (name != "" && f.name != name) || !std.crypto.ct_eq(std.bytes.of_str(state), std.bytes.of_str(f.state)) { continue }
         if f.taken || f.status != "authorization_required" { return .Rejected }
         f.taken = true
         return .Yours { flow: f.clone() }
@@ -275,11 +326,12 @@ pub fn finish_sign_in(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.s
 {
     let now = wall_seconds()
     let flow = match hub.with_mutex({ mut h => take_flow(mut h, name, state, now) }) { .Expired => return "expired", .Rejected => return "rejected", .Yours { flow: f } => f.clone() }
-    let (_, secure) = login_at(hub, home, name)
+    let server = flow.name.clone()
+    let (_, secure) = login_at(hub, home, server)
     let why = try { keep_login(hub, home, flow, trade_code(secure, flow, code, error, iss)?)?; "" } catch { SignInFailed { why } => why.clone() }
     hub.with_mutex { mut h => close_flow(mut h, flow.id, why) }
     if why != "" { return "failed" }
-    let on = match hub.with_mutex({ mut h => config_of(h, name) }) { .Some(c) => c.enabled, .None => false }
-    if on { connect(hub, launches, home, name, .None) }
+    let on = match hub.with_mutex({ mut h => config_of(h, server) }) { .Some(c) => c.enabled, .None => false }
+    if on { connect(hub, launches, home, server, .None) }
     "ok"
 }

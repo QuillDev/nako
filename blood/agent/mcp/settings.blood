@@ -6,7 +6,7 @@ pub struct BadServer { pub why: str }
 @derive(std.Json)
 pub struct ServerRow {
     pub name: str, pub url: str, pub command: str, pub args: Vec<str>, pub env: Vec<str>, pub auth: str, pub enabled: bool, pub plugin: str,
-    pub status: str, pub error: str, pub signed_in: bool, pub picked: bool, pub codex: str, pub installing: bool,
+    pub status: str, pub error: str, pub signed_in: bool, pub can_sign_in: bool, pub picked: bool, pub codex: str, pub installing: bool,
 }
 
 @derive(std.Json)
@@ -62,12 +62,11 @@ pub fn add_server(config: std.json.Value, form: std.json.Value) -> (std.json.Val
     if pairs(part(form, "env")).len() > 0 { o.push("env", part(form, "env")) }
     let auth = part(form, "auth")
     if auth.is_object() || (auth.as_str() ?? "") != "" { o.push("auth", auth) }
+    if nako_agent.tools.arg_text(form, "transport") == "sse" { o.push("transport", nako_agent.tools.text("sse")) }
+    let headers = part(form, "headers")
     let token = nako_agent.tools.arg_text(form, "token")
-    if token != "" {
-        let h = std.json.object()
-        h.push("Authorization", nako_agent.tools.text("Bearer $token"))
-        o.push("headers", h.finish())
-    }
+    if token != "" { headers = put(headers, "Authorization", .Some(nako_agent.tools.text("Bearer $token"))) }
+    if pairs(headers).len() > 0 { o.push("headers", headers) }
     (put_server(config, name, .Some(o.finish())), name)
 }
 
@@ -98,6 +97,6 @@ priv fn server_row(s: Status, home: str) -> ServerRow needs { std.sys.Fs } {
         name: shown_name(c.name), url: c.url.clone(), command: c.command.clone(), args: c.args.clone(), env: names, auth: auth.clone(), enabled: c.enabled, plugin: "",
         status: match s.state { .Connected => "connected", .Connecting => "connecting", .Disabled => "disabled", .Failed | .NeedsAuth => "failed", .Stopped => "configured" },
         error: s.error.clone(), signed_in: auth != "oauth" || s.state == .Connected || (std.sys.Fs.exists(token_file(place_of(c, home), c.name, "")) ?? false),
-        picked: c.tools.len() > 0 || c.disabled_tools.len() > 0, codex: "", installing: false,
+        can_sign_in: s.state == .NeedsAuth && may_sign_in(c), picked: c.tools.len() > 0 || c.disabled_tools.len() > 0, codex: "", installing: false,
     }
 }

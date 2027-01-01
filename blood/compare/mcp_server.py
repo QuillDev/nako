@@ -1,6 +1,6 @@
 """Runs the built server with made-up MCP servers and a scripted model, through real chats: python3 mcp_server.py <server binary>."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import offline
-import base64, hashlib, http.server, json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, http.server, json, os, queue, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 top = tempfile.mkdtemp(prefix="nako-mcp-"); home = top + "/home"; os.makedirs(home + "/mcp-tokens", 0o700); os.makedirs(top + "/w"); bad = 0; seen = []
 def check(what, ok, got=""):
     global bad
@@ -59,14 +59,17 @@ class SignIn(http.server.BaseHTTPRequestHandler):
     give = Remote.give
     def do_GET(self):
         at = f"http://127.0.0.1:{self.server.server_port}"; asked.append(self.path)
-        if self.path == "/.well-known/oauth-protected-resource/mcp": return self.give(200, {"resource": at + "/mcp", "authorization_servers": [at]})
+        if self.path == "/.well-known/oauth-protected-resource/mcp": return self.give(200, {"resource": at + "/mcp", "authorization_servers": [at], "scopes_supported": ["read"]})
+        if self.path == "/.well-known/oauth-authorization-server" and self.server is picky: return self.give(200, {"issuer": at, "authorization_endpoint": at + "/authorize", "token_endpoint": at + "/token", "client_id_metadata_document_supported": True, "scopes_supported": ["read", "offline_access"], "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"]})
         if self.path == "/.well-known/oauth-authorization-server": return self.give(200, {"issuer": at, "authorization_endpoint": at + "/authorize", "token_endpoint": at + "/token", "registration_endpoint": at + "/register", "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"]})
         self.give(404, {})
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["content-length"]))
         if self.path == "/register": registered.append(json.loads(raw)); return self.give(201, {"client_id": "made-up-client", "redirect_uris": registered[-1]["redirect_uris"]})
         if self.path == "/token":
-            f = dict(urllib.parse.parse_qsl(raw.decode())); want = codes.pop(f.get("code"), None)
+            f = dict(urllib.parse.parse_qsl(raw.decode()))
+            if basic := self.headers["authorization"]: f["client_id"], f["secret"] = base64.b64decode(basic.split(" ")[1]).decode().split(":")
+            want = codes.pop(f.get("code"), None)
             proof = base64.urlsafe_b64encode(hashlib.sha256(f.get("code_verifier", "").encode()).digest()).decode().rstrip("=")
             if not want or want["code_challenge"] != proof or any(want[k] != f.get(k) for k in ("redirect_uri", "client_id", "resource")): return self.give(400, {"error": "invalid_grant"})
             granted.append(f"grant{len(granted)}"); return self.give(200, {"access_token": granted[-1], "token_type": "Bearer", "expires_in": 3600, "refresh_token": "typed-key"})
@@ -75,6 +78,30 @@ class SignIn(http.server.BaseHTTPRequestHandler):
         if i is None: return self.give(202)
         self.give(200, {"jsonrpc": "2.0", "id": i, "result": {"initialize": {"protocolVersion": "2025-11-25"}, "tools/list": listed("whoami")}.get(k) or words(self.headers["authorization"])})
 page_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SignIn); threading.Thread(target=page_server.serve_forever, daemon=True).start(); web = f"http://127.0.0.1:{page_server.server_port}/mcp"
+picky = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SignIn); threading.Thread(target=picky.serve_forever, daemon=True).start(); picky_url = f"http://127.0.0.1:{picky.server_port}/mcp"
+lines = {}; old_seen = []
+class Old(http.server.BaseHTTPRequestHandler):
+    """A server of the older transport: answers come over the stream each client holds open."""
+    def log_message(self, *a): pass
+    def refused(self, status): self.send_response(status); self.send_header("content-length", "0"); self.end_headers()
+    def do_GET(self):
+        if self.headers["authorization"] != "Bearer old-key": return self.refused(401)
+        mine = queue.Queue(); me = str(len(lines)); lines[me] = mine
+        self.send_response(200); self.send_header("content-type", "text/event-stream"); self.end_headers(); self.wfile.write(f"event: endpoint\ndata: /messages?s={me}\n\n".encode()); self.wfile.flush()
+        while (m := mine.get()) is not None:
+            try: self.wfile.write(f"event: message\ndata: {json.dumps(m)}\n\n".encode()); self.wfile.flush()
+            except OSError: return
+    def do_POST(self):
+        m = json.loads(self.rfile.read(int(self.headers["content-length"]))); at = urllib.parse.urlsplit(self.path)
+        if at.path != "/messages": return self.refused(405)
+        if self.headers["authorization"] != "Bearer old-key": return self.refused(401)
+        me = at.query[2:]; i = m.get("id"); k = m.get("method"); old_seen.append((me, k or "pong")); self.refused(202); say = lambda v: lines[me].put({"jsonrpc": "2.0", "id": i, "result": v})
+        if k == "initialize": say({"protocolVersion": "2024-11-05"})
+        elif k == "tools/list": say(listed("echo"))
+        # The tool answers only once its own question is answered.
+        elif k == "tools/call": lines[me].held = lambda: say(words(m["params"]["arguments"])); lines[me].put({"jsonrpc": "2.0", "id": "p", "method": "ping"})
+        elif k is None: lines[me].held()
+old = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Old); old.daemon_threads = True; threading.Thread(target=old.serve_forever, daemon=True).start(); old_url = f"http://127.0.0.1:{old.server_port}/sse"
 class Model(http.server.BaseHTTPRequestHandler):
     """The newest user message is a tool name and its arguments; the reply repeats the result."""
     def log_message(self, *a): pass
@@ -199,12 +226,28 @@ try:
     r = use("mcp__pasted__whoami"); check("and the server's tools are back", r == "Bearer " + granted[-1], r)
     f = signin(action="start"); q = approve({"authorization_url": f["sign_in_url"]}, "c6"); got = signin(action="finish", url=f"{q['redirect_uri']}?error=access_denied&state={q['state']}"); check("a refusal is passed on, and the login stays", got["signed_in"] is False and "turned the sign-in down" in got["error"] and use("mcp__pasted__whoami") == "Bearer " + granted[-1], got)
     call("/api/mcp/servers/pasted/remove", {})
+    # An app registered by hand comes back to the one address all servers share.
+    call("/api/mcp/servers", {"name": "picky", "url": picky_url}); until("it to ask for a sign-in", lambda: page()["picky"]["can_sign_in"]); r = call("/api/mcp/servers/picky/signin", {}); check("a service that registers nobody says what to do", r.get("http") == 400 and "registered there" in r["body"], r)
+    call("/api/mcp/servers", {"name": "picky", "url": picky_url, "auth": {"type": "oauth", "client_id": "my-app", "client_secret": "my-secret"}}); until("it to ask again", lambda: page()["picky"]["can_sign_in"])
+    f = call("/api/mcp/servers/picky/signin", {}); q = approve(f, "c7"); got = browser(f"/api/mcp/oauth/callback?code=c7&state={q['state']}"); until("it to connect", lambda: page()["picky"]["status"] == "connected")
+    check("an app of one's own signs in", q["client_id"] == "my-app" and q["redirect_uri"] == f"http://127.0.0.1:{port}/api/mcp/oauth/callback" and q["scope"] == "read offline_access" and got[0] == 200 and not page()["picky"]["can_sign_in"], [q, got])
+    call("/api/mcp/servers/picky/remove", {})
+    # The older transport, found without being told.
+    call("/api/mcp/servers", {"name": "old", "url": old_url, "headers": {"Authorization": "Bearer old-key"}}); until("the older server", lambda: page()["old"]["status"] == "connected"); r = [use("mcp__old__echo", n=n) for n in (1, 2)]
+    check("a server of the older transport works", r == ['{"n": 1}', '{"n": 2}'] and old_seen[-1][1] == "pong", [r, old_seen])
+    call("/api/mcp/servers", {"name": "old", "url": old_url, "transport": "sse", "token": "wrong"}); until("it to be refused", lambda: page()["old"]["status"] == "failed"); check("a refused token isn't a missing sign-in", "401" in page()["old"]["error"] and not page()["old"]["can_sign_in"], page()["old"]); call("/api/mcp/servers/old/remove", {})
 
     # A server that never signed in needs a sign-in, whether or not this Nako renews logins.
     for mode in ("on", "off"):
         if mode == "off": srv.send_signal(signal.SIGTERM); srv.wait(20); srv = subprocess.Popen([sys.argv[1]], env={k: v for k, v in env.items() if k != "NAKO_BLOOD_BACKGROUND"}, cwd=top + "/w", stderr=open(top + "/log", "a")); until("the server", up)
         call("/api/mcp/servers", {"name": "fresh", "url": far + "/signed", "auth": "oauth"}); until("it to be refused", lambda: page()["fresh"]["status"] == "failed"); r = call("/api/mcp/servers/fresh/test", {})
         check(f"with background work {mode}, a server that never signed in asks for a sign-in", "Sign-in needed" in page()["fresh"]["error"] and not r["ok"] and "renew" not in r["error"] and (mode == "on" or "Sign-in needed" in r["error"]), [page()["fresh"], r]); call("/api/mcp/servers/fresh/remove", {})
+    # A portal others can reach describes itself to services that read that instead of registering it.
+    srv.send_signal(signal.SIGTERM); srv.wait(20); srv = subprocess.Popen([sys.argv[1]], env={**env, "NAKO_BLOOD_ORIGIN": "https://nako.example"}, cwd=top + "/w", stderr=open(top + "/log", "a")); until("the server", up)
+    for x in ("picky.json", "picky.client.json", "picky.meta.json"): os.remove(home + "/mcp-tokens/" + x)
+    call("/api/mcp/servers", {"name": "picky", "url": picky_url}); until("it to ask for a sign-in", lambda: page()["picky"]["can_sign_in"]); f = call("/api/mcp/servers/picky/signin", {}); q = approve(f, "c8"); about = browser("/api/mcp/oauth/client"); said = json.loads(about[1])
+    check("the portal's own page names it, without a login", about[0] == 200 and q["client_id"] == said["client_id"] == "https://nako.example/api/mcp/oauth/client" and q["redirect_uri"] in said["redirect_uris"], [q, about])
+    got = browser(f"/api/mcp/oauth/callback?code=c8&state={q['state']}"); until("it to connect", lambda: page()["picky"]["status"] == "connected"); check("and signs in", got[0] == 200 and len(registered) == 2, [got, len(registered)]); call("/api/mcp/servers/picky/remove", {})
     until("the local server", lambda: page()["local"]["status"] == "connected")
 
     time.sleep(0.5); s = new("mcp__local__wait {}"); time.sleep(0.5); t = time.time(); srv.send_signal(signal.SIGTERM); code = srv.wait(20)

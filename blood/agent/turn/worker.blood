@@ -41,7 +41,7 @@ priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent
         for attempt in 0..3 {
             let started = false
             let failed: Option<nako_agent.model.ModelError> = try {
-                if routes[i].compacts_itself() && asked.rules is .Some(rules) && rules.native {
+                if routes[i].agy.is_none() && routes[i].compacts_itself() && asked.rules is .Some(rules) && rules.native {
                     nako_agent.model.stream_native(routes[i], asked, job.context, cancel) { e =>
                         if !(e is .Note { .. }) { started = true }
                         tell(news, job, .Event { route: i, event: e.clone() })
@@ -53,6 +53,11 @@ priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent
                         tell(news, job, .Event { route: i, event: e.clone() })
                         // Claude Code is still leaving when the reply is done, and the chat needn't wait for that.
                         if e is .Done { .. } { tell(news, job, .ReplyEnded { error: .None }) }
+                    }?
+                } else if routes[i].agy is .Some(own) && own.native.is_some() {
+                    nako_agent.model.stream_agy_native(routes[i], own, asked, job.context, cancel) { e =>
+                        if !(e is .Ask { .. } | .AskClosed { .. } | .Note { .. }) { started = true }
+                        tell(news, job, .Event { route: i, event: e.clone() })
                     }?
                 } else if routes[i].agy is .Some(plan) {
                     nako_agent.model.stream_agy(routes[i], plan, asked, job.context, cancel) { e =>

@@ -14,7 +14,9 @@ pub linear struct AgySession {
 
 pub struct AgyOpen { pub command: str, pub cwd: str, pub model: str, pub system: str = "", pub tools: Vec<nako_agent.tools.ToolSpec> = [], pub timeout_ms: u64 = 180_000,
     /// All a member's program gets to see. None for the owner's.
-    pub member_env: Option<Vec<str>> = .None }
+    pub member_env: Option<Vec<str>> = .None,
+    /// A conversation to go on with. The session gets another id when it can't be.
+    pub resume: str = "" }
 
 /// Where and under which rules a prompt's tools run.
 pub struct AgyHost { pub context: nako_agent.tools.ToolContext, pub tools: Vec<nako_agent.tools.ToolSpec>, pub rules: HostRules }
@@ -165,8 +167,19 @@ priv fn greet_agy(mut s: AgySession, o: AgyOpen, cancel: std.tasks.CancelToken) 
     if !appends { s.system = o.system.clone() }
     let ask: Vec<(str, std.json.Value)> = [("cwd", t(o.cwd)), ("mcpServers", list([]))]
     if appends { ask.push(("_meta", obj([("antigravity", obj([("systemPrompt", obj([("append", t(o.system))]))]))]))) }
-    let made = call_agy(mut s, "session/new", obj(ask), o.timeout_ms, cancel)?
-    s.id = field(made, "sessionId")
+    let made = std.json.Value.Null
+    if o.resume != "" && at(at(can, "sessionCapabilities"), "resume").is_object() {
+        let again = ask.clone()
+        again.push(("sessionId", t(o.resume)))
+        made = try { call_agy(mut s, "session/resume", obj(again), o.timeout_ms, cancel)? } catch {
+            ModelError { kind, message, .. } => { if kind == .Interrupted || s.lines.ended { fail ModelError { kind, message } }; std.json.Value.Null }
+        }
+        if made.is_object() { s.id = o.resume.clone() }
+    }
+    if s.id == "" {
+        made = call_agy(mut s, "session/new", obj(ask), o.timeout_ms, cancel)?
+        s.id = field(made, "sessionId")
+    }
     if s.id == "" { fail claude_error("Antigravity returned no session id") }
     if o.model != "" && o.model != field(at(made, "models"), "currentModelId") {
         let _ = call_agy(mut s, "session/set_model", obj([("sessionId", t(s.id)), ("modelId", t(o.model))]), o.timeout_ms, cancel)?
@@ -435,6 +448,8 @@ pub fn prompt_agy(mut s: AgySession, prompt: Vec<AgyPart>, host: Option<AgyHost>
         AgyDesk.set_bridge(s.token, AgyBridge { tools: b.tools.clone(), turn: .Some(AgyTurn { tools: h.tools.clone(), context: c }) })
     }
     let talk = AgyTalk { seen: Set.new() }
+    // Compacting may end without a word.
+    if prompt.len() == 1 && prompt[0].text == "/compact" { talk.answer = "/compact" }
     let sent: Option<SteerWait> = .None
     let id = s.next
     s.next += 1

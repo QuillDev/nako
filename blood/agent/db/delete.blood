@@ -8,8 +8,8 @@ pub struct DeletedChat {
 }
 
 /// Settings saved per thread as `<key>:<session id>`.
-priv const THREAD_KEYS: [str; 15] = [
-    "session_effort", "session_speed", "session_preset", "session_native", "claude_native", "codex_native", "handoff_from", "context_measured", "resume_turn", "task_origin",
+priv const THREAD_KEYS: [str; 16] = [
+    "session_effort", "session_speed", "session_preset", "session_native", "claude_native", "codex_native", "agy_native", "handoff_from", "context_measured", "resume_turn", "task_origin",
     "portal:work-scope", "team-drive-reference", "member_personal_chat", "migrate:messages", "never_started",
 ]
 

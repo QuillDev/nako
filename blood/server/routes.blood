@@ -464,7 +464,7 @@ priv fn commands_reply(home: str) -> http.Response needs { Gateway, std.sys.Fs }
         CommandItem { name: "handoff", description: "Continue in a fresh thread from a note Nako writes; add a goal or leave it to her", skill: false },
         CommandItem { name: "status", description: "Show active model and connected MCP servers", skill: false },
         CommandItem { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
-        CommandItem { name: "native", description: "Experimental: let Claude or ChatGPT use its own session, tools and compaction in this thread (/native on or off)", skill: false },
+        CommandItem { name: "native", description: "Experimental: let Claude, ChatGPT or Antigravity use its own session, tools and compaction in this thread (/native on or off)", skill: false },
     ]
     let skills = nako_agent.skills.list_skills(home) ?? fail Refused { status: 500, message: "The skills couldn't be read" }
     for s in skills { out.push(CommandItem { name: s.name.clone(), description: s.description.clone(), skill: true }) }

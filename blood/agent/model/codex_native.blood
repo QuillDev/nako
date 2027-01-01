@@ -72,6 +72,8 @@ priv fn hear_codex(mut talk: CodexTalk, frame: std.json.Value) -> Vec<StreamEven
     let out: Vec<StreamEvent> = []
     let p = at(frame, "params")
     let item = at(p, "item")
+    // Codex's helpers have threads of their own, and one that ends doesn't end the reply.
+    if field(p, "threadId") != "" && field(p, "threadId") != talk.native.session.id { return out }
     match field(frame, "method") {
         "turn/started" => talk.turn = field(at(p, "turn"), "id"),
         "item/agentMessage/delta" => { talk.native.session.answer.push(field(p, "delta")); out.push(.Text { text: field(p, "delta") }) }

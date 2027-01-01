@@ -20,7 +20,9 @@ priv fn native_key(session: str) -> str { "claude_native:$session" }
 pub fn read_native(raw: str) -> Option<NativeSession> { if raw == "" { .None } else { (try std.json.decode<NativeSession>(raw)).ok() } }
 
 /// Whether the provider keeps and shortens the conversation itself.
-pub fn Route.compacts_itself(r: Route) -> bool { r.native.is_some() || (r.claude is .Some(plan) && plan.native.is_some()) }
+pub fn Route.compacts_itself(r: Route) -> bool {
+    r.native.is_some() || (r.claude is .Some(plan) && plan.native.is_some()) || (r.agy is .Some(own) && own.native.is_some())
+}
 
 /// The messages the session hasn't read. None when it can't go on: history changed, or another model used tools since.
 priv fn native_unseen(s: NativeSession, messages: Vec<ChatMessage>, prints: Vec<str>) -> Option<Vec<ChatMessage>> {

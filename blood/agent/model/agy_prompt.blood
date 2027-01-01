@@ -82,13 +82,17 @@ pub fn agy_print(m: ChatMessage) -> str {
 }
 
 /// What a kept conversation holds: the messages it was sent, and what it wrote itself in its last turn.
-pub struct AgySeen { pub prints: Vec<str> = [], pub own_calls: Vec<str> = [], pub own_answer: str = "", pub steers: Vec<str> = [] }
+@derive(std.Json)
+pub struct AgySeen { pub prints: Vec<str> = [], pub own_calls: Vec<str> = [], pub own_answer: str = "", pub steers: Vec<str> = [],
+    /// Among `prints`, those held back while the conversation was compacted.
+    pub owed: Vec<str> = [] }
 
 /// The messages the conversation hasn't read, without its own. None when the history no longer matches.
 pub fn agy_unseen(seen: AgySeen, messages: Vec<ChatMessage>, prints: Vec<str>) -> Option<Vec<ChatMessage>> {
     if prints.len() <= seen.prints.len() { return .None }
     for i in 0..seen.prints.len() { if prints[i] != seen.prints[i] { return .None } }
     let out: Vec<ChatMessage> = []
+    for i in 0..seen.prints.len() { if seen.owed.contains(prints[i]) { out.push(messages[i].clone()) } }
     let steer: u64 = 0
     for i in seen.prints.len()..messages.len() {
         let m = messages[i].clone()

@@ -348,6 +348,7 @@ priv fn begin(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channe
     provide { nako_agent.turn.TurnStore.Db } { turn.begin()? }
     let said = owner_instruction(row, sender, prompt.text, saved.id)
     desk.with_mutex { mut d => d.news.push(AgentEvent.TurnStarted { chat: chat.clone() }) }
+    if nako_agent.turn.command_name(prompt.said) == "/native" { desk.with_mutex { mut d => d.news.push(AgentEvent.ModelChanged { session: row.id.clone() }) } }
     let _ = settle(desk, jobs, row.id, nako_gateway.Run { session: row.id.clone(), turn: turn, with: Live { account: row.account_id.clone(), chat: chat.clone(), reply_id: new_id(), sender: sender.clone(), claim: claim.clone(), said, seat: seat.clone() } })?
     saved
 }

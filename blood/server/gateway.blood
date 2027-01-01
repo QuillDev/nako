@@ -53,6 +53,8 @@ pub enum AgentEvent {
     /// The chat list changed outside a request.
     SessionsChanged,
     SecretsChanged,
+    /// A command changed how a chat reaches its model.
+    ModelChanged { session: str },
 }
 
 pub service Gateway {

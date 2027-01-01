@@ -56,6 +56,8 @@ pub struct SessionModel {
     @std.Json(rename: "presetId", omit_empty: true) pub preset: Option<str>,
     pub overridden: bool, pub speed: str, pub efforts: Vec<str>, pub speeds: Vec<str>,
     @std.Json(rename: "contextWindow") pub context_window: i64,
+    /// Whether the provider keeps and shortens this chat itself.
+    pub native: bool,
 }
 
 priv fn owner_chat(session: str) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, NoChoice } {
@@ -78,7 +80,8 @@ pub fn session_model(reach: Reach, config: std.json.Value, session: str) -> Sess
         effort: unless_blank(first_filled(saved, text_at(section(config, "model"), "reasoning_effort"))), cache_rates: nako_agent.db.portal_cache_rates("default")?,
         preset: unless_blank(preset_id(row.id, chosen)?), overridden: chosen || saved != "",
         speed: first_filled(nako_agent.db.get_kv("session_speed:${row.id}")? ?? "", default_speed(config)),
-        efforts: o.efforts.clone(), speeds: o.speeds.clone(), context_window: o.context_window, provider, model,
+        efforts: o.efforts.clone(), speeds: o.speeds.clone(), context_window: o.context_window,
+        native: provider == "claude-subscription" && nako_agent.db.get_kv("session_native:${row.id}")? == .Some("1"), provider, model,
     }
 }
 

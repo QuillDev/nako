@@ -57,11 +57,14 @@ pub fn time_cursor(req: http.Request, wrong: str) -> Option<f64> fails { Refused
     .Some(at)
 }
 
-priv fn timings_reply(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error, Refused } {
+priv fn timings_reply(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let session = query_value(req, "session") ?? ""
     let before = time_cursor(req, "Invalid timings request")?
     if nako_agent.text.count_chars(session) > 200 { fail refuse("Invalid timings request") }
-    json_reply(turn_timings(if session == "" { .None } else { .Some(session) }, before)?)
+    let days = std.num.parse_i64(query_value(req, "days") ?? "0") ?? fail refuse("Invalid timings request")
+    if days < 0 || days > 366 { fail refuse("Invalid timings request") }
+    let since = if days == 0 { 0.0 } else { nako_agent.db.now() - days.to_f64() * 86_400.0 }
+    json_reply(turn_timings(if session == "" { .None } else { .Some(session) }, before, query_value(req, "sort") == .Some("slowest"), since)?)
 }
 
 priv fn cast_vote(session: str, req: http.Request) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {

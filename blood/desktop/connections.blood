@@ -248,7 +248,7 @@ pub fn poll_services(mut s: State) -> bool needs { std.sys.Clock } {
 
 @inline
 priv fn account_row(s: State, mut v: ui.View<Msg>, mark: str, id: str, size: f32, title: str, status: str, action: |mut ui.View<Msg>| -> ()) needs { Theme } {
-    v.row("account-$mark-$id", ui.Box { min_h: 52.0, gap: 10.0, align: .Center }) { mut v =>
+    v.row("account-$mark-$id", ui.Box { min_h: if status.len() > 0 { 52.0 } else { 40.0 }, gap: 10.0, align: .Center }) { mut v =>
         v.row("place", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "mark", mark, size, 1.0) }
         if status.len() > 0 { two_lines(mut v, title, status) } else { label_in(mut v, title, TEXT) }
         action(mut v)
@@ -295,14 +295,17 @@ priv fn account_status(s: State, r: WorkAccount) -> str {
 priv fn draw_accounts(s: State, mut v: ui.View<Msg>, service: str) needs { Theme } {
     let rows = [r.clone() for r in s.set.accounts.services ?? [] if r.service == service]
     let free = !s.set.busy
-    for r in rows {
-        account_row(s, mut v, "account_$service", r.revision, if service == "google" { 26.0 } else { 24.0 }, account_status(s, r), "") { mut v => service_action(s, mut v, r, rows.len() > 1) }
-        if service == "google" && r.status == "connected" {
-            v.col("google-more-${r.revision}", ui.Box { gap: 8.0, pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
-                if !is_owner(s) && !(r.regular_chats && r.write) { para(mut v, "scope", if r.regular_chats { "Read-only. Choose Change access and sign in again to let Nako edit." } else { "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack." }) }
-                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-                    if !is_owner(s) { small_button(mut v, "chat", "New private Google chat", free, .Service(.NewGoogleChat(r.revision.clone()))) }
-                    small_button(mut v, "change", "Change access", free, .Service(.Open(.Google { products: r.products.clone(), expanded: false, revision: r.revision.clone() })))
+    // One column, so the dialog's own gap between parts doesn't pull an account from its buttons.
+    v.col("accounts", ui.Box { gap: 4.0 }) { mut v =>
+        for r in rows {
+            account_row(s, mut v, "account_$service", r.revision, if service == "google" { 26.0 } else { 24.0 }, account_status(s, r), "") { mut v => service_action(s, mut v, r, rows.len() > 1) }
+            if service == "google" && r.status == "connected" {
+                v.col("google-more-${r.revision}", ui.Box { gap: 8.0, pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                    if !is_owner(s) && !(r.regular_chats && r.write) { para(mut v, "scope", if r.regular_chats { "Read-only. Choose Change access and sign in again to let Nako edit." } else { "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack." }) }
+                    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                        if !is_owner(s) { small_button(mut v, "chat", "New private Google chat", free, .Service(.NewGoogleChat(r.revision.clone()))) }
+                        small_button(mut v, "change", "Change access", free, .Service(.Open(.Google { products: r.products.clone(), expanded: false, revision: r.revision.clone() })))
+                    }
                 }
             }
         }

@@ -6,6 +6,8 @@ pub struct Saved { pub halted: Vec<str> = [], pub rows: Vec<nako_agent.db.Messag
 
 pub service TurnStore {
     fn rows(s: Saved, session: str, active_only: bool) -> Vec<nako_agent.db.Message> fails { sql.Error };
+    /// The live rows past the one with id `after`.
+    fn rows_after(s: Saved, session: str, after: i64) -> Vec<nako_agent.db.Message> fails { sql.Error };
     fn append(mut s: Saved, m: nako_agent.db.NewMessage) -> nako_agent.db.Message fails { sql.Error };
     fn compact(mut s: Saved, session: str, plan: Plan, summary: str) fails { sql.Error };
     fn key(s: Saved, key: str) -> Option<str> fails { sql.Error };
@@ -20,6 +22,7 @@ pub service TurnStore {
 
 pub layer TurnStore.Db: TurnStore needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } {
     fn rows(_s: Saved, session: str, active_only: bool) -> Vec<nako_agent.db.Message> fails { sql.Error } { nako_agent.db.get_messages(session, active_only)? }
+    fn rows_after(_s: Saved, session: str, after: i64) -> Vec<nako_agent.db.Message> fails { sql.Error } { nako_agent.db.get_messages(session, true, after)? }
     fn append(mut _s: Saved, m: nako_agent.db.NewMessage) -> nako_agent.db.Message fails { sql.Error } { nako_agent.db.append_message(m)? }
     fn compact(mut _s: Saved, session: str, plan: Plan, summary: str) fails { sql.Error } { nako_agent.db.mark_messages_compacted(session, plan.through, summary, plan.keep, plan.folded)? }
     fn key(_s: Saved, key: str) -> Option<str> fails { sql.Error } { nako_agent.db.get_kv(key)? }

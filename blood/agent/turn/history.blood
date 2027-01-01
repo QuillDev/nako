@@ -78,7 +78,10 @@ priv fn read_parts(items: std.json.Value) -> Option<Vec<nako_agent.model.Part>> 
         let p = items.at(i) ?? std.json.Value.Null
         let kind = nako_agent.tools.arg_text(p, "type")
         if kind == "text" { out.push(.Text { text: nako_agent.tools.arg_text(p, "text") }) }
-        else if kind == "image" { out.push(.Image { mime: nako_agent.tools.arg_text(p, "mimeType"), data: nako_agent.tools.arg_text(p, "base64") }) }
+        else if kind == "image" {
+            let file = nako_agent.tools.arg_text(p, "file")
+            out.push(.Image { mime: nako_agent.tools.arg_text(p, "mimeType"), data: if file != "" { "file:$file" } else { nako_agent.tools.arg_text(p, "base64") } })
+        }
         else { return .None }
     }
     .Some(out)

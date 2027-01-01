@@ -75,7 +75,7 @@ priv fn start_command(mut t: Turn, command: Command) needs { TurnStore, std.sys.
             queue(mut t, .CountServers)
         }
         .Compact { routes, window } => {
-            let rows = TurnStore.rows(t.saved, t.options.session, true)?
+            let rows = live_rows(mut t)?
             if split_rows(rows).talk.len() < 4 { end_command(mut t, "conversation is already short; nothing to compact.", false)?; return }
             let found = plan_compaction(t.options.prompts, t.options.session, rows, t.options.system, window, CompactionOptions { keep: 0.25 }, 0, true)
             let .Some(plan) = found else { end_command(mut t, "nothing needed compaction.", false)?; return }
@@ -97,7 +97,7 @@ priv fn compact_ended(mut t: Turn, plan: Plan, error: Option<nako_agent.model.Mo
     if error is .Some(e) { if e.kind == .Interrupted { finish(mut t, "interrupted") } else { give_up(mut t, e.message) }; return }
     let summary = nako_agent.text.trim(t.heard.text)
     if summary == "" { give_up(mut t, "Compaction produced an empty summary"); return }
-    TurnStore.compact(mut t.saved, t.options.session, plan, summary)?
+    compact_rows(mut t, plan, summary)?
     TurnStore.drop_key(mut t.saved, measured_key(t.options.session))?
     t.notices.push(.Compacted { summary })
     end_command(mut t, "compacted older turns into a summary.", false)?

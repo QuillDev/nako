@@ -354,7 +354,7 @@ pub fn delete_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, live: nako_age
     let key: Vec<str> = [live.account_id.clone(), live.chat_id.clone() ?? ""]
     let digest = std.crypto.sha256(std.bytes.of_str(std.json.encode(key)))
     paths.push("$home/team-uploads/${std.enc.hex_32(digest)}")
-    for thread in gone.ids { paths.push("$home/team-exports/$thread") }
+    for thread in gone.ids { for folder in ["team-exports", nako_agent.tools.CHAT_IMAGES] { paths.push("$home/$folder/$thread") } }
     for path in paths {
         // The chat is already gone, so a file that won't go is only worth a note.
         if (try std.sys.Fs.remove_tree(path)) is .Err(_) { std.sys.Stdio.eprintln("portal: a deleted chat's file couldn't be removed") }

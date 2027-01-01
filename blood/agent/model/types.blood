@@ -1,7 +1,22 @@
 /// What goes to a model and what comes back, whichever provider answers.
 namespace nako_agent.model
 
+/// A picture's `data` is base64. Until a worker sends the request, it can be `file:` and the name of the picture's file instead.
 pub enum Part { Text { text: str }, Image { mime: str, data: str } }
+
+priv const IMAGE_GONE: str = "[This image is no longer saved.]"
+
+/// The message with its pictures read from their files.
+pub fn ChatMessage.with_images(m: ChatMessage, root_home: str) -> ChatMessage needs { std.sys.Fs } {
+    let .Parts { parts } = m.content else { return m.clone() }
+    let out: Vec<Part> = []
+    for p in parts {
+        out.push(if p is .Image { mime, data } && data.starts_with("file:") {
+            match nako_agent.tools.read_image(root_home, data[5..]) { .Some(held) => .Image { mime: mime.clone(), data: held.clone() }, .None => .Text { text: IMAGE_GONE.clone() } }
+        } else { p.clone() })
+    }
+    ChatMessage { content: .Parts { parts: move out }, ..m.clone() }
+}
 
 pub enum Content { Text { text: str }, Parts { parts: Vec<Part> } }
 

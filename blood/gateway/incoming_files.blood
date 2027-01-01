@@ -217,7 +217,7 @@ priv fn save_incoming(home: str, session: str, text: str, given: Incoming, owner
             }
             write_new(path, f.data)?
             out.paths.push(path)
-            if f.image is .Some(image) { images.push(json_object(["type", "mimeType", "base64"], [json_str("image"), json_str(image.mime), json_str(image.data)])) }
+            if f.image is .Some(image) { images.push(nako_agent.tools.image_part(image.mime, nako_agent.tools.keep_image(home, session, image.mime, std.enc.base64_decode_vec(std.bytes.of_str(image.data), .Standard)?)?)) }
             else if !owner { inputs.push(json_object(["name", "data"], [json_str(f.name), json_str(std.enc.base64_str(f.data, .Standard))])) }
         }
     } catch { Refused { why } => fail Refused { why }, _ => fail Refused { why: "The files couldn't be saved" } }

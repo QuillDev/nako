@@ -134,16 +134,14 @@ priv fn save_uploads(home: str, row: nako_agent.db.Session, text: str, files: Ve
             defer std.sys.Fs.close_quiet(move fd)
             std.sys.Fs.write_all(fd, f.data)?
             lines.push("[uploaded: /inputs/$id/$name]")
-            let o = std.json.object()
             if photo == "" {
+                let o = std.json.object()
                 o.push("name", nako_agent.tools.text(name))
                 o.push("data", nako_agent.tools.text(std.enc.base64_str(f.data, .Standard)))
                 inputs.push(o.finish())
             } else {
-                o.push("type", nako_agent.tools.text("image"))
-                o.push("mimeType", nako_agent.tools.text("image/jpeg"))
-                o.push("base64", nako_agent.tools.text(photo))
-                images.push(o.finish())
+                let file = nako_agent.tools.keep_image(home, row.id, "image/jpeg", std.enc.base64_decode_vec(std.bytes.of_str(photo), .Standard)?)?
+                images.push(nako_agent.tools.image_part("image/jpeg", file))
             }
         }
     } catch { _ => { drop_uploads(out); fail bad_uploads() } }

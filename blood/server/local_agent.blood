@@ -87,7 +87,8 @@ priv fn with_files(home: str, text: str, files: Vec<Upload>) -> Prompt needs { s
     if files.len() > 0 && !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
     for file in files {
         let name = if file.filename == "" || file.filename == "." || file.filename == ".." { "file" } else { file.filename.clone() }
-        let path = "$dir/${new_id()[..8]}-$name"
+        let saved_as = "${new_id()[..8]}-$name"
+        let path = "$dir/$saved_as"
         if file.ticket != "" {
             attach_upload(home, file.ticket, path)?
             links.push(path.clone())
@@ -101,11 +102,7 @@ priv fn with_files(home: str, text: str, files: Vec<Upload>) -> Prompt needs { s
         lines.push("[Image attached at: $path]")
         let mime = image_type(file.data)
         if mime == "" || file.data.len() > MAX_IMAGE { continue }
-        let o = std.json.object()
-        o.push("type", nako_agent.tools.text("image"))
-        o.push("mimeType", nako_agent.tools.text(mime))
-        o.push("base64", nako_agent.tools.text(std.enc.base64_str(file.data, .Standard)))
-        images.push(o.finish())
+        images.push(nako_agent.tools.image_part(mime, "attachments/$saved_as"))
     }
     let body = std.text.join(lines, "\n")
     let held = std.json.Value.List { items: move images }
@@ -1003,7 +1000,7 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
             d.sends.push(SendWait { ticket: d.last_send, key: key.clone(), id: id.clone(), at: now, accepted: .None })
             d.last_send
         }
-        nako_agent.model.AgyDesk.steer(key, m)
+        nako_agent.model.AgyDesk.steer(key, nako_agent.model.AgySteer { message: m.message.with_images(setup.home), ..m.clone() })
         .Some(ticket)
     }
 

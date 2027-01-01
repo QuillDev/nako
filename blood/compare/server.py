@@ -12,7 +12,7 @@ SCRIPTS = {
   "slow": [[tool("b", command="sleep 1.5; echo ok")], [{"content": "never"}]], "also": [[{"content": "Heard you"}]],
   "stop": [[{"content": "Half"}, 8, {"content": " more"}]], "stoptool": [[tool("c", command=f"sleep 30; touch {top}/late")], []],
   "job": [[tool("d", command=f"sleep 1; echo {KEY}; exit 3", background=True)], [{"content": "Started it"}]], "twojobs": [[tool("g", command=f"cd /tmp && echo {KEY}; sleep 30", background=True), {"tool_calls": [{"index": 1, "id": "h", "type": "function", "function": {"name": "terminal", "arguments": json.dumps({"command": "seq 1 300; exit 4", "background": True, "notify": False})}}]}], [], [{"content": "Started both"}]], "[Background": [[{"content": "It ended"}]],
-  "file": [[{"content": "Saw it"}]], "empty": [[]], "hold": [[tool("e", command="sleep 6; echo held")], [{"content": "held"}]], "quick": [[{"content": "Quick"}]], "[The": [[{"content": "Followed"}]],
+  "file": [[{"content": "Saw it"}]], "look": [[{"tool_calls": [{"index": 0, "id": "v", "type": "function", "function": {"name": "vision_analyze", "arguments": json.dumps({"image_url": top + "/w/shot.png"})}}]}], [{"content": "Looked"}]], "empty": [[]], "hold": [[tool("e", command="sleep 6; echo held")], [{"content": "held"}]], "quick": [[{"content": "Quick"}]], "[The": [[{"content": "Followed"}]],
   "manage": [[{"tool_calls": [{"index": 0, "id": "m", "type": "function", "function": {"name": "tool_call", "arguments": json.dumps({"calls": [{"name": "skill_manage", "arguments": {"operations": [{"action": "create", "name": "kept", "content": "x"}]}}]})}}]}], [{"content": "ok"}]],
   "[This": [[{"content": "NOTE: parser next"}]], "[Handed": [[{"content": "Picked up"}]], "[user]": [[{"content": "Summed up"}]], "nearly": [[{"content": "Sure"}, {"usage": {"prompt_tokens": 158_000, "completion_tokens": 1}}]], "halfway": [[{"content": "Sure"}, {"usage": {"prompt_tokens": 500_000, "completion_tokens": 1}}]],
   "move": [[{"tool_calls": [{"index": 0, "id": "n", "type": "function", "function": {"name": "thread_handoff", "arguments": json.dumps({"goal": "the tests"})}}]}]],
@@ -26,6 +26,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if "You name chats" in json.dumps(body): return self.name_chat(body)
         seen.append(body); calls.append((self.path, self.headers["authorization"]))
         if self.path.endswith("/responses"): return self.openai_reply(json.dumps(body["input"]), body["model"])
+        if self.path.endswith("/messages"): return self.anthropic_reply()
         ms = body["messages"]
         at = max(i for i, m in enumerate(ms) if m["role"] == "user"); c = ms[at]["content"]; c = c if isinstance(c, str) else c[0]["text"]
         deltas = SCRIPTS[c.split()[0]][sum(m["role"] == "tool" for m in ms[at:])]
@@ -48,6 +49,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 for kind, e in (("response.output_text.delta", {"output_index": 0, "content_index": 0, "delta": name}), ("response.completed", {"response": {"status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1}}})): self.wfile.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **e})}\n\n".encode())
             else: self.wfile.write(f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': name}}]})}\n\ndata: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})}\n\ndata: [DONE]\n\n".encode())
         except (BrokenPipeError, ConnectionResetError): pass
+    def anthropic_reply(self):
+        """Anthropic's own format, the only one that takes a picture from any tool."""
+        self.send_response(200); self.send_header("content-type", "text/event-stream"); self.send_header("connection", "close"); self.end_headers(); self.close_connection = True
+        for e in ({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}, {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}, {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Looked back"}},
+                  {"type": "content_block_stop", "index": 0}, {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}, {"type": "message_stop"}): self.wfile.write(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
     def openai_reply(self, asked, by):
         """OpenAI's own format, which only the member replies use."""
         self.send_response(200); self.send_header("content-type", "text/event-stream"); self.send_header("connection", "close"); self.end_headers()
@@ -211,6 +217,12 @@ try:
     check("files are saved privately", os.stat(path).st_mode & 0o777 == 0o600 and os.stat(home + "/attachments").st_mode & 0o777 == 0o700 and open(path, "rb").read() == png and lines[2].startswith("[attached: "), row[1])
     check("the model gets the image", sent == [{"type": "text", "text": row[1]}, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}], sent)
 
+    shot = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="); shot64 = base64.b64encode(shot).decode(); open(top + "/w/shot.png", "wb").write(shot)
+    s, _ = new("look at it"); idle(s); row = [r for r in rows(s) if r[0] == "tool"][0][1]; folder = f"{home}/chat-images/{s}"; files = [f"{folder}/{n}" for n in os.listdir(folder)] if os.path.isdir(folder) else []
+    check("a tool's picture is a private file that the chat only names", len(files) == 1 and open(files[0], "rb").read() == shot and [os.stat(p).st_mode & 0o777 for p in (files[0], folder, home + "/chat-images")] == [0o600, 0o700, 0o700] and shot64 not in row and os.path.relpath(files[0], home) in row, [row, files])
+    pictured, its_picture = s, files and files[0]
+    s, _ = new("look at it"); idle(s); there = os.path.isdir(f"{home}/chat-images/{s}"); call(f"/api/sessions/{s}/delete", {}); until("the deleted chat's pictures to go", lambda: not os.path.exists(f"{home}/chat-images/{s}")); check("a deleted chat's pictures are deleted", there)
+
     s, _ = new("empty one"); idle(s); check("a failed turn says why", rows(s)[-1][1:3] == ("The turn failed: The model returned no answer or tool call", "failure"), rows(s)[-1])
     n = len(seen); call(f"/api/sessions/{s}/messages", {"text": "/compact"}); idle(s); call(f"/api/sessions/{s}/messages", {"text": "/status"}); idle(s); call(f"/api/sessions/{s}/messages", {"text": "!model nothing like it"}); idle(s); said = [r[1] for r in rows(s) if r[0] == "assistant"][-3:]
     check("commands are answered without the model", said[0] == "conversation is already short; nothing to compact." and said[1].startswith("model: ") and "\nmcp connected: " in said[1] and said[2] == "unknown or ambiguous preset: nothing like it. use !model to list presets." and len(seen) == n, [said, len(seen) - n])
@@ -344,16 +356,21 @@ try:
         print(bad, "wrong"); sys.exit(bool(bad))
 
     # Again with the owner's own providers, reached through a proxy. Only made-up keys are in this environment.
-    open(home + "/.env", "w").write("OPENROUTER_API_KEY=fake-router\nOPENAI_API_KEY=fake-openai\n"); d = sqlite3.connect(home + "/nako.db"); d.execute("insert or replace into kv values('config:default', ?)", (json.dumps({"model": {"provider": "openrouter", "default": "made/up"}}),)); d.commit(); d.close()
+    open(home + "/.env", "w").write("OPENROUTER_API_KEY=fake-router\nOPENAI_API_KEY=fake-openai\nANTHROPIC_API_KEY=fake-anthropic\n"); d = sqlite3.connect(home + "/nako.db"); d.execute("insert or replace into kv values('config:default', ?)", (json.dumps({"model": {"provider": "openrouter", "default": "made/up"}}),)); d.commit(); d.close()
     env = {"NAKO_DRAIN_TIMEOUT_S": "0", "NAKO_BLOOD_BACKGROUND": "1", "PATH": "/usr/bin:/bin", "HOME": top, "NAKO_BLOOD_PORT": str(port), "NAKO_BLOOD_DB": home + "/nako.db", "NAKO_BLOOD_TOKEN": "made-up-token", "NAKO_BLOOD_LOCAL_PORT": str(local)}
     far = subprocess.run([sys.argv[1]], env={**env, "NAKO_BLOOD_PROVIDER_PROXY": "http://192.0.2.1:80"}, cwd=top + "/w", capture_output=True, text=True, timeout=10)
     check("keys never go to a proxy on another machine", far.returncode == 2 and "PROVIDER_PROXY" in far.stderr, far.stderr)
     srv = subprocess.Popen([sys.argv[1]], env={**env, "NAKO_BLOOD_PROVIDER_PROXY": f"http://127.0.0.1:{model.server_port}"}, cwd=top + "/w", stderr=open(top + "/log2", "w")); until("the second server", up)
     until("the cut-off chat's answer", lambda: rows(cut)[-1][1] == "Left it"); idle(cut); time.sleep(1)
     check("a chat cut off by the restart goes on once, without running its command again", [r[1] for r in rows(cut) if r[0] == "assistant"][1:] == ["Left it"] and len([b for b in seen if "leave now" in json.dumps(b["messages"])]) == 2 and open(top + "/began").read() == "began\n" and not os.path.exists(top + "/late"), rows(cut)); calls.clear()
-    # A chat from before the restart, with its upload gone from disk and SOUL.md changed.
-    shutil.rmtree(home + "/attachments"); open(home + "/SOUL.md", "w").write("Updated instructions."); seen.clear(); say(old, "quick more"); idle(old); again = seen[-1]["messages"]; s, _ = new("quick hi"); idle(s); fresh = seen[-1]["messages"][0]["content"]; calls.clear()
+    # A chat from before the restart, with SOUL.md changed.
+    open(home + "/SOUL.md", "w").write("Updated instructions."); seen.clear(); say(old, "quick more"); idle(old); again = seen[-1]["messages"]; s, _ = new("quick hi"); idle(s); fresh = seen[-1]["messages"][0]["content"]; calls.clear()
     check("after a restart a chat replays its first prompt and upload exactly, and only a new chat gets the changed prompt", len(seen) == 2 and again[:len(sent_first)] == sent_first and "Original instructions." in sent_first[0]["content"] and "Current date:" not in sent_first[0]["content"] and base64.b64encode(png).decode() in json.dumps(sent_first) and "Updated instructions." in fresh and "Original" not in fresh, [sent_first, again, fresh])
+    chosen = lambda by: write("insert or replace into kv values('config:default', ?)", json.dumps({"model": {"provider": by, "default": "made/up"}})); chosen("anthropic")
+    say(pictured, "quick again"); idle(pictured); sent = json.dumps(seen[-1]["messages"]); check("the model gets a tool's picture from its file", sent.count(shot64) == 1 and "no longer saved" not in sent, [seen[-1]["messages"], calls])
+    if its_picture: os.remove(its_picture)
+    say(pictured, "quick more"); idle(pictured); sent = json.dumps(seen[-1]["messages"]); check("one whose file is gone is shown as missing, and the chat goes on", shot64 not in sent and sent.count("[This image is no longer saved.]") == 1 and rows(pictured)[-1][1] == "Looked back", [sent, rows(pictured)[-1]])
+    chosen("openrouter"); calls.clear()
     stay = ["aged-normal", "aged-pinned", "aged-recent", "aged-snoozed"]; until("the idle chat to go", lambda: "aged-next" not in kept_aged()[0]); time.sleep(0.5)
     check("a temporary chat idle for a day is deleted with all its threads, but not a pinned, snoozed, recent or normal one", kept_aged() == [stay, stay], kept_aged())
     s, _ = new("quick hi"); idle(s); check("a chat uses the default model and its key", calls == [("/openrouter/chat/completions", "Bearer fake-router")] and seen[-1]["model"] == "made/up", calls)

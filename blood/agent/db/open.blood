@@ -15,7 +15,7 @@ priv fn add_schema() needs { sql.Db } fails { sql.Error } {
         let present = sql.query_as<ColumnName>("PRAGMA table_info(${column.0})", [])?
         if !present.any({ c => c.name == column.1 }) { let _ = sql.exec(column.2, [])? }
     }
-    for index in [SPOKEN_INDEX, SENDER_INDEX, NAME_INDEX] { let _ = sql.exec(index, [])? }
+    for index in [SPOKEN_INDEX, SENDER_INDEX, NAME_INDEX, PLACE_INDEX] { let _ = sql.exec(index, [])? }
     let _ = sql.exec(LEGACY_ACCOUNT, [])?
 }
 
@@ -49,7 +49,7 @@ priv fn absent_parts(statements: [str], present: Vec<str>) -> Vec<str> {
 /// What `migrate` would still have to change.
 pub fn missing_schema() -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let out = missing_parts(SCHEMA)?
-    for part in missing_parts([SPOKEN_INDEX, SENDER_INDEX, NAME_INDEX])? { out.push(part.clone()) }
+    for part in missing_parts([SPOKEN_INDEX, SENDER_INDEX, NAME_INDEX, PLACE_INDEX])? { out.push(part.clone()) }
     for column in ADDED_COLUMNS {
         let present = sql.query_as<ColumnName>("PRAGMA table_info(${column.0})", [])?
         if present.len() > 0 && !present.any({ c => c.name == column.1 }) { out.push("${column.0}.${column.1}") }

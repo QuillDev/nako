@@ -105,7 +105,7 @@ pub fn run_job(job: Job, news: std.sync.Channel<News>)
             tell(news, job, .ServersCounted { connected, total })
         }
         .Tool { index, call } => {
-            let result = nako_agent.tools.call_tool(call.name, call.arguments, job.context)
+            let result = nako_agent.tools.keep_images(nako_agent.tools.call_tool(call.name, call.arguments, job.context), job.context)
             // One that was refused never got in line, so this also lets the next one go.
             if job.context.code_place is .Some(place) { nako_agent.tools.ToolState.end_code_place(place) }
             tell(news, job, .ToolEnded { index, result })
@@ -116,7 +116,8 @@ pub fn run_job(job: Job, news: std.sync.Channel<News>)
             // Stopping the turn cancels the call from the thread that stops it. A task that waits for the stop might never get a thread.
             let watched = nako_agent.tools.ToolState.watch(job.turn, call)
             defer nako_agent.tools.ToolState.unwatch(watched)
-            let error = reply(job, routes, request, preset, news, call.token())
+            let ready = nako_agent.model.Request { messages: [m.with_images(job.context.root_home) for m in request.messages], ..request.clone() }
+            let error = reply(job, routes, ready, preset, news, call.token())
             // After a reply that already ended, the turn has moved on and ignores this.
             tell(news, job, .ReplyEnded { error })
         }

@@ -111,7 +111,7 @@ priv fn pending_messages(o: TurnOptions, h: HandoffOptions, talk: Vec<nako_agent
 priv fn start_note(mut t: Turn) -> bool needs { TurnStore, std.sys.Clock } fails { sql.Error } {
     let .Some(h) = t.options.handoff.clone() else { return false }
     if t.note_tried || t.routes.len() == 0 || (t.note_reason.is_none() && t.routes[0].compacts_itself()) { return false }
-    let rows = TurnStore.rows(t.saved, t.options.session, true)?
+    let rows = live_rows(mut t)?
     let split = split_rows(rows)
     let window = (t.options.compaction.context_window ?? t.routes[0].context_window).to_f64()
     let tokens = next_request_tokens(t, split)?.to_f64()
@@ -127,7 +127,7 @@ priv fn start_note(mut t: Turn) -> bool needs { TurnStore, std.sys.Clock } fails
     let loading = open_span(t.trace, "load history")
     let request = note_request(t.options, reason, h.upgrade)
     // Near the limit the note is written from a copy with long results cut, so it still fits.
-    if tokens > window * 0.9 { for row in mut rows { if row.role == "tool" { row.content = .Some(nako_agent.tools.head_tail(row.content ?? "", 4_000, "")) } } }
+    if tokens > window * 0.9 { for row in mut rows { if row.role == "tool" { row.content = .Some(nako_agent.tools.head_tail(to_message(row).content.plain(), 4_000, "")) } } }
     let messages = conversation(rows, t.options.coworker, t.options.shared)
     messages.push(nako_agent.model.ChatMessage { role: "user", content: .Text { text: request.clone() } })
     let own = h.note_routes.len() > 0

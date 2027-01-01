@@ -17,6 +17,9 @@ pub layer TurnStore.Memory: TurnStore {
     fn rows(s: Saved, session: str, active_only: bool) -> Vec<nako_agent.db.Message> fails { sql.Error } {
         [r.clone() for r in s.rows if r.session_id == session && (!active_only || r.active == 1)]
     }
+    fn rows_after(s: Saved, session: str, after: i64) -> Vec<nako_agent.db.Message> fails { sql.Error } {
+        [r.clone() for r in s.rows if r.session_id == session && r.active == 1 && r.id > after]
+    }
     fn append(mut s: Saved, m: nako_agent.db.NewMessage) -> nako_agent.db.Message fails { sql.Error } { keep_row(mut s, m) }
     fn compact(mut s: Saved, session: str, plan: Plan, summary: str) fails { sql.Error } {
         for i in 0..s.rows.len() {

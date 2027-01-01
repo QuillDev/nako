@@ -2,9 +2,8 @@
 /// and Nako still saves every message, so a session that is lost or out of date is started again from those.
 namespace nako_agent.model
 
-/// What Claude Code may use of its own. Nako keeps its terminal too, since a job left running here would end with the reply.
+/// What Claude Code uses of its own. Nako's versions of these are left out, so there is only one of each.
 priv const NATIVE_TOOLS: str = "Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,WebFetch,WebSearch"
-priv const KEPT_LOCAL: [str; 2] = ["terminal", "process_manage"]
 
 /// `saved` is the thread's session as it was last noted. The rest is set for one reply.
 pub struct ClaudeNative { pub saved: str = "", pub address: str = "", pub token: str = "", pub cwd: str = "" }
@@ -217,17 +216,10 @@ priv fn new_native_id() -> str needs { std.sys.Random } fails { ModelError } {
     "${hex[..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
 }
 
-/// Nako's tools for one reply: all but those Claude Code has its own version of.
-priv fn native_tools(r: Request, c: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec> needs { nako_agent.tools.ToolState, nako_agent.tools.HostTools } {
-    let out = nako_agent.tools.without_local(r.tools, c.connected, c.replaced)
-    for s in r.tools { if KEPT_LOCAL.any({ k => k == s.name }) { out.push(s.clone()) } }
-    out
-}
-
 priv fn native_context(context: nako_agent.tools.ToolContext, turn: str) -> nako_agent.tools.ToolContext {
     let c = context.clone()
     c.turn = turn.clone()
-    for name in nako_agent.tools.LOCAL_TOOLS { if !KEPT_LOCAL.any({ k => k == name }) { c.disabled.push(name.clone()) } }
+    for name in nako_agent.tools.LOCAL_TOOLS { c.disabled.push(name.clone()) }
     c
 }
 
@@ -245,7 +237,7 @@ pub fn stream_claude_native(route: Route, plan: ClaudePlan, r: Request, context:
     let secrets = nako_agent.vault.read_secrets(context.root_home) ?? fail claude_error("The saved secrets can't be read")
     let key = "claude-${nako_agent.tools.random_name()}"
     let token = std.text.to_hex(std.sys.Random.bytes(32) ?? fail claude_error("No random token for Nako's tools"))
-    let asked = Request { tools: native_tools(r, context), ..r.clone() }
+    let asked = Request { tools: nako_agent.tools.without_local(r.tools, context.connected, context.replaced), ..r.clone() }
     let saved = match plan.native { .Some(n) => n.saved.clone(), .None => "" }
     let ready = ClaudePlan { native: .Some(ClaudeNative { saved, address: AgyDesk.address(), token: token.clone(), cwd: context.cwd.clone() }), ..plan.clone() }
     AgyDesk.set_bridge(token, AgyBridge { tools: asked.tools.clone(), turn: .Some(AgyTurn { tools: asked.tools.clone(), context: native_context(context, key) }) })

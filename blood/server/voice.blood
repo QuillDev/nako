@@ -2,7 +2,7 @@
 namespace nako_server
 
 priv const VOICE_KEY: str = "ELEVENLABS_API_KEY"
-priv const VOICE_MODEL: str = "eleven_v3_conversational"
+priv const VOICE_MODEL: str = "eleven_v4_turbo"
 
 @derive(std.Json)
 priv struct VoiceProvider { id: str, kind: str, secret: str, model: str, voice: str, voice_name: str }

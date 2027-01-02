@@ -525,7 +525,7 @@ pub fn take_part(mut s: State, move part: TabPart, older: bool) needs { std.sys.
         .Judge(x) => s.set.judge = .Some(x),
         .Experiments(x) => s.set.experiments = .Some(x),
         .Picks(x) => { s.favorites = x.favorites.clone(); s.model_presets = x.presets.clone(); s.set.presets = x.presets.clone() },
-        .Voice(x) => { s.set.voice = .Some(x); fill_voice(mut s) },
+        .Voice(x) => { s.voice = .Some(x.clone()); s.set.voice = .Some(x); fill_voice(mut s) },
         .Voices(x) => s.set.voices = .Some(x),
         .Dictation(x) => {
             let now = x.clone()

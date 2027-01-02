@@ -151,6 +151,7 @@ pub enum Msg {
     Stop,
     Toggle(str),
     Copy(str),
+    ReadOut(str),
     OpenLink(str),
     /// Opens an address in the browser, even one of this portal.
     OpenOutside(str),
@@ -338,6 +339,8 @@ pub struct State {
     pub player: Option<Player> = .None,
     pub film_px: Option<Pixels> = .None,
     pub media_asks: Vec<MediaAsk> = [],
+    pub voice: Option<Voice> = .None,
+    pub reading: ReadOut = ReadOut {},
     /// Whether the files panel is open in a narrow window.
     pub files_docked: bool = false,
     pub drawer: Drawer = Drawer {},
@@ -1388,7 +1391,9 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         },
         .Full { path, art } => if s.modal is .Picture { files, at } && at < files.len() && files[at].path == path { s.look.full_px = .Some(move art) },
         .Paper { path, at, pages, art, no_tool } => learn_paper(mut s, path, at, pages, move art, no_tool),
-        .Playing { id, now } => if is_panels(s, id) { s.for_panel.push(.Playing { id, now }) } else { heard_player(mut s, id, now) },
+        .Playing { id, now } => if is_panels(s, id) { s.for_panel.push(.Playing { id, now }) } else { heard_player(mut s, id, now); heard_reading(mut s, id, now) },
+        .Clip { id, clip } => heard_clip(mut s, id, clip),
+        .NotRead { id, error } => not_read(mut s, id, error),
         .Film { id, art } => if is_panels(s, id) { s.for_panel.push(.Film { id, art: move art }) } else if s.player is .Some(p) && p.id == id { s.film_px = .Some(move art) },
         .Previewed { path, sheet, page } => if s.modal is .Preview { file } && file.path == path && s.preview.sheet == sheet { s.preview = Preview { failed: page is .None, page, sheet } },
         .Sized { path, size } => heard_size(mut s, path, size),
@@ -1531,7 +1536,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             // The window reads these on its own, so a page that doesn't show them shouldn't show their errors.
             if path == "/api/owner-requests/count" || path == "/api/commands" || (path == "/api/environments" && s.tab != "environments") || (path == MASTER && error == MISSING) { return [] }
             if path == "/api/modules" { s.modules_failed = s.desks_on is .None; if s.tab != "modules" { return [] } }
-            if (s.tab != "modules" && path == "/api/dictation") || (!on_models(s) && (path == "/api/model" || path == "/api/model-picks")) { return [] }
+            if (s.tab != "modules" && (path == "/api/dictation" || path == "/api/voice")) || (!on_models(s) && (path == "/api/model" || path == "/api/model-picks")) { return [] }
             s.set.busy = false
             s.set.testing = ""
             if path == "/api/model" { s.set.finding = false }
@@ -1785,6 +1790,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Stop => return [change(answering(s), .Stop)],
         .Toggle(key) => if s.expanded.contains(key) { let _ = s.expanded.remove(key) } else { let _ = s.expanded.insert(move key) },
         .Copy(text) => s.copy = .Some(text),
+        .ReadOut(text) => return read_out(mut s, text),
         .OpenOutside(url) => s.link = .Some(url),
         .OpenLink(url) => {
             if target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) }

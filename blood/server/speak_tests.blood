@@ -13,6 +13,19 @@ test "long text is cut between sentences, and a word too long for a piece is cut
     assert speech_pieces("One.\n\nTwo two. Three", 9) == ["One.", "Two two.", "Three"]
 }
 
-test "a clip has the name the TypeScript server gives it" {
-    assert clip_name("elevenlabs", "v1", "m", "Hi \"é\"\n\n\u{2028}😀\u{7f}/\u{1}") == "6d4dd1c33c45fb9c75556dfaee132c43b694aa8f11da95ba3602958c2a05c031"
+test "a clip is kept under another name once the voice talks differently" {
+    let plain = VoiceProvider { id: "a", kind: "elevenlabs", secret: "K", model: "m", voice: "v", voice_name: "V" }
+    let name = clip_name(plain, "Hi")
+    assert clip_name(VoiceProvider { voice_name: "Renamed", ..plain.clone() }, "Hi") == name
+    assert clip_name(VoiceProvider { delivery: "deadpan", ..plain.clone() }, "Hi") != name
+    assert clip_name(VoiceProvider { stability: 0.9, ..plain.clone() }, "Hi") != name
+    assert clip_name(VoiceProvider { similarity: 0.1, ..plain.clone() }, "Hi") != name
+}
+
+test "a voice refuses a direction with brackets and numbers outside 0 to 1" {
+    let fine = VoiceProvider { id: "a", kind: "elevenlabs", secret: "K", model: "m", voice: "v", voice_name: "V", delivery: "deadpan, casual", stability: 0.0, similarity: 1.0 }
+    assert wrong_sound(fine) is .None
+    assert wrong_sound(VoiceProvider { delivery: "a] b", ..fine.clone() }) is .Some(_)
+    assert wrong_sound(VoiceProvider { stability: 1.1, ..fine.clone() }) is .Some(_)
+    assert wrong_sound(VoiceProvider { similarity: -0.1, ..fine.clone() }) is .Some(_)
 }

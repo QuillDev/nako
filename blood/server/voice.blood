@@ -5,7 +5,8 @@ priv const VOICE_KEY: str = "ELEVENLABS_API_KEY"
 priv const VOICE_MODEL: str = "eleven_v4_turbo"
 
 @derive(std.Json)
-priv struct VoiceProvider { id: str, kind: str, secret: str, model: str, voice: str, voice_name: str }
+/// `delivery` is how it talks, like “deadpan, casual”.
+pub struct VoiceProvider { pub id: str, pub kind: str, pub secret: str, pub model: str, pub voice: str, pub voice_name: str, pub delivery: str = "", pub stability: f64 = 0.5, pub similarity: f64 = 0.88 }
 
 @derive(std.Json)
 priv struct SavedVoice { active: Option<str>, providers: Vec<VoiceProvider>, speed: f64 }
@@ -20,7 +21,7 @@ priv struct VoiceKind { kind: str, label: str, secret: str, model: str, has_key:
 priv struct VoiceSettings { active: Option<str>, providers: Vec<VoiceProviderInfo>, speed: f64, kinds: Vec<VoiceKind> }
 
 @derive(std.Json)
-priv struct VoicePut { kind: str, id: Option<str>, secret: Option<str>, model: Option<str>, voice: Option<str>, voice_name: Option<str> }
+priv struct VoicePut { kind: str, id: Option<str>, secret: Option<str>, model: Option<str>, voice: Option<str>, voice_name: Option<str>, delivery: Option<str>, stability: Option<f64>, similarity: Option<f64> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
@@ -47,10 +48,17 @@ pub fn is_secret_name(s: str) -> bool {
 
 priv fn given_or(given: Option<str>, other: str) -> str { some_text(given) ?? other.clone() }
 
+/// What ElevenLabs wouldn't take about how a voice sounds.
+pub fn wrong_sound(p: VoiceProvider) -> Option<str> {
+    if p.delivery.contains("[") || p.delivery.contains("]") || nako_agent.text.count_chars(p.delivery) > 200 { return .Some("How she talks can be up to 200 characters, without square brackets") }
+    if !(p.stability >= 0.0 && p.stability <= 1.0 && p.similarity >= 0.0 && p.similarity <= 1.0) { return .Some("Stability and similarity go from 0 to 1") }
+    .None
+}
+
 priv fn put_voice(req: http.Request, mut v: SavedVoice) needs { std.sys.Random } fails { Refused, std.os.Errno } {
     let wrong = "Unknown voice provider"
     let body = read_body<VoicePut>(req, wrong)?
-    refuse_null(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong), ["id", "secret", "model", "voice", "voice_name"], wrong)?
+    refuse_null(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong), ["id", "secret", "model", "voice", "voice_name", "delivery", "stability", "similarity"], wrong)?
     if body.kind != "elevenlabs" { fail refuse(wrong) }
     let secret = given_or(body.secret, VOICE_KEY)
     if !is_secret_name(secret) { fail refuse("The key's secret name can only use letters, digits and _") }
@@ -62,7 +70,9 @@ priv fn put_voice(req: http.Request, mut v: SavedVoice) needs { std.sys.Random }
     let row = VoiceProvider {
         id: id.clone(), kind: body.kind.clone(), secret, model: given_or(body.model, given_or(.Some(old.model.clone()), VOICE_MODEL)),
         voice: body.voice.clone() ?? old.voice, voice_name: body.voice_name.clone() ?? old.voice_name,
+        delivery: nako_agent.text.trim(body.delivery.clone() ?? old.delivery), stability: body.stability ?? old.stability, similarity: body.similarity ?? old.similarity,
     }
+    if wrong_sound(row) is .Some(why) { fail refuse(why) }
     if at is .Some(i) { v.providers[i] = row } else { v.providers.push(row) }
     if v.active is .None { v.active = .Some(id) }
 }

@@ -1,0 +1,33 @@
+/// Small jobs the tick does only every so often, and when each is next due.
+namespace nako_server
+
+@derive(Copy, std.Eq)
+pub enum Round { Housekeeping, IdleChats, OwnerChats }
+
+@derive(Copy)
+priv struct RoundTimes { housekeeping: u64 = 0, idle_chats: u64 = 0, owner_chats: u64 = 0 }
+
+pub shareable service Rounds {
+    /// Whether it is due now. It is due again after `gap_ms`.
+    fn is_due(round: Round, now_ms: u64, gap_ms: u64) -> bool;
+    /// It never has to run again.
+    fn is_done(round: Round);
+}
+
+pub layer Rounds.Memory: Rounds {
+    let times: std.sync.Mutex<RoundTimes> = std.sync.Mutex.new(RoundTimes {})
+
+    fn is_due(round: Round, now_ms: u64, gap_ms: u64) -> bool {
+        times.with { mut t =>
+            let next = match round { .Housekeeping => t.housekeeping, .IdleChats => t.idle_chats, .OwnerChats => t.owner_chats }
+            let due = next <= now_ms
+            if due { t.set(round, now_ms + gap_ms) }
+            due
+        }
+    }
+    fn is_done(round: Round) { times.with { mut t => t.set(round, std.u64.MAX) } }
+}
+
+priv fn RoundTimes.set(mut t: RoundTimes, round: Round, at: u64) {
+    match round { .Housekeeping => t.housekeeping = at, .IdleChats => t.idle_chats = at, .OwnerChats => t.owner_chats = at }
+}

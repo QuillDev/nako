@@ -144,9 +144,9 @@ pub fn answer_wake(route: Route, req: http.Request, request: u64, site: Site) ->
 }
 
 /// What a phone is owed now, or none when this request isn't one. A phone that was signed out hears nothing more.
-pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { Alarms, Closing, PortalStore, sql.Db, std.sys.Clock } {
+pub fn send_wake(request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { Handing, Alarms, Closing, PortalStore, sql.Db, std.sys.Clock } {
     let phone = Alarms.phone(request) ?? return .None
-    if Closing.has_begun() || realm.with_mutex({ mut r => r.handover.moved > 0 }) { return .Some(.Done) }
+    if Closing.has_begun() || Handing.has_moved() { return .Some(.Done) }
     let now = std.sys.Clock.now()
     let beat = now >= phone.beat
     if phone.left == "" && !beat { return .Some(.Wait) }
@@ -159,10 +159,10 @@ pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, to
 }
 
 /// Passes on what the hub told people about the owner's own chats, and answers waiting workers. Runs on the database thread.
-pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { PushQueue, Alarms, sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { Handing, PushQueue, Alarms, sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     for (session, title, body) in realm.with_mutex({ mut r => std.mem.replace(mut r.hub.phone_alerts, []) }) {
         // The server that took over tells people now.
-        if realm.with_mutex({ mut r => r.handover.moved > 0 }) { continue }
+        if Handing.has_moved() { continue }
         let mine = alert_owner((try nako_agent.db.get_session(session)).ok() ?? .None)
         if !mine { continue }
         queue_push(site, session, title, body)

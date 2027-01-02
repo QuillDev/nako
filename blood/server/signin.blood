@@ -19,15 +19,10 @@ priv struct Ceremony { challenge: Vec<u8>, expires: f64, registration: Option<Re
 priv struct Handoff { challenge: str, login: str, expires: f64 }
 
 /// Sign-ins in progress, held in memory. A restart forgets them.
-pub struct SignIns {
-    priv ceremonies: Map<str, Ceremony>,
-    priv handoffs: Map<str, Handoff>,
-    priv opening: Map<u64, SocketLogin>,
-    priv sites: SiteSessions = SiteSessions {},
-    priv next_opening: u64,
-}
+priv struct SignInDraft { ceremonies: Map<str, Ceremony> = Map.new(), handoffs: Map<str, Handoff> = Map.new(), sites: SiteSessions = SiteSessions {} }
 
-pub fn SignIns.new() -> SignIns { SignIns { ceremonies: Map.new(), handoffs: Map.new(), opening: Map.new(), next_opening: 1 } }
+/// Who is opening a socket, until its connection is handed over.
+pub struct Openings { all: Map<u64, SocketLogin> = Map.new(), next: u64 = 1 }
 
 @derive(std.Json)
 priv struct Descriptor { r#type: str, id: str }
@@ -110,6 +105,34 @@ priv struct Passkey { id: str, label: str, created_at: f64, last_used_at: Option
 @derive(std.Json)
 priv struct Moved { error: str, origin: str }
 
+/// Sign-ins in progress. Each one works once.
+pub shareable service SignInCodes {
+    fn keep_ceremony(id: str, one: Ceremony, now: f64);
+    fn take_ceremony(id: str) -> Option<Ceremony>;
+    /// A link that signs the desktop app in.
+    fn keep_handoff(code: str, one: Handoff, now: f64);
+    fn take_handoff(code: str) -> Option<Handoff>;
+    /// Sends a browser on to a site, signed in.
+    fn keep_site_code(code: str, host: str, login: str, challenge: str, now: f64);
+    /// The login a code was made for.
+    fn take_site_code(code: str, host: str, challenge: str, now: f64) -> Option<str>;
+    fn open_site(key: str, host: str, login: str, now: f64);
+    fn site_login(key: str, host: str, now: f64) -> Option<str>;
+}
+
+pub layer SignInCodes.Memory: SignInCodes {
+    let desk: std.sync.Mutex<SignInDraft> = std.sync.Mutex.new(SignInDraft {})
+
+    fn keep_ceremony(id: str, one: Ceremony, now: f64) { desk.with { mut d => d.ceremonies.retain { _, c => c.expires >= now }; d.ceremonies.insert(id.clone(), one.clone()) } }
+    fn take_ceremony(id: str) -> Option<Ceremony> { desk.with { mut d => d.ceremonies.shift_remove(id) } }
+    fn keep_handoff(code: str, one: Handoff, now: f64) { desk.with { mut d => d.handoffs.retain { _, h => h.expires >= now }; d.handoffs.insert(code.clone(), one.clone()) } }
+    fn take_handoff(code: str) -> Option<Handoff> { desk.with { mut d => d.handoffs.shift_remove(code) } }
+    fn keep_site_code(code: str, host: str, login: str, challenge: str, now: f64) { desk.with { mut d => issue_site_code(mut d.sites, code, host, login, challenge, now) } }
+    fn take_site_code(code: str, host: str, challenge: str, now: f64) -> Option<str> { desk.with { mut d => redeem_site_code(mut d.sites, code, host, challenge, now) } }
+    fn open_site(key: str, host: str, login: str, now: f64) { desk.with { mut d => open_site_session(mut d.sites, key, host, login, now) } }
+    fn site_login(key: str, host: str, now: f64) -> Option<str> { desk.with { mut d => find_site_session(d.sites, key, host, now) } }
+}
+
 priv fn sign_in_first() -> Refused { Refused { status: 401, message: "sign in" } }
 priv fn attempt_expired() -> Refused { refuse("That sign-in attempt expired. Try again.") }
 priv fn forbidden() -> Refused { Refused { status: 403, message: "" } }
@@ -182,26 +205,28 @@ pub fn check_origin_header(req: http.Request, route: Option<Route>, site: Site) 
 // Sockets
 
 /// Remembers who is opening a socket until its connection is handed over.
-pub fn SignIns.open_socket(mut s: SignIns, by: SocketLogin) -> u64 {
-    let id = s.next_opening
-    s.next_opening += 1
-    s.opening.insert(id, by.clone())
+pub fn Openings.add(mut o: Openings, by: SocketLogin) -> u64 {
+    let id = o.number()
+    o.all.insert(id, by.clone())
     id
 }
 
+/// A number no other connection on its way has.
+pub fn Openings.number(mut o: Openings) -> u64 { o.next += 1; o.next - 1 }
+
 /// None when the login was revoked in the meantime.
-pub fn SignIns.opened(mut s: SignIns, id: u64) -> Option<SocketLogin> { s.opening.shift_remove(id) }
+pub fn Openings.take(mut o: Openings, id: u64) -> Option<SocketLogin> { o.all.shift_remove(id) }
 
 priv fn close_login(mut r: Realm, login: str) {
     if login == "" { return }
-    r.signins.opening.retain { _, o => o.login != login }
+    r.openings.all.retain { _, o => o.login != login }
     for i in 0..r.sockets.len() {
         if r.sockets[i].by.login == login { r.hub.leave(r.sockets[i].client); r.sockets[i].close(1008, "Login revoked") }
     }
 }
 
 priv fn close_credential(mut r: Realm, credential: Vec<u8>) {
-    r.signins.opening.retain { _, o => o.credential != credential }
+    r.openings.all.retain { _, o => o.credential != credential }
     for i in 0..r.sockets.len() {
         if r.sockets[i].by.credential == credential { r.hub.leave(r.sockets[i].client); r.sockets[i].close(1008, "Login revoked") }
     }
@@ -218,25 +243,21 @@ pub fn close_ended_logins(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs {
 
 // Ceremonies
 
-priv fn start_ceremony(realm: std.sync.Shared<std.sync.Mutex<Realm>>, registration: Option<Registration>) -> (str, str)
-    needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno }
+priv fn start_ceremony(registration: Option<Registration>) -> (str, str)
+    needs { SignInCodes, std.sys.Clock, std.sys.Random } fails { std.os.Errno }
 {
     let id = random_token(16)?
     let challenge = std.sys.Random.bytes(32)?
     let now = nako_agent.db.now()
     let shown = b64url(challenge)
     let entry = Ceremony { challenge, expires: now + CHALLENGE_SECONDS, registration: registration.clone() }
-    realm.with_mutex { mut r =>
-        r.signins.ceremonies.retain { _, c => c.expires >= now }
-        r.signins.ceremonies.insert(id.clone(), entry.clone())
-    }
+    SignInCodes.keep_ceremony(id, entry, now)
     (id, shown)
 }
 
 /// Each ceremony can be finished once, and only as the kind it was started as.
-priv fn take(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, registering: bool) -> Ceremony needs { std.sys.Clock } fails { Refused } {
-    let pending: Option<Ceremony> = realm.with_mutex { mut r => r.signins.ceremonies.shift_remove(id) }
-    let found = pending ?? fail attempt_expired()
+priv fn take(id: str, registering: bool) -> Ceremony needs { SignInCodes, std.sys.Clock } fails { Refused } {
+    let found = SignInCodes.take_ceremony(id) ?? fail attempt_expired()
     if found.registration.is_some() != registering || found.expires < nako_agent.db.now() { fail attempt_expired() }
     found
 }
@@ -254,10 +275,10 @@ priv fn signed_in(move reply: http.Response, token: str, req: http.Request, real
 }
 
 priv fn finish_login(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+    needs { SignInCodes, PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     let body = read_body<LoginFinish>(req, "Invalid request body")?
-    let started = take(realm, body.challenge_id, false)?
+    let started = take(body.challenge_id, false)?
     let id = unb64url(body.credential.id)?
     let stored = PortalStore.passkey(id)? ?? fail Refused { status: 403, message: "This passkey isn't registered here." }
     let given = Assertion {
@@ -271,8 +292,8 @@ priv fn finish_login(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Re
 }
 
 /// A passkey is added with a setup link, or by someone already signed in with one.
-priv fn register_options(req: http.Request, caller: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+priv fn register_options(req: http.Request, caller: Option<Caller>, site: Site) -> http.Response
+    needs { SignInCodes, PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     let body = read_body<RegisterRequest>(req, "Invalid request body")?
     let registration = match body.setup {
@@ -296,7 +317,7 @@ priv fn register_options(req: http.Request, caller: Option<Caller>, realm: std.s
     }
     let name = PortalStore.account_label(account)?
     let exclude = [Descriptor { r#type: "public-key", id: b64url(p.id) } for p in PortalStore.passkeys(account)?]
-    let (challenge_id, challenge) = start_ceremony(realm, .Some(registration))?
+    let (challenge_id, challenge) = start_ceremony(.Some(registration))?
     json_reply(RegisterOptions { challenge_id, public_key: CreationOptions {
         challenge,
         rp: RelyingParty { id: site.own_host.clone(), name: "Nako" },
@@ -308,10 +329,10 @@ priv fn register_options(req: http.Request, caller: Option<Caller>, realm: std.s
 }
 
 priv fn finish_registration(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+    needs { SignInCodes, sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
 {
     let body = read_body<RegisterFinish>(req, "Invalid request body")?
-    let started = take(realm, body.challenge_id, true)?
+    let started = take(body.challenge_id, true)?
     let registration = started.registration ?? fail forbidden()
     let want = Expected { challenge: started.challenge.clone(), origin: site.web_origin(), host: site.own_host.clone() }
     let key = verify_registration(unb64url(body.credential.client_data)?, unb64url(body.credential.attestation)?, want)?
@@ -353,8 +374,8 @@ priv fn is_proof(s: str) -> bool {
     true
 }
 
-priv fn link_desktop(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response
-    needs { std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno }
+priv fn link_desktop(req: http.Request, by: Caller) -> http.Response
+    needs { SignInCodes, std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno }
 {
     let challenge = read_body<DesktopLink>(req, "That sign-in request is malformed")?.challenge
     if by.login == "" { fail sign_in_first() }
@@ -362,22 +383,19 @@ priv fn link_desktop(req: http.Request, by: Caller, realm: std.sync.Shared<std.s
     let code = random_token(32)?
     let now = nako_agent.db.now()
     let entry = Handoff { challenge, login: by.login.clone(), expires: now + HANDOFF_SECONDS }
-    realm.with_mutex { mut r =>
-        r.signins.handoffs.retain { _, h => h.expires >= now }
-        r.signins.handoffs.insert(code.clone(), entry.clone())
-    }
+    SignInCodes.keep_handoff(code, entry, now)
     json_reply(DesktopCode { code })
 }
 
 /// Only the desktop app may redeem a code, so a link can't sign a browser in as someone else.
 priv fn desktop_session(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+    needs { SignInCodes, PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     if req.header("Sec-Fetch-Mode").is_some() || !(req.header("User-Agent") ?? "").starts_with("NakoDesktop/") { fail forbidden() }
     let code = query_value(req, "code") ?? ""
     let proof = b64url(std.crypto.sha256(std.bytes.of_str(query_value(req, "verifier") ?? "")))
     let failed = http.Response.empty(303).with_header("Location", "/#signin=failed")
-    let found = realm.with_mutex({ mut r => r.signins.handoffs.shift_remove(code) }) ?? return failed
+    let found = SignInCodes.take_handoff(code) ?? return failed
     let now = nako_agent.db.now()
     if found.expires < now || !std.crypto.ct_eq(std.bytes.of_str(proof), std.bytes.of_str(found.challenge)) { return failed }
     let token = random_token(32)?
@@ -387,15 +405,15 @@ priv fn desktop_session(req: http.Request, realm: std.sync.Shared<std.sync.Mutex
 
 /// Routes that decide for themselves who may call them.
 pub fn answer_public(route: Route, req: http.Request, caller: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { PortalStore, std.sys.Clock, std.sys.Random, sql.Db, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+    needs { SignInCodes, PortalStore, std.sys.Clock, std.sys.Random, sql.Db, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
 {
     match route {
         .LoginOptions => {
-            let (challenge_id, challenge) = start_ceremony(realm, .None)?
+            let (challenge_id, challenge) = start_ceremony(.None)?
             json_reply(LoginOptions { challenge_id, public_key: RequestOptions { challenge, rp_id: site.own_host.clone(), user_verification: "required", allow_credentials: [], timeout: 300_000 } })
         }
         .LoginFinish => finish_login(req, realm, site)?,
-        .RegisterOptions => register_options(req, caller, realm, site)?,
+        .RegisterOptions => register_options(req, caller, site)?,
         .RegisterFinish => finish_registration(req, realm, site)?,
         .DesktopSession => desktop_session(req, realm, site)?,
         .Logout => {
@@ -410,7 +428,7 @@ pub fn answer_public(route: Route, req: http.Request, caller: Option<Caller>, re
 
 /// Routes about the caller's own account, for the owner and members alike.
 pub fn answer_account(route: Route, req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response
-    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+    needs { SignInCodes, PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     let account = by.account.account_id.clone()
     match route {
@@ -430,7 +448,7 @@ pub fn answer_account(route: Route, req: http.Request, by: Caller, realm: std.sy
             PortalStore.set_name(account, name)?
             json_reply(OwnerName { name })
         }
-        .DesktopLink => link_desktop(req, by, realm)?,
+        .DesktopLink => link_desktop(req, by)?,
         _ => fail Refused { status: 404, message: "" },
     }
 }

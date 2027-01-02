@@ -737,8 +737,8 @@ priv fn deliver(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Chan
 }
 
 /// Ends the thread and opens the one that continues its chat, starting from Nako's note and the messages she hadn't answered.
-priv fn open_next_thread(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, from: str, chat: str, sender: nako_agent.db.Sender, handoff: nako_agent.turn.Handoff, claim: Option<nako_agent.db.Claim>)
-    needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.db.ClaimLost }
+priv fn open_next_thread(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, from: str, chat: str, sender: nako_agent.db.Sender, handoff: nako_agent.turn.Handoff, claim: Option<nako_agent.db.Claim>)
+    needs { Screens, nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.db.ClaimLost }
 {
     if claim is .Some(c) { nako_agent.db.check_claim(c)? }
     let opened: Option<str> = .None
@@ -759,7 +759,7 @@ priv fn open_next_thread(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std
             desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat: chat.clone(), outcome: "success" }) }
             return
         }
-        let options = turn_options(setup, live, chat, sender, "", move_dive(realm, chat, from, live.id, sender)?)?
+        let options = turn_options(setup, live, chat, sender, "", move_dive(chat, from, live.id, sender)?)?
         options.person = turn_person(live.id, sender)?
         let turn = nako_agent.turn.Turn.new(options)
         turn.trace = handoff.trace.clone()
@@ -802,8 +802,8 @@ priv fn hear_step(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Ch
 }
 
 /// Takes one piece of news from the workers. False when there is none.
-priv fn hear_worker(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, setup: AgentSetup) -> bool
-    needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
+priv fn hear_worker(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, setup: AgentSetup) -> bool
+    needs { Screens, nako_agent.model.AgyDesk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
 {
     let .Ok(item) = news.try_recv() else { return false }
     if hear_name(desk, jobs, item) { return true }
@@ -819,8 +819,8 @@ priv fn hear_worker(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync
             sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { hear_step(desk, jobs, session, move live, item)? } }?
         }
         if moved is .Some(handoff) {
-            if claim.is_none() { open_next_thread(desk, realm, jobs, setup, session, chat, sender, handoff, claim)? } else {
-                sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { open_next_thread(desk, realm, jobs, setup, session, chat, sender, handoff, claim)? } }?
+            if claim.is_none() { open_next_thread(desk, jobs, setup, session, chat, sender, handoff, claim)? } else {
+                sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { open_next_thread(desk, jobs, setup, session, chat, sender, handoff, claim)? } }?
             }
         }
     } catch {
@@ -937,7 +937,7 @@ priv fn need_seat(session: str, seat: Option<MachineSeat>) needs { sql.Db } fail
 }
 
 pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, posts: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, move setup: AgentSetup): Gateway
-    needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState }
+    needs { Screens, nako_agent.model.AgyDesk, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState }
 {
     fn online() -> bool { true }
 
@@ -1053,7 +1053,7 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
         if setup.read_only { return .None }
         while true {
             if desk.with_mutex({ mut d => take_news(mut d) }) is .Some(e) { return .Some(e) }
-            if hear_worker(desk, realm, jobs, news, setup) { continue }
+            if hear_worker(desk, jobs, news, setup) { continue }
             save_timings(desk, setup.build)
             renew_claims(desk, jobs, setup)
             check_member_turns(desk, jobs)

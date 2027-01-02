@@ -542,7 +542,7 @@ pub fn run_own(site: Site)
 // The database thread
 
 /// Answers programs, turns off a module that keeps stopping, and notes what the owner agreed to for one that was on before.
-pub fn tick_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, now_ms: u64) needs { ModuleRuns, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn tick_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, now_ms: u64) needs { Screens, Speech, ModuleRuns, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     for job in ModuleRuns.take_jobs() {
         let posted: Vec<nako_gateway.PortalPost> = []
         let saved = try { sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { do_own(job, mut posted)? } })?; true } catch { _ => { std.sys.Stdio.eprintln("modules: saving a module's state failed"); false } }

@@ -372,7 +372,7 @@ priv fn shares_client(m: Manifest, config: std.json.Value, names: Vec<str>, home
 }
 
 /// A file of a module's client part, for the owner's app. Only files its manifest names.
-pub fn send_module_file(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+pub fn send_module_file(req: http.Request, request_id: u64, site: Site) -> http.Outcome needs { Downloads, sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let missing = Refused { status: 404, message: "This module has no such file" }
     let (name, file) = (path_param(req), param_at(req, 1))
     let one = (listed_modules(site.home).find({ l => l.spec.name == name }) ?? fail missing).clone()
@@ -381,7 +381,7 @@ pub fn send_module_file(req: http.Request, request_id: u64, realm: std.sync.Shar
     if !c.files.contains(file) && !c.programs.any({ p => p.file == file }) { fail missing }
     if !shares_client(m, model_config()?, vault_names(site.home) ?? [], site.home)? { fail missing }
     let headers: Vec<(str, str)> = [("Content-Disposition", disposition(file, false)), ("Cache-Control", "private, no-cache"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "sandbox")]
-    send_path(req, request_id, "${site.home}/modules/$name/client/$file", "application/octet-stream", headers, .None, realm)?
+    send_path(req, request_id, "${site.home}/modules/$name/client/$file", "application/octet-stream", headers, .None)?
 }
 
 pub fn modules_reply(site: Site) -> http.Response needs { ModuleRuns, sql.Db, Gateway, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {

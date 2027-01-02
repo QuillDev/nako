@@ -233,17 +233,17 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_
 // HTTP routes (owner-only, handled on the main thread)
 
 pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Speech, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     if !Gateway.online() { fail offline() }
     let now_ns = std.sys.Clock.now()
     let now_ms = wall_ms()
     match route {
         .LiveStart => {
-            let already = realm.with_mutex { mut r => r.live_voice.state.active }
+            let already = with_voice { mut r => r.live.state.active }
             if already {
-                realm.with_mutex { mut r => r.live_voice.state.touch(now_ns) }
-                let snap = realm.with_mutex { mut r => r.live_voice.state.snapshot(now_ns, .None) }
+                with_voice { mut r => r.live.state.touch(now_ns) }
+                let snap = with_voice { mut r => r.live.state.snapshot(now_ns, .None) }
                 return json_reply(snap)
             }
             let chat = "${LIVE_VOICE_CHAT_PREFIX}main"
@@ -257,24 +257,24 @@ pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared
             let all = nako_agent.model.read_presets()?
             let presets = [p.name.clone() for p in all if p.id == usual]
             for p in all { if p.id != usual { presets.push(p.name.clone()) } }
-            let snap = realm.with_mutex { mut r =>
-                r.speech.unread = true
-                r.live_voice.generation += 1
-                r.live_voice.tts = tts.clone()
-                r.live_voice.last_reply = ""
-                r.live_voice.state.start(session, chat, tts.is_some(), now_ns)
-                r.live_voice.state.seed_fleet(fleet)
-                r.live_voice.state.presets = presets.clone()
-                r.live_voice.worker_due = true
-                r.live_voice.state.snapshot(now_ns, .None)
+            let snap = with_voice { mut r =>
+                r.dictation.unread = true
+                r.live.generation += 1
+                r.live.tts = tts.clone()
+                r.live.last_reply = ""
+                r.live.state.start(session, chat, tts.is_some(), now_ns)
+                r.live.state.seed_fleet(fleet)
+                r.live.state.presets = presets.clone()
+                r.live.worker_due = true
+                r.live.state.snapshot(now_ns, .None)
             }
             json_reply(snap)
         }
         .LiveStop => {
-            let session = realm.with_mutex { mut r =>
-                let s = r.live_voice.state.session.clone()
-                r.live_voice.state.stop()
-                r.live_voice.worker_due = false
+            let session = with_voice { mut r =>
+                let s = r.live.state.session.clone()
+                r.live.state.stop()
+                r.live.worker_due = false
                 s
             }
             if session != "" && Gateway.is_running(session) { Gateway.abandon(session) }
@@ -289,17 +289,18 @@ pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared
                 }
                 _ => [],
             }
-            let snap = realm.with_mutex { mut r =>
-                if !r.live_voice.state.active { return r.live_voice.state.snapshot(now_ns, .None) }
-                r.live_voice.state.touch(now_ns)
-                if body.muted is .Some(m) { r.live_voice.state.set_muted(m) }
-                if body.interrupt == .Some(true) { r.live_voice.state.interrupt() }
-                r.live_voice.state.follow_status(r.hub.status)
-                if pcm.len() > 0 { r.live_voice.state.feed_mic(pcm, now_ns, now_ms) }
-                if body.typed is .Some(text) && text.trim().len() > 0 { r.live_voice.state.say_typed(text, now_ns, now_ms) }
-                let out_pcm = r.live_voice.state.read_audio(now_ns)
+            let statuses = realm.with_mutex { mut r => r.hub.status.clone() }
+            let snap = with_voice { mut r =>
+                if !r.live.state.active { return r.live.state.snapshot(now_ns, .None) }
+                r.live.state.touch(now_ns)
+                if body.muted is .Some(m) { r.live.state.set_muted(m) }
+                if body.interrupt == .Some(true) { r.live.state.interrupt() }
+                r.live.state.follow_status(statuses)
+                if pcm.len() > 0 { r.live.state.feed_mic(pcm, now_ns, now_ms) }
+                if body.typed is .Some(text) && text.trim().len() > 0 { r.live.state.say_typed(text, now_ns, now_ms) }
+                let out_pcm = r.live.state.read_audio(now_ns)
                 let audio: Option<str> = if out_pcm.len() > 0 { .Some(std.enc.base64_str(out_pcm, .Standard)) } else { .Some("") }
-                r.live_voice.state.snapshot(now_ns, audio)
+                r.live.state.snapshot(now_ns, audio)
             }
             json_reply(snap)
         }
@@ -309,8 +310,8 @@ pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared
 
 // Fleet event hooks called from apply_event in chats.blood
 
-pub fn live_voice_fleet_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, sig: FleetSignal) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if !realm.with_mutex({ mut r => r.live_voice.state.active }) { return }
+pub fn live_voice_fleet_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, sig: FleetSignal) needs { Speech, sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !with_voice({ mut r => r.live.state.active }) { return }
     let .Some(row) = owner_session(sig.session)? else { return }
     if row.source != "portal" || row.hidden != 0 { return }
     let title = realm.with_mutex { mut r => r.hub.titles.lookup(sig.session) ?? "" }
@@ -321,29 +322,29 @@ pub fn live_voice_fleet_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, sig
     let now_ns = std.sys.Clock.now()
     let now_ms = wall_ms()
     let clean = FleetSignal { title, summary, files, ..sig.clone() }
-    realm.with_mutex { mut r => r.live_voice.state.fleet_event(clean, now_ns, now_ms) }
+    with_voice { mut r => r.live.state.fleet_event(clean, now_ns, now_ms) }
 }
 
-pub fn live_voice_turn_finished(realm: std.sync.Shared<std.sync.Mutex<Realm>>, chat: str, outcome: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let (matches, session) = realm.with_mutex { mut r => (r.live_voice.state.active && r.live_voice.state.chat == chat, r.live_voice.state.session.clone()) }
+pub fn live_voice_turn_finished(chat: str, outcome: str) needs { Speech, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (matches, session) = with_voice { mut r => (r.live.state.active && r.live.state.chat == chat, r.live.state.session.clone()) }
     if !matches || session == "" { return }
     let reply = if outcome == "success" { last_assistant_reply(session)? } else { "" }
     let now_ns = std.sys.Clock.now()
     let now_ms = wall_ms()
-    realm.with_mutex { mut r =>
-        let final_text = if reply != "" { reply } else { std.mem.take(mut r.live_voice.last_reply) }
-        r.live_voice.state.on_turn_finished(outcome, final_text, now_ns, now_ms)
+    with_voice { mut r =>
+        let final_text = if reply != "" { reply } else { std.mem.take(mut r.live.last_reply) }
+        r.live.state.on_turn_finished(outcome, final_text, now_ns, now_ms)
     }
 }
 
 priv fn doing_of(tool: LiveTool) -> str { nako_agent.text.trim("${tool.name.replace("mcp__nako__", "")} ${tool.context}") }
 
 /// Shows on the board which tool a thread started.
-pub fn live_voice_tool_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, tool: LiveTool) needs { std.sys.Clock } {
+pub fn live_voice_tool_event(session: str, tool: LiveTool) needs { Speech, std.sys.Clock } {
     if tool.state != "running" { return }
     let now_ns = std.sys.Clock.now()
     let now_ms = wall_ms()
-    realm.with_mutex { mut r => if r.live_voice.state.active && session == r.live_voice.state.session { r.live_voice.state.tool_started(tool.name, now_ns, now_ms) } else if r.live_voice.state.active { r.live_voice.state.set_doing(session, doing_of(tool)) } }
+    with_voice { mut r => if r.live.state.active && session == r.live.state.session { r.live.state.tool_started(tool.name, now_ns, now_ms) } else if r.live.state.active { r.live.state.set_doing(session, doing_of(tool)) } }
 }
 
 /// Which thread a finished `spawn_thread` reached, whether it is new, and the title it was given.
@@ -355,26 +356,26 @@ pub fn sent_thread(args: std.json.Value, result: str) -> Option<(str, bool, str)
 
 // Main-thread tick: timeout cleanup, cancellations, and dispatching the next voice turn
 
-pub fn tick_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Gateway, std.sys.Clock } {
+pub fn tick_live_voice() needs { Speech, Gateway, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     let now_ms = wall_ms()
-    let (stale_session, cancel_session, next_req, session, chat) = realm.with_mutex { mut r =>
-        if !r.live_voice.state.active { return ("", "", Option<LiveTurnRequest>.None, "", "") }
-        if r.live_voice.state.stale(now_ns, LIVE_STALE_NS) {
-            let s = r.live_voice.state.session.clone()
-            r.live_voice.state.stop()
-            r.live_voice.worker_due = false
+    let (stale_session, cancel_session, next_req, session, chat) = with_voice { mut r =>
+        if !r.live.state.active { return ("", "", Option<LiveTurnRequest>.None, "", "") }
+        if r.live.state.stale(now_ns, LIVE_STALE_NS) {
+            let s = r.live.state.session.clone()
+            r.live.state.stop()
+            r.live.worker_due = false
             return (s, "", .None, "", "")
         }
-        let cancel_s = if std.mem.replace(mut r.live_voice.state.cancel_turn, false) { r.live_voice.state.session.clone() } else { "" }
-        let req = if cancel_s == "" { r.live_voice.state.take_next_turn(now_ns) } else { Option<LiveTurnRequest>.None }
-        ( "", cancel_s, req, r.live_voice.state.session.clone(), r.live_voice.state.chat.clone() )
+        let cancel_s = if std.mem.replace(mut r.live.state.cancel_turn, false) { r.live.state.session.clone() } else { "" }
+        let req = if cancel_s == "" { r.live.state.take_next_turn(now_ns) } else { Option<LiveTurnRequest>.None }
+        ( "", cancel_s, req, r.live.state.session.clone(), r.live.state.chat.clone() )
     }
     if stale_session != "" && Gateway.is_running(stale_session) { Gateway.abandon(stale_session); return }
     if cancel_session != "" {
         // Unlike `abandon`, a stop reports the end of the turn, and nothing the owner says is answered before that.
         let stopped: Option<Ack> = if Gateway.is_running(cancel_session) { try Gateway.inbound(Inbound { session: cancel_session.clone(), chat: chat.clone(), text: "/stop", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("owner") } }) } else { .None }
-        if stopped.is_none() { realm.with_mutex { mut r => r.live_voice.state.on_turn_finished("cancelled", "", now_ns, now_ms) } }
+        if stopped.is_none() { with_voice { mut r => r.live.state.on_turn_finished("cancelled", "", now_ns, now_ms) } }
         return
     }
     let .Some(req) = next_req else { return }
@@ -382,39 +383,39 @@ pub fn tick_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Ga
     let sender = if req.lane == .Owner { nako_agent.db.Sender { kind: "user", id: .Some("owner") } } else { nako_agent.db.Sender { kind: "agent", id: .Some("live-voice") } }
     let res: Option<Ack> = try Gateway.inbound(Inbound { session: session.clone(), chat: chat.clone(), text: req.prompt.clone(), files: [], id: .None, sender })
     if res.is_none() {
-        realm.with_mutex { mut r => r.live_voice.state.on_turn_finished("failure", "Couldn't reach the model right now.", now_ns, now_ms) }
+        with_voice { mut r => r.live.state.on_turn_finished("failure", "Couldn't reach the model right now.", now_ns, now_ms) }
     }
 }
 
 // Background audio worker (Hex STT + ElevenLabs WebSocket TTS / ffmpeg fallback), launched on demand by keep_asks
 
-pub fn may_run_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { nako_agent.tools.ToolState } {
-    let wants = realm.with_mutex { mut r => r.live_voice.worker_due && !r.live_voice.worker_on && r.live_voice.state.active }
+pub fn may_run_live_voice() -> bool needs { Speech, nako_agent.tools.ToolState } {
+    let wants = with_voice { mut r => r.live.worker_due && !r.live.worker_on && r.live.state.active }
     if !wants { return false }
     if !nako_agent.tools.ToolState.take_thread() {
-        realm.with_mutex { mut r => r.live_voice.worker_due = false; r.live_voice.state.notice = "Server is too busy for live voice." }
+        with_voice { mut r => r.live.worker_due = false; r.live.state.notice = "Server is too busy for live voice." }
         return false
     }
-    realm.with_mutex { mut r => r.live_voice.worker_due = false; r.live_voice.worker_on = true }
+    with_voice { mut r => r.live.worker_due = false; r.live.worker_on = true }
     true
 }
 
-pub fn stop_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>) {
-    realm.with_mutex { mut r => r.live_voice.state.stop(); r.live_voice.worker_due = false }
+pub fn stop_live_voice() needs { Speech } {
+    with_voice { mut r => r.live.state.stop(); r.live.worker_due = false }
 }
 
-pub fn run_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
+pub fn run_live_voice(site: Site)
+    needs { Speech, Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
 {
     defer {
-        realm.with_mutex { mut r => r.live_voice.worker_on = false }
+        with_voice { mut r => r.live.worker_on = false }
         nako_agent.tools.ToolState.give_thread()
     }
-    carry_live_voice(realm, site)
+    carry_live_voice(site)
 }
 
-priv fn hear_live_voice_tts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool
-    needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+priv fn hear_live_voice_tts(mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool
+    needs { Speech, tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     if conn.len() == 0 { return true }
     let quiet = false
@@ -432,7 +433,7 @@ priv fn hear_live_voice_tts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut c
                     st.pending[0].heard = true
                     let round = st.pending[0].line.round
                     let pcm = std.enc.base64_decode_vec(sound, .Standard) ?? return false
-                    realm.with_mutex { mut r => r.live_voice.state.voice.add_sound(round, pcm) }
+                    with_voice { mut r => r.live.state.voice.add_sound(round, pcm) }
                 }
                 if nako_gateway.json_flag(v, "is_final_audio_for_turn") && st.pending.len() > 0 { let _ = (try st.pending.remove(0)).ok() }
                 st.moved = now
@@ -451,10 +452,10 @@ priv fn hear_live_voice_tts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut c
     true
 }
 
-priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
+priv fn carry_live_voice(site: Site)
+    needs { Speech, Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
 {
-    let (gen, live) = realm.with_mutex { mut r => (r.live_voice.generation, r.live_voice.tts.clone()) }
+    let (gen, live) = with_voice { mut r => (r.live.generation, r.live.tts.clone()) }
     let conn: Vec<nako_tls.Link> = Vec.new_linear()
     defer Vec.drain_with(move conn, { move c => nako_tls.Link.drop(move c) })
     let child: Vec<std.sys.IoChild> = Vec.new_linear()
@@ -468,17 +469,17 @@ priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
     let round: u64 = 0
     if live is .Some(set) {
         let good = open_live(mut conn, mut st, set)
-        realm.with_mutex { mut r =>
-            if good { r.live_voice.state.voice.live_from = 0 } else { r.live_voice.state.voice.lost_live([], std.sys.Clock.now() + LIVE_RETRY_NS) }
+        with_voice { mut r =>
+            if good { r.live.state.voice.live_from = 0 } else { r.live.state.voice.lost_live([], std.sys.Clock.now() + LIVE_RETRY_NS) }
         }
     }
     while !Closing.has_begun() {
-        let work: Option<(u64, Vec<VoiceLine>, Option<HeardClip>, Option<(u64, HeardClip)>)> = realm.with_mutex { mut r =>
-            if !r.live_voice.state.active || r.live_voice.generation != gen { return .None }
-            let now_round = r.live_voice.state.voice.round
-            let lines = std.mem.replace(mut r.live_voice.state.voice.lines, [])
-            let clip: Option<HeardClip> = if !r.speech.unread { (try r.live_voice.state.hearing.clips.remove(0)).ok() } else { .None }
-            let ahead: Option<(u64, HeardClip)> = if !r.speech.unread && clip.is_none() { r.live_voice.state.listen_ahead() } else { .None }
+        let work: Option<(u64, Vec<VoiceLine>, Option<HeardClip>, Option<(u64, HeardClip)>)> = with_voice { mut r =>
+            if !r.live.state.active || r.live.generation != gen { return .None }
+            let now_round = r.live.state.voice.round
+            let lines = std.mem.replace(mut r.live.state.voice.lines, [])
+            let clip: Option<HeardClip> = if !r.dictation.unread { (try r.live.state.hearing.clips.remove(0)).ok() } else { .None }
+            let ahead: Option<(u64, HeardClip)> = if !r.dictation.unread && clip.is_none() { r.live.state.listen_ahead() } else { .None }
             .Some((now_round, lines, clip, ahead))
         }
         let (now_round, lines, clip, ahead) = work ?? return
@@ -496,10 +497,10 @@ priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
                 good = say_live(mut conn, mut st, set, line) && good
             }
         }
-        if !(good && hear_live_voice_tts(realm, mut conn, mut st)) {
+        if !(good && hear_live_voice_tts(mut conn, mut st)) {
             let unsaid = [p.line.clone() for p in st.pending if !p.heard]
             drop_live(mut conn, mut st)
-            realm.with_mutex { mut r => r.live_voice.state.voice.lost_live(unsaid, std.sys.Clock.now() + LIVE_RETRY_NS) }
+            with_voice { mut r => r.live.state.voice.lost_live(unsaid, std.sys.Clock.now() + LIVE_RETRY_NS) }
         }
         if child.len() == 0 && queue.len() > 0 {
             let line = queue.remove(0) ?? continue
@@ -509,24 +510,24 @@ priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
         if child.len() > 0 {
             let out = std.bytes.Bytes.new()
             let open = try { child[0].read_stdout_within(mut out, 5_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
-            if out.len() > 0 { realm.with_mutex { mut r => r.live_voice.state.voice.add_sound(speaking, std.bytes.Bytes.into_vec(move out)) } }
+            if out.len() > 0 { let sound = std.bytes.Bytes.into_vec(move out); with_voice { mut r => r.live.state.voice.add_sound(speaking, sound) } }
             if !open { drop_builtin(mut child) }
         }
-        if run_listener(realm, site.hex, mut ear, mut listener) { st.moved = std.num.max(st.moved, std.sys.Clock.now()) }
+        if run_listener(site.hex, mut ear, mut listener) { st.moved = std.num.max(st.moved, std.sys.Clock.now()) }
         if clip is .Some(c) {
-            let said: Option<Transcript> = try transcribe_queued(realm, site.hex, c.wav.view_of())
+            let said: Option<Transcript> = try transcribe_queued(site.hex, c.wav.view_of())
             // A trailing "um" says that more is coming, so it stays in.
-            let words: Option<str> = if said is .Some(t) { .Some(if is_unfinished(t.transcript) { t.transcript.clone() } else { clean_words(realm, site.hex, t.transcript) }) } else { .None }
+            let words: Option<str> = if said is .Some(t) { .Some(if is_unfinished(t.transcript) { t.transcript.clone() } else { clean_words(site.hex, t.transcript) }) } else { .None }
             let now_ns = std.sys.Clock.now()
             let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
             st.moved = std.num.max(st.moved, now_ns)
-            realm.with_mutex { mut r =>
-                r.live_voice.state.transcribed(c.id, words, now_ms)
+            with_voice { mut r =>
+                r.live.state.transcribed(c.id, words, now_ms)
             }
         } else if ahead is .Some(early) {
-            let said: Option<Transcript> = try transcribe_queued(realm, site.hex, early.1.wav.view_of())
+            let said: Option<Transcript> = try transcribe_queued(site.hex, early.1.wav.view_of())
             st.moved = std.num.max(st.moved, std.sys.Clock.now())
-            if said is .Some(t) { realm.with_mutex { mut r => r.live_voice.state.heard_so_far(early.0, t.transcript) } }
+            if said is .Some(t) { with_voice { mut r => r.live.state.heard_so_far(early.0, t.transcript) } }
         } else if child.len() == 0 && conn.len() == 0 {
             std.sys.Clock.sleep(std.time.millis(8))
         }

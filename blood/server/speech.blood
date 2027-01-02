@@ -1,0 +1,23 @@
+/// Dictation and the live voice chat, which share what listens.
+/// It is one room with one lock, because these change together. Nothing in a block may ask for another room or for `Realm`.
+namespace nako_server
+
+pub struct SpeechRoom {
+    pub dictation: SpeechDesk,
+    pub live: LiveVoiceDesk,
+}
+
+pub fn SpeechRoom.new() -> SpeechRoom { SpeechRoom { dictation: SpeechDesk.new(), live: LiveVoiceDesk.new() } }
+
+pub shareable service Speech { fn room() -> std.sync.Shared<std.sync.Mutex<SpeechRoom>>; }
+
+pub layer Speech.Of(shared: std.sync.Shared<std.sync.Mutex<SpeechRoom>>): Speech {
+    fn room() -> std.sync.Shared<std.sync.Mutex<SpeechRoom>> { shared.share() }
+}
+
+/// Runs a block with the room to itself.
+pub fn with_voice<T>(block: |mut SpeechRoom| -> T) -> T needs { Speech } {
+    let shared = Speech.room()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex(block)
+}

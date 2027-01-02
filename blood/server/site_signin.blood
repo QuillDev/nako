@@ -67,8 +67,8 @@ priv fn site_path(uri: str) -> str {
     uri.clone()
 }
 
-priv fn answer_site(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { PortalStore, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, Refused, std.os.Errno }
+priv fn answer_site(route: Route, req: http.Request, site: Site) -> http.Response
+    needs { SignInCodes, PortalStore, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, Refused, std.os.Errno }
 {
     let host = req.header("Host") ?? ""
     let linking = route is .SiteLink
@@ -83,7 +83,7 @@ priv fn answer_site(route: Route, req: http.Request, realm: std.sync.Shared<std.
         check_member(.SiteLink, by)?
         let login = site_login(access, by)?
         let code = random_token(32)?
-        realm.with_mutex { mut r => issue_site_code(mut r.signins.sites, code, target, login, challenge, now) }
+        SignInCodes.keep_site_code(code, target, login, challenge, now)
         return go_to("https://$target$CALLBACK$code")
     }
 
@@ -95,10 +95,10 @@ priv fn answer_site(route: Route, req: http.Request, realm: std.sync.Shared<std.
         let code = uri[CALLBACK.len()..].clone()
         if !is_proof(code) || start == "" { fail forbidden() }
         let challenge = b64url(std.crypto.sha256(std.bytes.of_str(start)))
-        realm.with_mutex { mut r => redeem_site_code(mut r.signins.sites, code, host, challenge, now) }
+        SignInCodes.take_site_code(code, host, challenge, now)
     } else {
         let key = nako_gateway.sha256_hex(http.Cookie.get(cookies, SITE_COOKIE) ?? "")
-        realm.with_mutex { mut r => find_site_session(r.signins.sites, key, host, now) }
+        SignInCodes.site_login(key, host, now)
     }
     if saved is .Some(login) {
         let caller = caller_by(Proof { bearer: "", login: login.clone() }, "")?
@@ -112,7 +112,7 @@ priv fn answer_site(route: Route, req: http.Request, realm: std.sync.Shared<std.
             let _ = site_login(access, by)?
             let token = random_token(32)?
             let key = nako_gateway.sha256_hex(token)
-            realm.with_mutex { mut r => open_site_session(mut r.signins.sites, key, host, login, now) }
+            SignInCodes.open_site(key, host, login, now)
             let path = std.text.from_utf8(unb64url(start.split(".").get_cloned(1) ?? "")?) ?? "/"
             return site_redirect("https://$host${site_path(path)}", SITE_COOKIE, token, SITE_SECONDS)
         }

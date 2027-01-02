@@ -15,7 +15,49 @@ priv const LAST_WORDS_NS: u64 = 3_000_000_000
 
 /// `lease` is the home lock's descriptor, or -1. `hears` says Slack and Discord are this server's. `moved` is when new work began going to
 /// the next server, and `left` when that one could take the lock. Both are 0 before.
-pub struct HandoverDesk { pub lease: i32 = -1, pub on: bool = false, look: u64 = 0, named: bool = false, pub hears: bool = false, pub moved: u64 = 0, pub left: u64 = 0, pub busy_at: u64 = 0 }
+priv struct HandoverDesk { lease: i32 = -1, on: bool = false, look: u64 = 0, named: bool = false, hears: bool = false, moved: u64 = 0, left: u64 = 0, busy_at: u64 = 0 }
+
+/// How far this server is in taking over from another one, or handing over to the next.
+pub shareable service Handing {
+    /// `lease` is the home lock's descriptor, or -1. `on` when servers can hand over here.
+    fn start(lease: i32, on: bool);
+    fn state() -> HandoverDesk;
+    /// Whether to look at the other servers now.
+    fn looks(now: u64) -> bool;
+    /// The others were told that this server answers.
+    fn note_named();
+    fn has_lease() -> bool;
+    fn set_lease(lease: i32);
+    /// The home lock, which the next server may take.
+    fn let_go(now: u64) -> i32;
+    fn hears_chats() -> bool;
+    /// Whether Slack and Discord are this server's.
+    fn set_hears(on: bool);
+    /// New work goes to the next server from `now`.
+    fn move_on(now: u64);
+    fn has_moved() -> bool;
+    /// The next server is gone, or this one just took over.
+    fn stay();
+    fn note_busy(now: u64);
+}
+
+pub layer Handing.Memory: Handing {
+    let desk: std.sync.Mutex<HandoverDesk> = std.sync.Mutex.new(HandoverDesk {})
+
+    fn start(lease: i32, on: bool) { desk.with { mut d => d.lease = lease; d.hears = lease >= 0; d.on = on } }
+    fn state() -> HandoverDesk { desk.with { mut d => d.clone() } }
+    fn looks(now: u64) -> bool { desk.with { mut d => let ready = d.on && now >= d.look; if ready { d.look = now + HAND_LOOK_NS }; ready } }
+    fn note_named() { desk.with { mut d => d.named = true } }
+    fn has_lease() -> bool { desk.with { mut d => d.lease >= 0 } }
+    fn set_lease(lease: i32) { desk.with { mut d => d.lease = lease } }
+    fn let_go(now: u64) -> i32 { desk.with { mut d => d.left = now; std.mem.replace(mut d.lease, -1) } }
+    fn hears_chats() -> bool { desk.with { mut d => d.hears } }
+    fn set_hears(on: bool) { desk.with { mut d => d.hears = on } }
+    fn move_on(now: u64) { desk.with { mut d => d.moved = now } }
+    fn has_moved() -> bool { desk.with { mut d => d.moved > 0 } }
+    fn stay() { desk.with { mut d => d.moved = 0; d.left = 0 } }
+    fn note_busy(now: u64) { desk.with { mut d => d.busy_at = now } }
+}
 
 /// `next` says another live server asked for the work, `offered` that Slack and Discord are this server's to take, `passes` that no job or
 /// pass runs here, and `quiet` that nothing more is heard here.
@@ -46,20 +88,20 @@ priv fn send_windows_on(realm: std.sync.Shared<std.sync.Mutex<Realm>>) {
 }
 
 pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, port: u16, local: u16, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.SlackState>>>, slack_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, discord_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, drive_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>): http.Ticker
-    needs { SpareTasks, ModuleRuns, DriveChannel, ReviewRuns, http.Ticker, sql.Db, Gateway, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Handing, SpareTasks, ModuleRuns, DriveChannel, ReviewRuns, http.Ticker, sql.Db, Gateway, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     fn on_tick(now_ms: u64) -> http.TickAction {
         let now = std.sys.Clock.now()
-        let due = realm.with_mutex { mut r => let ready = r.handover.on && now >= r.handover.look; if ready { r.handover.look = now + HAND_LOOK_NS }; ready }
+        let due = Handing.looks(now)
         if due && !nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) {
             let moved = try {
-                let desk = realm.with_mutex { mut r => r.handover.clone() }
+                let desk = Handing.state()
                 if desk.lease < 0 && !desk.named && desk.left == 0 {
                     // This runs only once the server answers, so the proxy can send everything here.
                     serve_here(site.home, port, local)?
                     nako_agent.db.set_kv(WANTED, site.server)?
                     std.sys.Stdio.eprintln("handover: new work comes to this server now")
-                    realm.with_mutex { mut r => r.handover.named = true }
+                    Handing.note_named()
                 }
                 let wanted = nako_agent.db.get_kv(WANTED)? ?? ""
                 let next = wanted != "" && wanted != site.server && other_servers(site.home, site.server).any({ p => p.server == wanted })
@@ -73,19 +115,19 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
                         nako_agent.tools.ToolState.stop(nako_agent.turn.HANDED_OVER)
                         nako_gateway.drain_cron(news)
                         hub.with_mutex { mut h => h.set_renews(false) }
-                        realm.with_mutex { mut r => r.handover.moved = now }
+                        Handing.move_on(now)
                         ModuleRuns.leave(now)
                     }
                     .Give => {
                         nako_gateway.save_place(slack_state, discord_seat)?
                         nako_agent.db.set_kv(LISTENER, wanted)?
-                        realm.with_mutex { mut r => r.handover.hears = false }
+                        Handing.set_hears(false)
                     }
-                    .LetGo => nako_gateway.drop_lease(realm.with_mutex({ mut r => r.handover.left = now; std.mem.replace(mut r.handover.lease, -1) }))
+                    .LetGo => nako_gateway.drop_lease(Handing.let_go(now))
                     .Hear => {
                         nako_gateway.load_place(slack_seat, discord_seat)?
                         nako_agent.db.delete_kv(LISTENER)?
-                        listen_here(realm, hub)
+                        listen_here(hub)
                         std.sys.Stdio.eprintln("handover: this server hears Slack and Discord now")
                     }
                     .Resume => {
@@ -93,15 +135,15 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
                         nako_gateway.load_place(slack_seat, discord_seat)?
                         nako_agent.db.delete_kv(LISTENER)?
                         serve_here(site.home, port, local)?
-                        go_on_here(realm, hub, news)
+                        go_on_here(hub, news)
                     }
                     .Take => {
                         let got = try { nako_gateway.HomeLease.into_raw(nako_gateway.hold_home(site.home, true)?) } catch { nako_gateway.HomeTaken { .. } => -1, err => fail err }
                         if got >= 0 {
-                            realm.with_mutex { mut r => r.handover.lease = got }
+                            Handing.set_lease(got)
                             if !desk.hears { nako_gateway.load_place(slack_seat, discord_seat)?; nako_agent.db.delete_kv(LISTENER)? }
                             serve_here(site.home, port, local)?
-                            go_on_here(realm, hub, news)
+                            go_on_here(hub, news)
                             std.sys.Stdio.eprintln("handover: this server does the home's work now")
                         }
                     }
@@ -111,26 +153,26 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
             if !moved { std.sys.Stdio.eprintln("handover: a step failed and is tried again") }
         }
         let action = http.Ticker.on_tick(now_ms)
-        let (moved, left) = realm.with_mutex { mut r => (r.handover.moved, r.handover.left) }
-        if moved == 0 || now < moved + 1_000_000_000 { return action }
+        let desk = Handing.state()
+        if desk.moved == 0 || now < desk.moved + 1_000_000_000 { return action }
         send_windows_on(realm)
-        if left == 0 { return action }
-        if Gateway.busy().len() > 0 || realm.with_mutex({ mut r => r.hub.spoken.len() > 0 }) { realm.with_mutex { mut r => r.handover.busy_at = now } }
-        let done = now >= left + LINGER_NS && now >= realm.with_mutex({ mut r => r.handover.busy_at }) + LAST_WORDS_NS && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat) && nako_gateway.turns_idle(drive_turns)
+        if desk.left == 0 { return action }
+        if Gateway.busy().len() > 0 || realm.with_mutex({ mut r => r.hub.spoken.len() > 0 }) { Handing.note_busy(now) }
+        let done = now >= desk.left + LINGER_NS && now >= Handing.state().busy_at + LAST_WORDS_NS && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat) && nako_gateway.turns_idle(drive_turns)
         if done { std.sys.Stdio.eprintln("handover: done here, stopping"); http.TickAction.Stop } else { action }
     }
 }
 
 /// Slack, Discord, answers and login renewals are this server's from now on.
-priv fn listen_here(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { nako_agent.tools.ToolState } {
+priv fn listen_here(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { Handing, nako_agent.tools.ToolState } {
     nako_agent.tools.ToolState.go_on(nako_agent.turn.HANDED_OVER)
     hub.with_mutex { mut h => h.set_renews(true) }
-    realm.with_mutex { mut r => r.handover.hears = true }
+    Handing.set_hears(true)
 }
 
-priv fn go_on_here(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>) needs { nako_agent.tools.ToolState } {
+priv fn go_on_here(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>) needs { Handing, nako_agent.tools.ToolState } {
     nako_agent.tools.ToolState.go_on(nako_agent.turn.EASING)
     nako_gateway.undrain_cron(news)
-    listen_here(realm, hub)
-    realm.with_mutex { mut r => r.handover.moved = 0; r.handover.left = 0 }
+    listen_here(hub)
+    Handing.stay()
 }

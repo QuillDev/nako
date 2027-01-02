@@ -227,18 +227,31 @@ priv fn scan_thread(site: Site, id: str, move s: Scan) -> Scan needs { sql.Db } 
     scan
 }
 
+/// What a chat's messages mention, as far as they were read, by thread.
+pub shareable service Scans {
+    fn keep(thread: str, one: Scan);
+    fn take(thread: str) -> Option<Scan>;
+}
+
+pub layer Scans.Memory: Scans {
+    let kept: std.sync.Mutex<Map<str, Scan>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(thread: str, one: Scan) { kept.with { mut m => m.insert(thread.clone(), one.clone()) } }
+    fn take(thread: str) -> Option<Scan> { kept.with { mut m => m.shift_remove(thread) } }
+}
+
 /// What a chat's threads mention, back through its handoffs.
-priv fn scan_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, id: str) -> Scan needs { sql.Db } fails { sql.Error } {
+priv fn scan_chat(site: Site, id: str) -> Scan needs { Scans, sql.Db } fails { sql.Error } {
     let all = Scan {}
     for thread in handoff_chain(id)? {
-        let held = realm.with_mutex { mut r => r.scans.remove(thread) } ?? Scan {}
+        let held = Scans.take(thread) ?? Scan {}
         let part = scan_thread(site, thread, move held)?
         if all.parent.is_none() { all.parent = part.parent.clone() }
         for pull in part.prs { add_pull(mut all, pull) }
         for link in part.previews { add_preview(mut all, link) }
         for path in part.paths { add_path(mut all, path) }
         all.branches.append_cloned(part.branches)
-        realm.with_mutex { mut r => r.scans.insert(thread.clone(), part.clone()) }
+        Scans.keep(thread, part)
     }
     keep_last(mut all.paths)
     keep_last(mut all.branches)
@@ -445,9 +458,9 @@ pub fn brief_thread(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, r
 
 /// Everything the overview shows about one thread.
 pub fn inspect_thread(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, row: nako_agent.db.Session, note: Option<ThreadNote>) -> GroupThread
-    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error }
+    needs { Scans, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error }
 {
-    let scan = scan_chat(realm, site, row.id)?
+    let scan = scan_chat(site, row.id)?
     let tail = read_tail(row.id)?
     let where_it_is = standing(realm, row, note)
     let (status, reason) = classify(site.rules.waiting, where_it_is, tail, nako_agent.db.now())
@@ -476,7 +489,7 @@ priv fn status_rank(status: str) -> u64 {
 
 /// A group's threads, the ones that need someone first.
 pub fn group_threads(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, group: str) -> Vec<GroupThread>
-    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error }
+    needs { Scans, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error }
 {
     let chats = group_members(group)?
     if chats.len() == 0 { return [] }

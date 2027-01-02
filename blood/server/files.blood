@@ -111,39 +111,58 @@ priv fn named_paths(rules: MediaRules, role: str, text: str) -> Vec<str> {
     out
 }
 
-/// Remembers which messages of a page showed files, so those open for a while from links that name another row, as in the TypeScript.
-pub fn note_files(realm: std.sync.Shared<std.sync.Mutex<Realm>>, rules: MediaRules, session: str, entries: Vec<nako_agent.transcript.Entry>) needs { std.sys.Clock } {
-    let found: Vec<(str, i64)> = []
-    for m in entries { for path in named_paths(rules, m.role, m.text.clone() ?? "") { found.push((path.clone(), m.row_id)) } }
-    if found.len() == 0 { return }
-    let now = std.sys.Clock.now()
-    realm.with_mutex { mut r =>
-        r.shown_files.retain { f => f.until >= now && !(f.session == session && found.any({ n => n.0 == f.path })) }
-        for (path, row) in found { r.shown_files.push(ShownFile { session: session.clone(), path: path.clone(), row, until: now + SHOWN_NS }) }
-        while r.shown_files.len() > MAX_SHOWN { let _ = try r.shown_files.remove(0) }
+priv struct FileLog { all: Vec<ShownFile> = [] }
+
+/// Files the owner's chats showed lately, oldest first.
+pub shareable service ShownFiles {
+    fn note(session: str, found: Vec<(str, i64)>, now: u64);
+    /// The message that showed it.
+    fn row(session: str, path: str, now: u64) -> Option<i64>;
+}
+
+pub layer ShownFiles.Memory: ShownFiles {
+    let desk: std.sync.Mutex<FileLog> = std.sync.Mutex.new(FileLog {})
+
+    fn note(session: str, found: Vec<(str, i64)>, now: u64) {
+        desk.with { mut d =>
+            d.all.retain { f => f.until >= now && !(f.session == session && found.any({ n => n.0 == f.path })) }
+            for (path, row) in found { d.all.push(ShownFile { session: session.clone(), path: path.clone(), row, until: now + SHOWN_NS }) }
+            while d.all.len() > MAX_SHOWN { let _ = try d.all.remove(0) }
+        }
+    }
+    fn row(session: str, path: str, now: u64) -> Option<i64> {
+        desk.with { mut d =>
+            let at: Option<i64> = .None
+            for f in d.all { if f.session == session && f.path == path && f.until >= now { at = .Some(f.row) } }
+            at
+        }
     }
 }
 
+/// Remembers which messages of a page showed files, so those open for a while from links that name another row, as in the TypeScript.
+pub fn note_files(rules: MediaRules, session: str, entries: Vec<nako_agent.transcript.Entry>) needs { ShownFiles, std.sys.Clock } {
+    let found: Vec<(str, i64)> = []
+    for m in entries { for path in named_paths(rules, m.role, m.text.clone() ?? "") { found.push((path.clone(), m.row_id)) } }
+    if found.len() == 0 { return }
+    ShownFiles.note(session, found, std.sys.Clock.now())
+}
+
 /// Whether a message that showed the file lately, or the page asked for, shows it now. Reads two pages at most.
-priv fn chat_shows(session: str, path: str, before: Option<i64>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> bool
-    needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused }
+priv fn chat_shows(session: str, path: str, before: Option<i64>, site: Site) -> bool
+    needs { ShownFiles, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused }
 {
     let row = owner_session(session)? ?? fail refuse("No such chat")
     if row.source == "tool" { fail refuse("No such chat") }
     let live = nako_agent.db.live_session(session)? ?? row.clone()
     if live.id != session { return false }
     let now = std.sys.Clock.now()
-    let lately: Option<i64> = realm.with_mutex { mut r =>
-        let at: Option<i64> = .None
-        for f in r.shown_files { if f.session == session && f.path == path && f.until >= now { at = .Some(f.row) } }
-        at
-    }
+    let lately = ShownFiles.row(session, path, now)
     if lately is .Some(at) {
         let page = nako_agent.transcript.read_page(live, .Some(at + 1), .None)?
         if page_shows(live, page, path, site)? { return true }
     }
     let page = nako_agent.transcript.read_page(live, before, .None)?
-    note_files(realm, site.media, session, page.messages)
+    note_files(site.media, session, page.messages)
     page_shows(live, page, path, site)?
 }
 
@@ -254,20 +273,20 @@ priv fn headers_for(name: str, kind: str, download: bool, thumbnail: bool) -> Ve
     ]
 }
 
-priv fn send_file(req: http.Request, request_id: u64, path: str, name: str, download: bool, thumbnail: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Outcome
-    needs { std.sys.Fs } fails { Refused }
+priv fn send_file(req: http.Request, request_id: u64, path: str, name: str, download: bool, thumbnail: bool) -> http.Outcome
+    needs { Downloads, std.sys.Fs } fails { Refused }
 {
     let kind = guess_type(name) ?? "application/octet-stream"
     // The other previews went to a worker.
     if thumbnail && kind != "text/html" { fail no_file() }
     let shown = if kind == "text/html" { "text/html; charset=utf-8" } else { kind.clone() }
     let most: Option<u64> = if thumbnail { .Some(8_388_608) } else if download || is_film(kind) { .None } else { .Some(MAX_PREVIEW) }
-    send_path(req, request_id, path, shown, headers_for(name, kind, download, thumbnail), most, realm)?
+    send_path(req, request_id, path, shown, headers_for(name, kind, download, thumbnail), most)?
 }
 
 /// Sends a file, or the part asked for. `most` is the largest file allowed.
-pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, given: Vec<(str, str)>, most: Option<u64>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Outcome
-    needs { std.sys.Fs } fails { Refused }
+pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, given: Vec<(str, str)>, most: Option<u64>) -> http.Outcome
+    needs { Downloads, std.sys.Fs } fails { Refused }
 {
     let headers = given.clone()
     let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail no_file()
@@ -296,7 +315,7 @@ pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, give
         } catch { _ => fail no_file() }
         if req.method() is .Head { return .Pull { head } }
         keep = true
-        realm.with_mutex { mut r => r.sending.insert(request_id, Sending { raw, at: plan.from, end: plan.to }) }
+        Downloads.keep(request_id, Sending { raw, at: plan.from, end: plan.to })
         return .Pull { head }
     }
     let body = std.bytes.Bytes.new()
@@ -321,38 +340,66 @@ priv fn read_raw(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool
     (std.sys.Fs.read_at(fd, at, len, mut into) ?? 0) == len
 }
 
+/// Large files on their way out, by request.
+pub shareable service Downloads {
+    fn keep(request: u64, one: Sending);
+    fn find(request: u64) -> Option<Sending>;
+    fn take(request: u64) -> Option<Sending>;
+}
+
+pub layer Downloads.Memory: Downloads {
+    let kept: std.sync.Mutex<Map<u64, Sending>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(request: u64, one: Sending) { kept.with { mut m => m.insert(request, one.clone()) } }
+    fn find(request: u64) -> Option<Sending> { kept.with { mut m => m.lookup(request) } }
+    fn take(request: u64) -> Option<Sending> { kept.with { mut m => m.shift_remove(request) } }
+}
+
 /// The next piece of a large download.
-pub fn send_more(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
-    let found: Option<Sending> = realm.with_mutex { mut r => r.sending.lookup(request_id) }
-    let s = found ?? return .Abort
+pub fn send_more(request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { Downloads, std.sys.Fs } {
+    let s = Downloads.find(request_id) ?? return .Abort
     let n = std.num.min(CHUNK, s.end - s.at)
     if !read_raw(s.raw, s.at, n, mut out) { return .Abort }
     s.at += n
     if s.at == s.end { return .Done }
-    realm.with_mutex { mut r => r.sending.insert(request_id, s.clone()) }
+    Downloads.keep(request_id, s)
     .More
 }
 
-pub fn stop_sending(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request_id: u64) needs { std.sys.Fs } {
-    let found: Option<Sending> = realm.with_mutex { mut r => r.sending.shift_remove(request_id) }
-    if found is .Some(s) { std.sys.Fs.close_quiet(std.os.from_raw(s.raw)) }
+pub fn stop_sending(request_id: u64) needs { Downloads, std.sys.Fs } {
+    if Downloads.take(request_id) is .Some(s) { std.sys.Fs.close_quiet(std.os.from_raw(s.raw)) }
+}
+
+/// Who asked, by request, for what is answered later. Without an entry nothing is sent.
+pub shareable service Askers {
+    fn keep(request: u64, account: str);
+    fn find(request: u64) -> Option<str>;
+    fn take(request: u64) -> Option<str>;
+}
+
+pub layer Askers.Memory: Askers {
+    let kept: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(request: u64, account: str) { kept.with { mut m => m.insert(request, account.clone()) } }
+    fn find(request: u64) -> Option<str> { kept.with { mut m => m.lookup(request) } }
+    fn take(request: u64) -> Option<str> { kept.with { mut m => m.shift_remove(request) } }
 }
 
 /// Where the asked file is, once its chat is known to show it.
-priv fn shown_path(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+priv fn shown_path(req: http.Request, site: Site) -> str needs { ShownFiles, sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
     let session = query_value(req, "session") ?? ""
     let raw = query_value(req, "path") ?? ""
     if !is_session_id(session) { fail no_file() }
     if !Gateway.online() { fail offline() }
     if !raw.starts_with("/") && !raw.starts_with("~/") { fail no_file() }
     let before: Option<i64> = match query_value(req, "row") { .Some(row) => .Some(std.num.min(position(row)?, 9_007_199_254_740_990) + 1), .None => .None }
-    if !chat_shows(session, raw, before, realm, site)? { fail no_file() }
+    if !chat_shows(session, raw, before, site)? { fail no_file() }
     if raw.starts_with("~/") { std.path.join(site.user_home, raw[2..].clone()) } else { raw.clone() }
 }
 
 /// The file a request is about, once the person asking may have it.
-pub fn asked_path(req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
-    if account == "default" { shown_path(req, realm, site)? } else { member_path(req, account, site)? }
+pub fn asked_path(req: http.Request, account: str, site: Site) -> str needs { ShownFiles, sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    if account == "default" { shown_path(req, site)? } else { member_path(req, account, site)? }
 }
 
 pub fn is_team_export(path: str) -> bool {
@@ -415,13 +462,13 @@ priv fn export_reply(path: str, name: str) -> http.Response needs { std.sys.Fs, 
         .with_header("Cache-Control", "private, no-store")
 }
 
-pub fn file_reply(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { std.sys.Clock, sql.Db, Gateway, std.sys.Fs, std.os.Libc } fails { sql.Error, Refused }
+pub fn file_reply(req: http.Request, request_id: u64, site: Site) -> http.Outcome
+    needs { ShownFiles, Downloads, Askers, std.sys.Clock, sql.Db, Gateway, std.sys.Fs, std.os.Libc } fails { sql.Error, Refused }
 {
-    let account = realm.with_mutex({ mut r => r.askers.remove(request_id) }) ?? fail no_file()
-    let path = asked_path(req, account, realm, site)?
+    let account = Askers.take(request_id) ?? fail no_file()
+    let path = asked_path(req, account, site)?
     let raw = query_value(req, "path") ?? ""
     if account != "default" && is_team_export(raw) { return .Reply(export_reply(path, shown_name(raw))?) }
     let download = query_value(req, "download") == .Some("1")
-    send_file(req, request_id, path, shown_name(raw), download, !download && query_value(req, "thumbnail") == .Some("1"), realm)?
+    send_file(req, request_id, path, shown_name(raw), download, !download && query_value(req, "thumbnail") == .Some("1"))?
 }

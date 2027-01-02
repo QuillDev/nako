@@ -43,7 +43,7 @@ priv fn desk_call() -> DiveLease {
 
 test "dive's words get a turn of their own with few tools, and her tools stop with the call" {
     provide { std.sys.Random.Fixed } {
-        let r = Realm.new()
+        let r = ScreenRoom.new()
         let lease = dive_lease("a", "default")
         let _ = r.dives.command(lease, "direct", .Some("open settings"), .None, false, "now", 0)
         let first = next_dive_sends(r.dives)
@@ -76,7 +76,7 @@ test "a takeover dive asked for keeps the owner's tools in a fresh thread only w
     provide { std.sys.Random.Fixed } {
         for said in ["tidy up", "the blue one", ""] {
             let lease = desk_call()
-            let r = Realm.new()
+            let r = ScreenRoom.new()
             let _ = r.dives.command(lease, "direct", .Some("tidy up"), .None, false, "now", 0)
             dive_says(mut r, "nako_agent handoff")
             let k = r.dives.sessions[0].takeover.clone() ?? fail refuse("no handoff")
@@ -97,7 +97,7 @@ test "a takeover dive asked for keeps the owner's tools in a fresh thread only w
 test "in a call nako leads, a turn dive's words started can't take the desktop, and the owner's turn can" {
     provide { std.sys.Random.Fixed } {
         let lease = desk_call()
-        let r = Realm.new()
+        let r = ScreenRoom.new()
         let _ = r.dives.command(lease, "nako", .Some("tidy up"), .None, false, "now", 0)
         dive_says(mut r, "nako_agent ask may I?")
         let ask = DiveToolAsk { id: "take", name: "skydive_control", args: std.json.Value.Null, chat: lease.chat(), session: "s", limited: true }

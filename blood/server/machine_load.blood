@@ -45,15 +45,31 @@ priv fn read_memory() -> Option<MemoryLoad> needs { std.sys.Fs } {
     .Some(MemoryLoad { used: total - free, total, percent: if total > 0.0 { nearest(100.0 * (total - free) / total) } else { 0.0 } })
 }
 
-pub fn machine_load_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+priv struct CpuWindow { all: Vec<CpuSample> = [] }
+
+/// The processor times read lately.
+pub shareable service CpuTimes {
+    /// Answers the oldest one still in the window.
+    fn add(now: CpuSample) -> CpuSample;
+}
+
+pub layer CpuTimes.Memory: CpuTimes {
+    let desk: std.sync.Mutex<CpuWindow> = std.sync.Mutex.new(CpuWindow {})
+
+    fn add(now: CpuSample) -> CpuSample {
+        desk.with { mut d =>
+            d.all.push(now.clone())
+            while d.all.len() > 2 && d.all[1].at <= now.at - LOAD_WINDOW { let _ = (try d.all.remove(0)).ok() }
+            d.all[0].clone()
+        }
+    }
+}
+
+pub fn machine_load_reply() -> http.Response needs { CpuTimes, std.sys.Fs, std.sys.Clock } fails { Refused } {
     let missing = Refused { status: 404, message: "machine load isn't available here" }
     let now = sample_cpu() ?? fail missing
     let memory = read_memory() ?? fail Refused { status: 404, message: "machine load isn't available here" }
-    let first = realm.with_mutex { mut r =>
-        r.cpu.push(now.clone())
-        while r.cpu.len() > 2 && r.cpu[1].at <= now.at - LOAD_WINDOW { let _ = (try r.cpu.remove(0)).ok() }
-        r.cpu[0].clone()
-    }
+    let first = CpuTimes.add(now)
     let spent = now.total - first.total
     json_reply(MachineLoad { memory, cpu: CpuLoad { percent: if spent > 0.0 { .Some(nearest(100.0 * (now.busy - first.busy) / spent)) } else { .None } }, warn_at: 75 })
 }

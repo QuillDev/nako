@@ -37,9 +37,9 @@ pub fn MachineDesk.is_given(d: MachineDesk, id: str) -> bool {
 }
 
 /// What lets a message into a private desktop chat, or none for any other chat. `direct` when a signed-in person sent it themselves.
-pub fn desktop_seat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, chat: str, text: str, files: bool, direct: bool) -> Option<MachineSeat> needs { std.sys.Clock } fails { Refused } {
+pub fn desktop_seat(session: str, chat: str, text: str, files: bool, direct: bool) -> Option<MachineSeat> needs { Screens, std.sys.Clock } fails { Refused } {
     let now = std.sys.Clock.now()
-    let result = realm.with_mutex { mut r => try r.machines.seat(session, chat, text, files, direct, now) }
+    let result = with_screens { mut r => try r.machines.seat(session, chat, text, files, direct, now) }
     match result { .Ok(seat) => seat.clone(), .Err(e) => fail e.clone() }
 }
 
@@ -77,12 +77,12 @@ priv fn action_result(r: ActionResult) -> std.json.Value {
 priv enum ActionStep { Waiting, Gone, Done { result: std.json.Value } }
 
 /// Runs on a worker. Leaves the action for the computer's next poll and waits for its result.
-pub fn use_machine(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+pub fn use_machine(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { Screens, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     let shell = name == "machine_terminal"
     let action = if shell { nako_gateway.json_object(["kind", "command"], [nako_gateway.json_str("terminal"), nako_gateway.json_get(args, "command")]) } else { nako_gateway.json_get(args, "action") }
     let id = new_uuid() ?? return nako_agent.tools.error(TOOL_GONE)
     let start = std.sys.Clock.now()
-    let (machine, why) = realm.with_mutex { mut r =>
+    let (machine, why) = with_screens { mut r =>
         let at = r.machines.given_to(ctx.session, ctx.chat_id, start) ?? return ("", TOOL_GONE.clone())
         let p = r.machines.live.lookup(at) ?? return ("", TOOL_GONE.clone())
         let g = p.grant.clone() ?? return ("", TOOL_GONE.clone())
@@ -98,7 +98,7 @@ pub fn use_machine(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, arg
         let now = std.sys.Clock.now()
         // Whatever she was doing may be half done, so the computer isn't hers any more.
         let over = nako_agent.tools.call_over(ctx) || now >= start + ACTION_NS
-        let step: ActionStep = realm.with_mutex { mut r =>
+        let step: ActionStep = with_screens { mut r =>
             let p = r.machines.live.lookup(machine) ?? return ActionStep.Gone
             let g = p.grant.clone() ?? return ActionStep.Gone
             let a = g.action.clone() ?? return ActionStep.Gone
@@ -120,12 +120,12 @@ pub fn use_machine(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, arg
 // Her chat
 
 /// Runs on a worker. The chat and its turn belong to the database thread, which answers within a tick.
-priv fn ask_nako(ticket: str, lease: str, text: str, cancel: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { Closing, std.sys.Clock, std.sys.Random } fails { Refused } {
+priv fn ask_nako(ticket: str, lease: str, text: str, cancel: bool) -> std.json.Value needs { Screens, Closing, std.sys.Clock, std.sys.Random } fails { Refused } {
     let id = new_uuid() ?? fail Refused { status: 500, message: "" }
-    realm.with_mutex { mut r => r.machines.asks.push(NakoAsk { id: id.clone(), ticket: ticket.clone(), lease: lease.clone(), text: text.clone(), cancel }) }
-    defer realm.with_mutex { mut r => r.machines.asks.retain { a => a.id != id } }
+    with_screens { mut r => r.machines.asks.push(NakoAsk { id: id.clone(), ticket: ticket.clone(), lease: lease.clone(), text: text.clone(), cancel }) }
+    defer with_screens { mut r => r.machines.asks.retain { a => a.id != id } }
     while !Closing.has_begun() {
-        let said: Option<NakoAnswer> = realm.with_mutex { mut r => for a in r.machines.asks { if a.id == id { return a.answer.clone() } }; .None }
+        let said: Option<NakoAnswer> = with_screens { mut r => for a in r.machines.asks { if a.id == id { return a.answer.clone() } }; .None }
         if said is .Some(a) { if a.status != 200 { fail Refused { status: a.status, message: a.message.clone() } }; return a.shown.clone() }
         std.sys.Clock.sleep(std.time.millis(5))
     }
@@ -133,17 +133,17 @@ priv fn ask_nako(ticket: str, lease: str, text: str, cancel: bool, realm: std.sy
 }
 
 /// Ends turns whose computer was taken back, then answers viewers. On the database thread, before any turn goes on.
-priv fn serve_nako(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    for (account, session, chat) in realm.with_mutex({ mut r => std.mem.replace(mut r.machines.cancels, []) }) {
+priv fn serve_nako(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Screens, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for (account, session, chat) in with_screens({ mut r => std.mem.replace(mut r.machines.cancels, []) }) {
         let done: Option<()> = try stop_nako(account, session, chat)
         if done is .None { std.sys.Stdio.eprintln("portal: a turn on a shared computer couldn't be stopped") }
     }
-    for ask in realm.with_mutex({ mut r => [a.clone() for a in r.machines.asks if a.answer.is_none()] }) {
+    for ask in with_screens({ mut r => [a.clone() for a in r.machines.asks if a.answer.is_none()] }) {
         let said = try { NakoAnswer { shown: answer_nako(realm, ask)? } } catch {
             Refused { status, message } => NakoAnswer { status, message },
             _ => NakoAnswer { status: 500, message: "The database failed" },
         }
-        realm.with_mutex { mut r => for a in mut r.machines.asks { if a.id == ask.id { a.answer = .Some(said.clone()) } } }
+        with_screens { mut r => for a in mut r.machines.asks { if a.id == ask.id { a.answer = .Some(said.clone()) } } }
     }
 }
 
@@ -168,20 +168,20 @@ pub fn MachineDesk.held(mut d: MachineDesk, v: MachineViewer, lease: str, take: 
 }
 
 priv fn answer_nako(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: NakoAsk) -> std.json.Value
-    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let now = std.sys.Clock.now()
-    let found: Option<MachineViewer> = realm.with_mutex { mut r => for v in r.machines.viewers { if v.ticket == ask.ticket { return .Some(v.clone()) } }; .None }
+    let found: Option<MachineViewer> = with_screens { mut r => for v in r.machines.viewers { if v.ticket == ask.ticket { return .Some(v.clone()) } }; .None }
     let v = found ?? fail disconnected()
     if is_lapsed(v, now) || !view_allowed(v) { fail disconnected() }
-    let g = realm.with_mutex({ mut r => r.machines.held(v, ask.lease, ask.text != "", now) }) ?? fail refuse(NOT_SHARED)
+    let g = with_screens({ mut r => r.machines.held(v, ask.lease, ask.text != "", now) }) ?? fail refuse(NOT_SHARED)
     if ask.text != "" {
         if g.session == "" {
             g.chat = "machine-${new_uuid()?}"
             let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(g.chat.clone()), user_id: typed_by(v.account).id, account_id: v.account.clone(), title: .Some("Private desktop") })?
             g.session = row.id.clone()
             g.skip = true
-            let kept = realm.with_mutex { mut r =>
+            let kept = with_screens { mut r =>
                 // A worker may have taken the computer back meanwhile.
                 if r.machines.held(v, ask.lease, false, now).is_none() { return false }
                 let _ = r.machines.live.modify(v.machine) { mut p => p.grant = .Some(g.clone()) }

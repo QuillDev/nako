@@ -20,14 +20,14 @@ pub fn make_mic(folder: str) needs { Closing, std.sys.Fs, std.sys.Process, std.s
 pub fn close_mic(move pipe: Vec<std.os.Fd>) needs { std.sys.Fs } { Vec.drain_with(move pipe, { move fd => std.sys.Fs.close_quiet(move fd) }) }
 
 /// Writes what the program should have heard by now, silence included. False when it stopped listening. Nothing without a `path`.
-pub fn feed_mic(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, path: str, mut pipe: Vec<std.os.Fd>, mut next: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+pub fn feed_mic(lease: str, path: str, mut pipe: Vec<std.os.Fd>, mut next: u64) -> bool needs { Screens, std.os.Libc, std.sys.Fs, std.sys.Clock } {
     if path == "" { return true }
     let now = std.sys.Clock.now()
     // Far behind, what was missed is left out.
     if now > next + 5 * MIC_NS { next = now }
     while now >= next {
         next += MIC_NS
-        let frame: Vec<u8> = realm.with_mutex { mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].mic_frame(), .None => [] } }
+        let frame: Vec<u8> = with_screens { mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].mic_frame(), .None => [] } }
         if frame.len() == 0 { return true }
         // It can't be opened before the program listens, and nothing is kept for it until then.
         if pipe.len() == 0 { if (try std.os.open(path, std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)).ok() is .Some(fd) { pipe.push_linear(move fd) } else { continue } }
@@ -106,7 +106,7 @@ pub fn say_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettin
 }
 
 /// Hears what came within a moment. False when the voice failed.
-priv fn hear_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn hear_live(lease: str, mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool needs { Screens, tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if conn.len() == 0 { return true }
     let quiet = false
     let looked = false
@@ -123,7 +123,7 @@ priv fn hear_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, mut
                     st.pending[0].heard = true
                     let round = st.pending[0].line.round
                     let pcm = std.enc.base64_decode_vec(sound, .Standard) ?? return false
-                    add_voice(realm, lease, round, pcm)
+                    add_voice(lease, round, pcm)
                 }
                 if nako_gateway.json_flag(v, "is_final_audio_for_turn") && st.pending.len() > 0 { let _ = (try st.pending.remove(0)).ok() }
                 st.moved = now
@@ -143,8 +143,8 @@ priv fn hear_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, mut
     true
 }
 
-priv fn add_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, round: u64, sound: Vec<u8>) {
-    realm.with_mutex { mut r =>
+priv fn add_voice(lease: str, round: u64, sound: Vec<u8>) needs { Screens } {
+    with_screens { mut r =>
         let i = r.dives.at(lease) ?? return
         if std.mem.replace(mut r.dives.sessions[i].voice, Option<DiveVoice>.None) is .Some(v) { v.add_sound(round, sound); r.dives.sessions[i].voice = .Some(v) }
     }
@@ -178,21 +178,21 @@ pub fn drop_builtin(mut child: Vec<std.sys.IoChild>) needs { std.sys.Process } {
 // Both
 
 /// Looks after a call's sound until the call ends or `over`. Transcribing holds up her voice, but she is quiet while the owner talks.
-pub fn keep_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)
-    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub fn keep_sound(lease: str, site: Site, over: std.tasks.CancelToken)
+    needs { Speech, Screens, Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    carry_sound(realm, lease, site, over)
+    carry_sound(lease, site, over)
 }
 
-priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)
-    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+priv fn carry_sound(lease: str, site: Site, over: std.tasks.CancelToken)
+    needs { Speech, Screens, Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    let (speaks, hears) = realm.with_mutex { mut r =>
+    let (speaks, hears) = with_screens { mut r =>
         let i = r.dives.at(lease) ?? return (false, false)
         let hears = r.dives.sessions[i].hearing.is_some()
-        if hears { r.speech.unread = true }
         (r.dives.sessions[i].voice.is_some(), hears)
     }
+    if hears { with_voice { mut r => r.dictation.unread = true } }
     if !speaks && !hears { return }
     let live: Option<LiveSettings> = if speaks { live_settings(site) } else { .None }
     let conn: Vec<nako_tls.Link> = Vec.new_linear()
@@ -205,17 +205,18 @@ priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, s
     let round: u64 = 0
     if live is .Some(set) {
         let good = open_live(mut conn, mut st, set)
-        set_live(realm, lease, [], if good { 0 } else { std.sys.Clock.now() + LIVE_RETRY_NS })
+        set_live(lease, [], if good { 0 } else { std.sys.Clock.now() + LIVE_RETRY_NS })
     }
     while !over.is_cancelled() && !Closing.has_begun() {
-        let work: Option<(u64, Vec<VoiceLine>, Option<HeardClip>)> = realm.with_mutex { mut r =>
+        let unread = with_voice { mut r => r.dictation.unread }
+        let work: Option<(u64, Vec<VoiceLine>, Option<HeardClip>)> = with_screens { mut r =>
             let i = r.dives.at(lease) ?? return .None
             if !r.dives.sessions[i].is_live() { return .None }
             let now_round = round
             let lines: Vec<VoiceLine> = []
             if std.mem.replace(mut r.dives.sessions[i].voice, Option<DiveVoice>.None) is .Some(v) { now_round = v.round; lines = std.mem.replace(mut v.lines, []); r.dives.sessions[i].voice = .Some(v) }
             let clip: Option<HeardClip> = .None
-            if !r.speech.unread && std.mem.replace(mut r.dives.sessions[i].hearing, Option<DiveHearing>.None) is .Some(h) { clip = (try h.clips.remove(0)).ok(); r.dives.sessions[i].hearing = .Some(h) }
+            if !unread && std.mem.replace(mut r.dives.sessions[i].hearing, Option<DiveHearing>.None) is .Some(h) { clip = (try h.clips.remove(0)).ok(); r.dives.sessions[i].hearing = .Some(h) }
             .Some((now_round, lines, clip))
         }
         let (now_round, lines, clip) = work ?? return
@@ -234,10 +235,10 @@ priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, s
                 good = say_live(mut conn, mut st, set, line) && good
             }
         }
-        if !(good && hear_live(realm, lease, mut conn, mut st)) {
+        if !(good && hear_live(lease, mut conn, mut st)) {
             let unsaid = [p.line.clone() for p in st.pending if !p.heard]
             drop_live(mut conn, mut st)
-            set_live(realm, lease, unsaid, std.sys.Clock.now() + LIVE_RETRY_NS)
+            set_live(lease, unsaid, std.sys.Clock.now() + LIVE_RETRY_NS)
         }
         if child.len() == 0 && queue.len() > 0 {
             let line = queue.remove(0) ?? continue
@@ -247,15 +248,15 @@ priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, s
         if child.len() > 0 {
             let out = std.bytes.Bytes.new()
             let open = try { child[0].read_stdout_within(mut out, 5_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
-            if out.len() > 0 { add_voice(realm, lease, speaking, std.bytes.Bytes.into_vec(move out)) }
+            if out.len() > 0 { add_voice(lease, speaking, std.bytes.Bytes.into_vec(move out)) }
             if !open { drop_builtin(mut child) }
         }
         if clip is .Some(c) {
-            let said: Option<Transcript> = try transcribe_queued(realm, site.hex, c.wav.view_of())
+            let said: Option<Transcript> = try transcribe_queued(site.hex, c.wav.view_of())
             let now = std.sys.Clock.now()
             // Her voice had to wait for this.
             st.moved = std.num.max(st.moved, now)
-            realm.with_mutex { mut r =>
+            with_screens { mut r =>
                 let i = r.dives.at(lease) ?? return
                 if std.mem.replace(mut r.dives.sessions[i].hearing, Option<DiveHearing>.None) is .Some(h) { h.transcribed(c.id, match said { .Some(t) => .Some(t.transcript.clone()), .None => .None }); r.dives.sessions[i].hearing = .Some(h) }
                 if said.is_none() && r.dives.sessions[i].relay { r.dives.sessions[i].call.note("owner_unheard", .Some(js_text("Couldn’t transcribe. Check dictation in Settings → Models."))) }
@@ -267,8 +268,8 @@ priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, s
 }
 
 /// Uses the live voice again from `until` on. `unsaid` is said by the built-in one.
-priv fn set_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, unsaid: Vec<VoiceLine>, until: u64) {
-    realm.with_mutex { mut r =>
+priv fn set_live(lease: str, unsaid: Vec<VoiceLine>, until: u64) needs { Screens } {
+    with_screens { mut r =>
         let i = r.dives.at(lease) ?? return
         if std.mem.replace(mut r.dives.sessions[i].voice, Option<DiveVoice>.None) is .Some(v) {
             if until == 0 { v.live_from = 0 } else { v.lost_live(unsaid, until) }

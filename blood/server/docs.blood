@@ -278,7 +278,7 @@ priv fn deck_name(name: str) -> str {
 
 priv fn trimmed_query(req: http.Request, key: str) -> str { nako_agent.text.trim(query_value(req, key) ?? "") }
 
-priv fn asset_reply(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, store: str) -> http.Outcome needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+priv fn asset_reply(req: http.Request, request_id: u64, store: str) -> http.Outcome needs { Downloads, nako_sqlite.C, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
     let id = trimmed_query(req, "id")
     let name = trimmed_query(req, "name")
     if id == "" || nako_agent.text.units(id) > 500 || name.len() > 120 || !is_asset_name(name) { fail refuse("Invalid document asset request") }
@@ -293,12 +293,12 @@ priv fn asset_reply(req: http.Request, request_id: u64, realm: std.sync.Shared<s
         ("Content-Disposition", disposition(shown, query_value(req, "download") != .Some("1"))),
         ("Cache-Control", "private, max-age=86400"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "sandbox"),
     ]
-    send_path(req, request_id, "${p.dir}/$name", if pdf { "application/pdf" } else { "image/png" }, headers, .None, realm)?
+    send_path(req, request_id, "${p.dir}/$name", if pdf { "application/pdf" } else { "image/png" }, headers, .None)?
 }
 
 /// Doc reads, environment commands, dictation and master passwords can take seconds, so they run on worker threads. The server's
 /// main thread has already checked who is asking.
-pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>): http.WorkerHandler needs { Chromes, Vault, ModuleSaves, DriveChannel, ReviewAsks, ReviewRuns, Alarms, ReviewReach, DriveWatches, VoiceTickets, ModelRefreshes, ProviderPages, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, Environments, CustomProviders, Closing, Releases, tls.Tls, nako_tls.Native, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>): http.WorkerHandler needs { MemberForms, PreviewJobs, Downloads, DesktopTickets, OldDesks, Pictures, Askers, Screens, Speech, Chromes, Vault, ModuleSaves, DriveChannel, ReviewAsks, ReviewRuns, Alarms, ReviewReach, DriveWatches, VoiceTickets, ModelRefreshes, ProviderPages, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, Environments, CustomProviders, Closing, Releases, tls.Tls, nako_tls.Native, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         // WorkerHandler cannot carry http.Tls across workers. Its calls don't keep any streams.
         provide { http.tls.Live } {
@@ -311,13 +311,13 @@ pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, 
 }
 
 priv fn answer_slow(meta: http.RequestMeta, req: http.Request, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>) -> http.Outcome
-    needs { Chromes, Vault, DriveChannel, ReviewAsks, ReviewReach, ModuleSaves, Alarms, DriveWatches, ReviewRuns, Environments, ChannelNames, Locations, VoiceTickets, Usages, CustomProviders, ModelRefreshes, WorkAccounts, SignInTries, ProviderPages, Releases, Closing, tls.Tls, http.Tls, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.Servers, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { Downloads, OldDesks, Pictures, Askers, DesktopTickets, PreviewJobs, MemberForms, Speech, Screens, Chromes, Vault, DriveChannel, ReviewAsks, ReviewReach, ModuleSaves, Alarms, DriveWatches, ReviewRuns, Environments, ChannelNames, Locations, VoiceTickets, Usages, CustomProviders, ModelRefreshes, WorkAccounts, SignInTries, ProviderPages, Releases, Closing, tls.Tls, http.Tls, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.Servers, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     try {
         if route_of(meta) is .Create || is_shared_route(route_of(meta)) { return .Reply(answer_shared(route_of(meta), req, meta.request_id, line, realm, site)?) }
         if route_of(meta) is .Search | .Errors { return .Reply(answer_long_read(route_of(meta), req, site)?) }
         if route_of(meta) is .UploadPiece { return .Reply(take_piece(req, site.home)?) }
-        if route_of(meta) is .File { return .Reply(answer_thumb(meta.request_id, req, realm, site.home)?) }
+        if route_of(meta) is .File { return .Reply(answer_thumb(meta.request_id, req, site.home)?) }
         if route_of(meta) is .Providers { return .Reply(providers_reply(meta.request_id)?) }
         if route_of(meta) is .StartSignIn | .FinishSignIn | .StartDevice { return .Reply(answer_signin(route_of(meta), req, meta.request_id)?) }
         if is_work_route(route_of(meta)) { return .Reply(answer_work(route_of(meta), req, meta.request_id, site)?) }
@@ -331,26 +331,26 @@ priv fn answer_slow(meta: http.RequestMeta, req: http.Request, site: Site, realm
         if route_of(meta) is .SetModule | .ModuleAccount { return .Reply(answer_module(route_of(meta), req, meta.request_id)?) }
         if route_of(meta) is .Usage | .UseReset { return .Reply(answer_usage(route_of(meta), req, meta.request_id, site)?) }
         if route_of(meta) is .Speak | .ModuleSpeak | .VoiceOptions { return .Reply(answer_speak(route_of(meta), req, meta.request_id, site)?) }
-        if route_of(meta) is .ViewMachine { return .Reply(answer_machine_view(req, meta.request_id, realm)?) }
+        if route_of(meta) is .ViewMachine { return .Reply(answer_machine_view(req, meta.request_id)?) }
         if route_of(meta) is .LocalLocation { return .Reply(answer_locate(meta.request_id)?) }
         if route_of(meta) is .LogFilters { return .Reply(answer_filters(meta.request_id)?) }
-        if is_desktop_route(route_of(meta)) { return answer_desktops(route_of(meta), req, meta.request_id, realm, site)? }
-        if route_of(meta) is .McpTest { return .Reply(test_mcp(req, mcp_asker(realm, meta.request_id)?)?) }
-        if route_of(meta) is .McpSignIn { return .Reply(start_mcp_signin(req, mcp_asker(realm, meta.request_id)?, realm, site)?) }
+        if is_desktop_route(route_of(meta)) { return answer_desktops(route_of(meta), req, meta.request_id, site)? }
+        if route_of(meta) is .McpTest { return .Reply(test_mcp(req, mcp_asker(meta.request_id)?)?) }
+        if route_of(meta) is .McpSignIn { return .Reply(start_mcp_signin(req, mcp_asker(meta.request_id)?, realm, site)?) }
         if route_of(meta) is .McpCallback { return .Reply(finish_mcp_signin(req, realm)) }
         if takes_desk_token(route_of(meta)) { return .Reply(answer_desk_token(route_of(meta), req, meta.request_id, realm, site)?) }
         if route_of(meta) is .VaultUnlock | .SetMaster | .ImportLogins { return .Reply(answer_slow_vault(route_of(meta), req, realm, site)?) }
-        if route_of(meta) is .Dictation | .UpdateDictation | .Transcribe | .LiveSpeech { return .Reply(answer_speech(route_of(meta), req, meta.request_id, realm, site)?) }
+        if route_of(meta) is .Dictation | .UpdateDictation | .Transcribe | .LiveSpeech { return .Reply(answer_speech(route_of(meta), req, meta.request_id, site)?) }
         if route_of(meta) is .SendSpoken | .CreateSpoken { return .Reply(take_spoken(route_of(meta), req, meta.request_id, line, realm, site)?) }
         if route_of(meta) is .Environments | .StopEnvironment { return .Reply(answer_environments(route_of(meta), req, site)?) }
-        answer_docs(route_of(meta), req, meta.request_id, realm, site)?
+        answer_docs(route_of(meta), req, meta.request_id, site)?
     } catch {
         Refused { status, message } => .Reply(refusal(Refused { status, message })),
     }
 }
 
-priv fn answer_docs(route: Route, req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refused }
+priv fn answer_docs(route: Route, req: http.Request, request_id: u64, site: Site) -> http.Outcome
+    needs { Downloads, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refused }
 {
     let query = trimmed_query(req, "q")
     let limit: u64 = 30
@@ -364,7 +364,7 @@ priv fn answer_docs(route: Route, req: http.Request, request_id: u64, realm: std
     try {
         if route is .DocSearch { return .Reply(json_reply(search_docs(site.doc_store, site.doc_rules, query, limit)?)) }
         if route is .Docs { return .Reply(json_reply(list_docs(site.doc_store)?)) }
-        if route is .DocAsset { return asset_reply(req, request_id, realm, site.doc_store)? }
+        if route is .DocAsset { return asset_reply(req, request_id, site.doc_store)? }
         let id = trimmed_query(req, "id")
         let tab = trimmed_query(req, "tab")
         if id == "" || nako_agent.text.units(id) > 500 || nako_agent.text.units(tab) > 200 { fail refuse("Invalid document request") }

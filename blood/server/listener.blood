@@ -62,9 +62,9 @@ pub fn next_sound(mut waiting: Vec<HeardSound>, now: u64) -> Option<(Vec<u8>, Un
 }
 
 /// The listener's command, when it is there and the owner's model is the one it runs.
-priv fn listen_command(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> Option<Vec<str>> needs { std.sys.Fs } {
+priv fn listen_command(command: Option<HexCommand>) -> Option<Vec<str>> needs { Speech, std.sys.Fs } {
     let set = command.clone()?
-    if set.models == "" || !realm.with_mutex({ mut r => r.speech.settings.enabled && r.speech.settings.model == LISTEN_MODEL }) { return .None }
+    if set.models == "" || !with_voice({ mut r => r.dictation.settings.enabled && r.dictation.settings.model == LISTEN_MODEL }) { return .None }
     let folder = (try std.path.parent((try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "")).ok() ?? ""
     let file = model_files().find({ m => m.id == LISTEN_MODEL })?.file.clone()
     let model = "${set.models}/$file"
@@ -72,8 +72,8 @@ priv fn listen_command(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: O
     .Some(["--pdeathsig", "KILL", "$folder/nako-listen", model])
 }
 
-priv fn start_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let .Some(words) = listen_command(realm, command) else { return false }
+priv fn start_listener(command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>) -> bool needs { Speech, std.sys.Fs, std.sys.Process } {
+    let .Some(words) = listen_command(command) else { return false }
     let cmd = std.sys.command("/usr/bin/setpriv")
     for w in words { std.sys.arg(mut cmd, w) }
     cmd.env = .Some([])
@@ -83,20 +83,20 @@ priv fn start_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: O
     if move child is .Some(c) { ear.push_linear(move c); true } else { false }
 }
 
-priv fn lose_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut ear: Vec<std.sys.IoChild>, mut l: Listener, now: u64) needs { std.sys.Process } {
+priv fn lose_listener(mut ear: Vec<std.sys.IoChild>, mut l: Listener, now: u64) needs { Speech, std.sys.Process } {
     let old = std.mem.replace(mut ear, Vec.new_linear())
     Vec.drain_with(move old, { move c => std.sys.IoChild.abort(move c) })
     l = Listener { retry_at: now + LISTEN_RETRY_NS }
-    realm.with_mutex { mut r => r.live_voice.state.hearing.lose_stream() }
+    with_voice { mut r => r.live.state.hearing.lose_stream() }
 }
 
 /// One round of the call's worker: takes the words that are there and passes new sound on. Whether that took long enough to matter.
-pub fn run_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>, mut l: Listener) -> bool needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn run_listener(command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>, mut l: Listener) -> bool needs { Speech, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if ear.len() == 0 {
-        if now < l.retry_at || realm.with_mutex({ mut r => r.speech.unread }) { return false }
+        if now < l.retry_at || with_voice({ mut r => r.dictation.unread }) { return false }
         l = Listener { started: now, retry_at: now + LISTEN_RETRY_NS }
-        if !start_listener(realm, command, mut ear) { return false }
+        if !start_listener(command, mut ear) { return false }
     }
     let got = std.bytes.Bytes.new()
     let open = try { ear[0].read_stdout_within(mut got, 1_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
@@ -107,13 +107,13 @@ pub fn run_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Opti
         let line = std.text.from_utf8_lossy(l.tail[..end])
         l.tail = l.tail[end + 1..].to_vec()
         match l.take_line(line) {
-            .Ready => realm.with_mutex { mut r => r.live_voice.state.hearing.streams = true },
-            .Words(text) => realm.with_mutex { mut r => r.live_voice.state.heard_live(text) },
+            .Ready => with_voice { mut r => r.live.state.hearing.streams = true },
+            .Words(text) => with_voice { mut r => r.live.state.heard_live(text) },
             .Done { clip, text } => {
                 // A trailing "um" says that more is coming, so it stays in.
-                let words = if is_unfinished(text) { text } else { clean_words(realm, command, text) }
+                let words = if is_unfinished(text) { text } else { clean_words(command, text) }
                 let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
-                realm.with_mutex { mut r => r.live_voice.state.transcribed(clip, .Some(words), now_ms) }
+                with_voice { mut r => r.live.state.transcribed(clip, .Some(words.clone()), now_ms) }
                 slow = true
             }
             .Nothing => {}
@@ -124,10 +124,10 @@ pub fn run_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Opti
         let ahead: u64 = 0
         for s in l.sent { ahead += s.bytes }
         if ahead >= LISTEN_AHEAD { break }
-        let next = realm.with_mutex { mut r => next_sound(mut r.live_voice.state.hearing.sound, now) }
+        let next = with_voice { mut r => next_sound(mut r.live.state.hearing.sound, now) }
         let .Some((message, one)) = next else { break }
         if (try ear[0].write_all(message.view_of())).is_err() { broken = true } else { l.sent.push(one) }
     }
-    if broken || l.is_late(std.sys.Clock.now()) { lose_listener(realm, mut ear, mut l, now) }
+    if broken || l.is_late(std.sys.Clock.now()) { lose_listener(mut ear, mut l, now) }
     slow
 }

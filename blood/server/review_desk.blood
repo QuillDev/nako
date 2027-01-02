@@ -77,7 +77,7 @@ pub layer ReviewDesk.Remote: ReviewDesk needs { ReviewAsks, Closing, std.sys.Clo
 }
 
 /// Answers the waiting workers and tools.
-pub fn tick_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { ReviewAsks, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn tick_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { Screens, Speech, ReviewAsks, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     for (id, ask) in ReviewAsks.take_asks() {
         let posted: Vec<nako_gateway.PortalPost> = []
         let told = try { sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { take_review_ask(ask, mut posted)? } })? } catch {

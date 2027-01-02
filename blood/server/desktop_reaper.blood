@@ -51,16 +51,16 @@ priv fn schedule_pass(mut due: u64, now: u64, background: bool, extension: bool,
 }
 
 /// One pass on the thread `may_run_reaper` took.
-pub fn run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { Chromes, SpareTasks, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+pub fn run_reaper(site: Site)
+    needs { OldDesks, Chromes, SpareTasks, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     defer { nako_agent.tools.ToolState.give_thread(); SpareTasks.set_reaping(false) }
-    if module_config(site, "desktops") is .Some(config) { reap_desktops(config, site, nako_agent.db.now(), realm) }
+    if module_config(site, "desktops") is .Some(config) { reap_desktops(config, site, nako_agent.db.now()) }
 }
 
 /// One pass over every desktop, at `now` in Unix seconds.
-pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
-    needs { Chromes, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+pub fn reap_desktops(config: std.json.Value, site: Site, now: f64)
+    needs { OldDesks, Chromes, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     let r = desktop_root(config, site, nako_agent.tools.ToolState.env())
     let idle = idle_seconds(config)
@@ -75,7 +75,7 @@ pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sy
         let (done, why) = try {
             match chat {
                 .Finished => (if purge_finished(r, d, site)? { "deleted ${d.name}, because its chat is finished" } else { "" }, ""),
-                .Open { active } => (if idle > 0.0 && now - std.num.max(active, last_use(r, d.name)) >= idle && stop_idle(r, d, realm)? { "stopped ${d.name}, because nobody used it" } else { "" }, ""),
+                .Open { active } => (if idle > 0.0 && now - std.num.max(active, last_use(r, d.name)) >= idle && stop_idle(r, d)? { "stopped ${d.name}, because nobody used it" } else { "" }, ""),
                 .Unknown => ("", ""),
             }
         } catch {
@@ -88,10 +88,10 @@ pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sy
     }
 }
 
-priv fn stop_idle(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
+priv fn stop_idle(r: DesktopRoot, d: HostedDesktop) -> bool
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
 {
-    if desktop_status(r, d, realm)?.state == "stopped" { return false }
+    if desktop_status(r, d)?.state == "stopped" { return false }
     stop_desktop(r, d.name)?
     true
 }

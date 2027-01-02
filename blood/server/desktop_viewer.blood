@@ -344,10 +344,10 @@ priv fn VideoFeed.next(mut f: VideoFeed, now: u64) -> Packet {
 }
 
 /// Reads every viewer's connections, connects video a stream asked for, and ends viewers whose client went away. Never waits.
-pub fn tick_viewers(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+pub fn tick_viewers() needs { Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let fresh = new_uuid() ?? ""
-    realm.with_mutex { mut r =>
+    with_screens { mut r =>
         let working = working_dives(mut r.dives, now)
         let driven = driven_dives(r.dives)
         for v in mut r.viewers {
@@ -375,8 +375,8 @@ pub fn tick_viewers(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.s
 /// What a request needs to check its viewer without holding the realm.
 priv struct ViewFacts { root: DesktopRoot, desk_id: str, folder: u64, generation: str }
 
-priv fn view_facts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, root: str, name: str, ticket: str) -> Option<ViewFacts> {
-    realm.with_mutex { mut r =>
+priv fn view_facts(root: str, name: str, ticket: str) -> Option<ViewFacts> needs { Screens } {
+    with_screens { mut r =>
         for v in r.viewers { if v.is_open() && v.ticket == ticket && v.name == name && v.root.root == root { return .Some(ViewFacts { root: v.root.clone(), desk_id: v.desk_id.clone(), folder: v.folder, generation: v.generation.clone() }) } }
         .None
     }
@@ -412,10 +412,10 @@ priv fn park_viewer(mut v: DeskViewer, id: str) needs { std.sys.Net, std.sys.Ran
 }
 
 /// A client left. Only work that goes on can keep the desktop.
-priv fn leave_view(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: str) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+priv fn leave_view(ticket: str) needs { Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let fresh = new_uuid() ?? ""
-    realm.with_mutex { mut r =>
+    with_screens { mut r =>
         let working = working_dives(mut r.dives, now)
         let driven = driven_dives(r.dives)
         for v in mut r.viewers { if v.ticket == ticket && v.is_open() {
@@ -426,28 +426,28 @@ priv fn leave_view(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: str) n
     }
 }
 
-priv fn end_view(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: str) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+priv fn end_view(ticket: str) needs { Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    realm.with_mutex { mut r => for v in mut r.viewers { if v.ticket == ticket { end_viewer(mut v, now) } } }
+    with_screens { mut r => for v in mut r.viewers { if v.ticket == ticket { end_viewer(mut v, now) } } }
 }
 
 /// Whether a viewer whose client left still holds this desktop for a live call. It is handed on once it is parked, or ends at a tick.
 /// Until then a second viewer would leave that call with nobody watching it.
-priv fn holds_for_call(r: Realm, root: str, name: str, instance: str, now: u64) -> bool {
+priv fn holds_for_call(r: ScreenRoom, root: str, name: str, instance: str, now: u64) -> bool {
     r.viewers.any({ v => v.is_open() && v.root.root == root && v.name == name && v.instance == instance && (v.parked || now >= v.until)
         && (match r.dives.at(v.dive) { .Some(i) => r.dives.sessions[i].is_live(), .None => false }) })
 }
 
-priv fn open_view(t: DesktopTicket, name: str, instance: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+priv fn open_view(t: DesktopTicket, name: str, instance: str) -> ViewReply
+    needs { OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
     let d = read_desktop(t.root, name) ?? fail refuse(DESK_CHANGED)
-    if instance_of(t.root, d, realm)? != instance { fail refuse(DESK_CHANGED) }
-    if desktop_status(t.root, d, realm)?.state != "running" { fail refuse("Desktop is not running") }
+    if instance_of(t.root, d)? != instance { fail refuse(DESK_CHANGED) }
+    if desktop_status(t.root, d)?.state != "running" { fail refuse("Desktop is not running") }
     let facts = ViewFacts { root: t.root.clone(), desk_id: d.instance.clone(), folder: folder_of(t.root, name), generation: shared_generation(t.root, d)? }
     let fresh = new_uuid()?
-    let (again, held) = realm.with_mutex { mut r =>
+    let (again, held) = with_screens { mut r =>
         for v in mut r.viewers {
             if !v.parked || v.over || v.paused || v.root.root != t.root.root || v.name != name { continue }
             // Kept for a desktop that was replaced or made private since. Its call ends with it.
@@ -462,7 +462,7 @@ priv fn open_view(t: DesktopTicket, name: str, instance: str, realm: std.sync.Sh
         (false, holds_for_call(r, t.root.root, name, instance, std.sys.Clock.now()))
     }
     if held { fail refuse(SHARING_CHANGED) }
-    if again { return ViewReply { skydive: desk_dive(t, name, fresh, true, "", .None, .None, realm), ticket: fresh, stream: .Some(true) } }
+    if again { return ViewReply { skydive: desk_dive(t, name, fresh, true, "", .None, .None), ticket: fresh, stream: .Some(true) } }
     let control = acquire_desk(d.viewer_port)?
     // It may have been replaced or made private meanwhile.
     let why = try { let _ = viewed_desk(facts, name)?; "" } catch { Refused { message, .. } => message }
@@ -473,13 +473,13 @@ priv fn open_view(t: DesktopTicket, name: str, instance: str, realm: std.sync.Sh
         port: d.viewer_port, sequence: 0, hidden: false, capturing: false, stream: 0, until: std.sys.Clock.now() + VIEWER_NS, over: false, paused: false, signing: "", revision: 0, told: false, instance: instance.clone(),
     }
     // A sign-in may have started meanwhile, or a client left.
-    let added = realm.with_mutex { mut r =>
+    let added = with_screens { mut r =>
         if holds_for_call(r, t.root.root, name, instance, std.sys.Clock.now()) { return false }
         r.viewers.push(viewer.clone())
         true
     }
     if !added { viewer.control.drop(); fail refuse(SHARING_CHANGED) }
-    ViewReply { skydive: desk_dive(t, name, ticket, true, "", .None, .None, realm), ticket, stream: .Some(true) }
+    ViewReply { skydive: desk_dive(t, name, ticket, true, "", .None, .None), ticket, stream: .Some(true) }
 }
 
 priv fn grab_screen(r: DesktopRoot, d: HostedDesktop) -> std.bytes.Bytes needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused } {
@@ -498,20 +498,20 @@ priv fn screen_jpeg(png: std.bytes.Bytes) -> str fails { Refused } {
 }
 
 /// The screen as a JPEG, or only its hash when that is what the client has.
-priv fn view_frame(f: ViewFacts, name: str, ticket: str, previous: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused }
+priv fn view_frame(f: ViewFacts, name: str, ticket: str, previous: str) -> ViewReply
+    needs { Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused }
 {
     let d = viewed_desk(f, name)?
-    let free = realm.with_mutex { mut r =>
+    let free = with_screens { mut r =>
         for v in mut r.viewers { if v.ticket == ticket { if v.capturing || v.stream != 0 { return false }; v.capturing = true } }
         true
     }
     if !free { fail refuse("Desktop capture already in progress") }
-    defer realm.with_mutex { mut r => for v in mut r.viewers { if v.ticket == ticket { v.capturing = false } } }
+    defer with_screens { mut r => for v in mut r.viewers { if v.ticket == ticket { v.capturing = false } } }
     let png = grab_screen(f.root, d)?
     let hash = std.enc.hex_32(std.crypto.sha256(png.view_of()))[..16].clone()
     let jpeg: Option<str> = if hash != previous { .Some(screen_jpeg(png)?) } else { .None }
-    if view_facts(realm, f.root.root, name, ticket) is .None { fail refuse("Desktop viewer closed") }
+    if view_facts(f.root.root, name, ticket) is .None { fail refuse("Desktop viewer closed") }
     let _ = viewed_desk(f, name)?
     ViewReply { ticket: ticket.clone(), hash: .Some(hash), jpeg }
 }
@@ -570,14 +570,14 @@ priv fn takes_typing(port: u64) -> Option<bool> needs { std.sys.Net, std.sys.Pol
     .None
 }
 
-priv fn view_input(f: ViewFacts, name: str, ticket: str, events: Vec<DeskEvent>, hidden: bool, revision: Option<u64>, focus: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { Refused }
+priv fn view_input(f: ViewFacts, name: str, ticket: str, events: Vec<DeskEvent>, hidden: bool, revision: Option<u64>, focus: bool) -> ViewReply
+    needs { Screens, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { Refused }
 {
-    realm.with_mutex { mut r => for v in mut r.viewers { if v.ticket == ticket { v.hidden = hidden; if hidden { drop_video(mut v) } } } }
+    with_screens { mut r => for v in mut r.viewers { if v.ticket == ticket { v.hidden = hidden; if hidden { drop_video(mut v) } } } }
     let _ = same_desk(f, name)?
     let seen = revision ?? 0
     // Clicks made before a pause never reach the desktop after it.
-    let late: Option<ViewReply> = realm.with_mutex { mut r =>
+    let late: Option<ViewReply> = with_screens { mut r =>
         for v in mut r.viewers {
             if v.ticket != ticket || (!v.paused && v.revision == seen) { continue }
             if v.revision != seen { if revision is .None && v.told { return Option<ViewReply>.None }; v.told = true }
@@ -589,14 +589,14 @@ priv fn view_input(f: ViewFacts, name: str, ticket: str, events: Vec<DeskEvent>,
     if reply.ticket != "" { return reply }
     let d = viewed_desk(f, name)?
     if events.len() > 256 { fail refuse("Too many desktop events") }
-    let why = realm.with_mutex { mut r =>
+    let why = with_screens { mut r =>
         for v in mut r.viewers { if v.ticket == ticket && v.is_open() && !v.paused && v.revision == seen { for e in events { let bad = send_event(mut v, e); if bad != "" { return bad } }; return "" } }
         "Desktop viewer closed"
     }
     if why != "" { fail refuse(why) }
     if !focus || !events.any({ e => e is .Button { right: false, down: false } }) { return ViewReply { ticket: ticket.clone(), revision: some_count(seen) } }
     let editable = takes_typing(d.cdp_port)
-    if view_facts(realm, f.root.root, name, ticket) is .None { fail refuse("Desktop viewer closed") }
+    if view_facts(f.root.root, name, ticket) is .None { fail refuse("Desktop viewer closed") }
     let _ = viewed_desk(f, name)?
     ViewReply { ticket: ticket.clone(), editable, revision: some_count(seen) }
 }
@@ -607,40 +607,40 @@ priv fn some_count(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) 
 pub fn DeskViewer.state(v: DeskViewer) -> ViewReply { ViewReply { ticket: v.ticket.clone(), revision: some_count(v.revision), signing: if v.signing == "" || v.watched != "" { .None } else { .Some(v.signing.clone()) } } }
 
 /// What a paused viewer is told. Never a picture, which only its video stream carries.
-priv fn paused_view(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: str) -> Option<ViewReply> {
-    realm.with_mutex { mut r => for v in r.viewers { if v.ticket == ticket && v.is_open() && v.paused { return .Some(v.state()) } }; Option<ViewReply>.None }
+priv fn paused_view(ticket: str) -> Option<ViewReply> needs { Screens } {
+    with_screens { mut r => for v in r.viewers { if v.ticket == ticket && v.is_open() && v.paused { return .Some(v.state()) } }; Option<ViewReply>.None }
 }
 
 /// Finds a viewer and hears from its client, which keeps it open.
-priv fn hear_viewer(t: DesktopTicket, name: str, ticket: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewFacts needs { std.sys.Clock } fails { Refused } {
-    let f = view_facts(realm, t.root.root, name, ticket) ?? fail refuse(VIEWER_GONE)
+priv fn hear_viewer(t: DesktopTicket, name: str, ticket: str) -> ViewFacts needs { Screens, std.sys.Clock } fails { Refused } {
+    let f = view_facts(t.root.root, name, ticket) ?? fail refuse(VIEWER_GONE)
     let until = std.sys.Clock.now() + VIEWER_NS
-    realm.with_mutex { mut r => for v in mut r.viewers { if v.ticket == ticket && v.is_open() { v.until = until } } }
+    with_screens { mut r => for v in mut r.viewers { if v.ticket == ticket && v.is_open() { v.until = until } } }
     f
 }
 
 /// Runs on a worker, since a capture takes a while.
-priv fn answer_view(t: DesktopTicket, name: str, ask: ViewAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+priv fn answer_view(t: DesktopTicket, name: str, ask: ViewAsk) -> ViewReply
+    needs { OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     match ask {
-        .Open { instance } => open_view(t, name, instance, realm)?,
+        .Open { instance } => open_view(t, name, instance)?,
         .Close { ticket, stop } => {
-            if view_facts(realm, t.root.root, name, ticket) is .None { fail refuse(VIEWER_GONE) }
-            if stop { end_view(realm, ticket) } else { leave_view(realm, ticket) }
+            if view_facts(t.root.root, name, ticket) is .None { fail refuse(VIEWER_GONE) }
+            if stop { end_view(ticket) } else { leave_view(ticket) }
             ViewReply { ticket: ticket.clone() }
         }
         .Frame { ticket, previous } => {
-            let f = hear_viewer(t, name, ticket, realm)?
-            try { view_frame(f, name, ticket, previous, realm)? } catch { Refused { status, message } => { if paused_view(realm, ticket) is .Some(p) { return ViewReply { hash: .Some(previous.clone()), ..p.clone() } }; leave_view(realm, ticket); fail Refused { status, message } } }
+            let f = hear_viewer(t, name, ticket)?
+            try { view_frame(f, name, ticket, previous)? } catch { Refused { status, message } => { if paused_view(ticket) is .Some(p) { return ViewReply { hash: .Some(previous.clone()), ..p.clone() } }; leave_view(ticket); fail Refused { status, message } } }
         }
         .Input { ticket, events, hidden, revision, focus, dive, words, pcm } => {
-            let f = hear_viewer(t, name, ticket, realm)?
-            let reply = try { view_input(f, name, ticket, events, hidden, revision, focus, realm)? } catch { Refused { status, message } => match paused_view(realm, ticket) { .Some(p) => p.clone(), .None => { leave_view(realm, ticket); fail Refused { status, message } } } }
+            let f = hear_viewer(t, name, ticket)?
+            let reply = try { view_input(f, name, ticket, events, hidden, revision, focus)? } catch { Refused { status, message } => match paused_view(ticket) { .Some(p) => p.clone(), .None => { leave_view(ticket); fail Refused { status, message } } } }
             // What was asked before a pause isn't started after it. While Nako drives, her own sign-in doesn't keep the owner's words from her.
-            let driven = realm.with_mutex { mut r => let held = driven_dives(r.dives); r.viewers.any({ v => v.ticket == ticket && held.contains(v.dive) }) }
+            let driven = with_screens { mut r => let held = driven_dives(r.dives); r.viewers.any({ v => v.ticket == ticket && held.contains(v.dive) }) }
             let current = (reply.signing.is_none() || driven) && reply.revision == some_count(revision ?? 0)
-            ViewReply { skydive: desk_dive(t, name, ticket, current, dive, words, pcm, realm), ..reply }
+            ViewReply { skydive: desk_dive(t, name, ticket, current, dive, words, pcm), ..reply }
         }
     }
 }
@@ -648,24 +648,24 @@ priv fn answer_view(t: DesktopTicket, name: str, ask: ViewAsk, realm: std.sync.S
 // Streaming. A worker waits for the first packet, and the server's main thread sends the rest.
 
 /// The next packet of a viewer's video, after checking that the desktop is still the one it was opened for.
-priv fn next_packet(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: str) -> Packet needs { std.sys.Fs, std.sys.Clock } {
+priv fn next_packet(ticket: str) -> Packet needs { Screens, std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let found: Option<(str, ViewFacts)> = realm.with_mutex { mut r =>
+    let found: Option<(str, ViewFacts)> = with_screens { mut r =>
         for v in r.viewers { if v.is_open() && v.ticket == ticket { return .Some((v.name.clone(), ViewFacts { root: v.root.clone(), desk_id: v.desk_id.clone(), folder: v.folder, generation: v.generation.clone() })) } }
         .None
     }
     let (name, facts) = found ?? return .Over
-    let watched = realm.with_mutex { mut r => for v in r.viewers { if v.ticket == ticket && v.paused && v.picture.len() > 0 { return v.watched.clone() } }; "" }
+    let watched = with_screens { mut r => for v in r.viewers { if v.ticket == ticket && v.paused && v.picture.len() > 0 { return v.watched.clone() } }; "" }
     if watched != "" {
         // Checked again for every picture sent.
         let held = (match (try same_desk(facts, name)).ok() { .Some(d) => is_held(facts.root, d, watched), .None => false })
-        return realm.with_mutex { mut r =>
+        return with_screens { mut r =>
             for v in mut r.viewers { if v.ticket == ticket && v.is_watching(watched) && v.picture.len() > 0 { let sent = v.picture.remove(0) ?? return Packet.Quiet; if held { return Packet.Ready { bytes: sent } } } }
             Packet.Quiet
         }
     }
     let good = (try viewed_desk(facts, name)).is_ok()
-    realm.with_mutex { mut r =>
+    with_screens { mut r =>
         for v in mut r.viewers {
             if !v.is_open() || v.ticket != ticket { continue }
             if v.paused || v.generation != facts.generation { return Packet.Quiet }
@@ -691,30 +691,30 @@ priv fn video_record(packet: Vec<u8>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn answer_video(t: DesktopTicket, name: str, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { Closing, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Refused }
+pub fn answer_video(t: DesktopTicket, name: str, req: http.Request, request: u64, site: Site) -> http.Outcome
+    needs { Screens, Closing, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Refused }
 {
     let ticket = read_body<VideoAsk>(req, "Invalid request body")?.ticket
     if t.refusal != "" { fail refuse(t.refusal) }
-    if view_facts(realm, t.root.root, name, ticket) is .None { fail refuse(VIEWER_GONE) }
+    if view_facts(t.root.root, name, ticket) is .None { fail refuse(VIEWER_GONE) }
     let proof = Proof.of(req, site)
-    let free = realm.with_mutex { mut r =>
+    let free = with_screens { mut r =>
         for v in mut r.viewers { if v.ticket == ticket { if v.capturing || v.stream != 0 { return false }; v.stream = request } }
         r.streams.push(VideoStream { request, ticket: ticket.clone(), proof: proof.clone(), left: [], at: 0 })
         true
     }
-    if !free { end_view(realm, ticket); fail refuse("Desktop capture already in progress") }
+    if !free { end_view(ticket); fail refuse("Desktop capture already in progress") }
     while !Closing.has_begun() {
         // A hidden or paused viewer has no packets, so its stream just starts.
-        let paused = realm.with_mutex { mut r => r.viewers.any({ v => v.ticket == ticket && (v.hidden || v.paused) }) }
-        match next_packet(realm, ticket) {
-            .Ready { bytes } => { realm.with_mutex { mut r => for s in mut r.streams { if s.request == request { s.left = video_record(bytes) } } }; return .Pull { head: video_head()? } }
-            .Over => { stop_video(realm, request); fail refuse("Desktop video unavailable") }
+        let paused = with_screens { mut r => r.viewers.any({ v => v.ticket == ticket && (v.hidden || v.paused) }) }
+        match next_packet(ticket) {
+            .Ready { bytes } => { with_screens { mut r => for s in mut r.streams { if s.request == request { s.left = video_record(bytes) } } }; return .Pull { head: video_head()? } }
+            .Over => { stop_video(request); fail refuse("Desktop video unavailable") }
             .Quiet => if paused { return .Pull { head: video_head()? } },
         }
         std.sys.Clock.sleep(std.time.millis(5))
     }
-    stop_video(realm, request)
+    stop_video(request)
     fail offline()
 }
 
@@ -728,8 +728,8 @@ priv fn video_head() -> http.ResponseHead fails { Refused } {
     head
 }
 
-pub fn stop_video(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) {
-    realm.with_mutex { mut r =>
+pub fn stop_video(request: u64) needs { Screens } {
+    with_screens { mut r =>
         r.streams.retain { s => s.request != request }
         for v in mut r.viewers { if v.stream == request { v.stream = 0 } }
     }
@@ -738,8 +738,8 @@ pub fn stop_video(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) {
 priv enum VideoTurn { NotVideo, Sent, Next { ticket: str, proof: Proof } }
 
 /// The next piece of a video, or none when this request isn't one. Access is checked again for every packet.
-pub fn send_video(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { PortalStore, std.sys.Fs, std.sys.Clock, sql.Db } {
-    let turn = realm.with_mutex { mut r =>
+pub fn send_video(request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { Screens, PortalStore, std.sys.Fs, std.sys.Clock, sql.Db } {
+    let turn = with_screens { mut r =>
         for s in mut r.streams {
             if s.request != request { continue }
             if s.at >= s.left.len() { return VideoTurn.Next { ticket: s.ticket.clone(), proof: s.proof.clone() } }
@@ -756,8 +756,8 @@ pub fn send_video(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, t
         .Next { ticket, proof } => {
             let allowed = try { let by = caller_by(proof, token)?; if by is .Some(who) { check_member(.VideoDesktop, who)?; true } else { false } } catch { _ => false }
             if !allowed { return .Some(.Abort) }
-            match next_packet(realm, ticket) {
-                .Ready { bytes } => { realm.with_mutex { mut r => for s in mut r.streams { if s.request == request { s.left = video_record(bytes); s.at = 0 } } }; .Some(.More) }
+            match next_packet(ticket) {
+                .Ready { bytes } => { with_screens { mut r => for s in mut r.streams { if s.request == request { s.left = video_record(bytes); s.at = 0 } } }; .Some(.More) }
                 .Quiet => .Some(.Wait),
                 .Over => .Some(.Abort),
             }

@@ -285,9 +285,9 @@ pub fn is_hex64(s: str) -> bool {
     s.len() == 64
 }
 
-pub fn send_clip(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome needs { std.sys.Fs } fails { Refused } {
+pub fn send_clip(req: http.Request, request_id: u64, site: Site) -> http.Outcome needs { Downloads, std.sys.Fs } fails { Refused } {
     let clip = path_param(req)
     let path = "${site.clips}/$clip.mp3"
     if !is_hex64(clip) || !(std.sys.Fs.exists(path) ?? false) { fail Refused { status: 404, message: "No such clip" } }
-    send_path(req, request_id, path, "audio/mpeg", [("Cache-Control", "private, max-age=31536000, immutable")], .None, realm)?
+    send_path(req, request_id, path, "audio/mpeg", [("Cache-Control", "private, max-age=31536000, immutable")], .None)?
 }

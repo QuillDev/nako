@@ -50,3 +50,19 @@ test "dollars round as the TypeScript rounds them" {
     let cases: [(f64, str); 6] = [(1.005, "1.00"), (8.575, "8.57"), (1.115, "1.11"), (0.125, "0.13"), (-2.5, "-2.50"), (1234.565, "1234.57")]
     for c in cases { assert two_places(c.0) == c.1 }
 }
+
+priv fn grok_words(raw: str) -> str {
+    let row = grok_row(json(raw))
+    let out: Vec<str> = ["${w.label} ${w.used_percent} ${w.resets_at ?? "never"}" for w in row.windows]
+    if row.note is .Some(n) { out.push(n.clone()) }
+    std.text.join(out, ", ")
+}
+
+test "Grok limits are read from both of xAI's shapes, with the zeros it leaves out" {
+    let week = r#""currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2027-01-08T00:00:00Z"}"#
+    assert grok_words("{\"creditUsagePercent\":42.5,$week,\"prepaidBalance\":{}}") == "Current week 42.5 2027-01-08T00:00:00.000Z"
+    assert grok_words("{$week}").starts_with("Current week 0")
+    assert grok_words("{\"creditUsagePercent\":130,$week,\"prepaidBalance\":{\"val\":1250}}").ends_with("2027-01-08T00:00:00.000Z, Credit balance $$12.50")
+    assert grok_words(r#"{"monthlyLimit":{"val":2000},"used":{"val":500},"billingPeriodEnd":"2027-02-01T00:00:00Z"}"#).starts_with("Current month 25")
+    for raw in ["null", "{}", r#"{"monthlyLimit":{}}"#] { assert grok_words(raw) == NO_GROK_USAGE }
+}

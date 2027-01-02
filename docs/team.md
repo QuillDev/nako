@@ -18,7 +18,7 @@ Owner access needs **My account** to match the verified platform ID, which must 
 
 **Only let in people you trust. Permission prompts are not isolation.** This affects current and future admitted members across Portal, Slack and Discord, including Portal admins. The model can use the owner's tools, logins, files, networked terminal, browser, skills, background jobs and private history. A mistake or prompt injection could expose data or act as the owner. Host administrators can read stored data. Review the accounts, providers, prompts and audiences first.
 
-Configure a default profile and a shared model preset for Portal. Choose a specific built-in OpenAI, OpenAI Codex, Anthropic or Gemini model, not a proxy or automatic router. The preset selects the model, not its instructions. Replace the example team and preset IDs with your own. The settings live under `slack` even when you use Portal.
+Configure a default profile and a shared model preset for Portal. Choose a specific built-in OpenAI, OpenAI Codex, Grok, Anthropic or Gemini model, not a proxy or automatic router. The preset selects the model, not its instructions. Replace the example team and preset IDs with your own. The settings live under `slack` even when you use Portal.
 
 ```sh
 nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Help with ordinary work across our shared resources."}' --profile default

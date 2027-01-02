@@ -56,7 +56,7 @@ priv const NO_MODEL: str = "This chat needs a model configured by the owner."
 /// A router or proxy could pick another model, so shared chats only use providers reached directly.
 /// The Claude subscription only answers in Slack and Discord.
 priv fn is_shared_model(c: Config, source: str, provider: str, model: str) -> bool {
-    let direct = ["openai", "openai-codex", "anthropic", "gemini"].any({ p => p == provider }) || (source != "portal" && provider == "claude-subscription")
+    let direct = ["openai", "openai-codex", "grok", "anthropic", "gemini"].any({ p => p == provider }) || (source != "portal" && provider == "claude-subscription")
     for key in ["model", "fallback_model"] {
         let m = json_get(c.root, key)
         if (json_text(m, "base_url") ?? "").len() > 0 && std.text.lower(nako_agent.text.trim(json_text(m, "provider") ?? "")) == provider { return false }

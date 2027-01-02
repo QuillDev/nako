@@ -34,9 +34,6 @@ pub struct Realm {
     /// Files the owner's chats showed lately, oldest first.
     pub shown_files: Vec<ShownFile>,
     pub speech: SpeechDesk,
-    pub nakopass: Nakopass,
-    /// The owner's own modules and the calls to them.
-    pub own: ModuleBoard,
     pub handover: HandoverDesk,
     /// The private API couldn't start, so the server stops.
     pub local_failed: bool,
@@ -54,7 +51,7 @@ pub struct Realm {
     pub streams: Vec<VideoStream>,
 }
 
-pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], speech: SpeechDesk.new(), nakopass: Nakopass.new(), own: ModuleBoard {}, handover: HandoverDesk {}, sends: [], sends_done: [], local_failed: false, desktops: Map.new(), old_desks: Map.new(), viewers: [], machines: MachineDesk.new(), dives: DiveDesk {}, live_voice: LiveVoiceDesk.new(), streams: [] } }
+pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], speech: SpeechDesk.new(), handover: HandoverDesk {}, sends: [], sends_done: [], local_failed: false, desktops: Map.new(), old_desks: Map.new(), viewers: [], machines: MachineDesk.new(), dives: DiveDesk {}, live_voice: LiveVoiceDesk.new(), streams: [] } }
 
 pub fn owner_session(id: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
     let .Some(row) = nako_agent.db.get_session(id)? else { return .None }

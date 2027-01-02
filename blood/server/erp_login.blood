@@ -123,10 +123,10 @@ pub layer ErpWeb.Https(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>,
 }
 
 /// One sync on the thread `is_due` took.
-pub fn run_erp_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
-    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub fn run_erp_documents(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
+    needs { SpareTasks, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.syncing = false } }
+    defer { nako_agent.tools.ToolState.give_thread(); SpareTasks.set_syncing(false) }
     let set = document_settings(site, "erp") ?? return
     let s = DocStore { root: site.doc_store.clone(), env: nako_agent.tools.ToolState.env() }
     let alert = try { sync_erp(s, hub, site, set)? } catch {

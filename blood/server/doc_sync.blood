@@ -365,7 +365,7 @@ priv fn document_settings(site: Site, module: str) -> Option<DocSettings> needs 
 
 /// Whether a sync should start now. It takes a spare thread for it, and waits for the next look without one.
 /// The first comes a whole interval after the start, as in the TypeScript.
-pub fn DocTimer.is_due(mut t: DocTimer, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> bool needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+pub fn DocTimer.is_due(mut t: DocTimer, site: Site) -> bool needs { SpareTasks, nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
     let now = std.sys.Clock.now()
     if !does_background(site) || now < t.look { return false }
     t.look = now + 5 * SECOND
@@ -374,9 +374,9 @@ pub fn DocTimer.is_due(mut t: DocTimer, realm: std.sync.Shared<std.sync.Mutex<Re
     let seconds = set.seconds
     let wanted = "$seconds ${set.target}"
     if wanted != t.settings { t.settings = wanted; t.due = now + seconds * SECOND }
-    if now < t.due || realm.with_mutex({ mut r => r.nakopass.syncing }) || !nako_agent.tools.ToolState.take_thread() { return false }
+    if now < t.due || SpareTasks.is_syncing() || !nako_agent.tools.ToolState.take_thread() { return false }
     t.due = now + seconds * SECOND
-    realm.with_mutex { mut r => r.nakopass.syncing = true }
+    SpareTasks.set_syncing(true)
     true
 }
 
@@ -387,10 +387,10 @@ priv fn has_drive(site: Site) -> bool needs { std.sys.Fs } {
 }
 
 /// One sync on the thread `is_due` took.
-pub fn run_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, calls: std.sync.Channel<nako_gateway.HostCall>)
-    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub fn run_documents(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>)
+    needs { SpareTasks, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.syncing = false } }
+    defer { nako_agent.tools.ToolState.give_thread(); SpareTasks.set_syncing(false) }
     if !has_drive(site) { return }
     let target = match document_settings(site, "drive_sync") { .Some(set) => set.target.clone(), .None => return }
     let s = DocStore { root: site.doc_store.clone(), env: nako_agent.tools.ToolState.env() }

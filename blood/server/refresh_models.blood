@@ -9,11 +9,11 @@ priv struct RefreshSave { id: u64, ticket: RefreshTicket, lists: Vec<Vec<nako_ag
 /// `view` is none when it was refused, and `why` says why.
 priv struct RefreshAnswer { why: str, view: Option<nako_agent.model.ModelView> }
 
-pub struct RefreshDesk { priv tickets: Map<u64, RefreshTicket>, priv saves: Vec<RefreshSave>, priv answers: Map<u64, RefreshAnswer> }
+priv struct RefreshDesk { tickets: Map<u64, RefreshTicket>, saves: Vec<RefreshSave>, answers: Map<u64, RefreshAnswer> }
 
-pub fn RefreshDesk.new() -> RefreshDesk { RefreshDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
+priv fn RefreshDesk.new() -> RefreshDesk { RefreshDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
 
-pub fn RefreshDesk.forget(mut d: RefreshDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+priv fn RefreshDesk.forget(mut d: RefreshDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
 
 /// Model lists on their way from a worker to the database thread.
 pub shareable service ModelRefreshes {

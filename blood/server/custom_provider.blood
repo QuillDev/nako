@@ -7,11 +7,11 @@ priv struct CustomTicket { account: str, home: str, rows: std.json.Value, revisi
 priv struct CustomSave { id: u64, ticket: CustomTicket, old: Option<nako_agent.model.CustomProvider>, next: nako_agent.model.CustomProvider, api_key: Option<str>, catalog: str, models: Vec<nako_agent.model.CatalogModel> }
 
 /// `answers` hold why a save failed, or "".
-pub struct CustomDesk { priv tickets: Map<u64, CustomTicket>, priv saves: Vec<CustomSave>, priv answers: Map<u64, str> }
+priv struct CustomDesk { tickets: Map<u64, CustomTicket>, saves: Vec<CustomSave>, answers: Map<u64, str> }
 
-pub fn CustomDesk.new() -> CustomDesk { CustomDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
+priv fn CustomDesk.new() -> CustomDesk { CustomDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
 
-pub fn CustomDesk.forget(mut d: CustomDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+priv fn CustomDesk.forget(mut d: CustomDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
 
 /// Custom providers on their way from a worker to the database thread.
 pub shareable service CustomProviders {

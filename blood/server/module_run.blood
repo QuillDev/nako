@@ -1,5 +1,5 @@
 /// Runs the programs of the owner's own modules and carries tool calls to them. One task owns each program. Everyone else reaches it
-/// through the board in the realm. Only the server that does the home's background work runs them.
+/// through `ModuleRuns`. Only the server that does the home's background work runs them.
 namespace nako_server
 
 priv const OWN_LOOK: u64 = 1_000_000_000
@@ -30,6 +30,114 @@ priv struct OwnCall { id: u64, module: str, setup: str, method: str = "tools/cal
 priv enum OwnJob { TurnOff { name: str, why: str }, Agree { name: str, asks: str } }
 
 pub struct ModuleBoard { priv rows: Vec<OwnRow> = [], priv calls: Vec<OwnCall> = [], priv count: u64 = 0, priv look: u64 = 0, priv jobs: Vec<OwnJob> = [], priv asks: Vec<OwnAsk> = [], priv replies: Vec<OwnReply> = [], priv send: Option<OwnSend> = .None, priv post_at: i64 = 0, priv mail: Vec<WindowMail> = [] }
+
+/// The owner's own modules that run, the calls to them, and what they ask.
+pub shareable service ModuleRuns {
+    /// Whether to look at what should run, at most once a second.
+    fn looks(now: u64) -> bool;
+    fn follow(wants: Vec<OwnWant>, now: u64) -> Vec<str>;
+    /// A thread waits to run it.
+    fn start(name: str);
+    fn has_problem(name: str, why: str);
+    /// A started module that no thread runs yet.
+    fn take_started() -> Option<Manifest>;
+    /// The program answered its settings. `refused` is why it can't use them, or "".
+    fn configured(name: str, bad: bool, refused: str);
+    fn ended(name: str, why: str, now: u64);
+    /// Forgets it unless it runs.
+    fn forget_module(name: str);
+    fn leave(now: u64);
+    fn is_still() -> bool;
+    fn next_id() -> u64;
+    fn beat(mut t: OwnTalk, now: u64) -> Vec<str>;
+    fn step(t: OwnTalk, now: u64) -> OwnStep;
+    /// Calls its program has and was not told to stop.
+    fn open_calls(module: str) -> Vec<u64>;
+    fn complete(module: str, id: u64, answer: std.json.Value);
+    fn ask(w: OwnWant, params: str, method: str) -> Option<u64>;
+    fn take_call(id: u64, give_up: bool) -> Option<OwnCall>;
+    fn cancel(id: u64);
+    fn hidden(name: str) -> Vec<str>;
+    fn hide(name: str, logins: Vec<str>);
+    fn saved(name: str, on: bool);
+    fn keep_choices(name: str, key: str, all: Vec<PickedAccount>);
+    fn choices(name: str, key: str) -> Option<Vec<PickedAccount>>;
+    fn problem(name: str) -> Option<str>;
+    /// The manifests of modules whose tools can be used now.
+    fn offered() -> Vec<Manifest>;
+    fn take_jobs() -> Vec<OwnJob>;
+    fn take_ask(name: str, id: std.json.Value, method: str, params: std.json.Value) -> str;
+    fn next_asks() -> Vec<OwnAsk>;
+    fn reply(ask: OwnAsk, line: str);
+    /// The post on its way to Slack or Discord.
+    fn post() -> Option<OwnSend>;
+    fn posts_due(now: i64) -> bool;
+    fn look_for_posts(at: i64);
+    fn set_post(post: Option<OwnSend>, at: i64);
+    /// How the post went.
+    fn posted(post: OwnSend, said: nako_gateway.OwnerPost);
+    fn take_mail() -> Vec<WindowMail>;
+    fn post_mail(name: str, params: std.json.Value);
+}
+
+pub layer ModuleRuns.Memory: ModuleRuns {
+    let desk: std.sync.Mutex<ModuleBoard> = std.sync.Mutex.new(ModuleBoard {})
+
+    fn looks(now: u64) -> bool { desk.with { mut d => let due = now >= d.look; if due { d.look = now + OWN_LOOK }; due } }
+    fn follow(wants: Vec<OwnWant>, now: u64) -> Vec<str> { desk.with { mut d => d.follow(wants, now) } }
+    fn start(name: str) { desk.with { mut d => if d.row(name) is .Some(i) { d.rows[i].run = d.next_id(); d.rows[i].running = true; d.rows[i].taken = false; d.rows[i].stop = 0 } } }
+    fn has_problem(name: str, why: str) { desk.with { mut d => if d.row(name) is .Some(i) { d.rows[i].problem = why.clone() } } }
+    fn take_started() -> Option<Manifest> {
+        desk.with { mut d =>
+            for row in mut d.rows { if row.running && !row.taken { row.taken = true; return .Some(row.m.clone()) } }
+            .None
+        }
+    }
+    fn configured(name: str, bad: bool, refused: str) {
+        desk.with { mut d =>
+            let i = d.row(name) ?? return
+            d.rows[i].offered = !bad && d.rows[i].stop == 0
+            d.rows[i].problem = refused.clone()
+            d.rows[i].ask_choices = true
+        }
+    }
+    fn ended(name: str, why: str, now: u64) { desk.with { mut d => d.ended(name, why, now) } }
+    fn forget_module(name: str) { desk.with { mut d => d.rows.retain { row => row.m.name != name || row.running } } }
+    fn leave(now: u64) { desk.with { mut d => d.leave(now) } }
+    fn is_still() -> bool { desk.with { mut d => d.is_still() } }
+    fn next_id() -> u64 { desk.with { mut d => d.next_id() } }
+    fn beat(mut t: OwnTalk, now: u64) -> Vec<str> { desk.with { mut d => d.beat(mut t, now) } }
+    fn step(t: OwnTalk, now: u64) -> OwnStep { desk.with { mut d => d.step(t, now) } }
+    fn open_calls(module: str) -> Vec<u64> { desk.with { mut d => [c.id for c in d.calls if c.module == module && c.sent && !c.done && !c.told] } }
+    fn complete(module: str, id: u64, answer: std.json.Value) { desk.with { mut d => d.complete(module, id, answer) } }
+    fn ask(w: OwnWant, params: str, method: str) -> Option<u64> { desk.with { mut d => d.ask(w, params, method) } }
+    fn take_call(id: u64, give_up: bool) -> Option<OwnCall> { desk.with { mut d => d.take_call(id, give_up) } }
+    fn cancel(id: u64) { desk.with { mut d => for c in mut d.calls { if c.id == id { c.cancel = true } } } }
+    fn hidden(name: str) -> Vec<str> { desk.with { mut d => d.hidden(name) } }
+    fn hide(name: str, logins: Vec<str>) { desk.with { mut d => d.hide(name, logins) } }
+    fn saved(name: str, on: bool) { desk.with { mut d => d.saved(name, on) } }
+    fn keep_choices(name: str, key: str, all: Vec<PickedAccount>) { desk.with { mut d => if d.row(name) is .Some(i) { d.rows[i].choices.insert(key.clone(), all.clone()) } } }
+    fn choices(name: str, key: str) -> Option<Vec<PickedAccount>> { desk.with { mut d => d.choices(name, key) } }
+    fn problem(name: str) -> Option<str> { desk.with { mut d => d.problem(name) } }
+    fn offered() -> Vec<Manifest> { desk.with { mut d => [row.m.clone() for row in d.rows if row.offered] } }
+    fn take_jobs() -> Vec<OwnJob> { desk.with { mut d => std.mem.replace(mut d.jobs, []) } }
+    fn take_ask(name: str, id: std.json.Value, method: str, params: std.json.Value) -> str { desk.with { mut d => d.take_ask(name, id, method, params) } }
+    fn next_asks() -> Vec<OwnAsk> {
+        desk.with { mut d =>
+            let all = std.mem.replace(mut d.asks, [])
+            if all.len() > ASKS_PER_TICK { d.asks = all.slice(ASKS_PER_TICK, all.len()); all = all.slice(0, ASKS_PER_TICK) }
+            all
+        }
+    }
+    fn reply(ask: OwnAsk, line: str) { desk.with { mut d => if d.row(ask.module) is .Some(i) && d.rows[i].run == ask.run { d.replies.push(OwnReply { module: ask.module.clone(), run: ask.run, line: line.clone() }) } } }
+    fn post() -> Option<OwnSend> { desk.with { mut d => d.send.clone() } }
+    fn posts_due(now: i64) -> bool { desk.with { mut d => now >= d.post_at } }
+    fn look_for_posts(at: i64) { desk.with { mut d => d.post_at = at } }
+    fn set_post(post: Option<OwnSend>, at: i64) { desk.with { mut d => d.send = post.clone(); d.post_at = at } }
+    fn posted(post: OwnSend, said: nako_gateway.OwnerPost) { desk.with { mut d => if d.send is .Some(s) && s.id == post.id { d.send = .Some(OwnSend { said: .Some(said.clone()), ..post.clone() }) } } }
+    fn take_mail() -> Vec<WindowMail> { desk.with { mut d => std.mem.replace(mut d.mail, []) } }
+    fn post_mail(name: str, params: std.json.Value) { desk.with { mut d => if d.row(name) is .Some(i) { d.post_mail(i, params) } } }
+}
 
 pub fn ModuleBoard.row(b: ModuleBoard, name: str) -> Option<u64> {
     for i in 0..b.rows.len() { if b.rows[i].m.name == name { return .Some(i) } }
@@ -172,22 +280,16 @@ pub fn ModuleBoard.leave(mut b: ModuleBoard, now: u64) { for row in mut b.rows {
 pub fn ModuleBoard.is_still(b: ModuleBoard) -> bool { !b.rows.any({ r => r.running }) }
 
 /// How many modules to start now. A thread was taken for each, and `run_own` picks them up.
-pub fn plan_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> u64 needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+pub fn plan_own(site: Site) -> u64 needs { ModuleRuns, nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
     if !does_background(site) { return 0 }
     let now = std.sys.Clock.now()
-    if realm.with_mutex({ mut r => now < r.own.look }) { return 0 }
-    realm.with_mutex { mut r => r.own.look = now + OWN_LOOK }
+    if !ModuleRuns.looks(now) { return 0 }
     let wants = wanted_own(site, "") ?? return 0
-    let start = realm.with_mutex { mut r => r.own.follow(wants, now) }
+    let start = ModuleRuns.follow(wants, now)
     let out: u64 = 0
     for name in start {
-        let got = nako_agent.tools.ToolState.take_thread()
-        realm.with_mutex { mut r =>
-            let i = r.own.row(name) ?? return
-            if got { r.own.rows[i].run = r.own.next_id(); r.own.rows[i].running = true; r.own.rows[i].taken = false; r.own.rows[i].stop = 0 }
-            else { r.own.rows[i].problem = "No threads left to run this module. Turn off another module or MCP server, or raise the machine's thread limit" }
-        }
-        if got { out += 1 }
+        if nako_agent.tools.ToolState.take_thread() { ModuleRuns.start(name); out += 1 }
+        else { ModuleRuns.has_problem(name, "No threads left to run this module. Turn off another module or MCP server, or raise the machine's thread limit") }
     }
     out
 }
@@ -263,12 +365,12 @@ pub fn ModuleBoard.step(mut b: ModuleBoard, t: OwnTalk, now: u64) -> OwnStep {
 priv fn rpc_error(v: std.json.Value) -> str { let said = nako_gateway.json_text(nako_gateway.json_get(v, "error"), "message") ?? ""; if said == "" { "it answered with an error" } else { said } }
 
 /// Takes one line the program wrote.
-priv fn hear_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut t: OwnTalk, mut p: nako_agent.tools.Pipe, line: str) {
+priv fn hear_own(mut t: OwnTalk, mut p: nako_agent.tools.Pipe, line: str) needs { ModuleRuns } {
     let v = std.json.Value.parse(line) ?? return
     let raw = nako_gateway.json_get(v, "id")
     if nako_gateway.json_text(v, "method") is .Some(method) {
         if raw.is_null() { return }
-        let said = realm.with_mutex { mut r => r.own.take_ask(t.name, raw, method, nako_gateway.json_get(v, "params")) }
+        let said = ModuleRuns.take_ask(t.name, raw, method, nako_gateway.json_get(v, "params"))
         if said != "" { p.queue(said) }
         return
     }
@@ -285,12 +387,7 @@ priv fn hear_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut t: OwnTalk, 
         }
         t.configured = ask.setup.clone()
         t.refused = if bad { rpc_error(v) } else { "" }
-        realm.with_mutex { mut r =>
-            let i = r.own.row(t.name) ?? return
-            r.own.rows[i].offered = !bad && r.own.rows[i].stop == 0
-            r.own.rows[i].problem = t.refused.clone()
-            r.own.rows[i].ask_choices = true
-        }
+        ModuleRuns.configured(t.name, bad, t.refused)
         return
     }
     for n in 0..t.beats.len() {
@@ -304,10 +401,10 @@ priv fn hear_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut t: OwnTalk, 
         let key = t.picks[n].1.clone()
         t.picks.retain { one => one.0 != id }
         let all = if bad { [] } else { read_choices(nako_gateway.json_get(nako_gateway.json_get(v, "result"), "choices")) ?? [] }
-        realm.with_mutex { mut r => if r.own.row(t.name) is .Some(i) { r.own.rows[i].choices.insert(key, all.clone()) } }
+        ModuleRuns.keep_choices(t.name, key, all)
         return
     }
-    realm.with_mutex { mut r => r.own.complete(t.name, id, v) }
+    ModuleRuns.complete(t.name, id, v)
 }
 
 pub fn ModuleBoard.complete(mut b: ModuleBoard, module: str, id: u64, v: std.json.Value) {
@@ -329,8 +426,8 @@ priv fn last_words(home: str, errors: std.bytes.Bytes, logins: Vec<str>) -> str 
 }
 
 /// Runs the program until it is told to leave or stops by itself. Answers why it stopped, or "" when it was told to.
-priv fn serve_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, m: Manifest) -> str
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { std.sys.IoError }
+priv fn serve_own(site: Site, m: Manifest) -> str
+    needs { ModuleRuns, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { std.sys.IoError }
 {
     let folder = "${site.home}/modules/${m.name}"
     let data = own_data(site.home, m.name)
@@ -347,33 +444,33 @@ priv fn serve_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, m: 
     options.own_group = true
     let child = std.sys.spawn_io(cmd, options)?
     let p = nako_agent.tools.Pipe.new()
-    let first = realm.with_mutex { mut r => r.own.next_id() }
+    let first = ModuleRuns.next_id()
     let t = OwnTalk { name: m.name.clone(), pending: .Some(OwnPending { id: first, setup: "", until: std.sys.Clock.now() + OWN_SETUP }), beats: [OwnBeat { name: e.name.clone(), every: e.every_ms * 1_000_000, due: std.sys.Clock.now() + e.every_ms * 1_000_000 } for e in m.timers] }
     p.queue(own_line(.Some(first), "initialize", nako_agent.mcp.hello()))
     while true {
         p.move_bytes(mut child, 10_000_000)
         if p.errors.len() > 200_000 { let kept = p.errors.len() - 100_000; p.errors.consume(kept) }
-        while p.take_line() is .Some(line) { hear_own(realm, mut t, mut p, line) }
+        while p.take_line() is .Some(line) { hear_own(mut t, mut p, line) }
         if t.why != "" { break }
         if p.ended { t.why = "it stopped by itself"; break }
         let now = std.sys.Clock.now()
         if t.pending is .Some(ask) && now >= ask.until { t.why = "it didn't answer while Nako was setting it up"; break }
         if Closing.has_begun() { break }
-        for note in std.mem.replace(mut t.notes, []) { std.sys.Stdio.eprintln("modules: ${m.name}: ${hide_own(site.home, note, realm.with_mutex({ mut r => r.own.hidden(m.name) }))}") }
-        for line in realm.with_mutex({ mut r => r.own.beat(mut t, now) }) { p.queue(line) }
-        let step = realm.with_mutex { mut r => r.own.step(t, now) }
+        for note in std.mem.replace(mut t.notes, []) { std.sys.Stdio.eprintln("modules: ${m.name}: ${hide_own(site.home, note, ModuleRuns.hidden(m.name))}") }
+        for line in ModuleRuns.beat(mut t, now) { p.queue(line) }
+        let step = ModuleRuns.step(t, now)
         for line in step.lines { p.queue(line) }
         if step.pending is .Some(ask) { t.pending = .Some(ask.clone()) }
         if step.leave { break }
     }
     // Anything still running hears that it is over, and may say what happened.
-    for id in realm.with_mutex({ mut r => [c.id for c in r.own.calls if c.module == m.name && c.sent && !c.done && !c.told] }) { p.queue(cancel_line(id)) }
+    for id in ModuleRuns.open_calls(m.name) { p.queue(cancel_line(id)) }
     p.move_bytes(mut child, 0)
     child.close_stdin()
     let until = std.sys.Clock.now() + OWN_GRACE
     while !p.ended && std.sys.Clock.now() < until {
         p.move_bytes(mut child, 10_000_000)
-        while p.take_line() is .Some(line) { hear_own(realm, mut t, mut p, line) }
+        while p.take_line() is .Some(line) { hear_own(mut t, mut p, line) }
     }
     let now = std.sys.Clock.now()
     let gone: Option<std.sys.Exit> = child.wait_within(if now < until { until - now } else { 0 }) ?? .None
@@ -383,7 +480,7 @@ priv fn serve_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, m: 
     }
     let _ = (try child.read_stderr_within(mut p.errors, 0)).ok()
     std.sys.IoChild.abort(move child)
-    if t.why == "" { "" } else { "${t.why}${last_words(site.home, p.errors, realm.with_mutex({ mut r => r.own.hidden(m.name) }))}" }
+    if t.why == "" { "" } else { "${t.why}${last_words(site.home, p.errors, ModuleRuns.hidden(m.name))}" }
 }
 
 priv fn hide_own(home: str, s: str, logins: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -430,31 +527,27 @@ pub fn ModuleBoard.ended(mut b: ModuleBoard, name: str, why: str, now: u64) {
 }
 
 /// One program's whole run, on the thread `plan_own` took.
-pub fn run_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
+pub fn run_own(site: Site)
+    needs { ModuleRuns, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
 {
     defer nako_agent.tools.ToolState.give_thread()
     // A task can't be handed a name, so it picks up a module that waits for one.
-    let found: Option<Manifest> = realm.with_mutex { mut r =>
-        for row in mut r.own.rows { if row.running && !row.taken { row.taken = true; return .Some(row.m.clone()) } }
-        .None
-    }
-    let m = found ?? return
+    let m = ModuleRuns.take_started() ?? return
     let name = m.name.clone()
-    let why = try { serve_own(realm, site, m)? } catch { std.sys.IoError { kind, path } => "it couldn't be started: ${kind.message()} $path" }
+    let why = try { serve_own(site, m)? } catch { std.sys.IoError { kind, path } => "it couldn't be started: ${kind.message()} $path" }
     if why != "" { std.sys.Stdio.eprintln("modules: $name: $why") }
-    realm.with_mutex { mut r => r.own.ended(name, why, std.sys.Clock.now()) }
+    ModuleRuns.ended(name, why, std.sys.Clock.now())
 }
 
 // The database thread
 
 /// Answers programs, turns off a module that keeps stopping, and notes what the owner agreed to for one that was on before.
-pub fn tick_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, now_ms: u64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    for job in realm.with_mutex({ mut r => std.mem.replace(mut r.own.jobs, []) }) {
+pub fn tick_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, now_ms: u64) needs { ModuleRuns, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for job in ModuleRuns.take_jobs() {
         let posted: Vec<nako_gateway.PortalPost> = []
         let saved = try { sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { do_own(job, mut posted)? } })?; true } catch { _ => { std.sys.Stdio.eprintln("modules: saving a module's state failed"); false } }
         if !saved { continue }
-        if job is .TurnOff { name, .. } { realm.with_mutex { mut r => r.own.rows.retain { row => row.m.name != name || row.running } } }
+        if job is .TurnOff { name, .. } { ModuleRuns.forget_module(name) }
         for p in posted { let _ = try apply_event(realm, .Outgoing { chat: p.chat.clone(), id: new_id(), text: p.text.clone() }, now_ms) }
         if posted.len() > 0 { changed(realm) }
     }
@@ -506,20 +599,16 @@ pub fn ModuleBoard.problem(b: ModuleBoard, name: str) -> Option<str> {
 // Tool calls
 
 /// The tools of modules that run, for the owner's turns only.
-pub fn own_tool_specs(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<nako_agent.tools.ToolSpec> {
-    realm.with_mutex { mut r =>
-        let out: Vec<nako_agent.tools.ToolSpec> = []
-        for row in r.own.rows { if row.offered { for t in row.m.tools { out.push(nako_agent.tools.ToolSpec { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone(), deferred: true, owner_only: true }) } } }
-        out
-    }
+pub fn own_tool_specs() -> Vec<nako_agent.tools.ToolSpec> needs { ModuleRuns } {
+    let out: Vec<nako_agent.tools.ToolSpec> = []
+    for m in ModuleRuns.offered() { for t in m.tools { out.push(nako_agent.tools.ToolSpec { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone(), deferred: true, owner_only: true }) } }
+    out
 }
 
 /// The module whose tool this is, or "".
-priv fn own_module_of(realm: std.sync.Shared<std.sync.Mutex<Realm>>, tool: str) -> str {
-    realm.with_mutex { mut r =>
-        for row in r.own.rows { if row.offered && row.m.tools.any({ t => t.name == tool }) { return row.m.name.clone() } }
-        ""
-    }
+priv fn own_module_of(tool: str) -> str needs { ModuleRuns } {
+    for m in ModuleRuns.offered() { if m.tools.any({ t => t.name == tool }) { return m.name.clone() } }
+    ""
 }
 
 /// Puts a call on the board. None when its program isn't running as it is on disk now.
@@ -544,17 +633,17 @@ pub fn ModuleBoard.take_call(mut b: ModuleBoard, id: u64, give_up: bool) -> Opti
 }
 
 /// Waits for the answer. A stopped turn or a passed time limit cancels the call, which may then still say what happened.
-priv fn wait_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: u64, until: u64, ctx: nako_agent.tools.ToolContext) -> OwnCall needs { std.sys.Clock, nako_agent.tools.ToolState } {
+priv fn wait_own(id: u64, until: u64, ctx: nako_agent.tools.ToolContext) -> OwnCall needs { ModuleRuns, std.sys.Clock, nako_agent.tools.ToolState } {
     let give_up: u64 = 0
     while true {
         let now = std.sys.Clock.now()
-        if realm.with_mutex({ mut r => r.own.take_call(id, give_up > 0 && now >= give_up) }) is .Some(c) {
+        if ModuleRuns.take_call(id, give_up > 0 && now >= give_up) is .Some(c) {
             if c.done { return c.clone() }
             return OwnCall { done: true, error: if c.sent { OWN_LATE.clone() } else { OWN_NOT_SENT.clone() }, ..c.clone() }
         }
         if give_up == 0 && (now >= until || nako_agent.tools.call_over(ctx)) {
             give_up = now + OWN_GRACE
-            realm.with_mutex { mut r => for c in mut r.own.calls { if c.id == id { c.cancel = true } } }
+            ModuleRuns.cancel(id)
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
@@ -603,11 +692,11 @@ priv fn read_own(c: OwnCall, secrets: Vec<nako_agent.vault.Secret>) -> std.json.
     if failed.is_some() { nako_agent.tools.error(text) } else { nako_agent.tools.text(text) }
 }
 
-pub fn use_own(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState }
+pub fn use_own(site: Site, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { ModuleRuns, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState }
 {
     if !nako_agent.tools.is_owner_turn(ctx) { return nako_agent.tools.error("Unknown tool \"$name\"") }
-    let module = own_module_of(realm, name)
+    let module = own_module_of(name)
     // Read now, so a setting changed a moment ago already counts.
     let found = (wanted_own(site, module) ?? return nako_agent.tools.error("The module's settings can't be read. Nothing was sent to it.")).find({ w => w.m.name == module })
     let .Some(w) = found else { return nako_agent.tools.error("This module is off, or its settings need fixing in Settings > Modules. Nothing was sent to it.") }
@@ -623,7 +712,7 @@ pub fn use_own(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: 
     let meta = own_text([("nako/session", nako_agent.tools.text(ctx.session)), ("nako/cwd", nako_agent.tools.text(ctx.cwd)), ("nako/out", nako_agent.tools.text(out))])
     let params = own_text([("name", nako_agent.tools.text(name)), ("arguments", args.clone()), ("_meta", meta)]).encode()
     let until = std.sys.Clock.now() + tool.timeout_ms * 1_000_000
-    let id = realm.with_mutex({ mut r => r.own.ask(w, params) }) ?? return nako_agent.tools.error(OWN_NOT_SENT)
-    let said = read_own(wait_own(realm, id, until, ctx), w.secrets)
+    let id = ModuleRuns.ask(w, params, "tools/call") ?? return nako_agent.tools.error(OWN_NOT_SENT)
+    let said = read_own(wait_own(id, until, ctx), w.secrets)
     match tool.file { .Some(file) if !nako_gateway.json_has(said, "error") => hand_over(ctx.root_home, out, file, args, ctx.cwd, said, mut kept), _ => said }
 }

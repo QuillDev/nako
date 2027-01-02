@@ -9,7 +9,7 @@ priv const SHARING_PAUSED: str = "Sharing paused. Wait for sign-in to finish. Ne
 priv const CAPTURE_FAILED: str = "Desktop capture unavailable"
 
 pub fn use_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     try { run_desktop(site, args, ctx, realm)? } catch {
         Refused { message, .. } => nako_agent.tools.error(message),
@@ -20,7 +20,7 @@ pub fn use_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolC
 }
 
 priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
     fails { sql.Error, Refused, std.sys.IoError, std.os.Errno }
 {
     let action = nako_agent.tools.arg_text(args, "action")

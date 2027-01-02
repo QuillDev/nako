@@ -9,18 +9,18 @@ priv struct AccountCheck { id: u64, account: str, home: str }
 
 priv struct KnownGrants { until_ns: u64, grants: Vec<nako_agent.model.ResetGrant> }
 
-pub struct UsageDesk {
-    priv tickets: Map<u64, UsageTicket>, priv checks: Vec<AccountCheck>, priv answers: Map<u64, str>,
+priv struct UsageDesk {
+    tickets: Map<u64, UsageTicket>, checks: Vec<AccountCheck>, answers: Map<u64, str>,
     /// The logins being reset now.
-    priv resetting: Set<str>,
+    resetting: Set<str>,
     /// Claude resets by account, kept for five minutes. None are kept as an empty list.
-    priv grants: Map<str, KnownGrants>,
-    priv claude_version: str,
+    grants: Map<str, KnownGrants>,
+    claude_version: str,
 }
 
-pub fn UsageDesk.new() -> UsageDesk { UsageDesk { tickets: Map.new(), checks: [], answers: Map.new(), resetting: Set.new(), grants: Map.new(), claude_version: "" } }
+priv fn UsageDesk.new() -> UsageDesk { UsageDesk { tickets: Map.new(), checks: [], answers: Map.new(), resetting: Set.new(), grants: Map.new(), claude_version: "" } }
 
-pub fn UsageDesk.forget(mut d: UsageDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+priv fn UsageDesk.forget(mut d: UsageDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
 
 /// Usage requests on their way to a worker and back, and what is known about resets.
 pub shareable service Usages {

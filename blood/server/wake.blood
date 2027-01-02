@@ -25,9 +25,9 @@ priv enum WakeStep { Ring { title: str, body: str }, GiveUp { id: str }, Status 
 
 priv enum WakeTold { Rang { id: str }, Status { status: WakeStatus, gave_up: bool }, Failed }
 
-pub struct WakeDesk { priv phones: Vec<WakePhone> = [], priv recent: Vec<PhoneAlert> = [], priv last_alert: i64 = 0, priv now: Option<Wake> = .None, priv steps: Vec<(u64, WakeStep)> = [], priv told: Map<u64, WakeTold> = Map.new() }
+priv struct WakeDesk { phones: Vec<WakePhone> = [], recent: Vec<PhoneAlert> = [], last_alert: i64 = 0, now: Option<Wake> = .None, steps: Vec<(u64, WakeStep)> = [], told: Map<u64, WakeTold> = Map.new() }
 
-pub fn WakeDesk.forget(mut d: WakeDesk, request: u64) {
+priv fn WakeDesk.forget(mut d: WakeDesk, request: u64) {
     d.phones.retain { p => p.request != request }
     d.steps.retain { s => s.0 != request }
     let _ = d.told.remove(request)

@@ -33,11 +33,11 @@ priv enum WorkStep {
 
 priv enum WorkTold { Flow { flow: WorkFlow }, Go { place: str }, Done, Chat { session: str }, No { status: u16, message: str } }
 
-pub struct WorkDesk { catalogs: Vec<ErpCatalog>, priv tickets: Map<u64, WorkTicket>, priv flows: Map<str, WorkFlow>, priv steps: Vec<(u64, WorkStep)>, priv told: Map<u64, WorkTold>, priv last: u64 }
+priv struct WorkDesk { catalogs: Vec<ErpCatalog>, tickets: Map<u64, WorkTicket>, flows: Map<str, WorkFlow>, steps: Vec<(u64, WorkStep)>, told: Map<u64, WorkTold>, last: u64 }
 
-pub fn WorkDesk.new() -> WorkDesk { WorkDesk { catalogs: [], tickets: Map.new(), flows: Map.new(), steps: [], told: Map.new(), last: 0 } }
+priv fn WorkDesk.new() -> WorkDesk { WorkDesk { catalogs: [], tickets: Map.new(), flows: Map.new(), steps: [], told: Map.new(), last: 0 } }
 
-pub fn WorkDesk.forget(mut d: WorkDesk, request: u64) { let _ = d.tickets.remove(request) }
+priv fn WorkDesk.forget(mut d: WorkDesk, request: u64) { let _ = d.tickets.remove(request) }
 
 priv fn WorkDesk.number(mut d: WorkDesk) -> u64 { d.last += 1; d.last }
 

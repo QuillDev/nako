@@ -37,9 +37,9 @@ priv fn last_use(r: DesktopRoot, name: str) -> f64 needs { std.sys.Fs } {
 priv fn may_reap(d: HostedDesktop) -> bool { d.owner != "" && d.task == "" && !d.pinned }
 
 /// Whether a pass is due and a spare thread was taken for it. Only on a server that doesn't load Nakopass, whose own thread does this.
-pub fn may_run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, mut due: u64) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
-    let got = schedule_pass(mut due, std.sys.Clock.now(), does_background(site), loads_nakopass(site), { => realm.with_mutex({ mut r => r.nakopass.reaping }) }, { => nako_agent.tools.ToolState.take_thread() })
-    if got { realm.with_mutex { mut r => r.nakopass.reaping = true } }
+pub fn may_run_reaper(site: Site, mut due: u64) -> bool needs { SpareTasks, std.sys.Clock, nako_agent.tools.ToolState } {
+    let got = schedule_pass(mut due, std.sys.Clock.now(), does_background(site), loads_nakopass(site), { => SpareTasks.is_reaping() }, { => nako_agent.tools.ToolState.take_thread() })
+    if got { SpareTasks.set_reaping(true) }
     got
 }
 
@@ -52,15 +52,15 @@ priv fn schedule_pass(mut due: u64, now: u64, background: bool, extension: bool,
 
 /// One pass on the thread `may_run_reaper` took.
 pub fn run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Chromes, SpareTasks, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
-    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.reaping = false } }
+    defer { nako_agent.tools.ToolState.give_thread(); SpareTasks.set_reaping(false) }
     if module_config(site, "desktops") is .Some(config) { reap_desktops(config, site, nako_agent.db.now(), realm) }
 }
 
 /// One pass over every desktop, at `now` in Unix seconds.
 pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
-    needs { Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Chromes, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     let r = desktop_root(config, site, nako_agent.tools.ToolState.env())
     let idle = idle_seconds(config)
@@ -71,7 +71,7 @@ pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sy
         if chat is .Unknown { continue }
         // A load or a sign-in under way there. The next pass looks again.
         let key = chrome_key(r, d)
-        if claim_chrome(realm, key, REAPING) != "" { continue }
+        if Chromes.claim(key, REAPING) != "" { continue }
         let (done, why) = try {
             match chat {
                 .Finished => (if purge_finished(r, d, site)? { "deleted ${d.name}, because its chat is finished" } else { "" }, ""),
@@ -82,7 +82,7 @@ pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sy
             Refused { message, .. } => ("", message),
             std.sys.IoError { kind, .. } => ("", "its files can't be changed: ${kind.message()}"),
         }
-        free_chrome(realm, key)
+        Chromes.free(key)
         if done != "" { std.sys.Stdio.eprintln("desktops: $done") }
         if why != "" { std.sys.Stdio.eprintln("desktops: couldn't stop or delete ${d.name}: $why") }
     }

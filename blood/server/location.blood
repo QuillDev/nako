@@ -85,11 +85,11 @@ pub fn answer_location(route: Route, req: http.Request) -> http.Response needs {
 priv struct LocationAsk { reports: u64, wait_ms: u64 }
 
 /// The last known fix, how often phones have reported, and who is waiting for a new one, by request.
-pub struct Whereabouts { priv fix: Option<LocationFix>, priv reports: u64, priv asks: Map<u64, LocationAsk> }
+priv struct Whereabouts { fix: Option<LocationFix>, reports: u64, asks: Map<u64, LocationAsk> }
 
-pub fn Whereabouts.new() -> Whereabouts { Whereabouts { fix: .None, reports: 0, asks: Map.new() } }
+priv fn Whereabouts.new() -> Whereabouts { Whereabouts { fix: .None, reports: 0, asks: Map.new() } }
 
-pub fn Whereabouts.forget(mut w: Whereabouts, request: u64) { let _ = w.asks.remove(request) }
+priv fn Whereabouts.forget(mut w: Whereabouts, request: u64) { let _ = w.asks.remove(request) }
 
 /// Where the phone was last, and who waits to hear it again.
 pub shareable service Locations {

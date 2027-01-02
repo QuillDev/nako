@@ -21,8 +21,8 @@ priv struct EnvStopped { stopped: str }
 priv struct EnvOutcome { run: u64, listing: Option<EnvListing>, error: str }
 
 /// The last listing, kept for a few seconds, and the run that will replace it.
-pub struct EnvBoard {
-    priv cached: Option<EnvListing> = .None, priv at_ns: u64 = 0, priv running: u64 = 0, priv last_run: u64 = 0, priv ended: Vec<EnvOutcome> = [],
+priv struct EnvBoard {
+    cached: Option<EnvListing> = .None, at_ns: u64 = 0, running: u64 = 0, last_run: u64 = 0, ended: Vec<EnvOutcome> = [],
 }
 
 /// The last listing of environments, and the run that will replace it.

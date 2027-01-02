@@ -12,14 +12,14 @@ priv struct SignInTry {
     code: str, submitted: bool, may_save: MaySave, until: u64,
 }
 
-pub struct SignInDesk { priv all: Vec<SignInTry>, priv fresh: Vec<str>, priv tickets: Map<u64, SignInTicket>, priv running: bool }
+priv struct SignInDesk { all: Vec<SignInTry>, fresh: Vec<str>, tickets: Map<u64, SignInTicket>, running: bool }
 
 /// Whose sign-in a request is about, read before it leaves the database thread.
 priv struct SignInTicket { account: str, home: str }
 
-pub fn SignInDesk.new() -> SignInDesk { SignInDesk { all: [], fresh: [], tickets: Map.new(), running: false } }
+priv fn SignInDesk.new() -> SignInDesk { SignInDesk { all: [], fresh: [], tickets: Map.new(), running: false } }
 
-pub fn SignInDesk.forget(mut d: SignInDesk, request: u64) { let _ = d.tickets.remove(request) }
+priv fn SignInDesk.forget(mut d: SignInDesk, request: u64) { let _ = d.tickets.remove(request) }
 
 /// The attempts to sign in to a provider, and whether their commands are being run.
 pub shareable service SignInTries {

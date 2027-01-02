@@ -16,11 +16,11 @@ priv struct NameSave { request: u64, ask: NameAsk, found: nako_gateway.ChannelNa
 /// A save that is over. `name` is None when it wasn't kept.
 priv struct NameSaved { at: u64, name: Option<str> }
 
-pub struct NameDesk { priv tickets: Map<u64, NameTicket>, priv saves: Vec<NameSave>, priv saved: Map<u64, Vec<NameSaved>> }
+priv struct NameDesk { tickets: Map<u64, NameTicket>, saves: Vec<NameSave>, saved: Map<u64, Vec<NameSaved>> }
 
-pub fn NameDesk.new() -> NameDesk { NameDesk { tickets: Map.new(), saves: [], saved: Map.new() } }
+priv fn NameDesk.new() -> NameDesk { NameDesk { tickets: Map.new(), saves: [], saved: Map.new() } }
 
-pub fn NameDesk.forget(mut d: NameDesk, request: u64) { let _ = d.tickets.remove(request) }
+priv fn NameDesk.forget(mut d: NameDesk, request: u64) { let _ = d.tickets.remove(request) }
 
 /// Channel names on their way from a worker to the database thread.
 pub shareable service ChannelNames {

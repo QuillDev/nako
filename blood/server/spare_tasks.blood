@@ -1,0 +1,21 @@
+/// Which of the jobs that run on a spare thread are under way, so none runs twice at once.
+namespace nako_server
+
+pub shareable service SpareTasks {
+    /// A pass over idle and finished desktops.
+    fn is_reaping() -> bool;
+    fn set_reaping(on: bool);
+    /// A document sync.
+    fn is_syncing() -> bool;
+    fn set_syncing(on: bool);
+}
+
+pub layer SpareTasks.Memory: SpareTasks {
+    let reaping: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let syncing: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn is_reaping() -> bool { reaping.with { mut b => b } }
+    fn set_reaping(on: bool) { reaping.with { mut b => b = on } }
+    fn is_syncing() -> bool { syncing.with { mut b => b } }
+    fn set_syncing(on: bool) { syncing.with { mut b => b = on } }
+}

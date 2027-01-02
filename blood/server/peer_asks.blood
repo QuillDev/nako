@@ -9,9 +9,9 @@ priv const ASKS_MS: u64 = 2000
 pub struct PeerAskRow { pub session: str, pub id: str, pub method: str, pub params: std.json.Value }
 
 /// `look` is there from when a look is planned until it is over, so there is never more than one.
-pub struct AskBoard { look: Option<Vec<Peer>> = .None, fresh: bool = false, next_ms: u64 = 0, shown: Map<str, Vec<PeerAskRow>>, turns: Map<str, Vec<PeerTurn>>, sent: str = "[]" }
+priv struct AskBoard { look: Option<Vec<Peer>> = .None, fresh: bool = false, next_ms: u64 = 0, shown: Map<str, Vec<PeerAskRow>>, turns: Map<str, Vec<PeerTurn>>, sent: str = "[]" }
 
-pub fn AskBoard.new() -> AskBoard { AskBoard { shown: Map.new(), turns: Map.new() } }
+priv fn AskBoard.new() -> AskBoard { AskBoard { shown: Map.new(), turns: Map.new() } }
 
 /// What the other servers said last, and the next look at them.
 pub shareable service PeerLooks {
@@ -97,7 +97,7 @@ priv fn asks_in(answer: PeerAnswer) -> Option<Vec<PeerAskRow>> {
 
 /// Makes the calls the database thread plans, until the server stops. It also starts web pushes, provider sign-ins, Dive calls, checks of Drive comments and pull requests, document syncs, the owner's own modules and passes over idle desktops, on spare threads
 /// that are taken only while one runs, and writes the logs of Dive calls.
-pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { DriveAsks, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
+pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
     let logs: Vec<(str, DiveLog)> = []
     let reap_at = std.sys.Clock.now() + REAP_NS
     let docs = DocTimer {}
@@ -118,8 +118,8 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
         while !Closing.has_begun() {
             let due: Vec<Errand> = []
             if may_run_signins() { due.push(.SignIns) }
-            for _ in 0..plan_own(realm, site) { due.push(.Own) }
-            carry_posts(realm, calls, mut going)
+            for _ in 0..plan_own(site) { due.push(.Own) }
+            carry_posts(calls, mut going)
             while may_run_dive(realm) { due.push(.Dive) }
             if may_run_live_voice(realm) { due.push(.LiveVoice) }
             // These start all day, so finished ones are let go here.
@@ -131,11 +131,11 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
             let (pass, hear) = plan_comments(site)
             if pass { due.push(.Comments) }
             if hear { due.push(.HearComments) }
-            if syncs.len() > 0 && !realm.with_mutex({ mut r => r.nakopass.syncing }) { while (try syncs.pop_linear()).ok() is .Some(w) { w.join_ok() } }
+            if syncs.len() > 0 && !SpareTasks.is_syncing() { while (try syncs.pop_linear()).ok() is .Some(w) { w.join_ok() } }
             // Both write one store, so they take turns.
-            if docs.is_due(realm, site) { due.push(.Documents) }
-            if erp.is_due(realm, site) { due.push(.ErpDocuments) }
-            if may_run_reaper(realm, site, mut reap_at) { due.push(.Reaper) }
+            if docs.is_due(site) { due.push(.Documents) }
+            if erp.is_due(site) { due.push(.ErpDocuments) }
+            if may_run_reaper(site, mut reap_at) { due.push(.Reaper) }
             // One fork for them all: Blood 0.0.30 still refuses several in a function once each needs many services.
             for e in due {
                 // A task can only keep a plain number past this round.
@@ -165,19 +165,19 @@ priv enum Errand { SignIns, Own, Dive, LiveVoice, Pushes, Reviews, Comments, Hea
 priv const ERRANDS: [Errand; 11] = [.SignIns, .Own, .Dive, .LiveVoice, .Pushes, .Reviews, .Comments, .HearComments, .Documents, .ErpDocuments, .Reaper]
 
 priv fn run_errand(errand: Errand, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
-    needs { DriveAsks, DriveChannel, ReviewAsks, ReviewRuns, ReviewReach, PushQueue, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { Chromes, SpareTasks, ModuleRuns, DriveAsks, DriveChannel, ReviewAsks, ReviewRuns, ReviewReach, PushQueue, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     match errand {
         .SignIns => run_signins(realm),
-        .Own => run_own(realm, site),
+        .Own => run_own(site),
         .Dive => run_dive(realm, site),
         .LiveVoice => run_live_voice(realm, site),
         .Pushes => send_pushes(site),
         .Reviews => run_reviews(site),
         .Comments => run_comments(site, door),
         .HearComments => hear_comments(site, door),
-        .Documents => run_documents(realm, site, calls),
-        .ErpDocuments => run_erp_documents(realm, site, calls, hub),
+        .Documents => run_documents(site, calls),
+        .ErpDocuments => run_erp_documents(site, calls, hub),
         .Reaper => run_reaper(realm, site),
     }
 }

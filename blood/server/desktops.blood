@@ -659,7 +659,7 @@ priv fn remove_desktop(r: DesktopRoot, d: HostedDesktop) needs { Closing, std.sy
 
 /// Runs on a worker, since starting a desktop waits for its browser.
 pub fn answer_desktops(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { Closing, tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { Chromes, Closing, tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let t = realm.with_mutex({ mut r => r.desktops.remove(request) }) ?? fail Refused { status: 500, message: "" }
     if route is .VideoDesktop { return answer_video(t, path_param(req), req, request, realm, site)? }

@@ -510,7 +510,7 @@ pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error
 }
 
 priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { ReviewRuns, Alarms, DriveChannel, SignInTries, Locations, Closing, Restarts, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { ModuleRuns, Vault, ReviewRuns, Alarms, DriveChannel, SignInTries, Locations, Closing, Restarts, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     if route is .Health { return .Reply(ok_reply()) }
     // Sign-in servers read this, so it needs no login.
@@ -534,7 +534,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
     }
     if opens_vault(route) { return .Reply(answer_vault(route, req, .None, realm, site)?) }
     if takes_vault_session(route) && req.header("X-Nako-Vault").is_some() {
-        let _ = vault_session(req, realm, site)?
+        let _ = vault_session(req, site)?
         return .Reply(answer_vault(route, req, .None, realm, site)?)
     }
     let by = caller ?? fail Refused { status: 401, message: "sign in" }
@@ -558,7 +558,7 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .PublishMachine => publish_machine(req, by, realm, site)?,
         .Machines | .PairMachine | .PollMachine | .ReportMachine | .StopMachine | .ForgetMachine => .Reply(answer_machines(route, req, by, realm, site)?),
         .WakeStream | .ReportWake => answer_wake(route, req, request_id, site)?,
-        .Modules => .Reply(modules_reply(site, realm)?),
+        .Modules => .Reply(modules_reply(site)?),
         .CommentWatches | .RemoveCommentWatch => .Reply(answer_watches(route, req, site)?),
         .PushKey => .Reply(push_key_reply(site)?),
         .RestartState | .Restart => .Reply(answer_restart(route, req, realm, site)?),
@@ -578,11 +578,11 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
 
 /// Answers a vault route for an unlocked extension or the owner's sign-in.
 priv fn answer_owner_vault(route: Route, req: http.Request, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_rs256.Native, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+    needs { Vault, nako_rs256.Native, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
 {
     if opens_vault(route) { return answer_vault(route, req, .None, realm, site)? }
     if req.header("X-Nako-Vault").is_some() {
-        let _ = vault_session(req, realm, site)?
+        let _ = vault_session(req, site)?
         return answer_vault(route, req, .None, realm, site)?
     }
     let by = caller_of(req, token, site)? ?? fail Refused { status: 401, message: "sign in" }
@@ -592,7 +592,7 @@ priv fn answer_owner_vault(route: Route, req: http.Request, token: str, realm: s
 
 /// Answers a request that waited for its body and needs no worker.
 pub fn answer_waiting(f: FileWait, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> http.Outcome
-    needs { nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Vault, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     if f.route is .File { return file_reply(f.req, f.id, realm, site)? }
     if takes_desk_token(f.route) { return .Reply(answer_owner_vault(f.route, f.req, token, realm, site)?) }
@@ -612,16 +612,16 @@ pub fn route_of(meta: http.RequestMeta) -> Route { ROUTES[meta.route_id.to_u64()
 priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_shared_route(route)) || is_desktop_route(route) || is_work_route(route) || route is .UploadPiece | .ReviewEvent | .AddCommentWatch | .WakeTest | .LocalRing | .Release | .StartRelease | .Send | .Create | .File | .SendNow | .RefreshModels | .Search | .Errors | .LogFilters | .LocalLocation | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .StartDevice | .SetModule | .ModuleAccount | .Usage | .UseReset | .Speak | .ModuleSpeak | .VoiceOptions | .ViewMachine | .Docs | .DocItem | .DocAsset | .DocSearch | .Environments | .StopEnvironment | .Dictation | .UpdateDictation | .Transcribe | .LiveSpeech | .SendSpoken | .CreateSpoken | .McpTest | .McpSignIn | .McpCallback | .VaultUnlock | .SetMaster | .ImportLogins || takes_desk_token(route) }
 
 /// What a worker route needs settled before it leaves the main thread.
-priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { ModuleSaves, DriveWatches, VoiceTickets, Usages, ChannelNames, CustomProviders, ModelRefreshes, SignInTries, ProviderPages, WorkAccounts, Locations, sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { Vault, ModuleSaves, DriveWatches, VoiceTickets, Usages, ChannelNames, CustomProviders, ModelRefreshes, SignInTries, ProviderPages, WorkAccounts, Locations, sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     // Another site sends the browser here, so the sign-in's one-time state is the check.
     if route is .McpCallback | .GoogleCallback { return }
     // GitHub signs what it sends, which the worker checks.
     if route is .ReviewEvent { return }
     // Without a desktop's token these are checked and answered on the main thread, see `answer_waiting`.
     if takes_desk_token(route) { if has_desk_token(req) { admit_desk_token(req, realm, request_id, site)? }; return }
-    if route is .VaultUnlock { return admit_vault(route, req, realm, site)? }
+    if route is .VaultUnlock { return admit_vault(route, req, site)? }
     if route is .ImportLogins && req.header("X-Nako-Vault").is_some() {
-        let _ = vault_session(req, realm, site)?
+        let _ = vault_session(req, site)?
         if !Gateway.online() { fail offline() }
         return
     }
@@ -633,7 +633,7 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
     if is_work_route(route) { return admit_work(request_id, by, Proof.of(req, site), site)? }
     if route is .Send | .Create | .LiveSpeech | .SendSpoken | .CreateSpoken { realm.with_mutex { mut r => r.askers.insert(request_id, by.account.account_id.clone()) } }
     if is_shared_route(route) && by.account.role != "owner" && member_chat(path_param(req), by.account.account_id)?.is_none() { fail Refused { status: 404, message: "" } }
-    if route is .SetMaster { return admit_vault(route, req, realm, site)? }
+    if route is .SetMaster { return admit_vault(route, req, site)? }
     if route is .Dictation | .UpdateDictation | .Transcribe | .LiveSpeech { return admit_speech(realm, route, request_id, by.account.role == "owner")? }
     if route is .SendSpoken | .CreateSpoken {
         if !Gateway.online() { fail offline() }
@@ -663,7 +663,7 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
 }
 
 pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Exchange
-    needs { ReviewRuns, DriveChannel, Alarms, DriveWatches, ModuleSaves, ModelRefreshes, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, CustomProviders, VoiceTickets, ProviderPages, Restarts, Closing, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool }
+    needs { ModuleRuns, Vault, ReviewRuns, DriveChannel, Alarms, DriveWatches, ModuleSaves, ModelRefreshes, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, CustomProviders, VoiceTickets, ProviderPages, Restarts, Closing, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..ROUTES.len() {
@@ -754,7 +754,7 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
 }
 
 /// Applies one client message: which chat it shows, and whether someone is looking.
-pub fn hear(realm: std.sync.Shared<std.sync.Mutex<Realm>>, m: Received) needs { sql.Db } fails { sql.Error } {
+pub fn hear(realm: std.sync.Shared<std.sync.Mutex<Realm>>, m: Received) needs { ModuleRuns, sql.Db } fails { sql.Error } {
     let body = std.json.decode<std.json.Value>(m.text) ?? return
     if realm.with_mutex({ mut r => hear_modules(mut r, m.client, body) }) { return }
     let watch = body.get("watch") ?? std.json.Value.Bool { value: false }
@@ -832,7 +832,7 @@ pub fn take_owed(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<Owed> nee
 }
 
 priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, background: bool, site: Site)
-    needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Net, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error }
+    needs { ModuleRuns, Vault, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Net, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error }
 {
     if nako_agent.tools.Servers.take_changed() { realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) } }
     while Gateway.next_event() is .Some(e) {
@@ -840,7 +840,7 @@ priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, backgro
     }
     for m in realm.with_mutex({ mut r => poll_sockets(mut r) }) { hear(realm, m)? }
     save_speech(realm)?
-    save_masters(realm)?
+    save_masters()?
     realm.with_mutex { mut r => r.hub.settle_due(now_ms) }
     if realm.with_mutex({ mut r => r.wake_at_ms <= now_ms }) {
         realm.with_mutex { mut r => r.wake_at_ms = now_ms + 1000 }
@@ -853,14 +853,14 @@ priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, backgro
     realm.with_mutex { mut r => deliver_mail(mut r); flush_sockets(mut r, frames) }
 }
 
-pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { PushQueue, DriveAsks, Alarms, ReviewAsks, DriveChannel, DriveWatches, ModuleSaves, PeerLooks, ChannelNames, SignInTries, WorkAccounts, ModelRefreshes, CustomProviders, Usages, Restarts, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
+pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { Vault, ModuleRuns, PushQueue, DriveAsks, Alarms, ReviewAsks, DriveChannel, DriveWatches, ModuleSaves, PeerLooks, ChannelNames, SignInTries, WorkAccounts, ModelRefreshes, CustomProviders, Usages, Restarts, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
     fn on_tick(now_ms: u64) -> http.TickAction {
         let background = does_background(site)
         note_members(desk, now_ms)
         answer_owner_calls(desk, news)
         tick_peers(line, realm, site, token)
         if (try show_peer_asks(realm, site, now_ms)) is .Err(err) { std.sys.Stdio.eprintln("portal: looking for another server's approvals failed: ${std.text.show(err)}") }
-        save_modules(realm, site, token)
+        save_modules(site, token)
         check_usage_accounts(site)
         save_customs(realm, site, token)
         save_refreshes(site, token)

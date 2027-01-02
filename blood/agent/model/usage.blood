@@ -28,7 +28,7 @@ priv fn is_good(a: Answered) -> bool { a.status >= 200 && a.status < 300 }
 
 /// Where a usage service is, for a server that may dial https itself.
 priv fn service_home(name: str) -> str {
-    match name { "chatgpt" => "https://chatgpt.com/backend-api", "elevenlabs" => "https://api.elevenlabs.io", _ => provider_home(name) }
+    match name { "chatgpt" => "https://chatgpt.com/backend-api", "grok-usage" => "https://cli-chat-proxy.grok.com/v1", "elevenlabs" => "https://api.elevenlabs.io", _ => provider_home(name) }
 }
 
 /// One request to `<proxy>/<name>`, or to the service itself over https when the owner turned that on, sent once. Keys go to the proxy in clear
@@ -110,7 +110,7 @@ pub fn codex_usages(reach: Reach, home: str, cancel: std.tasks.CancelToken) -> V
 {
     let out: Vec<UsageAccount> = []
     for login in all_codex_in(read_own("$home/auth.json")?, home)? {
-        out.push(try { UsageAccount { label: login.email.clone(), ..codex_usage(reach, live_codex(reach, login)?, cancel)? } } catch {
+        out.push(try { UsageAccount { label: login.email.clone(), ..codex_usage(reach, live_login(reach, login)?, cancel)? } } catch {
             UsageFailed { .. } => UsageAccount { label: login.email.clone(), windows: [], note: .Some("Usage could not be read from ChatGPT") }
         })
     }
@@ -133,10 +133,49 @@ priv fn codex_usage(reach: Reach, login: Login, cancel: std.tasks.CancelToken) -
     UsageAccount { label: "", windows, note: if windows.len() > 0 || credits.is_some() { .None } else { .Some("Usage could not be read from ChatGPT") }, credits, resets }
 }
 
-priv fn live_codex(reach: Reach, login: Login) -> Login
+priv fn live_login(reach: Reach, login: Login) -> Login
     needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
 {
     try { ready_login(reach, login)? } catch { ModelError { message: why, .. } => fail UsageFailed { why } }
+}
+
+priv const NO_GROK_USAGE: str = "Usage could not be read from Grok"
+
+/// The Grok login's limits.
+pub fn grok_usages(reach: Reach, home: str, cancel: std.tasks.CancelToken) -> Vec<UsageAccount>
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { BadSignIns }
+{
+    let login = grok_login_in(read_own("$home/auth.json")?, home) ?? return []
+    let row = try { grok_usage(reach, live_login(reach, login)?, cancel)? } catch { UsageFailed { .. } => grok_row(.Null) }
+    row.label = login.email.clone()
+    [row]
+}
+
+/// What xAI's own command asks for its usage screen. `grok-usage` on the proxy is https://cli-chat-proxy.grok.com/v1.
+priv fn grok_usage(reach: Reach, login: Login, cancel: std.tasks.CancelToken) -> UsageAccount
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${login.key}"), ("x-xai-token-auth", "xai-grok-cli"), ("accept", "application/json"), ("user-agent", "nako-bun")]
+    if login.account != "" { headers.push(("x-userid", login.account.clone())) }
+    let r = ask_service(reach, "grok-usage", "billing?format=credits", headers, .None, 15_000, cancel)?
+    grok_row(if is_good(r) { at(r.body ?? .Null, "config") } else { .Null })
+}
+
+/// xAI leaves zeros out, so a period without a percent is unused. Older plans give cents used of a monthly limit instead.
+priv fn grok_row(config: std.json.Value) -> UsageAccount {
+    let period = at(config, "currentPeriod")
+    let limit = at(at(config, "monthlyLimit"), "val").as_f64() ?? 0.0
+    let used = at(at(config, "used"), "val").as_f64() ?? 0.0
+    let percent = at(config, "creditUsagePercent").as_f64() ?? if limit > 0.0 { used / limit * 100.0 } else if !period.is_null() { 0.0 } else { -1.0 }
+    let windows: Vec<UsageLimit> = []
+    if percent >= 0.0 {
+        let label = if field(period, "type").contains("WEEK") { "Current week" } else { "Current month" }
+        let ends = first_of([field(period, "end"), field(config, "billingPeriodEnd")])
+        windows.push(UsageLimit { label, used_percent: std.f64.min(100.0, percent), resets_at: iso_moment(moment(ends).to_f64()) })
+    }
+    let bought = at(at(config, "prepaidBalance"), "val").as_f64() ?? 0.0
+    let note: Option<str> = if bought > 0.0 { .Some("Credit balance $$${two_places(bought / 100.0)}") } else if windows.len() == 0 { .Some(NO_GROK_USAGE) } else { .None }
+    UsageAccount { label: "", windows, note }
 }
 
 /// Spends one of the ChatGPT account's resets and says so. Without `force` only a used-up window is reset.
@@ -146,7 +185,7 @@ pub fn redeem_codex(reach: Reach, home: str, account: str, force: bool, cancel: 
     let missing = UsageFailed { why: "Refresh usage and select a linked ChatGPT account" }
     let all = (try all_codex_in(read_own("$home/auth.json") ?? fail UsageFailed { why: "Could not read the provider credential file" }, home)).ok() ?? fail missing
     let chosen = (all.find({ l => codex_reset_account(l) == account }) ?? fail UsageFailed { why: "Refresh usage and select a linked ChatGPT account" }).clone()
-    let login = live_codex(reach, chosen)?
+    let login = live_login(reach, chosen)?
     // auth.json may have changed since. A reset is never spent on someone else's plan.
     if login.account != chosen.account || login.user != chosen.user { fail UsageFailed { why: "Refresh usage and select a linked ChatGPT account" } }
     let now = codex_usage(reach, login, cancel)?
@@ -262,10 +301,10 @@ priv fn claude_who(source: str) -> ClaudeWho needs { std.sys.Fs } fails { BadSig
 }
 
 /// Every login of one person that reports usage.
-pub struct UsageLogins { pub claude: Vec<ClaudeLogin>, pub codex: bool, pub agy: str, pub openrouter: str }
+pub struct UsageLogins { pub claude: Vec<ClaudeLogin>, pub codex: bool, pub grok: bool, pub agy: str, pub openrouter: str }
 
 pub fn owner_usage_logins(home: str, config: std.json.Value) -> UsageLogins needs { std.sys.Fs, nako_agent.tools.ToolState } {
-    UsageLogins { claude: claude_logins(home, config), codex: codex_login(home).is_some(), agy: nako_agent.tools.which("agy"), openrouter: setting(home, key_names("openrouter")) }
+    UsageLogins { claude: claude_logins(home, config), codex: codex_login(home).is_some(), grok: grok_login(home).is_some(), agy: nako_agent.tools.which("agy"), openrouter: setting(home, key_names("openrouter")) }
 }
 
 /// Only from the member's own folder and vault. Broken files there refuse everything.
@@ -273,7 +312,7 @@ pub fn member_usage_logins(home: str) -> UsageLogins needs { std.sys.Fs, std.sys
     let _ = own_custom(home)?
     let keys = nako_agent.vault.read_values(home)?
     UsageLogins {
-        claude: [ClaudeLogin { member: true, ..l.clone() } for l in folder_logins(home, .Null)], codex: codex_login(home).is_some(),
+        claude: [ClaudeLogin { member: true, ..l.clone() } for l in folder_logins(home, .Null)], codex: codex_login(home).is_some(), grok: grok_login(home).is_some(),
         agy: if agy_saved(home)?.len() > 0 { nako_agent.tools.which("agy") } else { "" }, openrouter: value_of(keys, key_names("openrouter")[0]),
     }
 }

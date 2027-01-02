@@ -93,7 +93,7 @@ pub fn admit_usage(request: u64, account: str, site: Site)
 priv fn usage_sections(t: UsageTicket) -> Vec<UsageSection> {
     let out: Vec<UsageSection> = []
     for (on, provider, label) in [
-        (t.logins.claude.len() > 0, "claude-subscription", "Claude subscription"), (t.logins.codex, "openai-codex", "ChatGPT (Codex)"), (t.logins.agy != "", "antigravity", "Antigravity"),
+        (t.logins.claude.len() > 0, "claude-subscription", "Claude subscription"), (t.logins.codex, "openai-codex", "ChatGPT (Codex)"), (t.logins.grok, "grok", "Grok subscription"), (t.logins.agy != "", "antigravity", "Antigravity"),
         (t.logins.openrouter != "", "openrouter", "OpenRouter"), (t.voice != "", "elevenlabs", "ElevenLabs"),
     ] { if on { out.push(UsageSection { provider: provider.clone(), label: label.clone(), accounts: [] }) } }
     out
@@ -124,6 +124,7 @@ priv fn read_usage_of(t: UsageTicket, provider: str, site: Site, cancel: std.tas
             if !owner { for row in mut rows { row.resets = .None } }
             rows
         }
+        "grok" => nako_agent.model.grok_usages(reach, t.home, cancel)?,
         "antigravity" => [if owner { nako_agent.model.agy_usage(t.logins.agy, cancel)? } else { nako_agent.model.member_agy_usage(t.home, t.logins.agy, cancel)? }],
         "openrouter" => [nako_agent.model.openrouter_usage(reach, t.logins.openrouter, cancel)],
         _ => [nako_agent.model.elevenlabs_usage(reach, t.voice, cancel)],

@@ -42,7 +42,7 @@ priv fn learn_codex(source: str, ask: CodexLook, cancel: std.tasks.CancelToken)
     let reach = Reach { home: ask.home.clone(), proxy: ask.proxy.clone(), secure: ask.secure.clone(), renews: ask.renews }
     let windows: Vec<UsageWindow> = try {
         let login = saved_codex(ask.home, ask.id) ?? fail UsageFailed { why: "" }
-        [UsageWindow { percent: w.used_percent, label: w.label.clone(), resets_ms: moment(w.resets_at ?? ""), resets_at: w.resets_at.clone() } for w in codex_usage(reach, live_codex(reach, login)?, cancel)?.windows]
+        [UsageWindow { percent: w.used_percent, label: w.label.clone(), resets_ms: moment(w.resets_at ?? ""), resets_at: w.resets_at.clone() } for w in codex_usage(reach, live_login(reach, login)?, cancel)?.windows]
     } catch { _ => [] }
     ClaudePool.learned(source, look, windows, now_ms())
 }

@@ -285,8 +285,9 @@ test "a teammate is told when the model provider is down, without its error" {
     }
 }
 
-test "a team model behind a router gets no turn" {
+test "a team model on the Grok subscription answers, and one behind a router gets no turn" {
     provide { nako_agent.turn.TurnStore.Memory, std.sys.Clock.Fixed } {
+        assert !no_team_model(read_config(TEST_CONFIG)?, TEAM_PRESETS.replace("openai", "grok"))?
         assert no_team_model(read_config(TEST_CONFIG)?, TEAM_PRESETS.replace("openai", "openrouter"))?
     }
 }

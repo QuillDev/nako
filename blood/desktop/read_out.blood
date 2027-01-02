@@ -14,6 +14,14 @@ pub struct ReadOut {
     pub words: Vec<(str, f64, f64)> = [],
     /// How many of them have started.
     pub said: u64 = 0,
+    /// How long it is, guessed until the whole of it was `made`. Nothing when the server doesn't say.
+    pub len: i64 = 0,
+    pub made: bool = false,
+    /// Where the server keeps it, and how many bytes it was opened as while it was being made.
+    pub path: str = "",
+    pub size: u64 = 0,
+    /// Set once the player couldn't play it that way, so it waits for the whole clip.
+    pub whole: bool = false,
 }
 
 pub enum ReadOp { Seek { part: f32, done: bool }, Stop }
@@ -31,7 +39,7 @@ priv fn redraw_reading(mut s: State) {
     for b in mut s.mini_blocks { if b.text == text { b.rev = s.revs } }
 }
 
-/// Starts reading `text`. On the one being read it pauses or goes on, or gives up while the sound is still being made.
+/// Starts reading `text`, and plays it while it is still being made. On the one being read it pauses or goes on, or gives up while the sound is still being made.
 pub fn read_out(mut s: State, text: str) -> Vec<Ask> {
     let same = s.reading.id != 0 && s.reading.text == text
     if same && s.reading.open {
@@ -45,7 +53,7 @@ pub fn read_out(mut s: State, text: str) -> Vec<Ask> {
     s.revs += 1
     s.reading = ReadOut { id: s.revs, text: text.clone() }
     redraw_reading(mut s)
-    [Ask.ReadOut { id: s.reading.id, text: text.clone() }]
+    [Ask.ReadOut { id: s.reading.id, text: text.clone() }, Ask.ReadAlong { id: s.reading.id, text: text.clone(), from: 0 }]
 }
 
 /// Forgets the reply being read, for when its sound is already over.
@@ -66,6 +74,8 @@ pub fn act_reading(mut s: State, op: ReadOp) {
             if s.reading.now.len <= 0 { return }
             s.reading.held = !done
             s.reading.now.pos = (part.to_f64() * s.reading.now.len.to_f64()).to_i64()
+            // What isn't made yet can't be played.
+            if !s.reading.made && s.reading.words.len() > 0 { s.reading.now.pos = std.num.min(s.reading.now.pos, nanos(s.reading.words[s.reading.words.len() - 1].2)) }
             if done {
                 s.media_asks.push(.Seek { at: s.reading.now.pos, exact: true })
                 // It may have run out while the bar was held.
@@ -77,21 +87,37 @@ pub fn act_reading(mut s: State, op: ReadOp) {
     }
 }
 
-/// Plays the clip, unless another reply or a stop came first.
-pub fn heard_clip(mut s: State, id: u64, clip: str, move words: Vec<(str, f64, f64)>) {
-    if s.reading.id != id { return }
-    s.reading.open = true
-    s.reading.on = true
-    s.reading.words = move words
-    s.media_asks.push(.Open { id, path: "/api/voice/clips/${segment(clip)}", name: "reply.mp3" })
-    // Windows raises the pitch of sound played faster.
-    if s.voice is .Some(v) && !(std.os.target() is .Windows) { s.media_asks.push(.Rate((v.speed * 1000.0 + 0.5).to_u32())) }
+priv fn nanos(seconds: f64) -> i64 { (seconds * 1_000_000_000.0).to_i64() }
+
+/// Plays the clip once there is some of it, unless another reply or a stop came first. Asks for the rest until all of it is made.
+pub fn heard_clip(mut s: State, id: u64, made: ClipMade) -> Vec<Ask> {
+    if s.reading.id != id || s.reading.made { return [] }
+    let rest: Vec<Ask> = if made.done { [] } else { [Ask.ReadAlong { id, text: s.reading.text.clone(), from: made.words.len() }] }
+    if !made.done && made.words.len() == 0 { return rest }
+    s.reading.words = made.words.clone()
+    s.reading.len = nanos(made.len)
+    s.reading.made = made.done
+    s.reading.path = "/api/voice/clips/${segment(made.clip)}"
+    if !made.done && s.reading.whole { return rest }
+    // A player that hasn't started by now waits for more than is needed, so it gets the finished clip.
+    if !s.reading.open || (made.done && s.reading.size > 0 && s.reading.now.pos == 0) { open_clip(mut s, made.size) }
     redraw_reading(mut s)
+    rest
+}
+
+priv fn open_clip(mut s: State, size: u64) {
+    if !s.reading.open { s.reading.on = true }
+    s.reading.open = true
+    s.reading.size = size
+    s.media_asks.push(.Open { id: s.reading.id, path: if size > 0 { "${s.reading.path}?size=$size" } else { s.reading.path.clone() }, name: "reply.mp3", size })
+    if s.voice is .Some(v) { s.media_asks.push(.Rate((v.speed * 1000.0 + 0.5).to_u32())) }
+    if s.reading.now.pos > 0 { s.media_asks.push(.Seek { at: s.reading.now.pos, exact: true }) }
+    if !s.reading.on { s.media_asks.push(.Play(false)) }
 }
 
 pub fn not_read(mut s: State, id: u64, error: str) {
     if s.reading.id != id { return }
-    end_reading(mut s)
+    stop_reading(mut s)
     s.error = error.clone()
 }
 
@@ -108,13 +134,23 @@ priv fn count_said(mut s: State) -> bool {
 /// Applies what the player said about a clip. The reply is drawn again a word at a time.
 pub fn heard_reading(mut s: State, id: u64, now: Heading) {
     if s.reading.id != id { return }
-    if now.state == BROKEN { not_read(mut s, id, "Couldn't play that reply"); return }
+    if now.state == BROKEN {
+        if s.reading.size == 0 { not_read(mut s, id, "Couldn't play that reply"); return }
+        s.reading.whole = true
+        s.reading.size = 0
+        if s.reading.made { open_clip(mut s, 0) } else { s.reading.open = false }
+        redraw_reading(mut s)
+        return
+    }
     if now.state == ENDED && !s.reading.held { end_reading(mut s); return }
     let on = if now.state == PLAYING { true } else if now.state == PAUSED { false } else { s.reading.on }
     let pos = if s.reading.held { s.reading.now.pos } else { now.pos }
-    let changed = on != s.reading.on || now.len != s.reading.now.len
+    // A clip opened before it was made ends in silence, which isn't played.
+    if s.reading.made && s.reading.len > 0 && pos >= s.reading.len && !s.reading.held { stop_reading(mut s); return }
+    let len = if s.reading.len > 0 { s.reading.len } else { now.len }
+    let changed = on != s.reading.on || len != s.reading.now.len
     s.reading.on = on
-    s.reading.now = Heading { pos, ..now }
+    s.reading.now = Heading { pos, len, ..now }
     if count_said(mut s) || changed { redraw_reading(mut s) }
 }
 

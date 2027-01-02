@@ -35,7 +35,7 @@ extern int32_t nako_macos_read(uint64_t key, uint64_t at, uint8_t *dst, size_t c
         AVAssetResourceLoadingDataRequest *data = request.dataRequest;
         uint64_t at = data.currentOffset;
         if (at >= end) { [request finishLoading]; return; }
-        NSMutableData *part = [NSMutableData dataWithLength:MIN(262144, end - at)];
+        NSMutableData *part = [NSMutableData dataWithLength:MIN(32768, end - at)];
         BOOL ok = nako_macos_read(self.key, at, part.mutableBytes, part.length);
         if (request.cancelled || self.closed) return;
         if (!ok) {

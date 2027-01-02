@@ -1393,7 +1393,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Full { path, art } => if s.modal is .Picture { files, at } && at < files.len() && files[at].path == path { s.look.full_px = .Some(move art) },
         .Paper { path, at, pages, art, no_tool } => learn_paper(mut s, path, at, pages, move art, no_tool),
         .Playing { id, now } => if is_panels(s, id) { s.for_panel.push(.Playing { id, now }) } else { heard_player(mut s, id, now); heard_reading(mut s, id, now) },
-        .Clip { id, clip, words } => heard_clip(mut s, id, clip, move words),
+        .Clip { id, made } => return heard_clip(mut s, id, made),
         .NotRead { id, error } => not_read(mut s, id, error),
         .Film { id, art } => if is_panels(s, id) { s.for_panel.push(.Film { id, art: move art }) } else if s.player is .Some(p) && p.id == id { s.film_px = .Some(move art) },
         .Previewed { path, sheet, page } => if s.modal is .Preview { file } && file.path == path && s.preview.sheet == sheet { s.preview = Preview { failed: page is .None, page, sheet } },

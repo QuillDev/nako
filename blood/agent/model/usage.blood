@@ -39,17 +39,22 @@ priv fn ask_service(reach: Reach, name: str, path: str, headers: Vec<(str, str)>
     ask_service_up_to(1_000_000, reach, name, path, headers, body, limit_ms, cancel)?
 }
 
-/// `ask_service` for an answer of up to `most` bytes.
-priv fn ask_service_up_to(most: u64, reach: Reach, name: str, path: str, headers: Vec<(str, str)>, body: Option<str>, limit_ms: u64, cancel: std.tasks.CancelToken) -> Answered
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
-{
+priv fn service_request(reach: Reach, name: str, path: str, headers: Vec<(str, str)>, body: Option<str>) -> http.ClientRequest fails { UsageFailed } {
     let base = if reach.proxy != "" { "${reach.proxy}/$name" } else { service_home(name) }
     if (reach.proxy != "" && !is_local_proxy(reach.proxy)) || !may_dial(reach.secure, base) { fail UsageFailed { why: "This server needs the provider proxy to reach $name" } }
     let url = "$base/$path"
     let q = match body { .Some(raw) => http.ClientRequest.post(url).with_json_body(raw), .None => http.ClientRequest.get(url) }
+    for h in headers { q = try { q.with_header(h.0, h.1)? } catch { _ => fail UsageFailed { why: "The provider couldn't be reached" } } }
+    q
+}
+
+/// `ask_service` for an answer of up to `most` bytes.
+priv fn ask_service_up_to(most: u64, reach: Reach, name: str, path: str, headers: Vec<(str, str)>, body: Option<str>, limit_ms: u64, cancel: std.tasks.CancelToken) -> Answered
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    let q = service_request(reach, name, path, headers, body)?
     // An error can hold the request, so it isn't repeated.
     try {
-        for h in headers { q = q.with_header(h.0, h.1)? }
         q = q.with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
         let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) }, cancel)?
         defer http.HttpStream.close(move s)

@@ -29,3 +29,29 @@ test "a voice refuses a direction with brackets and numbers outside 0 to 1" {
     assert wrong_sound(VoiceProvider { stability: 1.1, ..fine.clone() }) is .Some(_)
     assert wrong_sound(VoiceProvider { similarity: -0.1, ..fine.clone() }) is .Some(_)
 }
+
+test "sound and times are read from each line, without the direction at the start" {
+    let untold: u64 = 4
+    let first = nako_agent.model.spoken_line("{\"audio_base64\":\"AQI=\",\"alignment\":{\"characters\":[\"[\",\"a\",\"]\"],\"character_start_times_seconds\":[0,0,0],\"character_end_times_seconds\":[0,0,0.1]}}", mut untold)?
+    assert first.audio == [1, 2] && first.chars.len() == 0
+    let next = nako_agent.model.spoken_line("{\"audio_base64\":\"\",\"alignment\":{\"characters\":[\" \",\"H\",\"i\"],\"character_start_times_seconds\":[0.1,0.2,0.3],\"character_end_times_seconds\":[0.2,0.3,0.4]}}", mut untold)?
+    assert speech_words(next.chars, 1.0) == [("Hi", 1.2, 1.4)]
+    assert (try nako_agent.model.spoken_line("{\"detail\":{\"message\":\"Out of credits\"}}", mut untold)) is .Err(e) && e.why == "ElevenLabs said: Out of credits"
+}
+
+test "a clip's length is guessed from what was said, and exact once all of it was" {
+    assert guess_length(12.5, 200, 200) == 12.5
+    let half = guess_length(10.0, 200, 400)
+    assert half > 19.0 && half < 21.0
+}
+
+test "a clip still being made is sent as far as it goes, and ends in silence" {
+    let size = roomy_size(100)
+    assert clip_step(0, size, size, 1000, false, true) is .Sound(1000)
+    assert clip_step(1000, size, size, 1000, false, true) is .Wait
+    assert clip_step(1000, size, size, 1000, false, false) is .GaveUp
+    assert clip_step(1000, 1500, size, 1000, true, false) is .Silence(500)
+    assert clip_step(size - 128, size, size, 1000, false, true) is .Silence(128)
+    assert silence(1000, 1000, 6) == [0xff, 0xfb, 0x90, 0xc4, 0, 0]
+    assert silence(1000 + 416, 1000, 2) == [0, 0xff]
+}

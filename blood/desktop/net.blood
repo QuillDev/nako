@@ -14,7 +14,15 @@ priv struct SnoozeBody { until: Option<f64> }
 priv struct TitleBody { title: str }
 
 @derive(std.Json)
-priv struct ClipMade { clip: str, words: Vec<(str, f64, f64)> }
+pub struct ClipMade {
+    pub clip: str,
+    pub words: Vec<(str, f64, f64)>,
+    /// How long it is in seconds, guessed until it is done. Older servers don't say.
+    pub len: f64 = 0.0,
+    pub done: bool = true,
+    /// Until it is done it is read as a file of this many bytes.
+    pub size: u64 = 0,
+}
 
 @derive(std.Json)
 priv struct SendNowBody { id: str, timestamp: f64 }
@@ -49,6 +57,8 @@ pub enum Ask {
     Speak { note: SpokenNote, wav: Vec<u8>, live: str },
     /// Has the server make the sound of a reply.
     ReadOut { id: u64, text: str },
+    /// What there is to play while that is made, once it has more than `from` words.
+    ReadAlong { id: u64, text: str, from: u64 },
     /// Puts a queued message into the running turn.
     SendNow { session: str, id: str, timestamp: f64 },
     Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool, voice: bool },
@@ -120,8 +130,8 @@ pub enum News {
     /// How a sound or video stands, and a frame of it.
     Playing { id: u64, now: Heading },
     Film { id: u64, art: Pixels },
-    /// The sound of a reply is ready to play.
-    Clip { id: u64, clip: str, words: Vec<(str, f64, f64)> },
+    /// The sound of a reply is ready to play, or came further.
+    Clip { id: u64, made: ClipMade },
     NotRead { id: u64, error: str },
     /// A download from a chat: `path` names the file there, and `to` where it was saved.
     Sized { path: str, size: Option<u64> },
@@ -503,12 +513,17 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
             .ReadOut { id, text } => {
                 try {
                     let said = call(server, http.ClientRequest.post("${server.url}/api/voice/speak").with_json_body("{\"text\":${std.json.encode<str>(text)}}").with_timeout(upload_timeout()))?
-                    let made = std.json.decode<ClipMade>(said)?
-                    .Some(News.Clip { id, clip: made.clip.clone(), words: made.words.clone() })
+                    .Some(News.Clip { id, made: std.json.decode<ClipMade>(said)? })
                 } catch {
                     Refused { message, .. } => .Some(News.NotRead { id, error: message }),
                     std.json.Bad { .. } => .Some(News.NotRead { id, error: "The server sent a bad reply" }),
                 }
+            },
+            .ReadAlong { id, text, from } => {
+                // The other request says what went wrong. An older server has only that one.
+                let said = (try call(server, http.ClientRequest.post("${server.url}/api/voice/speak/along").with_json_body("{\"text\":${std.json.encode<str>(text)},\"from\":$from}").with_timeout(upload_timeout()))).ok()
+                let made: Option<ClipMade> = if said is .Some(raw) { (try std.json.decode<ClipMade>(raw)).ok() } else { .None }
+                if made is .Some(m) { .Some(News.Clip { id, made: m.clone() }) } else { .None }
             },
             .SendNow { session, id, timestamp } => {
                 let sent = try post(server, "/api/sessions/${segment(session)}/send-now", SendNowBody { id: id.clone(), timestamp })

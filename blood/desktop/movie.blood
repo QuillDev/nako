@@ -2,7 +2,9 @@
 namespace nako_desktop
 
 priv const BLOCK: u64 = 524_288
-priv struct Movie { key: u64 = 0, turn: u64 = 0, path: str = "", size: u64 = 0, tag: str = "" }
+/// Two seconds of a clip being read aloud, so the first of it plays soon.
+priv const CLIP_BLOCK: u64 = 32_768
+priv struct Movie { key: u64 = 0, turn: u64 = 0, path: str = "", size: u64 = 0, tag: str = "", block: u64 = BLOCK }
 priv struct MovieCache { blocks: Vec<BlockOfFilm> = [], next: u64 = 0 }
 priv struct BlockOfFilm { at: u64, data: Vec<u8> }
 
@@ -10,7 +12,7 @@ priv struct BlockOfFilm { at: u64, data: Vec<u8> }
 priv fn movie_block(server: Server, movie: Movie, at: u64) -> Option<(u64, str, Vec<u8>)>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
 {
-    let end = if movie.size == 0 { 1 } else { std.num.min(at + BLOCK, movie.size) }
+    let end = if movie.size == 0 { 1 } else { std.num.min(at + movie.block, movie.size) }
     let ask = http.ClientRequest.get("${server.url}${movie.path}").with_max_response_bytes(BLOCK).with_timeout(http.ClientTimeout { total_ms: 15000 })
     let _ = ask.headers.set("Range", "bytes=$at-${end - 1}") ?? return .None
     if movie.tag.len() > 0 { let _ = ask.headers.set("If-Match", movie.tag) ?? return .None }
@@ -40,7 +42,7 @@ priv fn bytes_of_movie(line: std.sync.Shared<std.sync.Mutex<Server>>, source: st
     let out = std.bytes.Bytes.new()
     while out.len() < count {
         let start = at + out.len()
-        let base = start - start % BLOCK
+        let base = start - start % movie.block
         if !cache.blocks.any({ b => b.at == base }) {
             let .Some((_, _, data)) = movie_block(server, movie, base) else { return [] }
             if server_on(line).turn != movie.turn || source.with_mutex({ mut m => m.key }) != key { return [] }

@@ -66,6 +66,8 @@ priv fn compatible_models(provider: str, body: std.json.Value) -> Vec<Found> fai
         let id = need_text(row, "id")?
         if like(NOT_CHAT, id) { continue }
         if text_items(section(section(row, "architecture"), "output_modalities"), false) is .Some(kinds) && !kinds.contains("text") { continue }
+        // It takes no tools, which every chat here sends.
+        if provider == "grok" && id.contains("multi-agent") { continue }
         if provider == "openai" && !like(r"^(?:ft:)?(?:gpt-|o\d|chatgpt-|codex-)", id) { continue }
         let thinking = section(row, "reasoning")
         let given = section(thinking, "supported_efforts")
@@ -75,7 +77,7 @@ priv fn compatible_models(provider: str, body: std.json.Value) -> Vec<Found> fai
         // OpenRouter says null for every level, and leaves the field out when there is nothing to pick.
         let efforts: Option<Vec<str>> = if provider == "openrouter" && given.is_null() && has_field(thinking, "supported_efforts") {
             .Some(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
-        } else if given.is_null() { text_items(section(row, "supported_reasoning_levels"), true) } else { text_items(given, false) }
+        } else if provider == "grok" { text_items(section(section(row, "capabilities"), "reasoning_effort"), false) } else if given.is_null() { text_items(section(row, "supported_reasoning_levels"), true) } else { text_items(given, false) }
         if mandatory.as_bool() == .Some(true) && efforts is .Some(levels) { efforts = .Some([l.clone() for l in levels if l != "none"]) }
         let name = nako_agent.text.trim(section(row, "name").as_str() ?? "")
         let window = size_at(row, "context_length")
@@ -329,7 +331,7 @@ pub fn member_asks(home: str) -> Vec<ListAsk> needs { std.sys.Fs, std.sys.Clock,
         let source: ListSource = match l.id {
             "claude-subscription" => { let logins = folder_logins(home, .Null); if logins.len() == 0 { .Nobody } else { .Claude { login: ClaudeLogin { member: true, ..logins[0].clone() } } } }
             "antigravity" => .Agy { command: nako_agent.tools.which("agy"), home: home.clone() },
-            "openai-codex" => web_source(codex_login(home)),
+            "openai-codex" | "grok" => web_source(find_login(home, l.id)),
             _ => if custom.find({ p => p.slug == l.id }) is .Some(p) { .Guarded { address: p.base_url.clone(), key: custom_key(home, p)? } } else {
                 let key = first_of([value_of(keys, name) for name in key_names(l.id)])
                 web_source(if key == "" { .None } else { .Some(Login { key }) })
@@ -374,8 +376,8 @@ pub fn ask_list(ask: ListAsk, reach: Reach, cancel: std.tasks.CancelToken) -> Ve
         .Custom { address, key } => ask_models(ask.provider, address, key, reach.secure, cancel),
         .Guarded { address, key } => ask_member_models(ask.provider, address, key, reach.secure, cancel),
         .Web { login } => try {
-            // Only the ChatGPT login has a home, and it may have to be renewed first.
-            let ready = if login.home == "" { login.clone() } else { ready_codex(reach, login.home)? }
+            // Only the ChatGPT and Grok logins have a home, and they may have to be renewed first.
+            let ready = if login.home == "" { login.clone() } else { ready_login(reach, saved_again(login) ?? login.clone())? }
             catalog_rows(ask.provider, web_models(reach, ask.provider, ready, cancel)?)
         } catch { _ => [] },
         .Claude { login } => {

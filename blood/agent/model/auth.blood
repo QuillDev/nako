@@ -2,8 +2,8 @@
 /// Only renew.blood ever replaces a login. A renewal in a copied home would sign the real one out.
 namespace nako_agent.model
 
-/// `refresh` renews the ChatGPT login kept in `home`. Both are empty for API keys.
-pub struct Login { pub key: str, pub account: str = "", pub expires_ms: i64 = 0, pub refresh: str = "", pub home: str = "",
+/// `refresh` renews the login of `provider` kept in `home`. Both are empty for API keys.
+pub struct Login { pub provider: str = "openai-codex", pub key: str, pub account: str = "", pub expires_ms: i64 = 0, pub refresh: str = "", pub home: str = "",
     /// Which ChatGPT login of the home this is, or "" for the one in use. `user` and `email` are whose it is.
     pub id: str = "", pub user: str = "", pub email: str = "" }
 
@@ -100,6 +100,13 @@ priv fn saved_codex(home: str, id: str) -> Option<Login> needs { std.sys.Fs } {
     codex_at(std.json.Value.parse(std.sys.Fs.read_text("$home/auth.json") ?? "") ?? std.json.Value.Null, home, id)
 }
 
+/// The same login as auth.json holds it now.
+priv fn login_again(auth: std.json.Value, login: Login) -> Option<Login> { if login.provider == "grok" { grok_login_in(auth, login.home) } else { codex_at(auth, login.home, login.id) } }
+
+priv fn saved_again(login: Login) -> Option<Login> needs { std.sys.Fs } {
+    login_again(std.json.Value.parse(std.sys.Fs.read_text("${login.home}/auth.json") ?? "") ?? std.json.Value.Null, login)
+}
+
 /// The account a Claude folder is signed in to, or "".
 priv fn claude_account(dir: str) -> str needs { std.sys.Fs } {
     let account = (std.json.Value.parse(std.sys.Fs.read_text("$dir/.claude.json") ?? "") ?? std.json.Value.Null).get("oauthAccount") ?? std.json.Value.Null
@@ -188,9 +195,10 @@ priv fn key_names(provider: str) -> Vec<str> {
     }
 }
 
-/// An API key or the ChatGPT login. Claude logins have claude_logins.
+/// An API key, or the ChatGPT or Grok login. Claude logins have claude_logins.
 pub fn find_login(home: str, provider: str) -> Option<Login> needs { std.sys.Fs, nako_agent.tools.ToolState } {
     if provider == "openai-codex" { return codex_login(home) }
+    if provider == "grok" { return grok_login(home) }
     let key = setting(home, key_names(provider))
     if key == "" { .None } else { .Some(Login { key }) }
 }

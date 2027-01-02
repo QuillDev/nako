@@ -33,7 +33,8 @@ pub fn read_prompt(provider: str, output: str) -> Option<SignInPrompt> {
 
 /// Keeps the login the command left in `folder`. The same account signing in again replaces its old login.
 pub fn save_signed_in(home: str, provider: str, folder: str) -> SignedIn needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SignInFailed, BadSignIns, std.sys.IoError, std.os.Errno } {
-    if provider == "claude-subscription" { save_claude(home, folder)? } else { change_logins(home) { save_codex(home, folder)? }? }
+    if provider == "claude-subscription" { return save_claude(home, folder)? }
+    change_logins(home) { if provider == "grok" { save_grok(home, folder)? } else { save_codex(home, folder)? } }?
 }
 
 /// Which Claude account a folder's login belongs to, or "" when it doesn't say.

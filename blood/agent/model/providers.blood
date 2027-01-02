@@ -16,6 +16,7 @@ pub fn all_providers() -> Vec<ProviderInfo> {
         ProviderInfo { id: "anthropic", label: "Anthropic API", aliases: [] },
         ProviderInfo { id: "openai-codex", label: "ChatGPT (Codex)", aliases: ["codex"] },
         ProviderInfo { id: "openai", label: "OpenAI API", aliases: [] },
+        ProviderInfo { id: "grok", label: "Grok subscription", aliases: [] },
         ProviderInfo { id: "openrouter", label: "OpenRouter", aliases: [] },
         ProviderInfo { id: "fireworks", label: "Fireworks Nexus", aliases: ["nexus", "fireworks-nexus"] },
         ProviderInfo { id: "gemini", label: "Gemini API", aliases: ["google"] },
@@ -40,6 +41,7 @@ priv const CODEX: [(str, str, i64); 11] = [
     ("gpt-6-luna", "GPT-6 Luna", 400_000), ("gpt-5.6-sol", "GPT-5.6 Sol", 400_000), ("gpt-5.6-terra", "GPT-5.6 Terra", 400_000), ("gpt-5.6-luna", "GPT-5.6 Luna", 400_000),
     ("gpt-5.5", "GPT-5.5", 400_000), ("gpt-5.4", "GPT-5.4", 400_000), ("gpt-5.4-mini", "GPT-5.4 mini", 400_000),
 ]
+priv const GROK: [(str, str, i64); 4] = [("grok-4.7", "Grok 4.7", 500_000), ("grok-4.6", "Grok 4.6", 500_000), ("grok-4.5", "Grok 4.5", 500_000), ("grok-4.3", "Grok 4.3", 1_000_000)]
 priv const GEMINI: [(str, str, i64); 3] = [("gemini-3-pro-preview", "Gemini 3 Pro", 1_048_576), ("gemini-2.5-pro", "Gemini 2.5 Pro", 1_048_576), ("gemini-2.5-flash", "Gemini 2.5 Flash", 1_048_576)]
 
 priv fn known(provider: str) -> Vec<(str, str, i64)> {
@@ -47,6 +49,7 @@ priv fn known(provider: str) -> Vec<(str, str, i64)> {
     if provider == "claude-subscription" || provider == "anthropic" { for m in CLAUDE { out.push(m.clone()) } }
     if provider == "claude-subscription" { for m in CLAUDE_LONG { out.push(m.clone()) } }
     if provider == "openai" || provider == "openai-codex" { for m in CODEX { out.push(m.clone()) } }
+    if provider == "grok" { for m in GROK { out.push(m.clone()) } }
     if provider == "gemini" { for m in GEMINI { out.push(m.clone()) } }
     if provider == "fireworks" { out.push(("auto", "Nexus Auto", 200_000)) }
     out
@@ -69,6 +72,12 @@ priv fn default_efforts(provider: str, model: str) -> Vec<str> {
     let standard: Vec<str> = ["low", "medium", "high"]
     if provider == "openai" || provider == "openai-codex" { return if like(r"^(gpt-[56]|o\d)", model) { standard } else { [] } }
     if provider == "anthropic" || provider == "claude-subscription" { return if model.starts_with("claude-haiku-4") { [] } else { standard } }
+    if provider == "grok" {
+        if model.starts_with("grok-5") { return ["low", "medium", "high", "max"] }
+        if like(r"^grok-4\.[67]", model) { return ["low", "medium", "high", "xhigh"] }
+        if model.starts_with("grok-4.5") { return standard }
+        if model.starts_with("grok-4.3") { return ["none", "low", "medium"] }
+    }
     if provider == "gemini" {
         if model.starts_with("gemini-3-pro") { return ["low", "high"] }
         if like(r"^gemini-4-(neon|hydrogen)", model) { return ["low", "medium", "high", "xhigh"] }

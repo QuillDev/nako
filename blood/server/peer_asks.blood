@@ -168,7 +168,7 @@ priv fn run_errand(errand: Errand, realm: std.sync.Shared<std.sync.Mutex<Realm>>
     needs { OldDesks, Speech, Screens, Chromes, SpareTasks, ModuleRuns, DriveAsks, DriveChannel, ReviewAsks, ReviewRuns, ReviewReach, PushQueue, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     match errand {
-        .SignIns => run_signins(realm),
+        .SignIns => run_signins(realm, site.reach),
         .Own => run_own(site),
         .Dive => run_dive(site),
         .LiveVoice => run_live_voice(site),

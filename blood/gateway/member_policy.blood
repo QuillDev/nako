@@ -122,7 +122,7 @@ priv fn member_plan(c: Config, home: str, ask: TurnAsk, who: Teammate) -> TurnPl
 pub fn member_shared_routes(reach: nako_agent.model.Reach) -> Vec<nako_agent.model.Route> needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     if reach.fixed is .Some(only) { return [only.clone()] }
     let routes = try { nako_agent.model.default_routes(reach, get_config()?.root, false)? } catch { nako_agent.vault.BadToken { why } => fail Refused { why }, err => fail err }
-    routes.retain { r => r.problem == "" && !["openai-codex", "claude-subscription", "antigravity"].any({ own => own == r.provider }) }
+    routes.retain { r => r.problem == "" && !["openai-codex", "grok", "claude-subscription", "antigravity"].any({ own => own == r.provider }) }
     routes
 }
 

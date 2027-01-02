@@ -1,5 +1,5 @@
 /// Settings > Models > AI providers > Sign in: the provider's own command prints a link or a code, and leaves the login in a folder of its own.
-/// One task runs the commands, workers wait for them, and the database thread says whether a member may still save.
+/// Grok has no command: xAI is asked for the code and the login itself. One task runs the commands, workers wait for them, and the database thread says whether a member may still save.
 namespace nako_server
 
 priv enum MaySave { Unasked, Asked, Yes, No }
@@ -163,9 +163,9 @@ priv fn start_try(t: SignInTicket, provider: str) -> SignInTry
     needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
 {
     let member = t.account != "default"
-    if provider != "antigravity" && provider != "claude-subscription" && provider != "openai-codex" { fail try_failure(t.account, "Unsupported sign-in provider") }
-    let command = match provider { "antigravity" => nako_agent.tools.which("agy"), "claude-subscription" => "claude", _ => "codex" }
-    if command == "" { fail try_failure(t.account, "Install the Antigravity CLI (agy) on the host first.") }
+    if !["antigravity", "claude-subscription", "openai-codex", "grok"].any({ p => p == provider }) { fail try_failure(t.account, "Unsupported sign-in provider") }
+    let command = match provider { "antigravity" => nako_agent.tools.which("agy"), "claude-subscription" => "claude", "grok" => "", _ => "codex" }
+    if command == "" && provider != "grok" { fail try_failure(t.account, "Install the Antigravity CLI (agy) on the host first.") }
     let root = "${t.home}/.provider-signins"
     make_private_dirs(root) ?? fail try_failure(t.account, "A folder for the sign-in couldn't be made")
     if member && provider == "antigravity" { let why = member_agy_problem(command, root); if why != "" { fail refuse(why) } }
@@ -193,7 +193,7 @@ priv fn finish_try(t: SignInTicket, provider: str, id: str, req: http.Request) -
 
 priv fn send_code(t: SignInTicket, provider: str, id: str, given: str) -> nako_agent.model.SignedIn needs { SignInTries, Closing, std.sys.Clock } fails { Refused } {
     let _ = own_try(t.account, t.home, provider, id)?
-    if provider == "openai-codex" { fail try_failure(t.account, "Complete the OpenAI sign-in on the provider page") }
+    if provider == "openai-codex" || provider == "grok" { fail try_failure(t.account, "Complete the sign-in on the provider page") }
     let code = nako_agent.text.trim(given)
     if code == "" || code.contains("\n") || code.contains("\r") { fail try_failure(t.account, "Paste a single authorization code or callback URL.") }
     // Only the first code counts. Another request waits for the same answer.
@@ -289,14 +289,53 @@ priv fn step_signin(mut k: SignInRun, a: SignInTry, realm: std.sync.Shared<std.s
     let ended = exit ?? return false
     let good = ended is .Code { code } && code == 0
     if !good || !k.shown { SignInTries.fail_try(k.id, UNFINISHED); return true }
+    finish_signin(a, realm)
+    true
+}
+
+priv fn finish_signin(a: SignInTry, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
+    needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
     let why = try { keep_login(a, realm)?; "" } catch {
         nako_agent.model.SignInFailed { why } => why.clone(),
         nako_agent.model.BadSignIns { .. } => "Could not read the provider credential file",
         nako_agent.model.LoginInUse { .. } => "Antigravity is using this login. Try again when it finishes.",
         _ => "The login couldn't be saved",
     }
-    if why != "" { SignInTries.fail_try(k.id, why) }
-    true
+    if why != "" { SignInTries.fail_try(a.id, why) }
+}
+
+/// A Grok sign-in waiting for its code to be approved.
+priv struct GrokRun { id: str, code: nako_agent.model.GrokCode, every_s: u64, next: u64 }
+
+/// Gets a code from xAI and shows it, or says why there is none.
+priv fn start_grok(a: SignInTry, reach: nako_agent.model.Reach) -> Option<GrokRun>
+    needs { SignInTries, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let code = try { nako_agent.model.ask_grok_code(reach)? } catch { nako_agent.model.SignInFailed { why } => { SignInTries.fail_try(a.id, why); return .None } }
+    SignInTries.show(a.id, .Code { code: code.code.clone(), page: code.page.clone() })
+    let every_s = code.every_s
+    .Some(GrokRun { id: a.id.clone(), code, every_s, next: std.sys.Clock.now() + every_s * SIGN_SECOND })
+}
+
+/// Asks xAI about one code when it is time to. True once it is over.
+priv fn step_grok(mut k: GrokRun, a: SignInTry, reach: nako_agent.model.Reach, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
+    needs { SignInTries, Closing, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    if std.sys.Clock.now() < k.next { return false }
+    let answer = nako_agent.model.ask_grok_login(reach, k.code)
+    if answer is .Slower { k.every_s += 5 }
+    k.next = std.sys.Clock.now() + k.every_s * SIGN_SECOND
+    match answer {
+        .Waiting | .Slower => false,
+        .Refused { why } => { SignInTries.fail_try(k.id, why); true }
+        .SignedIn { tokens } => {
+            defer { let _ = (try std.sys.Fs.remove_tree(a.folder)).ok() }
+            let left = try { std.sys.Fs.create_dir_mode(a.folder, 0o700)?; nako_agent.model.leave_grok(a.folder, tokens)?; true } catch { _ => false }
+            if left { finish_signin(a, realm) } else { SignInTries.fail_try(k.id, "The login couldn't be saved") }
+            true
+        }
+    }
 }
 
 /// Saves what the command left, unless the attempt was cancelled or the member's access ended meanwhile.
@@ -342,18 +381,20 @@ pub fn may_run_signins() -> bool needs { SignInTries, nako_agent.tools.ToolState
 pub fn runs_signins() -> bool needs { SignInTries } { SignInTries.are_running() }
 
 /// Runs sign-in commands on the thread `may_run_signins` took, until none are left or the server stops, which ends them all.
-pub fn run_signins(realm: std.sync.Shared<std.sync.Mutex<Realm>>)
-    needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+pub fn run_signins(realm: std.sync.Shared<std.sync.Mutex<Realm>>, reach: nako_agent.model.Reach)
+    needs { SignInTries, Closing, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     defer { nako_agent.tools.ToolState.give_thread(); SignInTries.set_running(false) }
     let runs: Vec<SignInRun> = Vec.new_linear()
     defer Vec.drain_with(move runs, { move k => end_signin(move k) })
+    let codes: Vec<GrokRun> = []
     while !Closing.has_begun() {
         let fresh = SignInTries.take_fresh()
         // One that comes in after this gets a new run.
-        if fresh.len() == 0 && runs.len() == 0 { return }
+        if fresh.len() == 0 && runs.len() == 0 && codes.len() == 0 { return }
         for id in fresh {
             let a = SignInTries.find(id) ?? continue
+            if a.provider == "grok" { if start_grok(a, reach) is .Some(k) { codes.push(k.clone()) }; continue }
             match try_start(a) {
                 .Some(k) => runs.push_linear(move k),
                 .None => SignInTries.fail_try(id, "Could not start the ${match a.provider { "antigravity" => "Antigravity (agy)", "claude-subscription" => "Claude", _ => "Codex" }} CLI"),
@@ -365,6 +406,9 @@ pub fn run_signins(realm: std.sync.Shared<std.sync.Mutex<Realm>>)
             if !over { i += 1; continue }
             if (try runs.swap_remove(i)) is .Ok(k) { end_signin(move k) }
         }
+        let kept: Vec<GrokRun> = []
+        for k in mut codes { if SignInTries.find(k.id) is .Some(a) && !step_grok(mut k, a, reach, realm) { kept.push(k.clone()) } }
+        codes = move kept
         std.sys.Clock.sleep(std.time.millis(10))
     }
 }

@@ -205,9 +205,11 @@ Run `python3 compare/browser.py <server binary>` after changing it. It starts it
 
 `computer_use` (`agent/tools/computer.blood`) hands each action to `cua-driver`, found through `CUA_DRIVER_PATH`, PATH or a tools folder. The driver's daemon must be running. To try the real driver, give it its own `Xvfb`, `HOME` and `XDG_RUNTIME_DIR`, never the person's own screen.
 
-## Renewing the ChatGPT login
+## Renewing the ChatGPT and Grok logins
 
-`agent/model/renew.blood` renews the login in `auth.json`, the owner's or a member's own, five minutes before it expires or after a provider refuses it. Through the proxy it needs `/openai-auth` for `https://auth.openai.com`.
+`agent/model/renew.blood` renews the logins in `auth.json`, the owner's or a member's own, five minutes before they expire or after a provider refuses one. Through the proxy it needs `/openai-auth` for `https://auth.openai.com` and `/grok-auth` for `https://auth.x.ai`.
+
+Grok (`agent/model/grok.blood`) uses a SuperGrok or X Premium+ subscription, not an API key. Nako asks xAI for the sign-in code itself, so the `grok` command isn't needed, and each home keeps one Grok login.
 
 - Each renewal token works once. A renewal in a copied home signs the real one out, so use only made-up logins in tests. A read-only server never renews.
 - On a shared home, both servers hold `auth.json.renew` while a login is renewed and `auth.json.lock` while the file is changed. They lock the bytes SQLite locks for `BEGIN EXCLUSIVE`, because Bun can't take a plain `flock`. Change both sides together.

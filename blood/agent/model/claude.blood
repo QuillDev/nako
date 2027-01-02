@@ -27,7 +27,7 @@ pub fn save_claude_note(note: ClaudeNote) needs { sql.Db } fails { sql.Error } {
 pub fn recall_claude(mut routes: Vec<Route>, session: str) needs { sql.Db } fails { sql.Error } {
     if session == "" { return }
     for r in mut routes {
-        if r.native.is_some() { r.native = .Some(ClaudeNative { saved: nako_agent.db.get_kv("codex_native:$session")? ?? "" }) }
+        if r.native.is_some() { r.native = .Some(ClaudeNative { saved: nako_agent.db.get_kv(if r.provider == "grok" { "grok_native:$session" } else { "codex_native:$session" })? ?? "" }) }
         if r.wire == .Codex && r.login_home != "" { r.pinned = nako_agent.db.get_kv(nako_agent.db.pair_key("codex_account", r.login_home, session))? ?? "" }
         let agy = r.agy.clone()
         if agy is .Some(plan) && plan.native.is_some() { r.agy = .Some(AgyPlan { native: .Some(nako_agent.db.get_kv("agy_native:$session")? ?? ""), ..plan.clone() }) }

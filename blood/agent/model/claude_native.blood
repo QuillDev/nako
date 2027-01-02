@@ -231,7 +231,7 @@ priv fn hide_result(e: StreamEvent, secrets: Vec<nako_agent.vault.Secret>) -> St
     e.clone()
 }
 
-/// Streams one reply from Claude Code or Codex itself. `context` is where Nako's tools run for this turn.
+/// Streams one reply from Claude Code, Codex or Grok Build itself. `context` is where Nako's tools run for this turn.
 pub fn stream_native(route: Route, r: Request, context: nako_agent.tools.ToolContext, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
     needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.HostTools, ClaudePool, AgyDesk } fails { ModelError }
 {
@@ -255,5 +255,5 @@ pub fn stream_native(route: Route, r: Request, context: nako_agent.tools.ToolCon
 priv fn stream_ready(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
     needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } fails { ModelError }
 {
-    if route.claude is .Some(plan) { stream_claude(route, ClaudePlan { native: route.native.clone(), ..plan.clone() }, r, cancel) { e => emit(e) }? } else { stream_codex(route, r, cancel) { e => emit(e) }? }
+    if route.claude is .Some(plan) { stream_claude(route, ClaudePlan { native: route.native.clone(), ..plan.clone() }, r, cancel) { e => emit(e) }? } else if route.provider == "grok" { stream_grok(route, r, cancel) { e => emit(e) }? } else { stream_codex(route, r, cancel) { e => emit(e) }? }
 }

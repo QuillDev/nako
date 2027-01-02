@@ -209,7 +209,9 @@ Run `python3 compare/browser.py <server binary>` after changing it. It starts it
 
 `agent/model/renew.blood` renews the logins in `auth.json`, the owner's or a member's own, five minutes before they expire or after a provider refuses one. Through the proxy it needs `/openai-auth` for `https://auth.openai.com` and `/grok-auth` for `https://auth.x.ai`.
 
-Grok (`agent/model/grok.blood`) uses a SuperGrok or X Premium+ subscription, not an API key. Nako asks xAI for the sign-in code itself, so the `grok` command isn't needed, and each home keeps one Grok login.
+Grok (`agent/model/grok.blood`) uses a SuperGrok or X Premium+ subscription, not an API key. Nako asks xAI for the sign-in code itself, and each home keeps one Grok login.
+
+The owner's Portal chats run Grok in Grok Build (`agent/model/grok_native.blood`), through `grok agent stdio` from the unified CLI (`https://x.ai/cli/unified/install.sh`, version 2 or later), with the saved login and a home of its own in `cache/grok-native`. `/native off` sends a chat to xAI's API instead. Team chats, scheduled jobs and chat titles always use the API, because Grok Build can act on this machine. Test it only with a fake `grok` and made-up logins.
 
 - Each renewal token works once. A renewal in a copied home signs the real one out, so use only made-up logins in tests. A read-only server never renews.
 - On a shared home, both servers hold `auth.json.renew` while a login is renewed and `auth.json.lock` while the file is changed. They lock the bytes SQLite locks for `BEGIN EXCLUSIVE`, because Bun can't take a plain `flock`. Change both sides together.

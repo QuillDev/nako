@@ -92,9 +92,9 @@ priv fn pick_codex(route: Route, r: Request, available: Vec<ClaudeLogin>, cancel
 }
 
 priv fn ask_chatgpt(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
 {
-    if route.native is .Some(n) && n.token != "" { ask_codex(route, n, r, cancel) { e => emit(e) }? } else { stream_once(route, r, cancel) { e => emit(e) }? }
+    if route.native is .Some(n) && n.token != "" { if route.provider == "grok" { ask_grok(route, n, r, cancel) { e => emit(e) }? } else { ask_codex(route, n, r, cancel) { e => emit(e) }? } } else { stream_once(route, r, cancel) { e => emit(e) }? }
 }
 
 /// One request on one login, which is renewed first when it is about to expire, and once more when it is refused.

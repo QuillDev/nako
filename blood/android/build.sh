@@ -58,7 +58,7 @@ cp "$native_cached" dist/lib/libnako_native.so
 
 # Cache Java/Kotlin DEX and compiled resources, building misses alongside Blood.
 fields=../nako-native/platform/android/view/src/moe/quill/nativeui
-java_sources=("$fields"/{Fields,FieldMenu,Fingers}.java ../nako-native/platform/android/{stream/src/moe/quill/platform/StreamHost,voice/src/moe/quill/platform/VoiceCall}.java)
+java_sources=("$fields"/{Fields,FieldMenu,Fingers}.java ../nako-native/platform/android/{stream/src/moe/quill/platform/StreamHost,voice/src/moe/quill/platform/{VoiceCall,VoiceService}}.java)
 stdlib=$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar
 dex_key=$({
   printf '%s\n' "$api" "$tools" "$jar" "$stdlib"

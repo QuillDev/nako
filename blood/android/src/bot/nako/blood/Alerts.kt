@@ -28,6 +28,14 @@ class Alerts(private val context: Context) {
         notifications.notify(BUNDLE_ID, builder(title, body, tap).setGroupSummary(true).setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN).build())
     }
 
+    /** Stays up during a call or Live Voice. */
+    fun talking(): Notification {
+        notifications.createNotificationChannel(NotificationChannel(CALLS, "Calls", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(context, 0, Intent(context, BloodActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(context, CALLS).setSmallIcon(icon(context)).setContentTitle("Talking with Nako").setContentText("The microphone is on")
+            .setContentIntent(open).setOngoing(true).setCategory(Notification.CATEGORY_CALL).build()
+    }
+
     private fun builder(title: String, body: String, tap: PendingIntent) = Notification.Builder(context, CHANNEL)
         .setSmallIcon(icon(context)).setContentTitle(title).setContentText(body).setContentIntent(tap)
         .setAutoCancel(true).setCategory(Notification.CATEGORY_MESSAGE).setGroup(CHANNEL)
@@ -35,6 +43,7 @@ class Alerts(private val context: Context) {
     companion object {
         const val CHAT = "chat"
         private const val CHANNEL = "chats"
+        private const val CALLS = "calls"
         private const val ID = 3
         private const val BUNDLE_ID = 4
 

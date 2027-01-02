@@ -510,7 +510,7 @@ pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error
 }
 
 priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { Closing, Restarts, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { SignInTries, Locations, Closing, Restarts, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     if route is .Health { return .Reply(ok_reply()) }
     // Sign-in servers read this, so it needs no login.
@@ -545,12 +545,12 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
         .Passkeys | .RemovePasskey | .SetName | .DesktopLink => .Reply(answer_account(route, req, by, realm)?),
         .Picks | .SavePreset | .RemovePreset | .ToggleFavorite => .Reply(answer_picks(route, req, site, by.account.account_id)?),
         .Timings | .Timeline | .Votes | .Vote | .Inbox | .PushSubscribe => .Reply(answer_feed(route, req)?),
-        .Location | .ReportLocation | .ClearLocation => .Reply(answer_location(route, req, realm)?),
+        .Location | .ReportLocation | .ClearLocation => .Reply(answer_location(route, req)?),
         .Requests | .RequestCount | .RequestLines | .AnswerRequest | .InstructRequest => .Reply(answer_requests(route, req, realm, site)?),
         .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .SlackJudge | .SetSlackJudge | .CommentJudge | .SetCommentJudge => .Reply(answer_model(route, req, by.account.account_id, realm, site)?),
         .Experiments | .SetExperiments => .Reply(answer_experiments(route, req)?),
         .UsagePeople => .Reply(people_reply(req)?),
-        .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, models_account(req, by.account)?, realm, site)?),
+        .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, models_account(req, by.account)?, site)?),
         .SetProviderKey | .RemoveProvider | .RemoveAccount => .Reply(answer_provider(route, req, models_account(req, by.account)?, realm, site)?),
         .Mcp | .McpCatalog | .McpInstall | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpFlow | .McpCancel => .Reply(answer_mcp(route, req, mcp_account(req, by.account)?, realm, site)?),
         .Users | .UserPrompt | .InviteUser | .ChangeRole | .RevokeUser | .ConnectUser | .DisconnectUser | .MyConnections | .ClaimConnection | .DisconnectMe => .Reply(answer_users(route, req, by.account, realm, site)?),
@@ -612,7 +612,7 @@ pub fn route_of(meta: http.RequestMeta) -> Route { ROUTES[meta.route_id.to_u64()
 priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_shared_route(route)) || is_desktop_route(route) || is_work_route(route) || route is .UploadPiece | .ReviewEvent | .AddCommentWatch | .WakeTest | .LocalRing | .Release | .StartRelease | .Send | .Create | .File | .SendNow | .RefreshModels | .Search | .Errors | .LogFilters | .LocalLocation | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .StartDevice | .SetModule | .ModuleAccount | .Usage | .UseReset | .Speak | .ModuleSpeak | .VoiceOptions | .ViewMachine | .Docs | .DocItem | .DocAsset | .DocSearch | .Environments | .StopEnvironment | .Dictation | .UpdateDictation | .Transcribe | .LiveSpeech | .SendSpoken | .CreateSpoken | .McpTest | .McpSignIn | .McpCallback | .VaultUnlock | .SetMaster | .ImportLogins || takes_desk_token(route) }
 
 /// What a worker route needs settled before it leaves the main thread.
-priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { VoiceTickets, Usages, ChannelNames, CustomProviders, ModelRefreshes, SignInTries, ProviderPages, WorkAccounts, Locations, sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     // Another site sends the browser here, so the sign-in's one-time state is the check.
     if route is .McpCallback | .GoogleCallback { return }
     // GitHub signs what it sends, which the worker checks.
@@ -630,7 +630,7 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
     if route is .LocalRing { return }
     let by = caller_of(req, token, site)? ?? fail Refused { status: 401, message: "sign in" }
     check_member(route, by)?
-    if is_work_route(route) { return admit_work(realm, request_id, by, Proof.of(req, site), site)? }
+    if is_work_route(route) { return admit_work(request_id, by, Proof.of(req, site), site)? }
     if route is .Send | .Create | .LiveSpeech | .SendSpoken | .CreateSpoken { realm.with_mutex { mut r => r.askers.insert(request_id, by.account.account_id.clone()) } }
     if is_shared_route(route) && by.account.role != "owner" && member_chat(path_param(req), by.account.account_id)?.is_none() { fail Refused { status: 404, message: "" } }
     if route is .SetMaster { return admit_vault(route, req, realm, site)? }
@@ -648,22 +648,22 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
     }
     // The worker can't ask the database whose server it is.
     if route is .McpTest | .McpSignIn { let whose = mcp_account(req, by.account)?; realm.with_mutex { mut r => r.askers.insert(request_id, whose.clone()) } }
-    if route is .Providers { admit_providers(realm, request_id, models_account(req, by.account)?, site)? }
-    if route is .StartSignIn | .FinishSignIn | .StartDevice { admit_signin(realm, request_id, models_account(req, by.account)?, site)? }
+    if route is .Providers { admit_providers(request_id, models_account(req, by.account)?, site)? }
+    if route is .StartSignIn | .FinishSignIn | .StartDevice { admit_signin(request_id, models_account(req, by.account)?, site)? }
     if route is .AddCommentWatch { admit_watch(realm, request_id, Proof.of(req, site)) }
-    if route is .RefreshModels { admit_refresh(realm, request_id, models_account(req, by.account)?, Proof.of(req, site), site)? }
-    if route is .SaveCustom { admit_custom(realm, request_id, models_account(req, by.account)?, Proof.of(req, site), site)? }
+    if route is .RefreshModels { admit_refresh(request_id, models_account(req, by.account)?, Proof.of(req, site), site)? }
+    if route is .SaveCustom { admit_custom(request_id, models_account(req, by.account)?, Proof.of(req, site), site)? }
     if is_desktop_route(route) { admit_desktops(route, req, realm, request_id, site)? }
-    if route is .LogFilters { admit_filters(realm, request_id, site)? }
-    if route is .Usage | .UseReset { admit_usage(realm, request_id, models_account(req, by.account)?, site)? }
-    if route is .Speak | .VoiceOptions { admit_voice(realm, route, req, request_id, site)? }
+    if route is .LogFilters { admit_filters(request_id, site)? }
+    if route is .Usage | .UseReset { admit_usage(request_id, models_account(req, by.account)?, site)? }
+    if route is .Speak | .VoiceOptions { admit_voice(route, req, request_id, site)? }
     if route is .ModuleSpeak { admit_module_voice(realm, path_param(req), req, request_id, site)? }
     if route is .ViewMachine { admit_machine(realm, request_id, path_param(req), by, site)? }
     if route is .SetModule | .ModuleAccount { admit_module(realm, request_id, path_param(req), Proof.of(req, site), site)? }
 }
 
 pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Exchange
-    needs { Restarts, Closing, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool }
+    needs { ModelRefreshes, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, CustomProviders, VoiceTickets, ProviderPages, Restarts, Closing, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..ROUTES.len() {
@@ -724,7 +724,16 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
         stop_sending(realm, meta.request_id)
         stop_video(realm, meta.request_id)
         stop_machine_video(realm, meta.request_id)
-        realm.with_mutex { mut r => r.files.retain { f => f.id != meta.request_id }; let _ = r.thumbs.remove(meta.request_id); let _ = r.askers.remove(meta.request_id); let _ = r.forms.remove(meta.request_id); let _ = r.providers.remove(meta.request_id); r.modules.forget(meta.request_id); r.usage.forget(meta.request_id); r.custom.forget(meta.request_id); let _ = r.voices.remove(meta.request_id); let _ = r.machines.tickets.remove(meta.request_id); r.refreshes.forget(meta.request_id); r.work.forget(meta.request_id); r.watch.forget(meta.request_id); r.alarm.forget(meta.request_id); r.signs.forget(meta.request_id); r.names.forget(meta.request_id); r.whereabouts.forget(meta.request_id); let _ = r.desktops.remove(meta.request_id) }
+        let _ = ProviderPages.take(meta.request_id)
+        let _ = VoiceTickets.take(meta.request_id)
+        Usages.forget(meta.request_id)
+        CustomProviders.forget(meta.request_id)
+        ModelRefreshes.forget(meta.request_id)
+        WorkAccounts.forget(meta.request_id)
+        SignInTries.forget(meta.request_id)
+        ChannelNames.forget(meta.request_id)
+        Locations.forget(meta.request_id)
+        realm.with_mutex { mut r => r.files.retain { f => f.id != meta.request_id }; let _ = r.thumbs.remove(meta.request_id); let _ = r.askers.remove(meta.request_id); let _ = r.forms.remove(meta.request_id); r.modules.forget(meta.request_id); let _ = r.machines.tickets.remove(meta.request_id); r.watch.forget(meta.request_id); r.alarm.forget(meta.request_id); let _ = r.desktops.remove(meta.request_id) }
     }
 
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
@@ -841,7 +850,7 @@ priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, backgro
     realm.with_mutex { mut r => deliver_mail(mut r); flush_sockets(mut r, frames) }
 }
 
-pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { Restarts, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
+pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { ChannelNames, SignInTries, WorkAccounts, ModelRefreshes, CustomProviders, Usages, Restarts, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
     fn on_tick(now_ms: u64) -> http.TickAction {
         let background = does_background(site)
         note_members(desk, now_ms)
@@ -849,17 +858,17 @@ pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Chann
         tick_peers(line, realm, site, token)
         if (try show_peer_asks(realm, site, now_ms)) is .Err(err) { std.sys.Stdio.eprintln("portal: looking for another server's approvals failed: ${std.text.show(err)}") }
         save_modules(realm, site, token)
-        check_usage_accounts(realm, site)
+        check_usage_accounts(site)
         save_customs(realm, site, token)
-        save_refreshes(realm, site, token)
+        save_refreshes(site, token)
         take_work_steps(realm, site, token)
         save_watches(realm, token)
         tick_drive(realm, site, now_ms)
         tick_review(realm, now_ms)
         tick_own(realm, background, now_ms)
         tick_wake(realm, site)
-        check_tries(realm, site)
-        save_names(realm)
+        check_tries(site)
+        save_names()
         tick_viewers(realm)
         tick_machines(realm)
         if background { flush_dives(realm); settle_owner_chats(realm, now_ms, site) }

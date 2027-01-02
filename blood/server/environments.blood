@@ -25,6 +25,25 @@ pub struct EnvBoard {
     priv cached: Option<EnvListing> = .None, priv at_ns: u64 = 0, priv running: u64 = 0, priv last_run: u64 = 0, priv ended: Vec<EnvOutcome> = [],
 }
 
+/// The last listing of environments, and the run that will replace it.
+pub shareable service Environments {
+    /// The listing if it is fresh, or the run to wait for.
+    fn join(now_ns: u64) -> EnvTurn;
+    fn end(outcome: EnvOutcome, now_ns: u64);
+    fn outcome(run: u64) -> Option<EnvOutcome>;
+    /// The listing is no longer true.
+    fn drop_listing();
+}
+
+pub layer Environments.Memory: Environments {
+    let desk: std.sync.Mutex<EnvBoard> = std.sync.Mutex.new(EnvBoard {})
+
+    fn join(now_ns: u64) -> EnvTurn { desk.with { mut d => join_run(mut d, now_ns) } }
+    fn end(outcome: EnvOutcome, now_ns: u64) { desk.with { mut d => end_run(mut d, outcome, now_ns) } }
+    fn outcome(run: u64) -> Option<EnvOutcome> { desk.with { mut d => env_outcome(d, run) } }
+    fn drop_listing() { desk.with { mut d => d.cached = .None; d.running = 0 } }
+}
+
 priv const KEEP_NS: u64 = 5_000_000_000
 priv const LIST_SECONDS: u64 = 20
 priv const STOP_SECONDS: u64 = 60
@@ -246,9 +265,9 @@ priv fn env_outcome(b: EnvBoard, run: u64) -> Option<EnvOutcome> {
 }
 
 /// The current listing. Requests that come together share one run of the command.
-priv fn list_environments(set: EnvCommand, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> EnvListing needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand } {
+priv fn list_environments(set: EnvCommand) -> EnvListing needs { Environments, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand } {
     let now = std.sys.Clock.now()
-    let turn = realm.with_mutex { mut r => join_run(mut r.environments, now) }
+    let turn = Environments.join(now)
     if turn.cached is .Some(listing) { return listing.clone() }
     if turn.mine {
         let outcome = try {
@@ -259,11 +278,11 @@ priv fn list_environments(set: EnvCommand, realm: std.sync.Shared<std.sync.Mutex
             std.sys.IoError { kind, .. } => EnvOutcome { run: turn.run, listing: .None, error: "can't run ${set.list[0]}: ${kind.message()}" }
         }
         let ended = std.sys.Clock.now()
-        realm.with_mutex { mut r => end_run(mut r.environments, outcome, ended) }
+        Environments.end(outcome, ended)
     }
     // A run always ends within its time limit.
     while true {
-        let outcome: Option<EnvOutcome> = realm.with_mutex { mut r => env_outcome(r.environments, turn.run) }
+        let outcome = Environments.outcome(turn.run)
         if outcome is .Some(o) {
             if o.listing is .Some(listing) { return listing.clone() }
             fail BadCommand { why: o.error.clone() }
@@ -273,20 +292,20 @@ priv fn list_environments(set: EnvCommand, realm: std.sync.Shared<std.sync.Mutex
     fail BadCommand { why: "The command didn't finish" }
 }
 
-pub fn answer_environments(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused }
+pub fn answer_environments(route: Route, req: http.Request, site: Site) -> http.Response
+    needs { Environments, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused }
 {
     let stopping = route is .StopEnvironment
     let missing = if stopping { "no stop command is set" } else { "no environments command is set" }
     let set = site.environments.clone() ?? fail Refused { status: 404, message: missing }
     try {
-        if !stopping { return json_reply(list_environments(set, realm)?) }
+        if !stopping { return json_reply(list_environments(set)?) }
         let stop = set.stop.clone() ?? fail Refused { status: 404, message: missing }
         let name = path_param(req)
-        if !list_environments(set, realm)?.environments.any({ e => e.name == name && e.status != "stopped" }) { fail Refused { status: 404, message: "$name isn't running" } }
+        if !list_environments(set)?.environments.any({ e => e.name == name && e.status != "stopped" }) { fail Refused { status: 404, message: "$name isn't running" } }
         stop.push(name.clone())
         let _ = run_command(stop, set.env, STOP_SECONDS)?
-        realm.with_mutex { mut r => r.environments.cached = .None; r.environments.running = 0 }
+        Environments.drop_listing()
         json_reply(EnvStopped { stopped: name })
     } catch {
         Refused { status, message } => fail Refused { status, message }

@@ -129,7 +129,7 @@ pub fn run_erp_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
     defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.syncing = false } }
     let set = document_settings(site, "erp") ?? return
     let s = DocStore { root: site.doc_store.clone(), env: nako_agent.tools.ToolState.env() }
-    let alert = try { sync_erp(s, realm, hub, site, set)? } catch {
+    let alert = try { sync_erp(s, hub, site, set)? } catch {
         StoreFault { why } => { std.sys.Stdio.eprintln("ERP document sync: $why"); return }
         _ => { std.sys.Stdio.eprintln("ERP document sync: the document store couldn't be used"); return }
     }
@@ -137,7 +137,7 @@ pub fn run_erp_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
 }
 
 /// Syncs under the store's lock and notes how it went. Answers what to tell the owner, or "".
-priv fn sync_erp(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, site: Site, set: DocSettings) -> str
+priv fn sync_erp(s: DocStore, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, site: Site, set: DocSettings) -> str
     needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { StoreFault, std.sys.IoError }
 {
     let lock = s.lock()?

@@ -462,3 +462,8 @@ test "only the owner's chosen message goes into a running reply, once" {
         assert rows[2].content == .Some("[Delivery unconfirmed] wait") && rows[2].active == 0
     }
 }
+
+test "a model is told its own name after the chat's and the preset's instructions" {
+    assert system_for("rules", "preset", "grok-4.7") == "rules\n\npreset\n\nYou are running on the model grok-4.7."
+    assert system_for("rules", "", "") == "rules"
+}

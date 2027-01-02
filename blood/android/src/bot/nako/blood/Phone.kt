@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.TimeUnit
 import moe.quill.nativeui.Fields
+import moe.quill.platform.VoiceCall
 
 /** What the app asks of the phone, from its own threads, and what the phone tells the app. */
 object Phone {
@@ -138,11 +139,7 @@ object Phone {
         recorder = null
         if (!on) return 1
         val at = activity ?: return 0
-        if (at.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            while (answered.poll() != null) { /* An answer nobody waited for. */ }
-            at.runOnUiThread { at.askMicrophone() }
-            if (answered.poll(2, TimeUnit.MINUTES) != true) return -1
-        }
+        if (!mayRecord(at)) return -1
         val least = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(least * 2, PIECE * 4))
         val started = mic.state == AudioRecord.STATE_INITIALIZED && runCatching { mic.startRecording() }.isSuccess && mic.recordingState == AudioRecord.RECORDSTATE_RECORDING
@@ -150,6 +147,30 @@ object Phone {
         recorder = mic
         return 1
     }
+
+    /** Asks the owner for the microphone if needed, and waits. */
+    private fun mayRecord(at: BloodActivity): Boolean {
+        if (at.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return true
+        while (answered.poll() != null) { /* An answer nobody waited for. */ }
+        at.runOnUiThread { at.askMicrophone() }
+        return answered.poll(2, TimeUnit.MINUTES) == true
+    }
+
+    private var talking: VoiceCall? = null
+
+    /** Turns the microphone and speaker on together, or off. 1 when it did, -1 when the owner said no. */
+    @JvmStatic fun talk(on: Boolean): Int {
+        talking?.close()
+        talking = null
+        if (!on) return 1
+        val at = activity ?: return 0
+        if (!mayRecord(at)) return -1
+        talking = VoiceCall.open(at)
+        return if (talking != null) 1 else 0
+    }
+
+    @JvmStatic fun talkHear(@Suppress("UNUSED_PARAMETER") on: Boolean): ByteArray = talking?.read() ?: ByteArray(0)
+    @JvmStatic fun talkSay(pcm: ByteArray): Int = talking?.write(pcm) ?: 0
 
     fun allowed(yes: Boolean) { Thread { answered.offer(yes, 5, TimeUnit.SECONDS) }.start() }
 

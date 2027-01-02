@@ -13,7 +13,7 @@ priv fn run_call(id: u64, asks: std.sync.Channel<CallAsk>, heard: std.sync.Chann
     let stream = try { nako.native.Duplex.open()? } catch {
         why => fail Refused { message: match why {
             .Unavailable => "Calls aren't available on this device yet.",
-            .Denied => "Allow the microphone for Nako in System Settings, under Privacy & Security.",
+            .Denied => "Allow the microphone for Nako in your device settings.",
             .Input => "Could not start microphone input.",
             .Output => "Could not start speaker output.",
         } },

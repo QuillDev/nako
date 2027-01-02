@@ -32,7 +32,7 @@ priv fn judge_pick_from(data: AccessData, c: Config, key: str, source: str, chat
 /// A subscription reached through someone's own address could show the chat to another service.
 priv fn judge_may_use(c: Config, r: nako_agent.model.Route) -> bool {
     if r.problem != "" || r.agy.is_some() { return false }
-    if r.provider != "openai-codex" && r.provider != "claude-subscription" { return true }
+    if r.provider != "openai-codex" && r.provider != "grok" && r.provider != "claude-subscription" { return true }
     !["model", "fallback_model"].any({ key =>
         let m = json_get(c.root, key)
         (json_text(m, "base_url") ?? "") != "" && nako_agent.model.canonical_provider(json_text(m, "provider") ?? "") == r.provider

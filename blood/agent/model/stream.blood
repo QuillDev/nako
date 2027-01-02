@@ -54,7 +54,7 @@ priv fn transport_error(e: http.ClientError) -> ModelError {
 pub fn stream_reply(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
     needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } fails { ModelError }
 {
-    if route.guarded { stream_guarded(route, r, cancel) { e => emit(e) }? } else if route.login_home == "" || route.problem != "" { stream_once(route, r, cancel) { e => emit(e) }? } else { stream_codex(route, r, cancel) { e => emit(e) }? }
+    if route.guarded { stream_guarded(route, r, cancel) { e => emit(e) }? } else if route.login_home == "" || route.problem != "" { stream_once(route, r, cancel) { e => emit(e) }? } else if route.provider == "grok" { stream_grok(route, r, cancel) { e => emit(e) }? } else { stream_codex(route, r, cancel) { e => emit(e) }? }
 }
 
 /// A member's own address. It is checked again here, and an error keeps only its status, since the page could echo the key.

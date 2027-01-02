@@ -12,6 +12,6 @@ pub fn member_shared_model(reach: nako_agent.model.Reach, account: str) -> Optio
         return .Some(nako_agent.model.Choice { provider: found[0].provider.clone(), model: found[0].model.clone() })
     }
     let routes = try { nako_agent.model.default_routes(reach, c.root, false)? } catch { nako_agent.vault.BadToken { why } => fail Refused { why } }
-    let own: [str; 3] = ["openai-codex", "claude-subscription", "antigravity"]
+    let own: [str; 4] = ["openai-codex", "grok", "claude-subscription", "antigravity"]
     match routes.find({ r => !own.any({ o => o == r.provider }) }) { .Some(r) => .Some(nako_agent.model.Choice { provider: r.provider.clone(), model: r.model.clone() }), .None => .None }
 }

@@ -15,6 +15,7 @@ test "one unreadable model refuses the whole list, so a saved one is kept" {
 
 test "only chat models are listed" {
     assert read_as("openai", r#"{"data":[{"id":"gpt-5.5"},{"id":"babbage"},{"id":"gpt-realtime"},{"id":"o3"}]}"#) == "gpt-5.5:unsaid o3:unsaid"
+    assert read_as("grok", r#"{"data":[{"id":"grok-4.7","capabilities":{"reasoning_effort":["low","xhigh"]}},{"id":"grok-4.20-multi-agent-0309"},{"id":"grok-imagine-image"}]}"#) == "grok-4.7:low+xhigh"
     assert read_as("openrouter", r#"{"data":[{"id":"a/b"},{"id":"a/pic","architecture":{"output_modalities":["image"]}}]}"#) == "a/b:unsaid"
 }
 

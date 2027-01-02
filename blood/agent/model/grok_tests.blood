@@ -1,0 +1,40 @@
+namespace nako_agent.model
+
+priv fn json(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? .Null }
+
+priv fn answer_words(status: i64, raw: str) -> str {
+    match read_grok_answer(status, json(raw)) { .Waiting => "waiting", .Slower => "slower", .SignedIn { .. } => "signed in", .Refused { why } => why.clone() }
+}
+
+test "a Grok code is shown only with a page of xAI's own" {
+    let good = r#"{"device_code":"d","user_code":"AB12-CD34","verification_uri":"https://accounts.x.ai/oauth2/device","verification_uri_complete":"https://accounts.x.ai/oauth2/device?user_code=AB12-CD34","interval":5}"#
+    assert (read_grok_code(json(good)) ?? return assert false).page == "https://accounts.x.ai/oauth2/device?user_code=AB12-CD34"
+    assert read_grok_code(json(good.replace("accounts.x.ai", "accounts.x.ai.evil.test"))) is .None
+    assert read_grok_code(json(good.replace("https:", "http:"))) is .None
+}
+
+test "a Grok sign-in waits for approval and for trouble at xAI, and ends on a refusal" {
+    assert answer_words(400, r#"{"error":"authorization_pending"}"#) == "waiting"
+    assert answer_words(400, r#"{"error":"slow_down"}"#) == "slower"
+    assert answer_words(503, "") == "waiting"
+    assert answer_words(400, r#"{"error":"access_denied"}"#) == "The sign-in was declined on xAI's page"
+    assert answer_words(200, r#"{"access_token":"a"}"#) == "xAI did not return a renewable login"
+    assert answer_words(200, r#"{"access_token":"a","refresh_token":"r"}"#) == "signed in"
+}
+
+test "signing in to Grok, renewing it and signing out leave the ChatGPT login alone" {
+    let chatgpt = r#"{"tokens":{"access_token":"c","refresh_token":"cr"}}"#
+    let before = json("{\"providers\":{\"openai-codex\":$chatgpt}}")
+    let signed = with_grok(before, .Some(grok_entry(json(r#"{"access_token":"a","refresh_token":"r","id_token":"h.eyJzdWIiOiJ1MSIsImVtYWlsIjoiYW5uQGV4YW1wbGUudGVzdCJ9.s"}"#))))
+    let login = grok_login_in(signed, "/h") ?? return assert false
+    assert login.key == "a" && login.refresh == "r" && login.account == "u1" && login.email == "ann@example.test"
+
+    let renewed = with_renewed(signed, login, Renewed { key: "a2", refresh: "r2" }, "now")
+    let after = grok_login_in(renewed, "/h") ?? return assert false
+    assert after.key == "a2" && after.refresh == "r2" && after.account == "u1"
+    assert section(section(renewed, "providers"), "openai-codex").encode() == chatgpt
+
+    let out = with_grok(renewed, .None)
+    assert grok_login_in(out, "/h") is .None
+    assert section(section(out, "providers"), "openai-codex").encode() == chatgpt
+}

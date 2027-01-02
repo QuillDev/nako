@@ -97,17 +97,17 @@ priv fn own_custom(home: str) -> Vec<CustomProvider> needs { std.sys.Fs } fails 
 priv fn value_of(keys: Vec<nako_agent.vault.Secret>, name: str) -> str { match keys.find({ k => k.name == name }) { .Some(k) => k.value.clone(), .None => "" } }
 
 priv fn own_logins(home: str) -> Vec<MemberLogin> needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { BadSignIns, nako_agent.vault.BadToken } {
-    logins_from(home, OwnSignIns { keys: nako_agent.vault.read_values(home)?, codex: own_codex(home)?, claude: own_claude(home)?, agy: own_agy(home)?, custom: own_custom(home)? })
+    logins_from(home, OwnSignIns { keys: nako_agent.vault.read_values(home)?, codex: own_codex(home)?, grok: own_grok(home)?, claude: own_claude(home)?, agy: own_agy(home)?, custom: own_custom(home)? })
 }
 
 /// What a member's folder holds: their keys, their own custom providers, and who each command is signed in as.
-priv struct OwnSignIns { keys: Vec<nako_agent.vault.Secret> = [], codex: Option<str> = .None, claude: Option<str> = .None, agy: Option<str> = .None, custom: Vec<CustomProvider> = [] }
+priv struct OwnSignIns { keys: Vec<nako_agent.vault.Secret> = [], codex: Option<str> = .None, grok: Option<str> = .None, claude: Option<str> = .None, agy: Option<str> = .None, custom: Vec<CustomProvider> = [] }
 
 priv fn logins_from(home: str, move own: OwnSignIns) -> Vec<MemberLogin> {
     let out: Vec<MemberLogin> = []
     for p in all_providers() {
         let who: Option<str> = match p.id {
-            "openai-codex" => std.mem.take(mut own.codex), "claude-subscription" => std.mem.take(mut own.claude), "antigravity" => std.mem.take(mut own.agy),
+            "openai-codex" => std.mem.take(mut own.codex), "grok" => std.mem.take(mut own.grok), "claude-subscription" => std.mem.take(mut own.claude), "antigravity" => std.mem.take(mut own.agy),
             _ => {
                 let key = ""
                 for name in key_names(p.id) { if key == "" { key = value_of(own.keys, name) } }
@@ -251,7 +251,7 @@ priv fn own_route(reach: Reach, home: str, provider: str, model: str) -> Route
         route.agy = .Some(AgyPlan { command, home: home.clone(), member: true })
         return route
     }
-    let login = if provider == "openai-codex" { codex_login(home) } else {
+    let login = if provider == "openai-codex" || provider == "grok" { find_login(home, provider) } else {
         let keys = nako_agent.vault.read_values(home)?
         let key = first_of([value_of(keys, name) for name in key_names(provider)])
         if key == "" { Option<Login>.None } else { Option<Login>.Some(Login { key }) }
@@ -264,7 +264,7 @@ priv fn own_route(reach: Reach, home: str, provider: str, model: str) -> Route
     route.key = own.key.clone()
     route.account = own.account.clone()
     renew_through(mut route, reach, own)
-    route.wire = match provider { "anthropic" => .Anthropic, "openai" => .Responses, "openai-codex" => .Codex, "gemini" => .Gemini, _ => .Chat }
+    route.wire = match provider { "anthropic" => .Anthropic, "openai" | "grok" => .Responses, "openai-codex" => .Codex, "gemini" => .Gemini, _ => .Chat }
     route
 }
 

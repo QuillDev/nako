@@ -32,6 +32,7 @@ priv fn about_provider(id: str) -> ProviderAbout {
         "claude-subscription" => ProviderAbout { text: "Claude Max / Pro subscription OAuth credentials", kind: "signin", command: "claude login", site: "https://claude.ai" },
         "anthropic" => ProviderAbout { text: "Anthropic Messages API", kind: "key", command: "", site: "https://console.anthropic.com" },
         "openai-codex" => ProviderAbout { text: "ChatGPT / Codex subscription OAuth", kind: "signin", command: "codex login", site: "https://chatgpt.com" },
+        "grok" => ProviderAbout { text: "SuperGrok / X Premium+ subscription OAuth", kind: "signin", command: "", site: "https://grok.com" },
         "openai" => ProviderAbout { text: "OpenAI Responses API", kind: "key", command: "", site: "https://platform.openai.com/api-keys" },
         "openrouter" => ProviderAbout { text: "OpenRouter unified model gateway", kind: "key", command: "", site: "https://openrouter.ai/keys" },
         "fireworks" => ProviderAbout { text: "Fireworks Nexus Auto", kind: "key", command: "", site: "https://nexus.fireworks.ai/settings/api-keys" },
@@ -101,6 +102,7 @@ priv fn claude_saved(home: str) -> Vec<ProviderAccount> needs { std.sys.Fs } fai
 /// How a provider signs in and the accounts it has, or none when it doesn't keep accounts here.
 priv fn saved_accounts(home: str, provider: str) -> Option<(str, Vec<ProviderAccount>)> needs { std.sys.Fs } fails { BadSignIns } {
     if provider == "openai-codex" { return .Some(("code", [l.account.clone() for l in codex_logins(read_own("$home/auth.json")?)?])) }
+    if provider == "grok" { return .Some(("code", grok_accounts(read_own("$home/auth.json")?))) }
     if provider == "claude-subscription" { return .Some(("paste", claude_saved(home)?)) }
     .None
 }
@@ -119,6 +121,7 @@ pub fn login_source(home: str, config: std.json.Value, provider: str) -> str nee
         let logins = codex_choices(home)
         return if logins.len() > 0 { codex_source(home, logins[0].id) } else { "" }
     }
+    if provider == "grok" { return if grok_login(home).is_some() { "$home/auth.json#grok" } else { "" } }
     if provider == "antigravity" { return nako_agent.tools.which("agy") }
     for name in key_names(provider) { if setting(home, [name.clone()]) != "" { return "env:$name" } }
     ""
@@ -297,6 +300,11 @@ pub fn remove_member_account(home: str, provider: str, id: str, shared: bool = f
         let root = std.sys.Fs.lstat("$home/claude-logins") ?? fail BadSignIns {}
         if !(root.kind is .Dir) || !claude_saved(home)?.any({ a => a.id == id }) { fail BadSignIns {} }
         remove_login_folder("$home/claude-logins/$id", shared)?
+        return
+    }
+    if provider == "grok" {
+        if id != "grok" || grok_login(home) is .None { fail BadSignIns {} }
+        change_logins(home) { save_json("$home/auth.json", with_grok(read_own("$home/auth.json")?, .None))? }?
         return
     }
     if provider != "openai-codex" || codex_login(home) is .None { fail BadSignIns {} }

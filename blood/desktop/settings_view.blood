@@ -532,6 +532,7 @@ priv fn provider_mark(slug: str) -> str {
     match slug {
         "anthropic" | "claude-subscription" | "claude-subscription-directsdk-experimental" => "mark_claude",
         "openai" | "openai-codex" => "mark_openai",
+        "grok" => "mark_grok",
         "openrouter" => "mark_openrouter",
         "elevenlabs" => "mark_elevenlabs",
         "google" | "antigravity" | "antigravity-oauth" => "mark_antigravity",

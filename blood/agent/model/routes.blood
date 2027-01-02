@@ -77,7 +77,7 @@ pub fn route_to(reach: Reach, config: std.json.Value, provider: str, model: str,
     route.key = login.key.clone()
     route.account = login.account.clone()
     renew_through(mut route, reach, login)
-    route.wire = match provider { "anthropic" => .Anthropic, "openai" => .Responses, "openai-codex" => .Codex, "gemini" => .Gemini, _ => .Chat }
+    route.wire = match provider { "anthropic" => .Anthropic, "openai" | "grok" => .Responses, "openai-codex" => .Codex, "gemini" => .Gemini, _ => .Chat }
     .Some(route)
 }
 

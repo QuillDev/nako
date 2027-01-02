@@ -107,7 +107,7 @@ priv fn stream_login(route: Route, reach: Reach, chosen: Login, r: Request, canc
     }
     let .Some(e) = refused else { return }
     if e.status != 401 || !can_renew(reach, login) { fail e.clone() }
-    let next = try { renew_codex(reach, login)? } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => fail signed_out(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
+    let next = try { renew_login(reach, login)? } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => fail signed_out(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
     ask_chatgpt(Route { key: next.key.clone(), account: next.account.clone(), ..route.clone() }, r, cancel) { e => emit(e) }?
 }
 

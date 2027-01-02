@@ -90,7 +90,7 @@ priv fn codex_image(reach: Reach, ask: ImageAsk, cancel: std.tasks.CancelToken) 
             LoginRefused { why } => if !can_renew(reach, login) { fail NoImage { why } },
             NoImage { why } => fail NoImage { why },
         }
-        codex_picture(reach, renew_codex(reach, login)?, ask, cancel)?
+        codex_picture(reach, renew_login(reach, login)?, ask, cancel)?
     } catch { ModelError { message: why, .. } => fail NoImage { why }, LoginRefused { why } => fail NoImage { why }, NoImage { why } => fail NoImage { why } }
 }
 

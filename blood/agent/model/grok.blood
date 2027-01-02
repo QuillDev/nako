@@ -1,0 +1,128 @@
+/// The Grok subscription: its one login in auth.json, and signing in with a code typed on xAI's page. renew.blood renews it.
+namespace nako_agent.model
+
+/// The public client of xAI's own command, which opencode also signs in with.
+priv const GROK_CLIENT: str = "b1a00492-073a-47ea-816f-4c329264a828"
+priv const GROK_SCOPE: str = "openid profile email offline_access grok-cli:access api:access"
+
+priv fn grok_login_in(auth: std.json.Value, home: str) -> Option<Login> {
+    let tokens = section(section(section(auth, "providers"), "grok"), "tokens")
+    let key = nako_agent.text.trim(text_at(tokens, "access_token"))
+    if key == "" { return .None }
+    .Some(Login {
+        provider: "grok", key, home: home.clone(), refresh: nako_agent.text.trim(text_at(tokens, "refresh_token")), account: text_at(tokens, "account_id"),
+        email: text_at(tokens, "email"), expires_ms: nako_agent.tools.arg_int(claims(key), "exp") * 1000,
+    })
+}
+
+priv fn grok_login(home: str) -> Option<Login> needs { std.sys.Fs } {
+    grok_login_in(std.json.Value.parse(std.sys.Fs.read_text("$home/auth.json") ?? "") ?? std.json.Value.Null, home)
+}
+
+priv fn grok_accounts(auth: std.json.Value) -> Vec<ProviderAccount> {
+    let login = grok_login_in(auth, "") ?? return []
+    [ProviderAccount { id: "grok", label: first_of([login.email.clone(), "Grok"]), email: login.email.clone(), plan: "", signed_in: true }]
+}
+
+/// What names a member's Grok login, or none when not connected.
+priv fn own_grok(home: str) -> Option<str> needs { std.sys.Fs } fails { BadSignIns } {
+    let login = grok_login_in(read_own("$home/auth.json")?, home) ?? return .None
+    .Some(std.json.encode(if login.account != "" { login.account } else { login.key }))
+}
+
+/// auth.json with this login, or without one for none.
+priv fn with_grok(auth: std.json.Value, entry: Option<std.json.Value>) -> std.json.Value {
+    let whole = if auth.is_null() { std.json.object().finish() } else { auth.clone() }
+    nako_agent.mcp.put(whole, "providers", .Some(nako_agent.mcp.put(section(whole, "providers"), "grok", entry)))
+}
+
+/// Streams one reply with the home's Grok login.
+priv fn stream_grok(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
+{
+    let reach = Reach { home: route.login_home.clone(), proxy: route.proxy.clone(), secure: route.secure.clone(), renews: route.renews }
+    stream_login(route, reach, grok_login(route.login_home) ?? fail renew_error("Sign in with your Grok account"), r, cancel) { e => emit(e) }?
+}
+
+// Signing in
+
+/// What xAI gave for one sign-in. Whoever holds `device` gets the login once `code` is approved, so it is never shown.
+pub struct GrokCode { device: str, pub code: str, pub page: str, pub every_s: u64 }
+
+pub enum GrokAnswer { Waiting, Slower, SignedIn { tokens: std.json.Value }, Refused { why: str } }
+
+priv fn is_grok_page(url: str) -> bool {
+    let u = std.url.parse(url) ?? return false
+    u.scheme == "https" && ["x.ai", "grok.com"].any({ home => u.host == home || u.host.ends_with(".$home") })
+}
+
+priv fn read_grok_code(said: std.json.Value) -> Option<GrokCode> {
+    let page = first_of([text_at(said, "verification_uri_complete"), text_at(said, "verification_uri")])
+    let (device, code) = (text_at(said, "device_code"), text_at(said, "user_code"))
+    if device == "" || !like(r"^[A-Za-z0-9-]{4,32}\z", code) || !is_grok_page(page) { return .None }
+    .Some(GrokCode { device, code, page, every_s: std.num.clamp(nako_agent.tools.arg_int(said, "interval"), 5, 60).to_u64() })
+}
+
+/// What xAI says about a code. Trouble on its side is asked about again.
+priv fn read_grok_answer(status: i64, said: std.json.Value) -> GrokAnswer {
+    if status >= 200 && status < 300 {
+        if text_at(said, "access_token") == "" || text_at(said, "refresh_token") == "" { return .Refused { why: "xAI did not return a renewable login" } }
+        return .SignedIn { tokens: said.clone() }
+    }
+    if status == 429 || status >= 500 { return .Waiting }
+    match text_at(said, "error") {
+        "authorization_pending" => .Waiting, "slow_down" => .Slower,
+        "access_denied" | "authorization_denied" => .Refused { why: "The sign-in was declined on xAI's page" },
+        "expired_token" => .Refused { why: "The code expired. Start again." },
+        _ => .Refused { why: "xAI refused the sign-in (HTTP $status)" },
+    }
+}
+
+/// The login as it is saved: the tokens, and whose they are.
+priv fn grok_entry(tokens: std.json.Value) -> std.json.Value {
+    let (who, key) = (claims(text_at(tokens, "id_token")), claims(text_at(tokens, "access_token")))
+    let kept = std.json.object()
+    kept.push("access_token", nako_agent.tools.text(text_at(tokens, "access_token")))
+    kept.push("refresh_token", nako_agent.tools.text(text_at(tokens, "refresh_token")))
+    kept.push("account_id", nako_agent.tools.text(first_of([text_at(who, "sub"), text_at(key, "sub")])))
+    kept.push("email", nako_agent.tools.text(first_of([text_at(who, "email"), text_at(key, "email")])))
+    let entry = std.json.object()
+    entry.push("tokens", kept.finish())
+    entry.finish()
+}
+
+priv fn ask_xai(reach: Reach, path: str, form: str) -> (i64, std.json.Value)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    let (status, raw) = post_login_form(reach, "grok", path, form)?
+    (status, std.json.Value.parse(raw) ?? std.json.Value.Null)
+}
+
+pub fn ask_grok_code(reach: Reach) -> GrokCode
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { SignInFailed }
+{
+    let none = SignInFailed { why: "xAI did not return a sign-in code. Try again." }
+    let (status, said) = ask_xai(reach, "/oauth2/device/code", "client_id=$GROK_CLIENT&scope=${url_part(GROK_SCOPE)}&referrer=nako") ?? fail none
+    if status != 200 { fail none }
+    read_grok_code(said) ?? fail none
+}
+
+/// Asks once whether the code was approved.
+pub fn ask_grok_login(reach: Reach, code: GrokCode) -> GrokAnswer needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let form = "grant_type=${url_part("urn:ietf:params:oauth:grant-type:device_code")}&client_id=$GROK_CLIENT&device_code=${url_part(code.device)}"
+    let (status, said) = ask_xai(reach, "/oauth2/token", form) ?? return .Waiting
+    read_grok_answer(status, said)
+}
+
+/// Leaves the login in the sign-in's folder, where the other providers' commands leave theirs.
+pub fn leave_grok(folder: str, tokens: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { save_json("$folder/grok.json", grok_entry(tokens))? }
+
+/// Signing in again replaces the login, whoever it was.
+priv fn save_grok(home: str, folder: str) -> SignedIn needs { std.sys.Fs, std.sys.Random } fails { BadSignIns, std.sys.IoError } {
+    let auth = read_own("$home/auth.json")?
+    let had = grok_login_in(auth, home).is_some()
+    let next = with_grok(auth, .Some(read_own("$folder/grok.json")?))
+    save_json("$home/auth.json", next)?
+    let email = text_at(section(section(section(next, "providers"), "grok"), "tokens"), "email")
+    SignedIn { label: first_of([email.clone(), "Grok"]), email, plan: "", outcome: if had { "refreshed" } else { "added" } }
+}

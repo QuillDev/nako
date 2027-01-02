@@ -284,7 +284,7 @@ priv fn place_tool_dots(mut r: ui.app.Runner<nako_desktop.Win, nako_desktop.Msg>
 
 priv fn take_media(ch: Channels, ask: nako_desktop.MediaAsk) needs { Js } {
     match ask {
-        .Open { id, path, name } => Js.play_open(id.to_f64(), "${nako_desktop.server_on(ch.line).url}$path", if nako_desktop.is_video(name) { 1 } else { 0 }),
+        .Open { id, path, name, .. } => Js.play_open(id.to_f64(), "${nako_desktop.server_on(ch.line).url}$path", if nako_desktop.is_video(name) { 1 } else { 0 }),
         .Close => Js.play_close(),
         .Play(on) => Js.play(if on { 1 } else { 0 }),
         .Seek { at, .. } => Js.play_seek(at.to_f64() / 1_000_000_000.0),

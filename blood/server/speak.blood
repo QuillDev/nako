@@ -1,4 +1,4 @@
-/// Reads replies aloud. Clips are named after their text and how it is said, and kept.
+/// Reads replies aloud. Clips are named after their text and how it is said, and kept. One can be heard while it is still being made.
 namespace nako_server
 
 priv const PIECE_CHARS: u64 = 4500
@@ -137,15 +137,24 @@ priv struct LineAsk { session: str, moment: str, system: str, about: str, model:
 @derive(std.Json)
 priv struct SpeakText { text: str }
 
+/// What has been said before this, so the answer waits for more.
 @derive(std.Json)
-priv struct SpokenClip { clip: str, words: std.json.Value }
+priv struct AlongText { text: str, from: u64 = 0 }
+
+/// `len` is how long the clip is in seconds, guessed until it is `done`. Until then it can be read as a file of `size` bytes.
+@derive(std.Json)
+priv struct SpokenClip { clip: str, words: std.json.Value, len: f64, done: bool, size: u64 = 0 }
+
+/// What the one making a clip tells the others, in a file beside it.
+@derive(std.Json)
+priv struct SoFar { words: std.json.Value, len: f64 }
 
 pub fn admit_voice(route: Route, req: http.Request, request: u64, site: Site) needs { VoiceTickets, PortalStore, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
     let saved = saved_voice()?
-    let id = if route is .Speak { saved.active.clone() ?? fail refuse("No voice provider is on") } else { path_param(req) }
+    let id = if route is .Speak | .SpeakAlong { saved.active.clone() ?? fail refuse("No voice provider is on") } else { path_param(req) }
     let provider = saved.providers.find({ p => p.id == id }) ?? fail refuse("No such voice provider")
     if provider.kind != "elevenlabs" { fail Refused { status: 500, message: "no voice provider kind ${provider.kind}" } }
-    if route is .Speak && provider.voice == "" { fail refuse("Pick a voice in Settings") }
+    if !(route is .VoiceOptions) && provider.voice == "" { fail refuse("Pick a voice in Settings") }
     let key = nako_agent.vault.read_secret(site.home, provider.secret) ?? fail Refused { status: 500, message: "The saved API key couldn't be read" }
     let ticket = VoiceTicket { provider: provider.clone(), key: key ?? "" }
     VoiceTickets.keep(request, ticket)
@@ -221,6 +230,10 @@ pub fn answer_speak(route: Route, req: http.Request, request: u64, site: Site) -
             let line = if ticket.delivery == "" { words } else { "[${ticket.delivery}] $words" }
             return http.Response.bytes(200, nako_agent.model.speak_line(site.reach, ticket.key, ticket.provider.voice, line, call.token())?).with_content_type("audio/pcm")
         }
+        if route is .SpeakAlong {
+            let ask = read_body<AlongText>(req, NOTHING_TO_SAY)?
+            return json_reply(speak_along(ticket, ask.text, ask.from, site, call.token())?)
+        }
         json_reply(speak(ticket, read_body<SpeakText>(req, NOTHING_TO_SAY)?.text, site, call.token())?)
     } catch {
         Refused { status, message } => fail Refused { status, message },
@@ -238,32 +251,25 @@ pub fn clip_name(p: VoiceProvider, spoken: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(parts))))
 }
 
-priv fn speak(ticket: VoiceTicket, text: str, site: Site, cancel: std.tasks.CancelToken) -> SpokenClip
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
-    fails { Refused, nako_agent.model.VoiceFailed, regex.MatchLimitExceeded, std.sys.IoError }
-{
+/// ElevenLabs is asked for 128 kbit/s.
+priv const CLIP_BYTES_PER_S: f64 = 16_000.0
+/// A clip that hasn't grown for this long was given up, like when its server stopped.
+priv const CLIP_STALE_NS: i64 = 130_000_000_000
+priv const TELL_NS: u64 = 250_000_000
+
+priv fn clip_of(ticket: VoiceTicket, text: str, site: Site) -> (str, str) fails { Refused, regex.MatchLimitExceeded } {
     let spoken = nako_agent.text.head_chars(speakable(site.speech, text)?, MAX_SPEECH)
     if spoken == "" { fail refuse(NOTHING_TO_SAY) }
-    let p = ticket.provider.clone()
-    let clip = clip_name(p, spoken)
-    let path = "${site.clips}/$clip"
-    if std.sys.Fs.exists("$path.mp3")? && std.sys.Fs.exists("$path.json")? {
-        if (try std.json.Value.parse(std.text.from_utf8_lossy(std.sys.Fs.read("$path.json")?))).ok() is .Some(words) { return SpokenClip { clip, words } }
-    }
-    if ticket.key == "" { fail refuse(NO_VOICE_KEY) }
-    let audio: Vec<u8> = []
-    let words: Vec<(str, f64, f64)> = []
-    let offset = 0.0
-    for piece in speech_pieces(spoken, PIECE_CHARS) {
-        let said = nako_agent.model.speak_piece(site.reach, ticket.key, nako_agent.model.Sound { voice: p.voice.clone(), model: p.model.clone(), delivery: p.delivery.clone(), stability: p.stability, similarity: p.similarity }, piece, cancel)?
-        audio.append_cloned(said.audio)
-        words.append_move(speech_words(said.chars, offset))
-        let longest = 0.0
-        for c in said.chars { longest = std.f64.max(longest, c.end) }
-        offset += longest
-    }
-    std.sys.Fs.make_dir_all(site.clips)?
-    // Both servers may be making this clip, so each file appears whole.
+    (clip_name(ticket.provider, spoken), spoken)
+}
+
+priv fn saved_clip(clip: str, path: str) -> Option<SpokenClip> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$path.mp3")? || !std.sys.Fs.exists("$path.json")? { return .None }
+    let words = (try std.json.Value.parse(std.text.from_utf8_lossy(std.sys.Fs.read("$path.json")?))).ok() ?? return .None
+    .Some(SpokenClip { clip: clip.clone(), words, len: std.sys.Fs.stat("$path.mp3")?.len.to_f64() / CLIP_BYTES_PER_S, done: true })
+}
+
+priv fn word_rows(words: Vec<(str, f64, f64)>) -> std.json.Value {
     let rows: buf<std.json.Value> = std.buf.new()
     for w in words {
         let row: buf<std.json.Value> = std.buf.new()
@@ -272,11 +278,113 @@ priv fn speak(ticket: VoiceTicket, text: str, site: Site, cancel: std.tasks.Canc
         row.push(std.json.Value.from_f64(w.2))
         rows.push(std.json.Value.List { items: move row })
     }
-    let shown = std.json.Value.List { items: move rows }
-    let timing = shown.encode()
-    std.sys.Fs.write_atomic("$path.json", std.bytes.of_str(timing))?
-    std.sys.Fs.write_atomic("$path.mp3", audio)?
-    SpokenClip { clip, words: shown }
+    std.json.Value.List { items: move rows }
+}
+
+/// How long the whole clip will be, when `said` of its `all` characters took `seconds`. The first few alone say little, so they are weighed with a usual pace.
+pub fn guess_length(seconds: f64, said: u64, all: u64) -> f64 {
+    if said >= all { return seconds }
+    seconds + (all - said).to_f64() * (seconds + 3.0) / (said.to_f64() + 50.0)
+}
+
+/// More bytes than reading `chars` characters takes, since how many it will be isn't known at the start.
+pub fn roomy_size(chars: u64) -> u64 { chars * 3200 + 320_000 }
+
+priv fn is_stale(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st = (try std.sys.Fs.stat(path)).ok() ?? return false
+    std.sys.Clock.wall().ns - st.modified.ns > CLIP_STALE_NS
+}
+
+/// Starts the file a clip is made in, or returns the clip once someone else has made it.
+priv fn start_clip(clip: str, path: str, cancel: std.tasks.CancelToken) -> Result<std.os.Fd, SpokenClip>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Refused, std.sys.IoError }
+{
+    loop {
+        if saved_clip(clip, path)? is .Some(done) { return .Err(done.clone()) }
+        match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.part.mp3"), .CreateNew, 0o600)) {
+            .Ok(fd) => return .Ok(move fd),
+            .Err(e) => if !(e.kind is .Exists) { fail e },
+        }
+        if is_stale("$path.part.mp3") { let _ = try std.sys.Fs.remove("$path.part.mp3"); continue }
+        if cancel.is_cancelled() { fail Refused { status: 503, message: "Nako is stopping" } }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+priv fn speak(ticket: VoiceTicket, text: str, site: Site, cancel: std.tasks.CancelToken) -> SpokenClip
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    fails { Refused, nako_agent.model.VoiceFailed, regex.MatchLimitExceeded, std.sys.IoError }
+{
+    let (clip, spoken) = clip_of(ticket, text, site)?
+    let path = "${site.clips}/$clip"
+    if saved_clip(clip, path)? is .Some(done) { return done.clone() }
+    if ticket.key == "" { fail refuse(NO_VOICE_KEY) }
+    std.sys.Fs.make_dir_all(site.clips)?
+    let fd = match move start_clip(clip, path, cancel)? { .Ok(fd) => fd, .Err(done) => return done }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Whoever plays it sees that it was given up by its file being gone.
+    errdefer { let _ = try std.sys.Fs.remove("$path.part.mp3"); let _ = try std.sys.Fs.remove("$path.part.json") }
+    let words = make_clip(ticket, spoken, path, fd, site, cancel)?
+    std.sys.Fs.write_atomic("$path.json", std.bytes.of_str(word_rows(words).encode()))?
+    std.sys.Fs.rename("$path.part.mp3", "$path.mp3")?
+    let _ = try std.sys.Fs.remove("$path.part.json")
+    saved_clip(clip, path)? ?? fail Refused { status: 500, message: "The recording couldn't be saved" }
+}
+
+/// Writes the sound as it comes and returns its words.
+priv fn make_clip(ticket: VoiceTicket, spoken: str, path: str, fd: std.os.Fd, site: Site, cancel: std.tasks.CancelToken) -> Vec<(str, f64, f64)>
+    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    fails { nako_agent.model.VoiceFailed, std.sys.IoError }
+{
+    let p = ticket.provider
+    let sound = nako_agent.model.Sound { voice: p.voice.clone(), model: p.model.clone(), delivery: p.delivery.clone(), stability: p.stability, similarity: p.similarity }
+    let all = nako_agent.text.count_chars(spoken)
+    let words: Vec<(str, f64, f64)> = []
+    let made: u64 = 0
+    let said: u64 = 0
+    let told: u64 = 0
+    for piece in speech_pieces(spoken, PIECE_CHARS) {
+        let offset = made.to_f64() / CLIP_BYTES_PER_S
+        let chars: Vec<nako_agent.model.SpokenChar> = []
+        let talk = nako_agent.model.Speaking.open(site.reach, ticket.key, sound, piece, cancel)?
+        defer nako_agent.model.Speaking.close(move talk)
+        while talk.next(cancel)? is .Some(more) {
+            std.sys.Fs.write_all(fd, more.audio)?
+            made += more.audio.len()
+            for c in more.chars { chars.push(c.clone()) }
+            if chars.len() == 0 || std.sys.Clock.now() - told < TELL_NS { continue }
+            told = std.sys.Clock.now()
+            let now = words.clone()
+            now.append_move(speech_words(chars, offset))
+            let so_far = SoFar { words: word_rows(now), len: guess_length(offset + chars[chars.len() - 1].end, said + chars.len(), all) }
+            std.sys.Fs.write_atomic("$path.part.json", std.bytes.of_str(std.json.encode(so_far)))?
+        }
+        // Every character is timed, so far fewer means the connection ended early.
+        if chars.len() * 10 < nako_agent.text.count_chars(piece) * 9 { fail nako_agent.model.VoiceFailed { why: "The connection to ElevenLabs was lost", refused: false } }
+        said += chars.len()
+        words.append_move(speech_words(chars, offset))
+    }
+    words
+}
+
+/// How far the clip another request is making has come. Waits for more than `from` words.
+priv fn speak_along(ticket: VoiceTicket, text: str, from: u64, site: Site, cancel: std.tasks.CancelToken) -> SpokenClip
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Refused, regex.MatchLimitExceeded, std.sys.IoError }
+{
+    let (clip, spoken) = clip_of(ticket, text, site)?
+    let path = "${site.clips}/$clip"
+    let size = roomy_size(nako_agent.text.count_chars(spoken))
+    // Once it plays, only the words to come are missing, and those are far ahead.
+    if from > 0 { std.sys.Clock.sleep(std.time.millis(400)) }
+    for _ in 0..100 {
+        if saved_clip(clip, path)? is .Some(done) { return done.clone() }
+        if (try std.sys.Fs.read_text("$path.part.json")).ok() is .Some(raw) && (try std.json.decode<SoFar>(raw)).ok() is .Some(now) && now.words.len() > from {
+            return SpokenClip { clip, words: now.words.clone(), len: now.len, done: false, size }
+        }
+        if cancel.is_cancelled() { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    SpokenClip { clip, words: std.json.Value.List { items: std.buf.new() }, len: 0.0, done: false, size }
 }
 
 /// 32 bytes as lowercase hex.
@@ -287,7 +395,67 @@ pub fn is_hex64(s: str) -> bool {
 
 pub fn send_clip(req: http.Request, request_id: u64, site: Site) -> http.Outcome needs { std.os.Libc, Downloads, std.sys.Fs } fails { Refused } {
     let clip = path_param(req)
-    let path = "${site.clips}/$clip.mp3"
-    if !is_hex64(clip) || !(std.sys.Fs.exists(path) ?? false) { fail Refused { status: 404, message: "No such clip" } }
-    send_path(req, request_id, path, "audio/mpeg", [("Cache-Control", "private, max-age=31536000, immutable")], .None)?
+    let path = "${site.clips}/$clip"
+    if !is_hex64(clip) { fail no_clip() }
+    if query_value(req, "size") is .Some(raw) { return send_open_clip(req, request_id, path, (whole(raw) ?? 0).to_u64())? }
+    if !(std.sys.Fs.exists("$path.mp3") ?? false) { fail no_clip() }
+    send_path(req, request_id, "$path.mp3", "audio/mpeg", [("Cache-Control", "private, max-age=31536000, immutable")], .None)?
+}
+
+priv fn no_clip() -> Refused { Refused { status: 404, message: "No such clip" } }
+
+/// A clip that may still be made, as a file of `size` bytes. Players can then seek in it, and wait for what isn't there yet.
+priv fn send_open_clip(req: http.Request, request_id: u64, path: str, size: u64) -> http.Outcome needs { std.os.Libc, Downloads, std.sys.Fs } fails { Refused } {
+    if size == 0 || size > roomy_size(MAX_SPEECH) { fail refuse("Invalid clip size") }
+    let fd = std.sys.Fs.open("$path.part.mp3", .ReadNonBlock) ?? std.sys.Fs.open("$path.mp3", .ReadNonBlock) ?? fail no_clip()
+    let raw = std.os.into_raw(move fd)
+    let range = req.header("Range") ?? ""
+    let (status, from, to): (u16, u64, u64) = if range == "" { (200, 0, size) } else {
+        match read_range(range, size) { .Slice { from, to } => (206, from, to), _ => { std.sys.Fs.close_quiet(std.os.from_raw(raw)); fail Refused { status: 416, message: "" } } }
+    }
+    let head = http.ResponseHead.new(status)
+    try {
+        head.headers.set("Content-Type", "audio/mpeg")?
+        head.headers.set("Cache-Control", "private, no-store")?
+        head.headers.set("Accept-Ranges", "bytes")?
+        if status == 206 { head.headers.set("Content-Range", "bytes $from-${to - 1}/$size")? }
+    } catch { _ => { std.sys.Fs.close_quiet(std.os.from_raw(raw)); fail no_clip() } }
+    Downloads.keep(request_id, Sending { raw, at: from, end: to, clip: path.clone(), size })
+    .Pull { head }
+}
+
+/// An MP3 frame that says nothing: 128 kbit/s, 44.1 kHz and mono.
+priv const SILENT_FRAME: u64 = 417
+
+/// Silence from `at`, for a clip that ends at `end`.
+pub fn silence(at: u64, end: u64, n: u64) -> Vec<u8> {
+    let out = Vec.filled(n, 0u8)
+    let head: [u8; 4] = [0xff, 0xfb, 0x90, 0xc4]
+    for i in 0..n { let k = (at - end + i) % SILENT_FRAME; if k < 4 { out[i] = head[k] } }
+    out
+}
+
+/// What to send next of a clip with `real` bytes so far.
+pub enum ClipStep { Sound(u64), Silence(u64), Wait, GaveUp }
+
+/// Some players look at the end of a file first. No clip reaches it, so that is silence without waiting.
+pub fn clip_step(at: u64, end: u64, size: u64, real: u64, over: bool, made_by_someone: bool) -> ClipStep {
+    let n = std.num.min(CHUNK, end - at)
+    if at < real { .Sound(std.num.min(n, real - at)) } else if over || at + 2 * CHUNK >= size { .Silence(n) } else if made_by_someone { .Wait } else { .GaveUp }
+}
+
+priv fn send_growing(request_id: u64, mut s: Sending, mut out: std.bytes.Bytes) -> http.PullStep needs { std.os.Libc, Downloads, std.sys.Fs } {
+    // In this order, a clip finished in between is never taken for one given up or cut short.
+    let going = std.sys.Fs.exists("${s.clip}.part.mp3") ?? false
+    let over = std.sys.Fs.exists("${s.clip}.mp3") ?? false
+    let st = stat_raw(s.raw) ?? return .Abort
+    match clip_step(s.at, s.end, s.size, st.len, over, going) {
+        .Sound(n) => { if !read_raw(s.raw, s.at, n, mut out) { return .Abort }; s.at += n },
+        .Silence(n) => { out.push_bytes(silence(s.at, std.num.min(st.len, s.at), n)); s.at += n },
+        .Wait => return .Wait,
+        .GaveUp => return .Abort,
+    }
+    if s.at == s.end { return .Done }
+    Downloads.keep(request_id, s)
+    .More
 }

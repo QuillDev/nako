@@ -26,7 +26,8 @@ pub struct Player {
 
 pub enum MediaAsk {
     /// `path` is where the server keeps it, and `name` tells its kind.
-    Open { id: u64, path: str, name: str },
+    /// `size` is set for a clip that may still be made, and says how long a file to take it for.
+    Open { id: u64, path: str, name: str, size: u64 = 0 },
     Close,
     Play(bool),
     Seek { at: i64, exact: bool },
@@ -146,19 +147,20 @@ priv fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sy
         }
         if ask is .Some(what) {
             match what {
-                .Open { id, path, name } => {
+                .Open { id, path, name, size } => {
                     held.stop(source)
                     server = server_on(line)
                     let opened = false
-                    if host || is_video(name) {
-                        let movie = Movie { turn: server.turn, path: path.clone() }
-                        if movie_block(server, movie, 0) is .Some((size, tag, _)) && server_on(line).turn == server.turn {
+                    if host || is_video(name) || size > 0 {
+                        let movie = if size > 0 { Movie { turn: server.turn, path: path.clone(), block: CLIP_BLOCK } } else { Movie { turn: server.turn, path: path.clone() } }
+                        let found: Option<(u64, str, Vec<u8>)> = if size > 0 { .Some((size, "", [])) } else { movie_block(server, movie, 0) }
+                        if found is .Some((size, tag, _)) && server_on(line).turn == server.turn {
                             held.pipe = nako.native.media_pipe(reads)
                             if held.pipe != 0 {
                                 movie.key = held.pipe; movie.size = size; movie.tag = tag.clone()
                                 source.with_mutex { mut m => m = movie.clone() }
                                 held.host = host
-                                opened = if host { MovieHost.open(held.pipe, size, name) } else { nako.native.open_movie(id, held.pipe, size) }
+                                opened = if host { MovieHost.open(held.pipe, size, name) } else { nako.native.open_movie(id, held.pipe, size, is_video(name)) }
                             }
                         }
                     } else {

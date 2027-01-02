@@ -29,7 +29,7 @@ private class Source(private val key: Long, private val size: Long) : BaseDataSo
     private var position = 0L
     private var remaining = 0L
     // The extractor sometimes reads just a few bytes. Don't cross into the range worker for each one.
-    private val chunk = ByteBuffer.allocate(64 * 1024)
+    private val chunk = ByteBuffer.allocate(16 * 1024)
 
     override fun getUri() = uri
 

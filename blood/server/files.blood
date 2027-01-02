@@ -17,7 +17,8 @@ pub fn MediaRules.compile() -> MediaRules fails { regex.Refused } {
 }
 
 /// A large download being sent. `raw` is its open descriptor.
-pub struct Sending { priv raw: i32, priv at: u64, priv end: u64 }
+/// `clip` is set for a voice clip that may still be made, sent as if it had `size` bytes.
+pub struct Sending { priv raw: i32, priv at: u64, priv end: u64, clip: str = "", size: u64 = 0 }
 
 /// Code blocks hold examples, never deliveries, so they are blanked out.
 priv fn masked(rules: MediaRules, text: str) -> str {
@@ -358,6 +359,7 @@ pub layer Downloads.Memory: Downloads {
 /// The next piece of a large download.
 pub fn send_more(request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.os.Libc, Downloads, std.sys.Fs } {
     let s = Downloads.find(request_id) ?? return .Abort
+    if s.clip != "" { return send_growing(request_id, mut s, mut out) }
     let n = std.num.min(CHUNK, s.end - s.at)
     if !read_raw(s.raw, s.at, n, mut out) { return .Abort }
     s.at += n

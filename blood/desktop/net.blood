@@ -14,6 +14,9 @@ priv struct SnoozeBody { until: Option<f64> }
 priv struct TitleBody { title: str }
 
 @derive(std.Json)
+priv struct ClipMade { clip: str }
+
+@derive(std.Json)
 priv struct SendNowBody { id: str, timestamp: f64 }
 
 @derive(std.Json)
@@ -44,6 +47,8 @@ pub enum Ask {
     /// Sends a recording, which the server turns into the message.
     /// `live` names one the server already has, and `wav` is sent when it doesn't.
     Speak { note: SpokenNote, wav: Vec<u8>, live: str },
+    /// Has the server make the sound of a reply.
+    ReadOut { id: u64, text: str },
     /// Puts a queued message into the running turn.
     SendNow { session: str, id: str, timestamp: f64 },
     Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool, voice: bool },
@@ -115,6 +120,9 @@ pub enum News {
     /// How a sound or video stands, and a frame of it.
     Playing { id: u64, now: Heading },
     Film { id: u64, art: Pixels },
+    /// The sound of a reply is ready to play.
+    Clip { id: u64, clip: str },
+    NotRead { id: u64, error: str },
     /// A download from a chat: `path` names the file there, and `to` where it was saved.
     Sized { path: str, size: Option<u64> },
     Loading { path: str, got: u64, size: Option<u64> },
@@ -490,6 +498,15 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                 } catch {
                     Refused { message, .. } => .Some(News.NotSpoken { note: note.clone(), error: message }),
                     std.json.Bad { .. } => .Some(News.NotSpoken { note: note.clone(), error: "The server sent a bad reply" }),
+                }
+            },
+            .ReadOut { id, text } => {
+                try {
+                    let said = call(server, http.ClientRequest.post("${server.url}/api/voice/speak").with_json_body("{\"text\":${std.json.encode<str>(text)}}").with_timeout(upload_timeout()))?
+                    .Some(News.Clip { id, clip: std.json.decode<ClipMade>(said)?.clip.clone() })
+                } catch {
+                    Refused { message, .. } => .Some(News.NotRead { id, error: message }),
+                    std.json.Bad { .. } => .Some(News.NotRead { id, error: "The server sent a bad reply" }),
                 }
             },
             .SendNow { session, id, timestamp } => {

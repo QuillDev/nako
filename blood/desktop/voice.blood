@@ -16,7 +16,7 @@ priv fn current(v: Voice) -> Option<VoiceProvider> {
     if v.providers.len() > 0 { .Some(v.providers[0].clone()) } else { .None }
 }
 
-priv fn is_speaking(v: Voice) -> bool { holds_key(v) && v.active is .Some(_) && current(v) is .Some(p) && p.voice.len() > 0 }
+pub fn is_speaking(v: Voice) -> bool { holds_key(v) && v.active is .Some(_) && current(v) is .Some(p) && p.voice.len() > 0 }
 
 /// Asks for what the open Voice dialog still misses: a place to keep the voice, then the voices to choose from.
 pub fn fill_voice(mut s: State) {

@@ -186,6 +186,14 @@ priv fn draw_foot(s: State, mut v: ui.View<Msg>, b: Block, note: str) needs { Th
                 v.on_click(.Copy(b.text.clone()))
                 icon_lit(s, mut v, "icon", "copy", 12.0, 0.42, 0.68)
             }
+            if b.body is .Reply { .. } && can_read_out(s) {
+                let mine = s.reading.text == b.text
+                v.row("read", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 8.0, hover_bg: veil(0.08) }) }) { mut v =>
+                    v.on_click(.ReadOut(b.text.clone()))
+                    v.describe(0, if mine { "Stop reading" } else { "Read aloud" })
+                    icon_lit(s, mut v, "icon", if !mine { "sound" } else if s.reading.playing { "stop_square" } else { "loader" }, 12.0, 0.42, 0.68)
+                }
+            }
         }
     }
 }
@@ -506,6 +514,7 @@ priv fn block_rev(s: State, b: Block) -> u64 {
         if is_live(b) && b.body is .Tools { steps } && steps.any({ step => step.state == "running" }) && play_inline(s) { h += (1 + s.tool_fade) << 54 }
     }
     if s.copied.len() > 0 && b.text.contains(s.copied) { h += 2 }
+    if b.body is .Reply { .. } && can_read_out(s) { h += if s.reading.text != b.text { 1 << 61 } else if s.reading.playing { 3 << 61 } else { 2 << 61 } }
     if is_light(s) { h + (1 << 60) } else { h }
 }
 

@@ -25,7 +25,8 @@ pub struct Player {
 }
 
 pub enum MediaAsk {
-    Open { id: u64, file: FileRef },
+    /// `path` is where the server keeps it, and `name` tells its kind.
+    Open { id: u64, path: str, name: str },
     Close,
     Play(bool),
     Seek { at: i64, exact: bool },
@@ -46,12 +47,13 @@ pub fn open_player(mut s: State, move file: FileRef, move reel: Vec<FileRef>) ne
     drop_player_picture(mut s)
     s.film_px = .None
     s.revs += 1
+    s.reading = ReadOut {}
     let at = reel.find_index({ f => f.path == file.path }) ?? 0
     s.modal = .Player
     s.look.sides = true
     s.look.until = std.sys.Clock.now() + 1_000_000_000
     s.player = .Some(Player { id: s.revs, file: file.clone(), reel, at })
-    s.media_asks.push(.Open { id: s.revs, file })
+    s.media_asks.push(.Open { id: s.revs, path: file_url(file, false), name: file.path.clone() })
 }
 
 priv fn drop_player_picture(mut s: State) { if s.player is .Some(p) && p.picture is .Some(had) { s.dropped.push(had.id) } }
@@ -144,23 +146,23 @@ priv fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sy
         }
         if ask is .Some(what) {
             match what {
-                .Open { id, file } => {
+                .Open { id, path, name } => {
                     held.stop(source)
                     server = server_on(line)
                     let opened = false
-                    if host || is_video(file.path) {
-                        let movie = Movie { turn: server.turn, path: file_url(file, false) }
+                    if host || is_video(name) {
+                        let movie = Movie { turn: server.turn, path: path.clone() }
                         if movie_block(server, movie, 0) is .Some((size, tag, _)) && server_on(line).turn == server.turn {
                             held.pipe = nako.native.media_pipe(reads)
                             if held.pipe != 0 {
                                 movie.key = held.pipe; movie.size = size; movie.tag = tag.clone()
                                 source.with_mutex { mut m => m = movie.clone() }
                                 held.host = host
-                                opened = if host { MovieHost.open(held.pipe, size, file.path) } else { nako.native.open_movie(id, held.pipe, size) }
+                                opened = if host { MovieHost.open(held.pipe, size, name) } else { nako.native.open_movie(id, held.pipe, size) }
                             }
                         }
                     } else {
-                        let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
+                        let got = (try call_bytes(server, http.ClientRequest.get("${server.url}$path").with_max_response_bytes(MAX_PREVIEWED))).ok()
                         opened = got is .Some(bytes) && nako.native.open_media(id, bytes.view_of(), false)
                     }
                     if opened { held.id = id; control_movie(held, .Play(true)) } else {

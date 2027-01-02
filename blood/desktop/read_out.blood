@@ -1,0 +1,44 @@
+/// Reading a reply aloud from the button under it, in the voice set up under Voice replies.
+namespace nako_desktop
+
+/// The reply being read. `id` tells its sound from any other.
+pub struct ReadOut { pub id: u64 = 0, pub text: str = "", pub playing: bool = false }
+
+pub fn can_read_out(s: State) -> bool { s.voice is .Some(v) && is_speaking(v) }
+
+/// Starts reading `text`, or stops when it is the one being read.
+pub fn read_out(mut s: State, text: str) -> Vec<Ask> {
+    let same = s.reading.text == text
+    stop_reading(mut s)
+    if same { return [] }
+    s.revs += 1
+    s.reading = ReadOut { id: s.revs, text: text.clone() }
+    [Ask.ReadOut { id: s.revs, text: text.clone() }]
+}
+
+pub fn stop_reading(mut s: State) {
+    if s.reading.playing { s.media_asks.push(.Close) }
+    s.reading = ReadOut {}
+}
+
+/// Plays the clip, unless another reply or a stop came first.
+pub fn heard_clip(mut s: State, id: u64, clip: str) {
+    if s.reading.id != id { return }
+    s.reading.playing = true
+    s.media_asks.push(.Open { id, path: "/api/voice/clips/${segment(clip)}", name: "reply.mp3" })
+    // Windows raises the pitch of sound played faster.
+    if s.voice is .Some(v) && !(std.os.target() is .Windows) { s.media_asks.push(.Rate((v.speed * 1000.0 + 0.5).to_u32())) }
+}
+
+pub fn not_read(mut s: State, id: u64, error: str) {
+    if s.reading.id != id { return }
+    s.reading = ReadOut {}
+    s.error = error.clone()
+}
+
+/// Applies what the player said about a clip.
+pub fn heard_reading(mut s: State, id: u64, now: Heading) {
+    if s.reading.id != id { return }
+    if now.state == BROKEN { not_read(mut s, id, "Couldn't play that reply") }
+    else if now.state == ENDED { s.reading = ReadOut {} }
+}

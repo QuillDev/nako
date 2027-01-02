@@ -176,7 +176,14 @@ pub fn fast_voice_model(reach: nako_agent.model.Reach, config: std.json.Value, r
 
 // ElevenLabs settings resolution (the voice picked for talking live in the Dive module first, then the one that reads replies aloud)
 
+/// The voice, directed on every sentence and as fast as replies are read aloud.
 priv fn resolve_live_tts(site: Site) -> Option<LiveSettings> needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock } {
+    let set = live_tts_voice(site) ?? return .None
+    let speed = match (try saved_voice()).ok() { .Some(v) => v.speed, .None => 1.0 }
+    .Some(LiveSettings { steady: true, rate: (speed * 1000.0 + 0.5).to_i64(), ..set })
+}
+
+priv fn live_tts_voice(site: Site) -> Option<LiveSettings> needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock } {
     if (try nako_gateway.get_config()).ok() is .Some(cfg) {
         let set = nako_gateway.json_get(saved_module(cfg.root, "skydive"), "settings")
         let name = nako_gateway.json_text(set, "voice_key") ?? ""
@@ -197,7 +204,7 @@ priv fn resolve_live_tts(site: Site) -> Option<LiveSettings> needs { sql.Db, Por
         }
         if target is .Some(p) {
             if (nako_agent.vault.read_secret(site.home, p.secret) ?? .None) is .Some(key) {
-                if live_voice_target(site.reach, key, p.voice, "") is .Some(set) { return .Some(set) }
+                if live_voice_target(site.reach, key, p.voice, p.delivery) is .Some(set) { return .Some(set) }
             }
         }
     }
@@ -416,7 +423,7 @@ pub fn run_live_voice(site: Site)
     carry_live_voice(site)
 }
 
-priv fn hear_live_voice_tts(mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> bool
+priv fn hear_live_voice_tts(mut conn: Vec<nako_tls.Link>, mut st: LiveState, mut pace: nako.platform.Stretch, rate: i64) -> bool
     needs { Speech, tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     if conn.len() == 0 { return true }
@@ -435,9 +442,15 @@ priv fn hear_live_voice_tts(mut conn: Vec<nako_tls.Link>, mut st: LiveState) -> 
                     st.pending[0].heard = true
                     let round = st.pending[0].line.round
                     let pcm = std.enc.base64_decode_vec(sound, .Standard) ?? return false
-                    with_voice { mut r => r.live.state.voice.add_sound(round, pcm) }
+                    let paced = if rate == 1000 { pcm } else { pace.take(pcm.view_of(), rate, false) }
+                    with_voice { mut r => r.live.state.voice.add_sound(round, paced) }
                 }
-                if nako_gateway.json_flag(v, "is_final_audio_for_turn") && st.pending.len() > 0 { let _ = (try st.pending.remove(0)).ok() }
+                if nako_gateway.json_flag(v, "is_final_audio_for_turn") && st.pending.len() > 0 {
+                    let round = st.pending[0].line.round
+                    let rest = if rate == 1000 { [] } else { pace.take([], rate, true) }
+                    if rest.len() > 0 { with_voice { mut r => r.live.state.voice.add_sound(round, rest) } }
+                    let _ = (try st.pending.remove(0)).ok()
+                }
                 st.moved = now
             }
             .Over { .. } => {
@@ -466,6 +479,8 @@ priv fn carry_live_voice(site: Site)
     defer Vec.drain_with(move ear, { move c => std.sys.IoChild.abort(move c) })
     let listener = Listener {}
     let st = LiveState {}
+    let pace = nako.platform.Stretch.new()
+    let rate = match live { .Some(set) => set.rate, .None => 1000 }
     let queue: Vec<VoiceLine> = []
     let speaking: u64 = 0
     let round: u64 = 0
@@ -488,6 +503,7 @@ priv fn carry_live_voice(site: Site)
         if now_round != round {
             round = now_round
             queue = []
+            pace.clear()
             drop_builtin(mut child)
             if st.pending.len() > 0 { drop_live(mut conn, mut st); if live is .Some(set) { let _ = open_live(mut conn, mut st, set) } }
         }
@@ -499,7 +515,8 @@ priv fn carry_live_voice(site: Site)
                 good = say_live(mut conn, mut st, set, line) && good
             }
         }
-        if !(good && hear_live_voice_tts(mut conn, mut st)) {
+        if !(good && hear_live_voice_tts(mut conn, mut st, mut pace, rate)) {
+            pace.clear()
             let unsaid = [p.line.clone() for p in st.pending if !p.heard]
             drop_live(mut conn, mut st)
             with_voice { mut r => r.live.state.voice.lost_live(unsaid, std.sys.Clock.now() + LIVE_RETRY_NS) }

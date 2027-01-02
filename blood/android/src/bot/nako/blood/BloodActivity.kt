@@ -6,17 +6,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.window.OnBackInvokedDispatcher
 import java.io.File
+import moe.quill.platform.VoiceCall
 
 class BloodActivity : Activity() {
     lateinit var view: BloodView
@@ -133,6 +136,14 @@ class BloodActivity : Activity() {
     /** The app decides what Back leaves. */
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() = Phone.back()
+
+    /** In a conversation Android turns these to the call volume, which a voice played as media doesn't follow. */
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        val way = when (e.keyCode) { KeyEvent.KEYCODE_VOLUME_UP -> AudioManager.ADJUST_RAISE; KeyEvent.KEYCODE_VOLUME_DOWN -> AudioManager.ADJUST_LOWER; else -> 0 }
+        if (way == 0 || !VoiceCall.playsMedia()) return super.dispatchKeyEvent(e)
+        if (e.action == KeyEvent.ACTION_DOWN) getSystemService(AudioManager::class.java).adjustStreamVolume(AudioManager.STREAM_MUSIC, way, AudioManager.FLAG_SHOW_UI)
+        return true
+    }
 
     fun pick(picture: Boolean) {
         val ask = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType(if (picture) "image/*" else "*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, !picture)

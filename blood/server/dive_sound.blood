@@ -47,7 +47,8 @@ pub const ALIVE_NS: u64 = 10_000_000_000
 priv const LIVE_WAIT_MS: u64 = 3000
 
 /// The owner's ElevenLabs voice, and where it is reached.
-pub struct LiveSettings { pub url: str, pub key: str, pub voice: str, pub delivery: str }
+/// `steady` directs every sentence, not just the first of a reply. `rate` is the speed in thousandths.
+pub struct LiveSettings { pub url: str, pub key: str, pub voice: str, pub delivery: str, pub steady: bool = false, pub rate: i64 = 1000 }
 
 /// A line on its way. Once any of it was `heard` it is never said again.
 pub struct PendingLine { pub line: VoiceLine, pub heard: bool = false }
@@ -97,7 +98,7 @@ pub fn open_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSetti
 
 /// Sends one line. False when the connection is gone.
 pub fn say_live(mut conn: Vec<nako_tls.Link>, mut st: LiveState, set: LiveSettings, line: VoiceLine) -> bool needs { tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let how = if line.first && set.delivery != "" { "[${set.delivery}] " } else { "" }
+    let how = if (line.first || set.steady) && set.delivery != "" { "[${set.delivery}] " } else { "" }
     let said = js_object([("inputs", nako_gateway.json_list([js_object([("text", js_text("$how${line.text} ")), ("voice_id", js_text(set.voice)), ("new_turn", std.json.Value.Bool { value: line.first && st.turns > 0 })])])), ("flush", std.json.Value.Bool { value: true })])
     if line.first { st.turns += 1 }
     if st.pending.len() == 0 { st.moved = std.sys.Clock.now() }

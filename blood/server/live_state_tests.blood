@@ -301,3 +301,38 @@ test "what was already acted on stays, and what follows is a message of its own"
     let .Some(next) = o.take_next_turn(5 * SEC) else { assert false; return }
     assert next.owner_text == "Actually wait"
 }
+
+test "a muted voice still writes its replies and counts news as told, and talks again once unmuted" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.voice.set_quiet(true)
+    o.fleet_event(FleetSignal { session: "sess-1", chat: "c1", title: "ERP", status: DONE, summary: "All good" }, 2 * SEC, 2000)
+    let _ = o.take_next_turn(3 * SEC)
+    o.on_turn_finished("success", "ERP is done.", 3 * SEC + 100_000_000, 3100)
+
+    assert o.voice.lines.len() == 0 && o.read_audio(3 * SEC + 150_000_000).len() == 0
+    assert o.entries.len() == 1 && o.entries[0].text == "ERP is done."
+    let _ = o.read_audio(5 * SEC)
+    assert o.updates[0].status == .Told
+
+    o.voice.set_quiet(false)
+    o.say_typed("anything else?", 6 * SEC, 6000)
+    let _ = o.take_next_turn(6 * SEC + 10_000_000)
+    o.on_turn_finished("success", "Nope, all quiet.", 7 * SEC, 7000)
+    assert o.voice.lines.len() == 1 && o.voice.lines[0].text == "Nope, all quiet."
+}
+
+test "muting cuts off what is being said, and the sentences missed are not said later" {
+    let o = LiveOrchestrator.new(true, 1 * SEC)
+    o.start("sess-live", "live-voice-1", true, 1 * SEC)
+    o.say_typed("how is it going?", 2 * SEC, 2000)
+    let _ = o.take_next_turn(2 * SEC + 10_000_000)
+    o.on_draft("First one. ", 3 * SEC)
+    o.voice.add_sound(o.voice.round, [1, 1, 1, 1])
+    o.voice.set_quiet(true)
+    assert !o.voice.is_speaking(3 * SEC)
+    o.on_draft("First one. Second one. ", 3 * SEC + 100_000_000)
+    o.voice.set_quiet(false)
+    o.on_turn_finished("success", "First one. Second one. Third one.", 4 * SEC, 4000)
+    assert [l.text.clone() for l in o.voice.lines] == ["Third one."]
+}

@@ -23,6 +23,8 @@ pub struct DiveVoice {
     priv played_until: u64 = 0, priv polled: u64 = 0, priv gap: u64 = 60_000_000,
     /// Whether any of the current line has gone out.
     priv audible: bool = false,
+    /// The owner turned her voice off, so replies pass without sound.
+    pub quiet: bool = false,
 }
 
 /// `live` when the owner set up an ElevenLabs voice.
@@ -50,6 +52,13 @@ pub fn DiveVoice.interrupt(mut v: DiveVoice) {
     v.silence()
 }
 
+/// Turns her voice off or on. What she says meanwhile isn't said later.
+pub fn DiveVoice.set_quiet(mut v: DiveVoice, quiet: bool) {
+    if v.quiet == quiet { return }
+    v.quiet = quiet
+    if quiet { v.silence(); v.audible = false }
+}
+
 /// The owner's microphone, or none while it is off. She goes quiet as soon as they talk over her. The end of what they said before a
 /// reply doesn't cancel it.
 pub fn DiveVoice.hear(mut v: DiveVoice, pcm: Option<Vec<u8>>) {
@@ -64,7 +73,7 @@ priv fn DiveVoice.begin(mut v: DiveVoice, line: str, source: u64, now: u64) -> U
 priv fn DiveVoice.say_part(mut v: DiveVoice, mut u: Utterance, part: str) {
     u.said += part.len()
     let text = voice_words(part)
-    if text == "" || u.cut { return }
+    if text == "" || u.cut || v.quiet { return }
     v.lines.push(VoiceLine { round: v.round, text, first: !u.started, builtin: u.builtin })
     u.started = true
 }
@@ -129,7 +138,7 @@ pub fn DiveVoice.is_speaking(v: DiveVoice, now: u64) -> bool { v.lines.len() > 0
 
 /// Queues a short cue (like a background-update chime) ahead of the voice's sound buffer.
 pub fn DiveVoice.queue_cue(mut v: DiveVoice, sound: Vec<u8>) {
-    if sound.len() == 0 { return }
+    if sound.len() == 0 || v.quiet { return }
     let next = sound.clone()
     next.append_cloned(v.sound)
     v.sound = next

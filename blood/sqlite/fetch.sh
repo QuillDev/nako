@@ -11,8 +11,18 @@ built="$want $flags"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 build() {
   [ -f libnako_sqlite3.a ] && [ "$(cat libnako_sqlite3.built 2>/dev/null)" = "$built" ] && return 0
-  ${CC:-clang} $flags -c sqlite3.c -o "$tmp/sqlite3.o"
-  ar rcs "$tmp/lib.a" "$tmp/sqlite3.o"
+  # Checkouts share one compiled copy for each source, flags and compiler.
+  local key cached
+  key=$({ echo "$built"; ${CC:-clang} --version; } | sha256sum | cut -d' ' -f1)
+  cached=${XDG_CACHE_HOME:-$HOME/.cache}/nako-sqlite/$key.a
+  if [ ! -f "$cached" ]; then
+    ${CC:-clang} $flags -c sqlite3.c -o "$tmp/sqlite3.o"
+    ar rcs "$tmp/lib.a" "$tmp/sqlite3.o"
+    mkdir -p "${cached%/*}"
+    cp "$tmp/lib.a" "$cached.$$"
+    mv "$cached.$$" "$cached"
+  fi
+  cp "$cached" "$tmp/lib.a"
   mv "$tmp/lib.a" libnako_sqlite3.a
   echo "$built" >libnako_sqlite3.built
 }

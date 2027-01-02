@@ -33,6 +33,7 @@ pub struct LiveSnapshot {
     pub active: bool,
     pub phase: str = "idle",
     pub muted: bool = false,
+    pub quiet: bool = false,
     pub session: str = "",
     pub notice: str = "",
     pub audio: Option<str> = .None,
@@ -52,6 +53,8 @@ pub struct LiveVoiceState {
     pub starting: bool = false,
     pub phase: str = "idle",
     pub muted: bool = false,
+    /// Whether Nako's voice is off.
+    pub quiet: bool = false,
     pub session: str = "",
     pub notice: str = "",
     pub error: str = "",
@@ -136,7 +139,7 @@ pub fn follow_live_voice(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     moved
 }
 
-pub enum LiveVoiceOp { Open, Start, Stop, Mute, Interrupt, Type(str), Send, OpenThread(str) }
+pub enum LiveVoiceOp { Open, Start, Stop, Mute, Quiet, Interrupt, Type(str), Send, OpenThread(str) }
 
 pub fn act_live_voice(mut s: State, move op: LiveVoiceOp) -> Vec<Ask> needs { std.sys.Clock } {
     match move op {
@@ -160,6 +163,7 @@ pub fn act_live_voice(mut s: State, move op: LiveVoiceOp) -> Vec<Ask> needs { st
             s.live_voice.starting = false
             s.live_voice.phase = "idle"
             s.live_voice.muted = false
+            s.live_voice.quiet = false
             s.live_voice.notice = ""
             s.live_voice.hearing_target = ""
             s.live_voice.hearing_shown = ""
@@ -175,6 +179,13 @@ pub fn act_live_voice(mut s: State, move op: LiveVoiceOp) -> Vec<Ask> needs { st
             if s.live_voice.active {
                 s.live_voice.muted = !s.live_voice.muted
                 s.view_asks.push(.LiveMute)
+            }
+            []
+        },
+        .Quiet => {
+            if s.live_voice.active {
+                s.live_voice.quiet = !s.live_voice.quiet
+                s.view_asks.push(.LiveQuiet)
             }
             []
         },
@@ -211,6 +222,7 @@ pub fn heard_live_voice(mut s: State, snap: Option<LiveSnapshot>, error: str) {
     s.live_voice.active = st.active
     s.live_voice.phase = st.phase.clone()
     s.live_voice.muted = st.muted
+    s.live_voice.quiet = st.quiet
     s.live_voice.session = st.session.clone()
     s.live_voice.notice = st.notice.clone()
     s.live_voice.hearing_target = st.hearing_text.clone()
@@ -447,7 +459,7 @@ priv fn draw_live_box(s: State, mut v: ui.View<Msg>) needs { Theme } {
     let look = v.style(ui.Style { radius: 23.0, bg: ink(CARD), border_w: 1.0, border: edge_on(CARD, 0.14), pad: ui.Insets.xy(8.0, 0.0) })
     v.row("pill", ui.Box { max_w: 780.0, h: .Fixed(46.0), gap: 8.0, align: .Center, style: look }) { mut v =>
         if lv.active {
-            icon_button(s, mut v, "mute", if lv.muted { "mic_off" } else { "mic" }, if lv.muted { "Unmute" } else { "Mute" }, .LiveVoice(.Mute), if lv.muted { 0.6 } else { 1.0 }, lv.muted, .Auto, true, 30.0)
+            icon_button(s, mut v, "mute", if lv.muted { "mic_off" } else { "mic" }, if lv.muted { "Unmute microphone" } else { "Mute microphone" }, .LiveVoice(.Mute), if lv.muted { 0.6 } else { 1.0 }, lv.muted, .Auto, true, 30.0)
             draw_voice_bars(mut v, lv.level, lv.falling, if lv.phase == "speaking" { PRIMARY } else { MUTED })
         }
         let own = nako.ui.EntryLook { h: 34.0, look: ui.Style { pad: ui.Insets.xy(6.0, 0.0), color: ink(TEXT), font: ui.Font.sized(BODY_PT, SANS) }, hint: ink(FAINT) }
@@ -455,6 +467,7 @@ priv fn draw_live_box(s: State, mut v: ui.View<Msg>) needs { Theme } {
         v.on_key(.Enter, ui.Mods {}, .LiveVoice(.Send))
         if lv.input.trim().len() > 0 { draw_send(s, mut v, "send", "Send message", true, .LiveVoice(.Send)) }
         else if lv.active && lv.phase == "speaking" { icon_button(s, mut v, "interrupt", "stop_square", "Stop talking", .LiveVoice(.Interrupt), 1.0, false, .Auto, true, 30.0, 12.0) }
+        if lv.active { icon_button(s, mut v, "quiet", if lv.quiet { "muted" } else { "sound" }, if lv.quiet { "Unmute Nako" } else { "Mute Nako" }, .LiveVoice(.Quiet), if lv.quiet { 0.6 } else { 1.0 }, lv.quiet, .Auto, true, 30.0) }
         if lv.active { pill_button(mut v, "stop", "End", false, true, .LiveVoice(.Stop)) } else { pill_button(mut v, "start", "Start", true, !lv.starting, .LiveVoice(.Start)) }
     }
 }

@@ -56,6 +56,8 @@ pub enum ViewAsk {
     LiveStart,
     LiveStop,
     LiveMute,
+    /// Turns Nako's voice off or on.
+    LiveQuiet,
     LiveSay(str),
     LiveInterrupt,
 }
@@ -83,7 +85,7 @@ pub struct Watching {
     /// Whether a call is on, how it stands, which one it is, and what the microphone picked up since the last request.
     calling: bool = false, call: CallState = CallState {}, calls: u64 = 0, deadline: u64 = 0, mic: Vec<u8> = [],
     /// Live Voice Orchestrator mode (reuses the same duplex mic/speaker call channel).
-    pub live_voice: bool = false, live_started: bool = false, live_muted: bool = false, live_typed: str = "", live_interrupt: bool = false, live_err: str = "", live_last: str = "", live_level: f32 = 0.0,
+    pub live_voice: bool = false, live_started: bool = false, live_muted: bool = false, live_quiet: bool = false, live_typed: str = "", live_interrupt: bool = false, live_err: str = "", live_last: str = "", live_level: f32 = 0.0,
     hidden: bool = false,
     /// Whether this app can play a hosted desktop's video and a personal computer's, whether video shows this one, and whether it just stopped.
     pub plays: bool = false, pub plays_own: bool = false, pub video: bool = false, pub lost: bool = false,
@@ -122,6 +124,7 @@ priv fn stop_live_client(server: Server, mut w: Watching, calls: std.sync.Channe
     w.live_voice = false
     w.live_started = false
     w.live_muted = false
+    w.live_quiet = false
     w.live_typed = ""
     w.live_interrupt = false
     w.live_err = ""
@@ -133,7 +136,7 @@ priv fn stop_watching(server: Server, mut w: Watching, calls: std.sync.Channel<C
     hang_up(mut w, calls)
     let stop = if w.machine.len() == 0 && w.command == STOP { ",\"stop\":true" } else { "" }
     if w.ticket.len() > 0 { let _ = try view_call(server, w, "{\"action\":\"close\",\"ticket\":${std.json.encode<str>(w.ticket)}$stop}") }
-    w = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own, live_voice: w.live_voice, live_started: w.live_started, live_muted: w.live_muted, live_typed: w.live_typed.clone(), live_interrupt: w.live_interrupt, live_err: w.live_err.clone(), live_last: w.live_last.clone(), live_level: w.live_level }
+    w = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own, live_voice: w.live_voice, live_started: w.live_started, live_muted: w.live_muted, live_quiet: w.live_quiet, live_typed: w.live_typed.clone(), live_interrupt: w.live_interrupt, live_err: w.live_err.clone(), live_last: w.live_last.clone(), live_level: w.live_level }
 }
 
 /// What the viewer opens again after, as when the server restarts or someone else had the desktop.
@@ -175,6 +178,7 @@ priv fn take_ask(server: Server, mut w: Watching, ask: ViewAsk, calls: std.sync.
                 w.live_voice = true
                 w.live_started = false
                 w.live_muted = false
+                w.live_quiet = false
                 w.live_typed = ""
                 w.live_interrupt = false
                 w.live_err = ""
@@ -187,6 +191,7 @@ priv fn take_ask(server: Server, mut w: Watching, ask: ViewAsk, calls: std.sync.
         },
         .LiveStop => stop_live_client(server, mut w, calls, true),
         .LiveMute => if w.live_voice { w.live_muted = !w.live_muted; w.mic = [] },
+        .LiveQuiet => if w.live_voice { w.live_quiet = !w.live_quiet },
         .LiveSay(text) => if w.live_voice { w.live_typed = text.clone() },
         .LiveInterrupt => if w.live_voice { w.live_interrupt = true },
         .Hide { hidden, mute } => {
@@ -240,7 +245,7 @@ priv fn live_round(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server
         let most = std.num.min(heard.len(), LIVE_SOUND)
         if !w.live_muted { w.mic = heard[most..].to_vec() }
         level = loudness(heard.view_of(), 0)
-        let body = "{\"muted\":${if w.live_muted { "true" } else { "false" }}"
+        let body = "{\"muted\":${w.live_muted},\"quiet\":${w.live_quiet}"
         if !w.live_muted && most > 0 { body.push(",\"pcm\":\"${std.enc.base64_str(heard[..most], .Standard)}\"") }
         let typed = std.mem.replace(mut w.live_typed, "")
         if typed.len() > 0 { body.push(",\"typed\":${std.json.encode<str>(typed)}") }

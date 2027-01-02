@@ -69,6 +69,8 @@ pub struct LiveSnapshot {
     pub active: bool,
     pub phase: str,
     pub muted: bool,
+    /// Whether Nako's voice is off, so that her replies are only written.
+    pub quiet: bool,
     pub session: str,
     pub notice: str,
     @std.Json(omit_empty: true) pub audio: Option<str> = .None,
@@ -600,6 +602,7 @@ pub fn LiveOrchestrator.snapshot(o: LiveOrchestrator, now_ns: u64, audio: Option
         active: o.active,
         phase: o.phase(now_ns),
         muted: o.muted,
+        quiet: o.voice.quiet,
         session: o.session.clone(),
         notice: o.notice.clone(),
         audio: audio.clone(),

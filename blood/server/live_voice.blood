@@ -9,6 +9,7 @@ priv const MAX_LIVE_PCM_B64: u64 = 700_000
 priv struct LivePollBody {
     pcm: Option<str> = .None,
     muted: Option<bool> = .None,
+    quiet: Option<bool> = .None,
     typed: Option<str> = .None,
     interrupt: Option<bool> = .None,
 }
@@ -294,6 +295,7 @@ pub fn answer_live_voice(route: Route, req: http.Request, realm: std.sync.Shared
                 if !r.live.state.active { return r.live.state.snapshot(now_ns, .None) }
                 r.live.state.touch(now_ns)
                 if body.muted is .Some(m) { r.live.state.set_muted(m) }
+                if body.quiet is .Some(q) { r.live.state.voice.set_quiet(q) }
                 if body.interrupt == .Some(true) { r.live.state.interrupt() }
                 r.live.state.follow_status(statuses)
                 if pcm.len() > 0 { r.live.state.feed_mic(pcm, now_ns, now_ms) }

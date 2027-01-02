@@ -81,10 +81,10 @@ pub fn publish_machine(req: http.Request, by: Caller, realm: std.sync.Shared<std
     .Upgrade { head, flight: http.FlightId.new(flight) }
 }
 
-pub fn machine_socket(move conn: http.DetachedConn) -> Socket {
-    let s = Socket.new(0, SocketLogin { login: "", credential: [], account: "", role: "" }, move conn)
+pub fn machine_socket(move conn: http.DetachedConn) -> Result<Socket, http.DetachedConn> {
+    let s = match Socket.new(0, SocketLogin { login: "", credential: [], account: "", role: "" }, move conn) { .Ok(s) => s, .Err(back) => return .Err(move back) }
     s.most = MAX_JPEG + 2
-    s
+    .Ok(s)
 }
 
 pub fn MachineDesk.arrive(mut d: MachineDesk, machine: str, socket: Socket) { d.arrivals.push(Arrival { machine: machine.clone(), socket: socket.clone(), until: 0 }) }
@@ -134,7 +134,7 @@ pub fn MachineViewer.answer_to(v: MachineViewer, sequence: u32) -> Option<bool> 
 }
 
 /// Reads the computer's pictures and receipts. Answers a code to close with and why, or 0.
-priv fn hear_computer(mut v: MachineViewer, now: u64) -> (u16, str) needs { std.sys.Net } {
+priv fn hear_computer(mut v: MachineViewer, now: u64) -> (u16, str) needs { std.os.Libc, std.sys.Net } {
     if v.peer.len() == 0 { return (0, "") }
     let heard: Vec<Heard> = []
     let open = v.peer[0].take(mut heard)
@@ -159,7 +159,7 @@ priv fn hear_computer(mut v: MachineViewer, now: u64) -> (u16, str) needs { std.
 }
 
 /// Reads one viewer's connection, and ends it when that is over.
-pub fn MachineDesk.hear_view(mut d: MachineDesk, machine: str, now: u64) needs { std.sys.Net } {
+pub fn MachineDesk.hear_view(mut d: MachineDesk, machine: str, now: u64) needs { std.os.Libc, std.sys.Net } {
     let i = d.viewers.find_index({ v => v.machine == machine }) ?? return
     let (code, why) = hear_computer(mut d.viewers[i], now)
     if code != 0 { d.close_view(machine, code, why) }
@@ -174,7 +174,7 @@ priv fn view_allowed(v: MachineViewer) -> bool needs { PortalStore, std.sys.Cloc
 }
 
 /// Checks access, reads the computers' connections and lets new ones in. Never waits.
-pub fn tick_machines(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Speech, Screens, sql.Db, PortalStore, Gateway, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn tick_machines(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.os.Libc, Speech, Screens, sql.Db, PortalStore, Gateway, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     for v in with_screens({ mut r => r.machines.viewers.clone() }) {
         let good = view_allowed(v)
@@ -201,7 +201,7 @@ pub fn tick_machines(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Spee
 }
 
 /// The first message has to name the viewer and the offer, and hold the computer's key.
-priv fn let_in(given: Arrival, now: u64) needs { Screens, PortalStore, std.sys.Net, std.sys.Clock } {
+priv fn let_in(given: Arrival, now: u64) needs { std.os.Libc, Screens, PortalStore, std.sys.Net, std.sys.Clock } {
     let a = given.clone()
     if a.until == 0 { a.until = now + ANSWER_NS }
     let heard: Vec<Heard> = []
@@ -281,7 +281,7 @@ priv fn MachineDesk.view_at(d: MachineDesk, id: str, account: str, login: str, t
 }
 
 pub fn answer_machine_view(req: http.Request, request: u64) -> http.Response
-    needs { Screens, Closing, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
+    needs { std.os.Libc, Screens, Closing, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
 {
     let t = with_screens({ mut r => r.machines.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let id = path_param(req)
@@ -346,7 +346,7 @@ priv fn event_json(e: DeskEvent) -> std.json.Value {
 }
 
 /// Sends input and waits for the computer to say it was carried out. False when it refused. No events at all tell it to drop what it was doing.
-priv fn send_input(id: str, ticket: str, packed: str) -> bool needs { Screens, std.sys.Net, std.sys.Clock } fails { Refused } {
+priv fn send_input(id: str, ticket: str, packed: str) -> bool needs { std.os.Libc, Screens, std.sys.Net, std.sys.Clock } fails { Refused } {
     let now = std.sys.Clock.now()
     let sent: u32 = with_screens { mut r =>
         let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return 0
@@ -376,7 +376,7 @@ priv fn send_input(id: str, ticket: str, packed: str) -> bool needs { Screens, s
 }
 
 priv fn drive_machine(t: MachineTicket, id: str, ticket: str, events: Vec<DeskEvent>, hidden: bool, dive: str, given: Option<str>, pcm: Option<str>) -> MachineView
-    needs { Screens, Closing, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
+    needs { std.os.Libc, Screens, Closing, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
 {
     if dive == "guided_call" { fail bad_ask() }
     let to_dive = dive == "direct" || dive == "call" || dive == "audio"

@@ -510,7 +510,7 @@ pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error
 }
 
 priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { Scans, ShownFiles, Downloads, MainLane, CpuTimes, SignInCodes, Speech, Screens, ModuleRuns, Vault, ReviewRuns, Alarms, DriveChannel, SignInTries, Locations, Closing, Restarts, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { std.os.Libc, Scans, ShownFiles, Downloads, MainLane, CpuTimes, SignInCodes, Speech, Screens, ModuleRuns, Vault, ReviewRuns, Alarms, DriveChannel, SignInTries, Locations, Closing, Restarts, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     if route is .Health { return .Reply(ok_reply()) }
     // Sign-in servers read this, so it needs no login.
@@ -663,7 +663,7 @@ priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, real
 }
 
 pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Exchange
-    needs { MemberForms, SignInCodes, Scans, CpuTimes, MainLane, Downloads, ShownFiles, PreviewJobs, OldDesks, DesktopTickets, Askers, Handing, Speech, Screens, ModuleRuns, Vault, ReviewRuns, DriveChannel, Alarms, DriveWatches, ModuleSaves, ModelRefreshes, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, CustomProviders, VoiceTickets, ProviderPages, Restarts, Closing, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool }
+    needs { std.os.Libc, MemberForms, SignInCodes, Scans, CpuTimes, MainLane, Downloads, ShownFiles, PreviewJobs, OldDesks, DesktopTickets, Askers, Handing, Speech, Screens, ModuleRuns, Vault, ReviewRuns, DriveChannel, Alarms, DriveWatches, ModuleSaves, ModelRefreshes, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, CustomProviders, VoiceTickets, ProviderPages, Restarts, Closing, nako_rs256.Native, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..ROUTES.len() {
@@ -745,13 +745,13 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
 
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
         if with_screens({ mut r => r.machines.opening.shift_remove(flight.raw()) }) is .Some(machine) {
-            let socket = machine_socket(move conn)
+            let socket = match machine_socket(move conn) { .Ok(s) => s, .Err(back) => return .Some(move back) }
             with_screens { mut r => r.machines.arrive(machine, socket) }
             return .None
         }
         let by = realm.with_mutex({ mut r => r.openings.take(flight.raw()) }) ?? return .Some(move conn)
-        let id = realm.with_mutex { mut r => r.hub.join(by.role == "owner") }
-        let socket = Socket.new(id, by, move conn)
+        let socket = match Socket.new(0, by, move conn) { .Ok(s) => s, .Err(back) => return .Some(move back) }
+        socket.client = realm.with_mutex { mut r => r.hub.join(by.role == "owner") }
         realm.with_mutex { mut r => r.sockets.push(socket.clone()) }
         .None
     }
@@ -785,7 +785,7 @@ priv fn login_of(realm: std.sync.Shared<std.sync.Mutex<Realm>>, client: u64) -> 
     }
 }
 
-priv fn poll_sockets(mut r: Realm) -> Vec<Received> needs { std.sys.Net } {
+priv fn poll_sockets(mut r: Realm) -> Vec<Received> needs { std.os.Libc, std.sys.Net } {
     let heard: Vec<Received> = []
     let kept: Vec<Socket> = []
     for s in r.sockets {
@@ -799,7 +799,7 @@ priv fn poll_sockets(mut r: Realm) -> Vec<Received> needs { std.sys.Net } {
     heard
 }
 
-priv fn flush_sockets(mut r: Realm, frames: Vec<Owed>) needs { std.sys.Net } {
+priv fn flush_sockets(mut r: Realm, frames: Vec<Owed>) needs { std.os.Libc, std.sys.Net } {
     let kept: Vec<Socket> = []
     for s in r.sockets {
         let socket = s.clone()
@@ -836,7 +836,7 @@ pub fn take_owed(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<Owed> nee
 }
 
 priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, background: bool, site: Site)
-    needs { ShownChats, Rounds, Screens, Speech, ModuleRuns, Vault, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Net, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error }
+    needs { std.os.Libc, ShownChats, Rounds, Screens, Speech, ModuleRuns, Vault, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Net, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error }
 {
     if nako_agent.tools.Servers.take_changed() { realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) } }
     while Gateway.next_event() is .Some(e) {
@@ -856,7 +856,7 @@ priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, backgro
     realm.with_mutex { mut r => deliver_mail(mut r); flush_sockets(mut r, frames) }
 }
 
-pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { Scans, ShownChats, Rounds, Handing, PrivateApi, Speech, Screens, Vault, ModuleRuns, PushQueue, DriveAsks, Alarms, ReviewAsks, DriveChannel, DriveWatches, ModuleSaves, PeerLooks, ChannelNames, SignInTries, WorkAccounts, ModelRefreshes, CustomProviders, Usages, Restarts, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
+pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { std.os.Libc, Scans, ShownChats, Rounds, Handing, PrivateApi, Speech, Screens, Vault, ModuleRuns, PushQueue, DriveAsks, Alarms, ReviewAsks, DriveChannel, DriveWatches, ModuleSaves, PeerLooks, ChannelNames, SignInTries, WorkAccounts, ModelRefreshes, CustomProviders, Usages, Restarts, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
     fn on_tick(now_ms: u64) -> http.TickAction {
         let background = does_background(site)
         note_members(desk, now_ms)

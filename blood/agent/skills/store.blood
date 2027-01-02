@@ -30,7 +30,7 @@ priv fn read_header(content: str) -> Header {
     let end = content.find_from("\n---", start) ?? return none
     if end > start && content.byte(end - 1) == '\r' { end -= 1 }
     // The last line keeps its break, which a block of text ends with.
-    let doc = yaml.parse_with("${content[start..end]}\n", yaml.Options { allow_duplicate_keys: false }) ?? return none
+    let doc = yaml.Doc.parse("${content[start..end]}\n", yaml.Options { allow_duplicate_keys: false }) ?? return none
     let .Some(root) = doc.root_id() else { return none }
     if !(doc.kind(root) is .Map) { return none }
     Header { name: text_field(doc, root, "name"), description: text_field(doc, root, "description") }

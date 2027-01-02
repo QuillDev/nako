@@ -145,7 +145,7 @@ pub fn HomeLease.into_raw(move l: HomeLease) -> i32 {
     match move lock { .Some(fd) => std.os.into_raw(move fd), .None => -1 }
 }
 
-pub fn drop_lease(raw: i32) needs { std.sys.Fs } { if raw >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } }
+pub fn drop_lease(raw: i32) needs { std.os.Libc, std.sys.Fs } { if raw >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } }
 
 pub fn HomeLease.release(move l: HomeLease) needs { std.sys.Fs } {
     let HomeLease { lock } = move l

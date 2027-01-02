@@ -16,7 +16,7 @@ pub fn web_file(path: str) -> Option<str> {
 }
 
 /// Answers a request no route matched, or none when it isn't for the app.
-pub fn web_reply(req: http.Request, request_id: u64, folder: str) -> Option<http.Outcome> needs { Downloads, std.sys.Fs } {
+pub fn web_reply(req: http.Request, request_id: u64, folder: str) -> Option<http.Outcome> needs { std.os.Libc, Downloads, std.sys.Fs } {
     if folder == "" || !(req.method() is .Get | .Head) { return .None }
     let name = web_file(std.bytes.to_str(req.path()) ?? "") ?? return .None
     let kind = if name.ends_with(".wasm") { "application/wasm" } else { guess_type(name) ?? "application/octet-stream" }

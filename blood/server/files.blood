@@ -274,7 +274,7 @@ priv fn headers_for(name: str, kind: str, download: bool, thumbnail: bool) -> Ve
 }
 
 priv fn send_file(req: http.Request, request_id: u64, path: str, name: str, download: bool, thumbnail: bool) -> http.Outcome
-    needs { Downloads, std.sys.Fs } fails { Refused }
+    needs { std.os.Libc, Downloads, std.sys.Fs } fails { Refused }
 {
     let kind = guess_type(name) ?? "application/octet-stream"
     // The other previews went to a worker.
@@ -286,7 +286,7 @@ priv fn send_file(req: http.Request, request_id: u64, path: str, name: str, down
 
 /// Sends a file, or the part asked for. `most` is the largest file allowed.
 pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, given: Vec<(str, str)>, most: Option<u64>) -> http.Outcome
-    needs { Downloads, std.sys.Fs } fails { Refused }
+    needs { std.os.Libc, Downloads, std.sys.Fs } fails { Refused }
 {
     let headers = given.clone()
     let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail no_file()
@@ -327,14 +327,14 @@ pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, give
     .Reply(reply)
 }
 
-priv fn stat_raw(raw: i32) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+priv fn stat_raw(raw: i32) -> Option<std.sys.Stat> needs { std.os.Libc, std.sys.Fs } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     (try std.sys.Fs.stat_fd(fd)).ok()
 }
 
 /// False when the file ended early or couldn't be read.
-priv fn read_raw(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+priv fn read_raw(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc, std.sys.Fs } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     (std.sys.Fs.read_at(fd, at, len, mut into) ?? 0) == len
@@ -356,7 +356,7 @@ pub layer Downloads.Memory: Downloads {
 }
 
 /// The next piece of a large download.
-pub fn send_more(request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { Downloads, std.sys.Fs } {
+pub fn send_more(request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.os.Libc, Downloads, std.sys.Fs } {
     let s = Downloads.find(request_id) ?? return .Abort
     let n = std.num.min(CHUNK, s.end - s.at)
     if !read_raw(s.raw, s.at, n, mut out) { return .Abort }
@@ -366,7 +366,7 @@ pub fn send_more(request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep nee
     .More
 }
 
-pub fn stop_sending(request_id: u64) needs { Downloads, std.sys.Fs } {
+pub fn stop_sending(request_id: u64) needs { std.os.Libc, Downloads, std.sys.Fs } {
     if Downloads.take(request_id) is .Some(s) { std.sys.Fs.close_quiet(std.os.from_raw(s.raw)) }
 }
 

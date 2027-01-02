@@ -759,6 +759,11 @@ priv fn open_next_thread(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.
             desk.with_mutex { mut d => d.news.push(AgentEvent.TurnFinished { chat: chat.clone(), outcome: "success" }) }
             return
         }
+        if begins_there(nako_agent.tools.ToolState.stopped(nako_agent.turn.REPLACED), live) {
+            leave_thread(live, sender)?
+            desk.with_mutex { mut d => d.news.push(AgentEvent.SessionsChanged) }
+            return
+        }
         let options = turn_options(setup, live, chat, sender, "", move_dive(chat, from, live.id, sender)?)?
         options.person = turn_person(live.id, sender)?
         let turn = nako_agent.turn.Turn.new(options)
@@ -1118,13 +1123,13 @@ pub fn answer_owner_calls(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std
 }
 
 /// Runs the next turn of a chat whose messages are already saved. `resumed` is set when a restart cut the last one off.
-priv fn start_saved(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, session: str, resumed: bool = false)
+priv fn start_saved(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, session: str, resumed: bool = false, from: Option<nako_agent.db.Sender> = .None)
     needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error }
 {
     let row = nako_agent.db.get_session(session)? ?? return
     let chat = row.chat_id.clone() ?? return
-    // The server starts this turn, so it isn't the owner speaking.
-    let sender = nako_agent.db.Sender { kind: "agent", id: .None }
+    // Unless it goes on for someone, the server starts this turn, so it isn't the owner speaking.
+    let sender = from ?? nako_agent.db.Sender { kind: "agent", id: .None }
     desk.with_mutex { mut d => d.news.push(AgentEvent.SessionsChanged); d.news.push(AgentEvent.TurnStarted { chat: chat.clone() }) }
     let claim: Option<nako_agent.db.Claim> = .None
     defer let_go(desk, claim)

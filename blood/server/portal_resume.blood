@@ -19,6 +19,28 @@ priv fn portal_record(row: nako_agent.db.Session, route: str) -> std.json.Value 
     nako_gateway.json_object(names, values)
 }
 
+/// Whether the server that replaced this one begins a chat's next thread, so a long chat doesn't keep this one running. Only the owner's
+/// own chats. One that is on a call or drives a desktop goes on here, where those are.
+priv fn begins_there(replaced: bool, row: nako_agent.db.Session) -> bool {
+    let chat = row.chat_id ?? ""
+    replaced && row.source == "portal" && is_owner_session(row) && chat != "" && !nako_gateway.is_machine_chat(chat) && !is_dive_chat(chat)
+}
+
+/// Leaves a thread whose first messages are saved to the next server. It begins for the same person.
+priv fn leave_thread(row: nako_agent.db.Session, sender: nako_agent.db.Sender) needs { sql.Db } fails { sql.Error } {
+    nako_agent.db.set_kv("${nako_gateway.RESUME}${row.id}", thread_record(row, sender).encode())?
+}
+
+priv fn thread_record(row: nako_agent.db.Session, sender: nako_agent.db.Sender) -> std.json.Value {
+    nako_gateway.json_with(portal_record(row, ""), "sender", nako_gateway.json_object(["kind", "id"], [nako_gateway.json_str(sender.kind), nako_gateway.json_opt(sender.id)]))
+}
+
+/// Who a left thread is for. None for a turn that a restart cut off.
+priv fn saved_sender(saved: std.json.Value) -> Option<nako_agent.db.Sender> {
+    let from = nako_gateway.json_get(saved, "sender")
+    .Some(nako_agent.db.Sender { kind: nako_gateway.json_text(from, "kind") ?? return .None, id: nako_gateway.json_text(from, "id") })
+}
+
 /// Keeps an ended command of the owner's for their own chat, shown there as it is while the server runs.
 priv fn keep_owner_note(row: nako_agent.db.Session, note: nako_agent.tools.JobNotice) needs { sql.Db, std.sys.Clock } fails { sql.Error, nako_gateway.Refused } {
     let told = owner_notice(row, note)?
@@ -158,7 +180,7 @@ priv fn resume_portal(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
             check_saved(row, saved)?
             if !nako_agent.db.is_owners(row.account_id) { resume_member(desk, jobs, setup, row, nako_gateway.json_text(saved, "continuation"))?; continue }
             nako_gateway.note_restart(row.id, false)?
-            start_saved(desk, jobs, setup, row.id, true)?
+            start_saved(desk, jobs, setup, row.id, true, saved_sender(saved))?
         } catch {
             nako_gateway.Refused { why } => std.sys.Stdio.eprintln("portal: a turn from before the restart couldn't go on: $why")
             _ => std.sys.Stdio.eprintln("portal: a turn from before the restart couldn't go on because the database or a file failed")

@@ -14,6 +14,31 @@ priv struct WebPush { to: PushRow, payload: str }
 /// `gone` are subscriptions their push service no longer knows.
 priv struct WebPushes { due: Vec<WebPush> = [], gone: Vec<str> = [], running: bool = false }
 
+/// Alerts for browsers, until a spare thread sends them.
+pub shareable service PushQueue {
+    fn add(due: Vec<WebPush>);
+    fn take_due() -> Vec<WebPush>;
+    /// Whether messages wait and nobody sends them.
+    fn are_waiting() -> bool;
+    fn set_running(on: bool);
+    fn is_running() -> bool;
+    /// Its push service no longer knows this subscription.
+    fn ended(endpoint: str);
+    fn take_ended() -> Vec<str>;
+}
+
+pub layer PushQueue.Memory: PushQueue {
+    let desk: std.sync.Mutex<WebPushes> = std.sync.Mutex.new(WebPushes {})
+
+    fn add(due: Vec<WebPush>) { desk.with { mut d => for one in due { d.due.push(one.clone()) } } }
+    fn take_due() -> Vec<WebPush> { desk.with { mut d => std.mem.replace(mut d.due, []) } }
+    fn are_waiting() -> bool { desk.with { mut d => d.due.len() > 0 && !d.running } }
+    fn set_running(on: bool) { desk.with { mut d => d.running = on } }
+    fn is_running() -> bool { desk.with { mut d => d.running } }
+    fn ended(endpoint: str) { desk.with { mut d => d.gone.push(endpoint.clone()) } }
+    fn take_ended() -> Vec<str> { desk.with { mut d => std.mem.replace(mut d.gone, []) } }
+}
+
 @derive(std.Json)
 priv struct PushPayload { title: str, body: str, session: str }
 
@@ -23,11 +48,11 @@ priv struct PushClaims { aud: str, exp: i64, sub: str }
 // On the database thread
 
 /// Queues an alert for every subscribed browser. Only the owner can subscribe, so the caller must have checked that the chat is the owner's.
-priv fn queue_push(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, session: str, title: str, body: str) needs { PortalStore, std.sys.Stdio } {
+priv fn queue_push(site: Site, session: str, title: str, body: str) needs { PushQueue, PortalStore, std.sys.Stdio } {
     if !web_push_on(site.read_only, site.reach.secure.on) { return }
     let rows = try { PortalStore.pushes()? } catch { _ => { std.sys.Stdio.eprintln("portal: subscribed browsers couldn't be read"); return } }
     let due = browser_alerts(rows, session, title, body)
-    realm.with_mutex { mut r => r.alarm.web.due.append_move(due) }
+    PushQueue.add(due)
 }
 
 priv fn web_push_on(read_only: bool, secure: bool) -> bool { !read_only && secure }
@@ -37,8 +62,8 @@ priv fn browser_alerts(rows: Vec<PushRow>, session: str, title: str, body: str) 
     [WebPush { to: row.clone(), payload: payload.clone() } for row in rows]
 }
 
-priv fn drop_gone_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PortalStore, std.sys.Stdio } {
-    for endpoint in realm.with_mutex({ mut r => std.mem.replace(mut r.alarm.web.gone, []) }) {
+priv fn drop_gone_pushes() needs { PushQueue, PortalStore, std.sys.Stdio } {
+    for endpoint in PushQueue.take_ended() {
         try { PortalStore.remove_push(endpoint)? } catch { _ => std.sys.Stdio.eprintln("portal: an ended push subscription couldn't be removed") }
     }
 }
@@ -46,21 +71,21 @@ priv fn drop_gone_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { 
 // On a spare thread
 
 /// Takes a thread when messages wait. With none free they wait for the next look.
-pub fn may_send_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { nako_agent.tools.ToolState } {
-    if !realm.with_mutex({ mut r => r.alarm.web.due.len() > 0 && !r.alarm.web.running }) || !nako_agent.tools.ToolState.take_thread() { return false }
-    realm.with_mutex { mut r => r.alarm.web.running = true }
+pub fn may_send_pushes() -> bool needs { PushQueue, nako_agent.tools.ToolState } {
+    if !PushQueue.are_waiting() || !nako_agent.tools.ToolState.take_thread() { return false }
+    PushQueue.set_running(true)
     true
 }
 
-pub fn pushes_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => !r.alarm.web.running } }
+pub fn pushes_rest() -> bool needs { PushQueue } { !PushQueue.is_running() }
 
 /// Sends what waits on the thread `may_send_pushes` took. Nothing is tried twice.
-pub fn send_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub fn send_pushes(site: Site)
+    needs { PushQueue, Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.alarm.web.running = false } }
+    defer { nako_agent.tools.ToolState.give_thread(); PushQueue.set_running(false) }
     while !Closing.has_begun() {
-        let due = realm.with_mutex { mut r => std.mem.replace(mut r.alarm.web.due, []) }
+        let due = PushQueue.take_due()
         if due.len() == 0 { return }
         let .Some(key) = read_push_key(site) else { std.sys.Stdio.eprintln("portal: alerts weren't sent, because the push key can't be read"); return }
         // Side by side while threads are free, so one slow push service holds up fewer browsers.
@@ -69,24 +94,24 @@ pub fn send_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
         scope {
             let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             defer Vec.drain_with(move crew, { move w => w.join_ok() })
-            for i in 0..aside { crew.push_linear(fork { push_aside(realm, site, key, due[i]) }) }
-            for i in aside..due.len() { if !Closing.has_begun() { push_one(realm, site, key, due[i]) } }
+            for i in 0..aside { crew.push_linear(fork { push_aside(site, key, due[i]) }) }
+            for i in aside..due.len() { if !Closing.has_begun() { push_one(site, key, due[i]) } }
         }
     }
 }
 
-priv fn push_aside(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, key: [u8; 32], one: WebPush)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+priv fn push_aside(site: Site, key: [u8; 32], one: WebPush)
+    needs { PushQueue, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    push_one(realm, site, key, one)
+    push_one(site, key, one)
     nako_agent.tools.ToolState.give_thread()
 }
 
-priv fn push_one(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, key: [u8; 32], one: WebPush)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+priv fn push_one(site: Site, key: [u8; 32], one: WebPush)
+    needs { PushQueue, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let status = post_push(site, key, one) ?? { std.sys.Stdio.eprintln("portal: an alert couldn't be sent to a browser"); return }
-    if status == 404 || status == 410 { realm.with_mutex { mut r => r.alarm.web.gone.push(one.to.endpoint.clone()) } } else if status > 299 { std.sys.Stdio.eprintln("portal: a push service answered $status") }
+    if status == 404 || status == 410 { PushQueue.ended(one.to.endpoint) } else if status > 299 { std.sys.Stdio.eprintln("portal: a push service answered $status") }
 }
 
 /// The push service's answer, or none when it couldn't be asked. A redirect isn't followed. Ends early when the server stops.

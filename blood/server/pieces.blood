@@ -1,4 +1,4 @@
 /// The state this server keeps in memory, one service for each part. Each owns its state and its lock.
 namespace nako_server
 
-pub layer Pieces = { Closing.Memory, Releases.Memory, Restarts.Memory, Usages.Memory, WorkAccounts.Memory, CustomProviders.Memory, ModelRefreshes.Memory, ChannelNames.Memory, Locations.Memory, Environments.Memory, SignInTries.Memory, ProviderPages.Memory, VoiceTickets.Memory }
+pub layer Pieces = { Closing.Memory, Releases.Memory, Restarts.Memory, Usages.Memory, WorkAccounts.Memory, CustomProviders.Memory, ModelRefreshes.Memory, ChannelNames.Memory, Locations.Memory, Environments.Memory, SignInTries.Memory, ProviderPages.Memory, VoiceTickets.Memory, ModuleSaves.Memory, PeerLooks.Memory, Alarms.Memory, PushQueue.Memory, DriveWatches.Memory, DriveAsks.Memory, DriveChannel.Memory, ReviewAsks.Memory, ReviewRuns.Memory, ReviewReach.Memory }

@@ -26,25 +26,33 @@ priv struct WatchSave { id: u64, proof: Proof, file: WatchedFile }
 
 priv enum WatchTold { Saved { watch: CommentWatch }, No { status: u16, message: str } }
 
-pub struct WatchDesk { priv tickets: Map<u64, Proof>, priv saves: Vec<WatchSave>, priv told: Map<u64, WatchTold>,
-    /// What the comment tasks and the tool ask the database thread, and its answers.
-    priv count: u64 = 0, priv asks: Vec<(u64, DriveAsk)> = [], priv answers: Map<u64, DriveAnswer>,
-    /// The channel's settings while it runs here. `woken` when Google said something changed.
-    priv live: Option<CommentSettings> = .None, priv opening: Option<OpeningChannel> = .None, priv woken: bool = false,
-    priv run: CommentRun = CommentRun {},
-    /// Files being checked and messages being sent.
-    priv held: Vec<str> = [],
-    /// Answers from finished turns wait to be posted.
-    /// Files the proxy passed events on for wait to be read. `fronted` is when it last said it listens to Google's queue, 0 before.
-    priv events_due: bool = true, priv fronted: u64 = 0,
-    priv replies_due: bool = false, priv looked_ms: u64 = 0,
+priv struct WatchDesk { tickets: Map<u64, Proof>, saves: Vec<WatchSave>, told: Map<u64, WatchTold> }
+
+/// Files to watch on their way from a worker to the database thread.
+pub shareable service DriveWatches {
+    fn keep_ticket(request: u64, proof: Proof);
+    fn take_ticket(request: u64) -> Option<Proof>;
+    /// Asks the database thread to save, which answers through `take_told`.
+    fn save(one: WatchSave);
+    fn take_saves() -> Vec<WatchSave>;
+    fn tell(request: u64, told: WatchTold);
+    fn take_told(request: u64) -> Option<WatchTold>;
+    fn forget(request: u64);
 }
 
-pub fn WatchDesk.new() -> WatchDesk { WatchDesk { tickets: Map.new(), saves: [], told: Map.new(), answers: Map.new() } }
+pub layer DriveWatches.Memory: DriveWatches {
+    let desk: std.sync.Mutex<WatchDesk> = std.sync.Mutex.new(WatchDesk { tickets: Map.new(), saves: [], told: Map.new() })
 
-pub fn WatchDesk.forget(mut d: WatchDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.told.remove(request) }
+    fn keep_ticket(request: u64, proof: Proof) { desk.with { mut d => d.tickets.insert(request, proof.clone()) } }
+    fn take_ticket(request: u64) -> Option<Proof> { desk.with { mut d => d.tickets.remove(request) } }
+    fn save(one: WatchSave) { desk.with { mut d => d.saves.push(one.clone()) } }
+    fn take_saves() -> Vec<WatchSave> { desk.with { mut d => std.mem.replace(mut d.saves, []) } }
+    fn tell(request: u64, told: WatchTold) { desk.with { mut d => d.told.insert(request, told.clone()) } }
+    fn take_told(request: u64) -> Option<WatchTold> { desk.with { mut d => d.told.remove(request) } }
+    fn forget(request: u64) { desk.with { mut d => let _ = d.tickets.remove(request); let _ = d.told.remove(request) } }
+}
 
-pub fn admit_watch(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, proof: Proof) { realm.with_mutex { mut r => r.watch.tickets.insert(request, proof.clone()) } }
+pub fn admit_watch(request: u64, proof: Proof) needs { DriveWatches } { DriveWatches.keep_ticket(request, proof) }
 
 /// The module must be on, with settings that work.
 priv fn check_watching(site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
@@ -119,8 +127,8 @@ priv fn remove_watch(id: str) -> bool needs { sql.Db } fails { sql.Error, Refuse
 }
 
 /// Saves what workers looked up, on the database thread.
-pub fn save_watches(realm: std.sync.Shared<std.sync.Mutex<Realm>>, token: str) needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Stdio } {
-    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.watch.saves, []) }) {
+pub fn save_watches(token: str) needs { DriveWatches, sql.Db, PortalStore, std.sys.Clock, std.sys.Stdio } {
+    for one in DriveWatches.take_saves() {
         let told = try {
             // Access may have ended while the worker asked.
             check_member(.AddCommentWatch, caller_by(one.proof, token)? ?? fail Refused { status: 401, message: "sign in" })?
@@ -129,7 +137,7 @@ pub fn save_watches(realm: std.sync.Shared<std.sync.Mutex<Realm>>, token: str) n
             Refused { status, message } => WatchTold.No { status, message },
             _ => { std.sys.Stdio.eprintln("portal: saving a watched file failed"); WatchTold.No { status: 500, message: "The database failed" } }
         }
-        realm.with_mutex { mut r => r.watch.told.insert(one.id, told.clone()) }
+        DriveWatches.tell(one.id, told)
     }
 }
 
@@ -173,10 +181,10 @@ priv fn drive_file_id(raw: str) -> Option<str> {
 }
 
 /// Runs on a worker, since Google is asked for the file's name.
-pub fn answer_add_watch(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+pub fn answer_add_watch(req: http.Request, request: u64, site: Site) -> http.Response
+    needs { DriveWatches, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
-    let proof = realm.with_mutex({ mut r => r.watch.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let proof = DriveWatches.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let entry = read_body<WatchEntry>(req, WATCH_ENTRY)?
     let link = nako_agent.text.trim(entry.file)
     let home = nako_agent.text.trim(entry.home)
@@ -191,9 +199,9 @@ pub fn answer_add_watch(req: http.Request, request: u64, realm: std.sync.Shared<
         _ => { std.sys.Stdio.eprintln("portal: checking a watched file failed"); fail Refused { status: 500, message: "The database failed" } }
     }
     let file = find_drive_file(link, home, site)?
-    realm.with_mutex { mut r => r.watch.saves.push(WatchSave { id: request, proof: proof.clone(), file: file.clone() }) }
+    DriveWatches.save(WatchSave { id: request, proof, file })
     while !Closing.has_begun() {
-        if realm.with_mutex({ mut r => r.watch.told.remove(request) }) is .Some(told) {
+        if DriveWatches.take_told(request) is .Some(told) {
             match told { .Saved { watch } => return json_reply(watch), .No { status, message } => fail Refused { status, message: message.clone() } }
         }
         std.sys.Clock.sleep(std.time.millis(10))
@@ -216,10 +224,10 @@ priv fn find_drive_file(link: str, home: str, site: Site) -> WatchedFile
 priv const WATCH_ABOUT: str = "Watch a Google Drive file's comments when someone asks. Every new comment on it is judged, even without your name, and requests go to one chat for the file that can look things up and edit that file. Files you made are watched already. Naming you on any other file, or following up in a thread you replied in, starts watching it too. Only the connected Google account and the emails or domains allowed in the module's settings may ask. Anyone else's go to the owner as a link. list shows explicit watches; add takes a Drive link or file id; remove stops watching until someone names you there again."
 priv const WATCH_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove"]},"file":{"description":"Drive link or file id, for add and remove","type":"string"},"home":{"description":"Portal session id of a chat that should get the owner's own comments instead","type":"string"}},"required":["action"]}"#
 
-pub fn use_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub fn use_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { DriveAsks, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    provide { DriveDesk.Remote(realm) } {
+    provide { DriveDesk.Remote } {
         try { run_watch(site, args, ctx)? } catch { Refused { message, .. } => nako_agent.tools.error(message), _ => nako_agent.tools.error("The database failed.") }
     }
 }

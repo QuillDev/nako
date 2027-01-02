@@ -351,17 +351,17 @@ priv fn event_file(message: std.json.Value) -> str {
     if nako_gateway.text_matches("[A-Za-z0-9_-]+", id) { id } else { "" }
 }
 
-priv fn listens_to(realm: std.sync.Shared<std.sync.Mutex<Realm>>, topic: str) -> bool needs { Closing, nako_agent.tools.ToolState } { !Closing.has_begun() && !nako_agent.tools.ToolState.stopped(nako_agent.turn.EASING) && realm.with_mutex({ mut r => match r.watch.live { .Some(s) => s.topic == topic, .None => false } }) }
+priv fn listens_to(topic: str) -> bool needs { DriveChannel, Closing, nako_agent.tools.ToolState } { !Closing.has_begun() && !nako_agent.tools.ToolState.stopped(nako_agent.turn.EASING) && (match DriveChannel.live() { .Some(s) => s.topic == topic, .None => false }) }
 
 /// Waits for events and checks the files they name. One is acknowledged only once its file was read, so a failure brings it back.
-priv fn receive_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, topic: str, name: str)
-    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+priv fn receive_events(site: Site, door: nako_gateway.PortalDoor, topic: str, name: str)
+    needs { DriveChannel, Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let queue = queue_of(topic)
     let batch = queue_call("$queue:pull", js_object([("maxMessages", std.json.Value.from_i64(50))]))?
     let groups: Vec<(str, Vec<str>)> = []
     for m in json_items(nako_gateway.json_get(batch, "receivedMessages")) {
-        if !listens_to(realm, topic) { return }
+        if !listens_to(topic) { return }
         let message = nako_gateway.json_get(m, "message")
         let from = nako_gateway.json_text(nako_gateway.json_get(message, "attributes"), "ce-source") ?? ""
         let start = "//workspaceevents.googleapis.com/"
@@ -374,8 +374,8 @@ priv fn receive_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site
     let failed: Option<GoogleFault> = .None
     for (id, acks) in groups {
         // Turned off or changed meanwhile.
-        if !listens_to(realm, topic) { return }
-        if id != "" { if (try check_named(realm, site, door, id, name)) is .Err(f) { failed = .Some(f.clone()); continue } }
+        if !listens_to(topic) { return }
+        if id != "" { if (try check_named(site, door, id, name)) is .Err(f) { failed = .Some(f.clone()); continue } }
         read.append_cloned(acks)
     }
     if read.len() > 0 { let _ = queue_call("$queue:acknowledge", js_object([("ackIds", nako_gateway.json_strings(read))]))? }
@@ -383,18 +383,18 @@ priv fn receive_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site
 }
 
 /// Listens to the queue on the thread `plan_comments` took, beside the checks, since one wait can take minutes.
-pub fn hear_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor)
-    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+pub fn hear_comments(site: Site, door: nako_gateway.PortalDoor)
+    needs { DriveAsks, DriveChannel, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
-    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.watch.run.hearing = false } }
-    let live: Option<CommentSettings> = realm.with_mutex { mut r => r.watch.live.clone() }
+    defer { nako_agent.tools.ToolState.give_thread(); DriveChannel.stop_hearing() }
+    let live = DriveChannel.live()
     let s = live ?? return
-    provide { GoogleWeb.Https(site), DriveDesk.Remote(realm), nako_gateway.ReplyModel.Live } {
-        while listens_to(realm, s.topic) {
-            let done = try receive_events(realm, site, door, s.topic, s.name)
+    provide { GoogleWeb.Https(site), DriveDesk.Remote, nako_gateway.ReplyModel.Live } {
+        while listens_to(s.topic) {
+            let done = try receive_events(site, door, s.topic, s.name)
             let next = std.sys.Clock.now() + (if done.is_ok() { SECOND } else { 30 * SECOND })
             if !Closing.has_begun() { say_drive("listening for events", done) }
-            while std.sys.Clock.now() < next && listens_to(realm, s.topic) { std.sys.Clock.sleep(std.time.millis(100)) }
+            while std.sys.Clock.now() < next && listens_to(s.topic) { std.sys.Clock.sleep(std.time.millis(100)) }
         }
     }
 }
@@ -404,29 +404,29 @@ priv const FRONTED_NS: u64 = 300_000_000_000
 
 /// An event the proxy took from Google's queue, or an empty body when it only says that it listens. The proxy acknowledges the event to Google
 /// after this answer, so the file is saved first.
-pub fn answer_drive_event(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn answer_drive_event(req: http.Request) -> http.Response needs { DriveChannel, sql.Db, std.sys.Clock } fails { sql.Error } {
     let message = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? std.json.Value.Null
     let id = event_file(message)
     // Google may leave the subscription an event came from out of its list, so its name is kept, as `receive_events` does.
     let from = nako_gateway.json_text(nako_gateway.json_get(message, "attributes"), "ce-source") ?? ""
     let start = "//workspaceevents.googleapis.com/"
-    let topic = realm.with_mutex { mut r => match r.watch.live { .Some(s) => s.topic.clone(), .None => "" } }
+    let topic = match DriveChannel.live() { .Some(s) => s.topic.clone(), .None => "" }
     if topic != "" && from.starts_with(start) && is_google_name("subscriptions", from[start.len()..]) {
         nako_agent.db.set_kv("${COMMENTS}source:${queue_of(topic)}:${from[start.len()..]}", js_text(from[start.len()..].clone()).encode())?
     }
     if id != "" { nako_agent.db.set_kv("${COMMENTS}event:$id", js_text("${std.sys.Clock.now()}").encode())? }
-    realm.with_mutex { mut r => r.watch.fronted = std.sys.Clock.now(); if id != "" { r.watch.events_due = true } }
+    DriveChannel.fronted(std.sys.Clock.now(), id != "")
     http.Response.empty(204)
 }
 
 /// Reads the files saved events name. One that fails stays for the next pass, and so does one named again meanwhile.
-priv fn read_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, name: str)
-    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+priv fn read_events(site: Site, door: nako_gateway.PortalDoor, name: str)
+    needs { DriveChannel, Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let failed: Option<GoogleFault> = .None
     for (key, value) in kept_rows("event:")? {
         if Closing.has_begun() { return }
-        if (try check_named(realm, site, door, key["event:".len()..].clone(), name)) is .Err(f) { failed = .Some(f.clone()); continue }
+        if (try check_named(site, door, key["event:".len()..].clone(), name)) is .Err(f) { failed = .Some(f.clone()); continue }
         if kept_value(key)?.encode() == value.encode() { keep_value(key, .None)? }
     }
     if failed is .Some(f) { fail f.clone() }
@@ -435,11 +435,11 @@ priv fn read_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, d
 // The change channel
 
 /// Asks Google to call the public address, and asks again a day before that ends.
-priv fn renew_channel(realm: std.sync.Shared<std.sync.Mutex<Realm>>, address: str, starting: bool) needs { GoogleWeb, DriveDesk, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault } {
+priv fn renew_channel(address: str, starting: bool) needs { DriveChannel, GoogleWeb, DriveDesk, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault } {
     let now = work_now()
     let was = kept_value("channel")?
     if nako_gateway.json_text(was, "address") == .Some(address.clone()) && (nako_gateway.json_get(was, "expires").as_f64() ?? 0.0) > (now + DAY_MS).to_f64() {
-        if starting { realm.with_mutex { mut r => r.watch.woken = true } }
+        if starting { DriveChannel.wake() }
         return
     }
     let cursor = kept_text("changes:")?
@@ -447,22 +447,23 @@ priv fn renew_channel(realm: std.sync.Shared<std.sync.Mutex<Realm>>, address: st
     let id = new_uuid() ?? fail GoogleFault { why: "No random numbers are available" }
     let token = nako_gateway.random_hex(32) ?? fail GoogleFault { why: "No random numbers are available" }
     let hash = nako_gateway.sha256_hex(token)
-    realm.with_mutex { mut r => r.watch.opening = .Some(OpeningChannel { id: id.clone(), hash: hash.clone() }) }
-    defer realm.with_mutex { mut r => r.watch.opening = .None }
+    DriveChannel.set_opening(.Some(OpeningChannel { id: id.clone(), hash: hash.clone() }))
+    defer DriveChannel.set_opening(.None)
     let said = watch_changes(cursor, js_object([("id", js_text(id)), ("token", js_text(token)), ("address", js_text(address)), ("expiration", js_text("${now + 6 * DAY_MS}")), ("type", js_text("web_hook"))]))?
     let ends = nako_gateway.json_get(said, "expiration")
     let until = std.num.parse_i64(ends.as_str() ?? "") ?? ends.as_i64() ?? 0
     let resource = nako_gateway.json_text(said, "resourceId") ?? ""
     if nako_gateway.json_text(said, "id") != .Some(id.clone()) || resource == "" || until <= work_now() { fail GoogleFault { why: "Drive didn't confirm the change channel" } }
     keep_value("channel", .Some(js_object([("id", js_text(id)), ("hash", js_text(hash)), ("address", js_text(address)), ("expires", std.json.Value.from_i64(until)), ("resource", js_text(resource))])))?
-    realm.with_mutex { mut r => r.watch.woken = true }
+    DriveChannel.wake()
 }
 
 priv fn same_hash(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
 
 /// Google's call that something changed. Anyone can reach this, so it needs the token only Google was given, and all it does is wake the channel.
-pub fn answer_drive_change(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let (live, opening) = realm.with_mutex { mut r => (r.watch.live.clone(), r.watch.opening.clone()) }
+pub fn answer_drive_change(req: http.Request) -> http.Response needs { DriveChannel, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let live = DriveChannel.live()
+    let opening = DriveChannel.opening()
     let address = match live { .Some(s) => s.changes_url.clone(), .None => "" }
     if address == "" { return http.Response.text(404, "Not found") }
     let hash = nako_gateway.sha256_hex(req.header("X-Goog-Channel-Token") ?? "")
@@ -474,6 +475,6 @@ pub fn answer_drive_change(req: http.Request, realm: std.sync.Shared<std.sync.Mu
     let good = nako_gateway.json_text(c, "address") == .Some(address) && (nako_gateway.json_get(c, "expires").as_f64() ?? 0.0) > work_now().to_f64() && nako_gateway.json_text(c, "id") == .Some(id)
         && nako_gateway.json_text(c, "resource") == .Some(req.header("X-Goog-Resource-ID") ?? "") && same_hash(hash, nako_gateway.json_text(c, "hash") ?? "")
     if !good { return http.Response.empty(401) }
-    realm.with_mutex { mut r => r.watch.woken = true }
+    DriveChannel.wake()
     http.Response.empty(204)
 }

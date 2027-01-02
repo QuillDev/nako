@@ -120,19 +120,39 @@ priv fn watch_from(file: CommentFile, requests: Vec<nako_gateway.DriveRequest>) 
     .Some(first.to_f64() / 1000.0)
 }
 
+priv struct DriveAsksDesk { count: u64 = 0, asks: Vec<(u64, DriveAsk)> = [], answers: Map<u64, DriveAnswer> = Map.new() }
+
+/// What the comment tasks and the tool ask the database thread, and its answers.
+pub shareable service DriveAsks {
+    /// The answer comes through `take_answer` with this number.
+    fn ask(ask: DriveAsk) -> u64;
+    fn take_asks() -> Vec<(u64, DriveAsk)>;
+    fn answer(id: u64, told: DriveAnswer);
+    fn take_answer(id: u64) -> Option<DriveAnswer>;
+}
+
+pub layer DriveAsks.Memory: DriveAsks {
+    let desk: std.sync.Mutex<DriveAsksDesk> = std.sync.Mutex.new(DriveAsksDesk {})
+
+    fn ask(ask: DriveAsk) -> u64 { desk.with { mut d => d.count += 1; d.asks.push((d.count, ask.clone())); d.count } }
+    fn take_asks() -> Vec<(u64, DriveAsk)> { desk.with { mut d => std.mem.replace(mut d.asks, []) } }
+    fn answer(id: u64, told: DriveAnswer) { desk.with { mut d => d.answers.insert(id, told.clone()) } }
+    fn take_answer(id: u64) -> Option<DriveAnswer> { desk.with { mut d => d.answers.remove(id) } }
+}
+
 /// Reaches the database thread.
 pub service DriveDesk {
     fn ask(ask: DriveAsk) -> DriveAnswer fails { Refused };
 }
 
-pub layer DriveDesk.Remote(realm: std.sync.Shared<std.sync.Mutex<Realm>>): DriveDesk needs { Closing, std.sys.Clock } {
-    fn ask(ask: DriveAsk) -> DriveAnswer fails { Refused } { wait_for_desk(realm, ask)? }
+pub layer DriveDesk.Remote: DriveDesk needs { DriveAsks, Closing, std.sys.Clock } {
+    fn ask(ask: DriveAsk) -> DriveAnswer fails { Refused } { wait_for_desk(ask)? }
 }
 
-priv fn wait_for_desk(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DriveAsk) -> DriveAnswer needs { Closing, std.sys.Clock } fails { Refused } {
-    let id = realm.with_mutex { mut r => r.watch.count += 1; r.watch.asks.push((r.watch.count, ask.clone())); r.watch.count }
+priv fn wait_for_desk(ask: DriveAsk) -> DriveAnswer needs { DriveAsks, Closing, std.sys.Clock } fails { Refused } {
+    let id = DriveAsks.ask(ask)
     while !Closing.has_begun() {
-        if realm.with_mutex({ mut r => r.watch.answers.remove(id) }) is .Some(told) {
+        if DriveAsks.take_answer(id) is .Some(told) {
             if told is .No { status, why } { fail Refused { status, message: why.clone() } }
             return told
         }
@@ -142,14 +162,13 @@ priv fn wait_for_desk(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DriveA
 }
 
 /// Answers the waiting tasks and tools.
-pub fn tick_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
-    for (id, ask) in realm.with_mutex({ mut r => std.mem.replace(mut r.watch.asks, []) }) {
+pub fn tick_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { DriveChannel, DriveAsks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+    for (id, ask) in DriveAsks.take_asks() {
         let told = answer_drive(ask, realm, site, now_ms)
-        realm.with_mutex { mut r => r.watch.answers.insert(id, told.clone()) }
+        DriveAsks.answer(id, told)
     }
-    if realm.with_mutex({ mut r => now_ms >= r.watch.looked_ms + 1000 }) {
-        let due = replies_due() ?? false
-        realm.with_mutex { mut r => r.watch.looked_ms = now_ms; r.watch.replies_due = due }
+    if DriveChannel.looks_for_replies(now_ms) {
+        DriveChannel.set_replies(replies_due() ?? false)
     }
 }
 

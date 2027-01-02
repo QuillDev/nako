@@ -8,7 +8,7 @@ pub fn browser_settings(config: std.json.Value, home: str, secure: nako_agent.mo
 
 /// Answers those and passes the rest on.
 pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, settings: nako_agent.tools.BrowserSettings, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>): nako_agent.tools.HostTools
-    needs { WorkAccounts, Closing, nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { ReviewAsks, DriveAsks, ReviewReach, WorkAccounts, Closing, nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     fn specs() -> Vec<nako_agent.tools.ToolSpec> {
         let all = nako_agent.tools.HostTools.specs()
@@ -40,8 +40,8 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if name == "browser_sign_in" { return sign_in_there(site, calls, args, ctx, realm) }
         if name == "browser_register_passkey" { return register_there(site, calls, args, ctx, realm) }
         if name == "mcp_manage" { return manage_servers(site, calls, args, ctx) }
-        if name == "drive_comments_watch" { return use_watch(site, args, ctx, realm) }
-        if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx, realm) }
+        if name == "drive_comments_watch" { return use_watch(site, args, ctx) }
+        if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx) }
         if name == "desktop" { return use_desktop(site, args, ctx, realm) }
         if name == "sound_generate" {
             let config = module_config(site, "sound") ?? return nako_agent.tools.error("Sound generation is off")

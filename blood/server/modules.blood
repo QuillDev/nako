@@ -21,6 +21,35 @@ pub fn ModuleDesk.new() -> ModuleDesk { ModuleDesk { tickets: Map.new(), saves: 
 
 pub fn ModuleDesk.forget(mut d: ModuleDesk, request: u64) { let _ = d.tickets.remove(request) }
 
+/// Module settings on their way from a worker to the database thread.
+pub shareable service ModuleSaves {
+    fn keep_ticket(request: u64, ticket: ModuleTicket);
+    fn take_ticket(request: u64) -> Option<ModuleTicket>;
+    /// Asks the database thread to save, which answers through `take_answer`.
+    fn save(one: ModuleSave);
+    fn take_saves() -> Vec<ModuleSave>;
+    /// The answer waits until the module is connected.
+    fn wait(one: ConnectWait);
+    fn take_waits() -> Vec<ConnectWait>;
+    fn answer(request: u64, answer: ModuleAnswer);
+    fn take_answer(request: u64) -> Option<ModuleAnswer>;
+    fn forget(request: u64);
+}
+
+pub layer ModuleSaves.Memory: ModuleSaves {
+    let desk: std.sync.Mutex<ModuleDesk> = std.sync.Mutex.new(ModuleDesk.new())
+
+    fn keep_ticket(request: u64, ticket: ModuleTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<ModuleTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn save(one: ModuleSave) { desk.with { mut d => d.saves.push(one.clone()) } }
+    fn take_saves() -> Vec<ModuleSave> { desk.with { mut d => std.mem.replace(mut d.saves, []) } }
+    fn wait(one: ConnectWait) { desk.with { mut d => d.waits.push(one.clone()) } }
+    fn take_waits() -> Vec<ConnectWait> { desk.with { mut d => std.mem.replace(mut d.waits, []) } }
+    fn answer(request: u64, answer: ModuleAnswer) { desk.with { mut d => d.answers.insert(request, answer.clone()) } }
+    fn take_answer(request: u64) -> Option<ModuleAnswer> { desk.with { mut d => d.answers.shift_remove(request) } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
+
 @derive(std.Json)
 priv struct PickedAccount { id: str, label: str }
 
@@ -360,10 +389,10 @@ pub fn modules_reply(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
     json_reply(module_views(site, realm)?)
 }
 
-pub fn admit_module(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, name: str, proof: Proof, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+pub fn admit_module(request: u64, name: str, proof: Proof, site: Site) needs { ModuleSaves, sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let talks = name == "slack" || name == "discord"
     let ticket = ModuleTicket { proof: proof.clone(), keys: nako_gateway.account_keys(site.home, site.proxies, name), linked: if talks { linked_ids(name)? } else { [] }, home: site.home.clone(), was: nako_gateway.json_get(saved_module(model_config()?, name), "settings") }
-    realm.with_mutex { mut r => r.modules.tickets.insert(request, ticket.clone()) }
+    ModuleSaves.keep_ticket(request, ticket)
 }
 
 /// The account behind an ID, after checking that it isn't a member's.
@@ -415,8 +444,8 @@ priv fn repicked(m: ModuleSpec, was: std.json.Value, now: std.json.Value) -> boo
 priv fn token_for(tokens: Vec<(str, str)>, key: str) -> str { for (name, value) in tokens { if name.ends_with(key) { return value.clone() } }; "" }
 
 /// Runs on a worker, since looking up an account asks Slack or Discord.
-pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
-    let ticket = realm.with_mutex({ mut r => r.modules.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+pub fn answer_module(route: Route, req: http.Request, request: u64) -> http.Response needs { ModuleSaves, Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let ticket = ModuleSaves.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let given = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
     let tokens: Vec<(str, str)> = match shipped_modules().find({ m => m.name == ticket.keys.platform }) { .Some(m) => picked_tokens(m, ticket.home, nako_gateway.json_get(given, "settings"), ticket.was)?, .None => [] }
     let bot = token_for(tokens, "_BOT_TOKEN")
@@ -435,9 +464,9 @@ pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.s
             if id != "" { account = .Some(look_up(ticket, id)?) }
         }
     }
-    realm.with_mutex { mut r => r.modules.saves.push(ModuleSave { id: request, name: path_param(req), enabled, settings: settings.clone(), account: account.clone(), reconnect: nako_gateway.json_flag(given, "reconnect"), proof: ticket.proof.clone() }) }
+    ModuleSaves.save(ModuleSave { id: request, name: path_param(req), enabled, settings, account, reconnect: nako_gateway.json_flag(given, "reconnect"), proof: ticket.proof })
     while !Closing.has_begun() {
-        if realm.with_mutex({ mut r => r.modules.answers.shift_remove(request) }) is .Some(done) {
+        if ModuleSaves.take_answer(request) is .Some(done) {
             match done {
                 .Saved { view } => return json_reply(view),
                 .Failed { status, message } => fail Refused { status, message: message.clone() },
@@ -449,14 +478,14 @@ pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.s
 }
 
 /// Saves what workers checked, on the database thread. Never blocks.
-pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers } {
-    for w in realm.with_mutex({ mut r => std.mem.replace(mut r.modules.waits, []) }) {
+pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { ModuleSaves, sql.Db, PortalStore, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers } {
+    for w in ModuleSaves.take_waits() {
         let connected = nako_gateway.ConnectorReach.delivers(w.name) ?? true
-        if !connected && std.sys.Clock.now() < w.until { realm.with_mutex { mut r => r.modules.waits.push(w.clone()) }; continue }
+        if !connected && std.sys.Clock.now() < w.until { ModuleSaves.wait(w); continue }
         let done = try { ModuleAnswer.Saved { view: module_views(site, realm)? } } catch { _ => ModuleAnswer.Failed { status: 500, message: "The database failed" } }
-        realm.with_mutex { mut r => r.modules.answers.insert(w.id, done.clone()) }
+        ModuleSaves.answer(w.id, done)
     }
-    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.modules.saves, []) }) {
+    for one in ModuleSaves.take_saves() {
         let done = try {
             // Access may have ended while the worker asked.
             check_member(.SetModule, caller_by(one.proof, token)? ?? fail Refused { status: 401, message: "sign in" })?
@@ -465,7 +494,7 @@ pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, t
             realm.with_mutex { mut r => r.own.saved(one.name, one.enabled == .Some(true)) }
             // Connecting takes a moment, and the answer should say whether it worked.
             if (one.name == "slack" || one.name == "discord") && nako_gateway.ConnectorReach.here() && nako_gateway.json_flag(saved_module(model_config()?, one.name), "enabled") {
-                realm.with_mutex { mut r => r.modules.waits.push(ConnectWait { id: one.id, name: one.name.clone(), until: std.sys.Clock.now() + MODULE_CONNECT_NS }) }
+                ModuleSaves.wait(ConnectWait { id: one.id, name: one.name.clone(), until: std.sys.Clock.now() + MODULE_CONNECT_NS })
                 continue
             }
             ModuleAnswer.Saved { view: module_views(site, realm)? }
@@ -473,7 +502,7 @@ pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, t
             Refused { status, message } => ModuleAnswer.Failed { status, message }
             _ => { std.sys.Stdio.eprintln("portal: saving a module failed"); ModuleAnswer.Failed { status: 500, message: "The database failed" } }
         }
-        realm.with_mutex { mut r => r.modules.answers.insert(one.id, done.clone()) }
+        ModuleSaves.answer(one.id, done)
     }
 }
 

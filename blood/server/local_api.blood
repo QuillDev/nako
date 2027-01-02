@@ -292,7 +292,7 @@ priv struct LocalMember { account_id: str, name: str, role: str }
 
 /// Answers the private API's own routes. The caller has shown the main port's token.
 pub fn answer_local(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Alarms, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     match route {
         .LocalPresets => json_reply(saved_picks("presets", "default")?),
@@ -313,6 +313,6 @@ pub fn answer_local(route: Route, req: http.Request, realm: std.sync.Shared<std.
         .LocalAttach => local_attach(session_param(req)?, req, realm)?,
         .LocalDetach => local_detach(session_param(req)?, req, realm)?,
         .LocalMembers => json_reply([LocalMember { account_id: m.account_id.clone(), name: m.name.clone(), role: m.role.clone() } for m in PortalStore.members()? if m.status == "active"]),
-        _ => json_reply(wake_status(realm)?),
+        _ => json_reply(wake_status()?),
     }
 }

@@ -13,9 +13,13 @@ priv const LINGER_NS: u64 = 5_000_000_000
 /// How long it stays after its last turn, so the next server can read how that ended.
 priv const LAST_WORDS_NS: u64 = 3_000_000_000
 
+/// How often background commands are handed over or picked up, and how long one that couldn't be waits.
+priv const JOBS_LOOK_NS: u64 = 1_000_000_000
+priv const JOBS_RETRY_NS: u64 = 60_000_000_000
+
 /// `lease` is the home lock's descriptor, or -1. `hears` says Slack and Discord are this server's. `moved` is when new work began going to
 /// the next server, and `left` when that one could take the lock. Both are 0 before.
-priv struct HandoverDesk { lease: i32 = -1, on: bool = false, look: u64 = 0, named: bool = false, hears: bool = false, moved: u64 = 0, left: u64 = 0, busy_at: u64 = 0 }
+priv struct HandoverDesk { lease: i32 = -1, on: bool = false, look: u64 = 0, named: bool = false, hears: bool = false, moved: u64 = 0, left: u64 = 0, busy_at: u64 = 0, jobs_at: u64 = 0 }
 
 /// How far this server is in taking over from another one, or handing over to the next.
 pub shareable service Handing {
@@ -39,6 +43,8 @@ pub shareable service Handing {
     /// The next server is gone, or this one just took over.
     fn stay();
     fn note_busy(now: u64);
+    /// Background commands are looked at again at `at`.
+    fn set_jobs_look(at: u64);
 }
 
 pub layer Handing.Memory: Handing {
@@ -57,6 +63,7 @@ pub layer Handing.Memory: Handing {
     fn has_moved() -> bool { desk.with { mut d => d.moved > 0 } }
     fn stay() { desk.with { mut d => d.moved = 0; d.left = 0 } }
     fn note_busy(now: u64) { desk.with { mut d => d.busy_at = now } }
+    fn set_jobs_look(at: u64) { desk.with { mut d => d.jobs_at = at } }
 }
 
 /// `next` says another live server asked for the work, `offered` that Slack and Discord are this server's to take, `passes` that no job or
@@ -154,6 +161,12 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
         }
         let action = http.Ticker.on_tick(now_ms)
         let desk = Handing.state()
+        let gives = desk.left > 0
+        if desk.on && now >= desk.jobs_at && (gives || (desk.lease >= 0 && desk.moved == 0)) && !nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) {
+            let fine = try { if gives { hand_job(site.home)? } else { take_jobs(site.home)? } } catch { _ => false }
+            if !fine { std.sys.Stdio.eprintln(if gives { "handover: a background command couldn't move to the next server" } else { "handover: a background command from an earlier server couldn't be picked up" }) }
+            Handing.set_jobs_look(now + (if fine { JOBS_LOOK_NS } else { JOBS_RETRY_NS }))
+        }
         if desk.moved == 0 || now < desk.moved + 1_000_000_000 { return action }
         send_windows_on(realm)
         if desk.left == 0 { return action }

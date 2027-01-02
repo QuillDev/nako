@@ -4,6 +4,7 @@ namespace nako_agent.tools
 pub struct Shell { pub cwd: str, pub env: Vec<str> }
 
 /// A background job. Its output and exit code are files, so any task can read them.
+@derive(std.Json)
 pub struct Job {
     pub id: str,
     pub session: str,
@@ -32,10 +33,10 @@ pub struct Job {
 }
 
 /// This process's variables as KEY=VALUE. Blood can't read them from a parallel task, so they are read once at startup.
-/// The server's own settings, its token among them, stay out: commands get this list.
+/// The server's own settings, its token and its memory limit among them, stay out: commands get this list.
 pub fn host_env() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    for pair in std.sys.Env.vars() { if !pair.0.starts_with("NAKO_BLOOD_") { out.push("${pair.0}=${pair.1}") } }
+    for pair in std.sys.Env.vars() { if !pair.0.starts_with("NAKO_BLOOD_") && pair.0 != "MALLOC_ARENA_MAX" { out.push("${pair.0}=${pair.1}") } }
     out
 }
 
@@ -46,10 +47,11 @@ pub shareable service ToolState {
     fn mark(session: str, path: str, modified: i64);
     fn shell(session: str) -> Option<Shell>;
     fn set_shell(session: str, shell: Shell);
-    fn next_job() -> u64;
     fn put_job(job: Job);
     fn job(id: str) -> Option<Job>;
     fn jobs() -> Vec<Job>;
+    /// Forgets a job that another server looks after now.
+    fn drop_job(id: str);
     fn todos(session: str) -> str;
     fn set_todos(session: str, list: str);
     /// Tools of the shared servers, and of those `own` connected for themselves.
@@ -207,10 +209,10 @@ pub layer ToolState.Memory(move env: Vec<str>): ToolState {
     fn mark(session: str, path: str, modified: i64) { held.with { mut m => m.seen.insert("$session\n$path", modified) } }
     fn shell(session: str) -> Option<Shell> { held.with { mut m => m.shells.lookup(session) } }
     fn set_shell(session: str, shell: Shell) { held.with { mut m => m.shells.insert(session.clone(), shell.clone()) } }
-    fn next_job() -> u64 { held.with { mut m => m.count += 1; m.count } }
     fn put_job(job: Job) { held.with { mut m => store_job(mut m.jobs, job) } }
     fn job(id: str) -> Option<Job> { held.with { mut m => find_job(m.jobs, id) } }
     fn jobs() -> Vec<Job> { held.with { mut m => m.jobs.clone() } }
+    fn drop_job(id: str) { held.with { mut m => m.jobs.retain { j => j.id != id } } }
     fn todos(session: str) -> str {
         let list = ""
         held.with { mut m => list = todo_text(m.todos, session) }

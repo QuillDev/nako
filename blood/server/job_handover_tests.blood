@@ -1,0 +1,30 @@
+namespace nako_server
+
+priv fn sample_job(id: str, session: str) -> nako_agent.tools.Job {
+    nako_agent.tools.Job { id: id.clone(), session: session.clone(), command: "make", cwd: "/", pty: false, pid: 1, dir: "/d", root_home: "/h", started_ns: 5, started_at: 1.5, delivered: 7, notify: true, platform: "portal", chat_id: "c" }
+}
+
+priv fn handed(jobs: Vec<nako_agent.tools.Job>, busy: Vec<nako_gateway.BusyWork>) -> str { std.text.join([j.id.clone() for j in jobs_to_hand(jobs, busy)], " ") }
+
+test "the next server gets the owner's commands from chats that are done here" {
+    let job = nako_gateway.BusyWork { session: "a", status: nako_gateway.JOB_RUNS }
+    let turn = nako_gateway.BusyWork { session: "b", status: "Running" }
+    assert handed([sample_job("one", "a"), sample_job("two", "b")], [job.clone(), turn]) == "one"
+    assert handed([sample_job("one", "a"), sample_job("two", "b")], [job]) == "one two"
+}
+
+test "a teammate's command, and one that is over, stay with the server that started them" {
+    let one = sample_job("one", "a")
+    assert handed([nako_agent.tools.Job { platform: "slack", ..one.clone() }, nako_agent.tools.Job { scope: "teammate", ..one.clone() }], []) == ""
+    assert handed([nako_agent.tools.Job { exit_code: .Some(0), ..one.clone() }, nako_agent.tools.Job { killed: true, ..one }], []) == ""
+}
+
+test "a command reaches the next server with what was already read and what to hide" {
+    let job = nako_agent.tools.Job { secrets: [nako_agent.vault.Secret { name: "LOGIN", value: "made-up" }], ..sample_job("one", "a") }
+    let back = std.json.decode<nako_agent.tools.Job>(std.json.encode(job))?
+    assert back.delivered == 7 && back.notify && back.started_ns == 5 && back.exit_code.is_none() && back.secrets[0].value == "made-up"
+}
+
+test "an update waits once three older servers still finish their work" {
+    assert !too_many_old(2) && too_many_old(3)
+}

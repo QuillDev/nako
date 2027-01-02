@@ -1,6 +1,7 @@
 /// The vault's values, and hiding them in text a chat will see.
 namespace nako_agent.vault
 
+@derive(std.Json)
 pub struct Secret { pub name: str, pub value: str }
 
 priv const VALUES: str = "SELECT name, value FROM secrets"

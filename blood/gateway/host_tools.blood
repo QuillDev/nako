@@ -76,6 +76,9 @@ pub linear struct HostLine { calls: std.sync.Channel<HostCall>, news: std.sync.S
 
 pub fn HostLine.new() -> HostLine { HostLine { calls: std.sync.Channel.unbounded(), news: std.sync.Shared.new_mutex(HostNews {}) } }
 
+/// The status of a chat that only has a background command left.
+pub const JOB_RUNS: str = "Background command"
+
 /// What Slack and Discord chats run, and the scheduled jobs.
 pub fn busy_elsewhere(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> Vec<BusyWork> {
     news.with_mutex { mut n =>

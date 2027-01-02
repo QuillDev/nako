@@ -404,7 +404,7 @@ pub fn stop_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>) {
 }
 
 pub fn run_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
 {
     defer {
         realm.with_mutex { mut r => r.live_voice.worker_on = false }
@@ -452,7 +452,7 @@ priv fn hear_live_voice_tts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut c
 }
 
 priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, nako_agent.tools.ToolState }
 {
     let (gen, live) = realm.with_mutex { mut r => (r.live_voice.generation, r.live_voice.tts.clone()) }
     let conn: Vec<nako_tls.Link> = Vec.new_linear()
@@ -472,7 +472,7 @@ priv fn carry_live_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
             if good { r.live_voice.state.voice.live_from = 0 } else { r.live_voice.state.voice.lost_live([], std.sys.Clock.now() + LIVE_RETRY_NS) }
         }
     }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         let work: Option<(u64, Vec<VoiceLine>, Option<HeardClip>, Option<(u64, HeardClip)>)> = realm.with_mutex { mut r =>
             if !r.live_voice.state.active || r.live_voice.generation != gen { return .None }
             let now_round = r.live_voice.state.voice.round

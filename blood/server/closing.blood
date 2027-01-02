@@ -1,0 +1,14 @@
+/// Whether this server is shutting down. Long work looks here between steps.
+namespace nako_server
+
+pub shareable service Closing {
+    fn begin();
+    fn has_begun() -> bool;
+}
+
+pub layer Closing.Memory: Closing {
+    let begun: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn begin() { begun.with { mut b => b = true } }
+    fn has_begun() -> bool { begun.with { mut b => b } }
+}

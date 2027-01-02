@@ -56,10 +56,10 @@ pub fn pushes_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { real
 
 /// Sends what waits on the thread `may_send_pushes` took. Nothing is tried twice.
 pub fn send_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.alarm.web.running = false } }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         let due = realm.with_mutex { mut r => std.mem.replace(mut r.alarm.web.due, []) }
         if due.len() == 0 { return }
         let .Some(key) = read_push_key(site) else { std.sys.Stdio.eprintln("portal: alerts weren't sent, because the push key can't be read"); return }
@@ -70,7 +70,7 @@ pub fn send_pushes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
             let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             defer Vec.drain_with(move crew, { move w => w.join_ok() })
             for i in 0..aside { crew.push_linear(fork { push_aside(realm, site, key, due[i]) }) }
-            for i in aside..due.len() { if !is_closing(realm) { push_one(realm, site, key, due[i]) } }
+            for i in aside..due.len() { if !Closing.has_begun() { push_one(realm, site, key, due[i]) } }
         }
     }
 }

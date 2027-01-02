@@ -42,10 +42,10 @@ priv enum ReviewAnswer {
 
 pub service ReviewDesk { fn ask(ask: ReviewAsk) -> ReviewAnswer fails { ReviewFault }; }
 
-pub layer ReviewDesk.Remote(realm: std.sync.Shared<std.sync.Mutex<Realm>>): ReviewDesk needs { std.sys.Clock } {
+pub layer ReviewDesk.Remote(realm: std.sync.Shared<std.sync.Mutex<Realm>>): ReviewDesk needs { Closing, std.sys.Clock } {
     fn ask(ask: ReviewAsk) -> ReviewAnswer fails { ReviewFault } {
         let id = realm.with_mutex { mut r => r.review.count += 1; r.review.asks.push((r.review.count, ask.clone())); r.review.count }
-        while !is_closing(realm) {
+        while !Closing.has_begun() {
             if realm.with_mutex({ mut r => r.review.answers.remove(id) }) is .Some(told) {
                 if told is .No { why } { fail ReviewFault { why: why.clone() } }
                 return told

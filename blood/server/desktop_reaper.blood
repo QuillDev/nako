@@ -52,7 +52,7 @@ priv fn schedule_pass(mut due: u64, now: u64, background: bool, extension: bool,
 
 /// One pass on the thread `may_run_reaper` took.
 pub fn run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.reaping = false } }
     if module_config(site, "desktops") is .Some(config) { reap_desktops(config, site, nako_agent.db.now(), realm) }
@@ -60,12 +60,12 @@ pub fn run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
 
 /// One pass over every desktop, at `now` in Unix seconds.
 pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     let r = desktop_root(config, site, nako_agent.tools.ToolState.env())
     let idle = idle_seconds(config)
     for d in list_desktops(r) {
-        if is_closing(realm) { return }
+        if Closing.has_begun() { return }
         if !may_reap(d) { continue }
         let chat = look_up_owner(site, d.owner) ?? return
         if chat is .Unknown { continue }
@@ -74,7 +74,7 @@ pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sy
         if claim_chrome(realm, key, REAPING) != "" { continue }
         let (done, why) = try {
             match chat {
-                .Finished => (if purge_finished(r, d, site, realm)? { "deleted ${d.name}, because its chat is finished" } else { "" }, ""),
+                .Finished => (if purge_finished(r, d, site)? { "deleted ${d.name}, because its chat is finished" } else { "" }, ""),
                 .Open { active } => (if idle > 0.0 && now - std.num.max(active, last_use(r, d.name)) >= idle && stop_idle(r, d, realm)? { "stopped ${d.name}, because nobody used it" } else { "" }, ""),
                 .Unknown => ("", ""),
             }
@@ -89,22 +89,22 @@ pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sy
 }
 
 priv fn stop_idle(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
 {
     if desktop_status(r, d, realm)?.state == "stopped" { return false }
-    stop_desktop(r, d.name, realm)?
+    stop_desktop(r, d.name)?
     true
 }
 
 /// Deletes a desktop, unless it or its chat changed since `seen`. Both are read again under the lock that opening and deleting desktops take.
-pub fn purge_finished(r: DesktopRoot, seen: HostedDesktop, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
+pub fn purge_finished(r: DesktopRoot, seen: HostedDesktop, site: Site) -> bool
+    needs { Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
 {
     let lock = lock_slots(r)?
     defer { let _ = (try std.sys.Fs.remove(lock)).ok() }
     let d = read_desktop(r, seen.name) ?? return false
     if !still_finished(seen, d, { => look_up_owner(site, d.owner) }) { return false }
-    remove_desktop(r, d, realm)?
+    remove_desktop(r, d)?
     true
 }
 

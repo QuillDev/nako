@@ -125,13 +125,13 @@ pub service DriveDesk {
     fn ask(ask: DriveAsk) -> DriveAnswer fails { Refused };
 }
 
-pub layer DriveDesk.Remote(realm: std.sync.Shared<std.sync.Mutex<Realm>>): DriveDesk needs { std.sys.Clock } {
+pub layer DriveDesk.Remote(realm: std.sync.Shared<std.sync.Mutex<Realm>>): DriveDesk needs { Closing, std.sys.Clock } {
     fn ask(ask: DriveAsk) -> DriveAnswer fails { Refused } { wait_for_desk(realm, ask)? }
 }
 
-priv fn wait_for_desk(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DriveAsk) -> DriveAnswer needs { std.sys.Clock } fails { Refused } {
+priv fn wait_for_desk(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: DriveAsk) -> DriveAnswer needs { Closing, std.sys.Clock } fails { Refused } {
     let id = realm.with_mutex { mut r => r.watch.count += 1; r.watch.asks.push((r.watch.count, ask.clone())); r.watch.count }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         if realm.with_mutex({ mut r => r.watch.answers.remove(id) }) is .Some(told) {
             if told is .No { status, why } { fail Refused { status, message: why.clone() } }
             return told

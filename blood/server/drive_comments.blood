@@ -137,11 +137,11 @@ priv fn free_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str) { re
 
 /// Reads one file's comments and passes on what is new.
 priv fn check_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, file: CommentFile, name: str)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let key = "file:${file.id}"
     while !claim_drive(realm, key) {
-        if is_closing(realm) { fail GoogleFault { why: "Nako is stopping" } }
+        if Closing.has_begun() { fail GoogleFault { why: "Nako is stopping" } }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     defer free_drive(realm, key)
@@ -214,8 +214,8 @@ priv fn give_up_reply(f: GoogleFault, what: str) needs { std.sys.Stdio } fails {
 }
 
 /// Posts what finished turns answered, then says which new requests are being looked at.
-priv fn post_answers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str) needs { GoogleWeb, DriveDesk, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
-    while !is_closing(realm) {
+priv fn post_answers(name: str) needs { Closing, GoogleWeb, DriveDesk, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
+    while !Closing.has_begun() {
         let .Answer { id, value, ack, held } = desk_ask(.Answer)? else { break }
         let file = nako_gateway.json_text(value, "file") ?? ""
         let comment = nako_gateway.json_text(value, "comment") ?? ""
@@ -229,7 +229,7 @@ priv fn post_answers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str) n
         } catch { GoogleFault { status, why, body } => give_up_reply(GoogleFault { status, why, body }, "an answer couldn't be posted")? }
         let _ = desk_ask(.Answered { id, item: nako_gateway.json_text(value, "item") ?? "" })?
     }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         let .Ack { ack, remove, held } = desk_ask(.Ack)? else { return }
         let reply: Option<str> = .None
         try {
@@ -405,16 +405,16 @@ priv fn deliver_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, door: nako_
 }
 
 priv fn deliver_waiting(realm: std.sync.Shared<std.sync.Mutex<Realm>>, door: nako_gateway.PortalDoor)
-    needs { DriveDesk, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { GoogleFault }
+    needs { Closing, DriveDesk, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { GoogleFault }
 {
-    if desk_ask(.Waiting)? is .Ids { ids } { for id in ids { if is_closing(realm) { return }; deliver_drive(realm, door, id)? } }
+    if desk_ask(.Waiting)? is .Ids { ids } { for id in ids { if Closing.has_begun() { return }; deliver_drive(realm, door, id)? } }
 }
 
 priv fn now_checked(files: Vec<str>, error: Option<str>) needs { DriveDesk } fails { GoogleFault } { let _ = desk_ask(.Checked { files: files.clone(), error: match error { .Some(e) => .Some(nako_agent.text.head(e, 500)), .None => .None } })? }
 
 /// Checks a file with a chosen chat, and notes how it went for the list in Settings.
 priv fn check_watched(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, file: CommentFile, name: str) -> Option<GoogleFault>
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     try { check_comments(realm, site, door, file, name)? } catch {
         GoogleFault { status, why, body } => {
@@ -429,7 +429,7 @@ priv fn check_watched(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
 
 /// Checks a file Drive reported, unless it is a folder or in the trash.
 priv fn check_reported(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, meta: std.json.Value, since: f64, name: str)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let id = item_id(meta)
     let mime = nako_gateway.json_text(meta, "mimeType") ?? ""
@@ -447,7 +447,7 @@ priv fn watched_since() -> (Vec<CommentFile>, f64) needs { DriveDesk } fails { G
 
 /// Checks the one file an event named. A file this account can't open any more is no failure.
 priv fn check_named(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, id: str, name: str)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let (files, since) = watched_since()?
     if files.find({ f => f.id == id }) is .Some(file) {
@@ -459,7 +459,7 @@ priv fn check_named(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, d
 
 /// One feed of changes. Its place is saved only once every file on a page was checked, so none is missed. `seed` only saves where to start.
 priv fn poll_feed(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, drive: str, seed: bool, user_only: bool, name: str, mut listener: DriveListener)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let key = "changes:$drive"
     let token = kept_text(key)?
@@ -469,7 +469,7 @@ priv fn poll_feed(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, doo
     }
     if seed { return }
     let (files, since) = watched_since()?
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         let page = list_changes("", token, drive)?
         let failed: Option<GoogleFault> = .None
         for change in json_items(nako_gateway.json_get(page, "changes")) {
@@ -493,7 +493,7 @@ priv fn poll_feed(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, doo
 
 /// Changes missed by the account's own feed can appear only in a shared drive's.
 priv fn poll_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, seed: bool, user_only: bool, name: str, mut listener: DriveListener)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     if user_only { return poll_feed(realm, site, door, "", seed, true, name, mut listener)? }
     let last: Option<GoogleFault> = .None
@@ -508,12 +508,12 @@ priv fn poll_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, do
 
 /// The backup check: every file with a chosen chat, then whatever changed anywhere in Drive.
 priv fn check_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, user_only: bool, name: str, mut listener: DriveListener)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let (files, _) = watched_since()?
     let problem = try { if GoogleWeb.is_signed_in()? { "" } else { "No Google sign-in for Drive" } } catch { Refused { message, .. } => message }
     if problem != "" { return now_checked([f.id.clone() for f in files], .Some(problem))? }
-    if !user_only { for f in files { if is_closing(realm) { return }; let _ = check_watched(realm, site, door, f, name)? } }
+    if !user_only { for f in files { if Closing.has_begun() { return }; let _ = check_watched(realm, site, door, f, name)? } }
     poll_drive(realm, site, door, false, user_only, name, mut listener)?
 }
 
@@ -579,7 +579,7 @@ pub fn comments_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { re
 
 /// Does what is due, on the thread `plan_comments` took.
 pub fn run_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor)
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     let c: CommentRun = realm.with_mutex { mut r => r.watch.run.clone() }
     if c.wanted is .Some(s) { provide { GoogleWeb.Https(site), DriveDesk.Remote(realm), nako_gateway.ReplyModel.Live } { pass_comments(realm, site, door, s, mut c) } }
@@ -592,7 +592,7 @@ pub fn run_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, d
 }
 
 priv fn pass_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, s: CommentSettings, mut c: CommentRun)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let now = std.sys.Clock.now()
     if !c.began {
@@ -614,7 +614,7 @@ priv fn pass_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
         say_drive("reading events", done)
     }
     if realm.with_mutex({ mut r => std.mem.replace(mut r.watch.replies_due, false) }) {
-        let done = try post_answers(realm, s.name)
+        let done = try post_answers(s.name)
         c.replies = std.sys.Clock.now() + (if done.is_ok() { 0 } else { 30 * SECOND })
         say_drive("posting an answer", done)
     }

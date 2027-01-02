@@ -111,7 +111,7 @@ priv fn read_whole<T: std.Json>(req: http.Request) -> T fails { Refused } {
 
 /// Everyone reaches only their own computers. Another account's reads as missing.
 pub fn answer_machines(route: Route, req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+    needs { Closing, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     let account = by.account.account_id.clone()
     match route {
@@ -261,7 +261,7 @@ priv fn MachineDesk.exchange(mut d: MachineDesk, id: str, result: Option<ActionR
 }
 
 priv fn poll_computer(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+    needs { Closing, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     need_app(req, site)?
     need_login(by)?
@@ -280,11 +280,12 @@ priv fn poll_computer(req: http.Request, by: Caller, realm: std.sync.Shared<std.
     let offer: Option<Grant> = match ask.grant { .Some(nonce) => .Some(Grant { nonce: nonce.clone(), terminal: ask.terminal }), .None => .None }
     let challenge = ask.challenge.clone() ?? ""
     let offered = ask.grant.clone() ?? ""
+    let over = Closing.has_begun()
     let (sharing, due) = realm.with_mutex { mut r =>
         // A result only counts from the computer being watched.
         let has_result = ask.result.is_some() && r.machines.viewers.any({ v => v.machine == id && v.publisher == by.login && v.grant == offered })
         if !has_result { ask.result = .None }
-        let sharing = r.machines.hear(account, id, by.login, challenge, offer, ask.terminal, has_result, next, now) && !r.speech.closing
+        let sharing = r.machines.hear(account, id, by.login, challenge, offer, ask.terminal, has_result, next, now) && !over
         (sharing, if sharing { r.machines.due(id) } else { "" })
     }
     // Asked again for every action, right before it leaves and when its result comes in.

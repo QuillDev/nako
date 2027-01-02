@@ -48,7 +48,7 @@ priv fn asks_in(answer: PeerAnswer) -> Option<Vec<PeerAskRow>> {
 
 /// Makes the calls the database thread plans, until the server stops. It also starts web pushes, provider sign-ins, Dive calls, checks of Drive comments and pull requests, document syncs, the owner's own modules and passes over idle desktops, on spare threads
 /// that are taken only while one runs, and writes the logs of Dive calls.
-pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
+pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
     let logs: Vec<(str, DiveLog)> = []
     let reap_at = std.sys.Clock.now() + REAP_NS
     let docs = DocTimer {}
@@ -66,42 +66,40 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
         defer Vec.drain_with(move alerts, { move w => w.join_ok() })
         let reviews: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move reviews, { move w => w.join_ok() })
-        while !is_closing(realm) {
-            // Share a fork site to stay within Blood's capture limit, as for comments below.
-            for signing_in in [true, false] {
-                let count = if signing_in { if may_run_signins(realm) { 1 } else { 0 } } else { plan_own(realm, site) }
-                for _ in 0..count { crew.push_linear(fork { if signing_in { run_signins(realm) } else { run_own(realm, site) } }) }
-            }
+        while !Closing.has_begun() {
+            let due: Vec<Errand> = []
+            if may_run_signins(realm) { due.push(.SignIns) }
+            for _ in 0..plan_own(realm, site) { due.push(.Own) }
             carry_posts(realm, calls, mut going)
-            // Keep one fork site for both kinds of voice call, as for comments below.
-            loop {
-                let dive = may_run_dive(realm)
-                if !dive && !may_run_live_voice(realm) { break }
-                crew.push_linear(fork { if dive { run_dive(realm, site) } else { run_live_voice(realm, site) } })
-                if !dive { break }
-            }
+            while may_run_dive(realm) { due.push(.Dive) }
+            if may_run_live_voice(realm) { due.push(.LiveVoice) }
             // These start all day, so finished ones are let go here.
             if checks.len() > 0 && comments_rest(realm) { while (try checks.pop_linear()).ok() is .Some(w) { w.join_ok() } }
             if alerts.len() > 0 && pushes_rest(realm) { while (try alerts.pop_linear()).ok() is .Some(w) { w.join_ok() } }
-            if may_send_pushes(realm) { alerts.push_linear(fork { send_pushes(realm, site) }) }
+            if may_send_pushes(realm) { due.push(.Pushes) }
             if reviews.len() > 0 && reviews_rest(realm) { while (try reviews.pop_linear()).ok() is .Some(w) { w.join_ok() } }
-            if plan_reviews(realm, site) { reviews.push_linear(fork { run_reviews(realm, site) }) }
+            if plan_reviews(realm, site) { due.push(.Reviews) }
             let (pass, hear) = plan_comments(realm, site)
-            // One fork site keeps the shared TLS and task captures within Blood's limit.
-            for (start, listen) in [(pass, false), (hear, true)] {
-                if start {
-                    checks.push_linear(fork { if listen { hear_comments(realm, site, door) } else { run_comments(realm, site, door) } })
-                }
-            }
+            if pass { due.push(.Comments) }
+            if hear { due.push(.HearComments) }
             if syncs.len() > 0 && !realm.with_mutex({ mut r => r.nakopass.syncing }) { while (try syncs.pop_linear()).ok() is .Some(w) { w.join_ok() } }
-            // Both write one store, so they take turns. As above, share one fork site.
-            for from_erp in [false, true] {
-                let due = if from_erp { erp.is_due(realm, site) } else { docs.is_due(realm, site) }
-                if due {
-                    syncs.push_linear(fork { if from_erp { run_erp_documents(realm, site, calls, hub) } else { run_documents(realm, site, calls) } })
+            // Both write one store, so they take turns.
+            if docs.is_due(realm, site) { due.push(.Documents) }
+            if erp.is_due(realm, site) { due.push(.ErpDocuments) }
+            if may_run_reaper(realm, site, mut reap_at) { due.push(.Reaper) }
+            // One fork for them all: Blood 0.0.30 still refuses several in a function once each needs many services.
+            for e in due {
+                // A task can only keep a plain number past this round.
+                let at = ERRANDS.find_index({ x => x == e }) ?? continue
+                let started = fork { run_errand(ERRANDS[at], realm, site, door, calls, hub) }
+                match e {
+                    .Comments | .HearComments => checks.push_linear(move started),
+                    .Pushes => alerts.push_linear(move started),
+                    .Reviews => reviews.push_linear(move started),
+                    .Documents | .ErpDocuments => syncs.push_linear(move started),
+                    .SignIns | .Own | .Dive | .LiveVoice | .Reaper => crew.push_linear(move started),
                 }
             }
-            if may_run_reaper(realm, site, mut reap_at) { crew.push_linear(fork { run_reaper(realm, site) }) }
             write_dive_notes(realm, site.home, mut logs)
             ask_servers(realm, shared)
         }
@@ -109,6 +107,30 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
         stop_live_voice(realm)
     }
     write_dive_notes(realm, site.home, mut logs)
+}
+
+/// Work `keep_asks` starts beside itself.
+@derive(Copy, Eq)
+priv enum Errand { SignIns, Own, Dive, LiveVoice, Pushes, Reviews, Comments, HearComments, Documents, ErpDocuments, Reaper }
+
+priv const ERRANDS: [Errand; 11] = [.SignIns, .Own, .Dive, .LiveVoice, .Pushes, .Reviews, .Comments, .HearComments, .Documents, .ErpDocuments, .Reaper]
+
+priv fn run_errand(errand: Errand, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
+    needs { Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    match errand {
+        .SignIns => run_signins(realm),
+        .Own => run_own(realm, site),
+        .Dive => run_dive(realm, site),
+        .LiveVoice => run_live_voice(realm, site),
+        .Pushes => send_pushes(realm, site),
+        .Reviews => run_reviews(realm, site),
+        .Comments => run_comments(realm, site, door),
+        .HearComments => hear_comments(realm, site, door),
+        .Documents => run_documents(realm, site, calls),
+        .ErpDocuments => run_erp_documents(realm, site, calls, hub),
+        .Reaper => run_reaper(realm, site),
+    }
 }
 
 /// Asks the servers that are due, or rests a moment.

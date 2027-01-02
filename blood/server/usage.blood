@@ -148,9 +148,9 @@ priv fn read_sections(t: UsageTicket, wanted: str, realm: std.sync.Shared<std.sy
 }
 
 /// Refuses when a member's sign-ins are no longer the ones just read.
-priv fn need_same_logins(t: UsageTicket, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+priv fn need_same_logins(t: UsageTicket, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Closing, std.sys.Fs, std.sys.Clock } fails { Refused } {
     realm.with_mutex { mut r => r.usage.checks.push(AccountCheck { id: request, account: t.account.clone(), home: t.home.clone() }) }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         if realm.with_mutex({ mut r => r.usage.answers.remove(request) }) is .Some(why) {
             if why == "" && (nako_agent.model.member_revision(t.home) ?? "") != t.revision { why = NOT_CHANGED.clone() }
             if why != "" { fail refuse(why) }
@@ -219,7 +219,7 @@ priv fn reset_once(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.syn
 
 /// Runs on a worker, since it waits for providers and their programs.
 pub fn answer_usage(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
+    needs { Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
 {
     let ticket = realm.with_mutex({ mut r => r.usage.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let call = std.tasks.CancelSource.new()

@@ -92,16 +92,16 @@ priv fn can_share(state: SeatPrivacy, generation: str) -> bool {
     !state.shared && !state.blocked && state.generation == generation
 }
 
-priv fn share_again(r: DesktopRoot, d: HostedDesktop, generation: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+priv fn share_again(r: DesktopRoot, d: HostedDesktop, generation: str) needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
     let state = seat_privacy(r, d)? ?? fail refuse(PRIVACY_LOST)
     if !can_share(state, generation) { fail refuse(PRIVACY_LOST) }
-    resume_sharing(r, d, realm)?
+    resume_sharing(r, d)?
 }
 
 /// Runs `work` while the desktop is private, then shares it again, also when the turn was stopped. The caller has checked who asks.
 /// A Dive call there goes on afterwards, and `told` puts the result into words for it.
 pub fn with_private_desktop<R>(r: DesktopRoot, d: HostedDesktop, turn: str, label: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, told: |R| -> str, work: |mut PrivateHold| -> R) -> PrivateEnd<R>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     if d.instance == "" || !is_private_seat(d) || !private_host(r) { return PrivateEnd { result: .None, problem: NO_HOLD.clone() } }
     // Held to the end, so no tool of either server gets in, nor stops or starts the desktop.
@@ -117,7 +117,7 @@ pub fn with_private_desktop<R>(r: DesktopRoot, d: HostedDesktop, turn: str, labe
         let generation = h.generation.clone()
         name_pause(realm, r, d, label)
         if h.is_good() { result = .Some(run_watched(realm, r, d, generation, turn, mut h, work)) }
-        if end_private(move h) { share_again(r, d, generation, realm)?; shared = true }
+        if end_private(move h) { share_again(r, d, generation)?; shared = true }
     } catch { _ => {} }
     if shared { resume_viewers(realm, r, d) } else { end_paused(realm, r, d) }
     let notice = match result { .Some(got) => told(got), .None => NAKO_DONE.clone() }

@@ -14,7 +14,41 @@ priv const HOLDS_HOME: str = "This server does the background work for this home
 priv const NO_RELEASE: str = "this portal doesn't run from an installed release"
 
 /// `notes` are the changes between two versions, by both. `target` is the version an update is on its way to, or "".
-pub struct ReleaseBoard { priv busy: bool = false, priv target: str = "", priv started: u64 = 0, priv error: str = "", priv latest: str = "", priv checked: Option<u64> = .None, priv notes: Map<(str, str), Vec<str>> = Map.new() }
+priv struct ReleaseBoard { priv busy: bool = false, priv target: str = "", priv started: u64 = 0, priv error: str = "", priv latest: str = "", priv checked: Option<u64> = .None, priv notes: Map<(str, str), Vec<str>> = Map.new() }
+
+/// What is known about the newest release, and the update under way.
+pub shareable service Releases {
+    /// Takes the turn to look or update. False while someone else has it, which `free` gives back.
+    fn claim() -> bool;
+    fn free();
+    fn notes(installed: str, latest: str) -> Option<Vec<str>>;
+    fn keep_notes(installed: str, latest: str, notes: Vec<str>);
+    fn saw_latest(version: str, at: u64);
+    fn now() -> ReleaseNow;
+    /// An update started at `at`, to the newest version known.
+    fn start(at: u64);
+    fn finish(installed: str);
+}
+
+pub struct ReleaseNow { latest: str, target: str, error: str, started: u64, checked: Option<u64> }
+
+pub layer Releases.Memory: Releases {
+    let board: std.sync.Mutex<ReleaseBoard> = std.sync.Mutex.new(ReleaseBoard {})
+
+    fn claim() -> bool { board.with { mut b => let free = !b.busy; b.busy = true; free } }
+    fn free() { board.with { mut b => b.busy = false } }
+    fn notes(installed: str, latest: str) -> Option<Vec<str>> { board.with { mut b => b.notes.lookup((installed.clone(), latest.clone())) } }
+    fn keep_notes(installed: str, latest: str, notes: Vec<str>) { board.with { mut b => b.notes.insert((installed.clone(), latest.clone()), notes.clone()) } }
+    fn saw_latest(version: str, at: u64) { board.with { mut b => b.latest = version.clone(); b.checked = .Some(at) } }
+    fn now() -> ReleaseNow { board.with { mut b => ReleaseNow { latest: b.latest.clone(), target: b.target.clone(), error: b.error.clone(), started: b.started, checked: b.checked } } }
+    fn start(at: u64) { board.with { mut b => b.target = b.latest.clone(); b.started = at; b.error = "" } }
+    fn finish(installed: str) {
+        board.with { mut b =>
+            if installed != b.target { b.error = "The update to ${b.target} didn't finish. Still on ${if installed == "" { "unknown" } else { installed }}." }
+            b.target = ""
+        }
+    }
+}
 
 @derive(std.Json)
 priv struct ReleaseState { installed: Option<str>, latest: Option<str>, available: bool, updating: bool, error: Option<str>, changes: Option<Vec<str>>, apps: Vec<str> }
@@ -61,11 +95,10 @@ priv fn release_ref(version: str) -> str {
 }
 
 /// What changed, newest first. None when GitHub can't be asked.
-priv fn release_changes(root: str, installed: str, latest: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> Option<Vec<str>>
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+priv fn release_changes(root: str, installed: str, latest: str, site: Site) -> Option<Vec<str>>
+    needs { Releases, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
-    let key = (installed.clone(), latest.clone())
-    if realm.with_mutex({ mut r => r.release.notes.lookup(key) }) is .Some(known) { return .Some(known.clone()) }
+    if Releases.notes(installed, latest) is .Some(known) { return .Some(known.clone()) }
     let repo = ""
     for line in (std.sys.Fs.read_text("$root/current/scripts/install.sh") ?? "").split("\n") {
         if repo != "" || !line.starts_with("repo=https://github.com/") { continue }
@@ -83,98 +116,90 @@ priv fn release_changes(root: str, installed: str, latest: str, realm: std.sync.
         let title = (nako_gateway.json_text(nako_gateway.json_get(commits.at(commits.len() - 1 - i) ?? std.json.Value.Null, "commit"), "message") ?? "").split("\n")[0].clone()
         if title != "" && !title.starts_with("Merge ") { out.push(title) }
     }
-    realm.with_mutex { mut r => r.release.notes.insert(key, out.clone()) }
+    Releases.keep_notes(installed, latest, out)
     .Some(out)
 }
 
 /// Asks the install's script for the newest version.
-priv fn check_release(root: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
-    let ran = (try run_program(["bash", "$root/current/scripts/install.sh", "--check"], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576, realm)).ok()
+priv fn check_release(root: str) needs { Closing, Releases, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    let ran = (try run_program(["bash", "$root/current/scripts/install.sh", "--check"], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576)).ok()
     let found = ""
     if ran is .Some(r) && r.code == "0" { let lines = nako_agent.text.trim(std.text.from_utf8_lossy(r.out)).split("\n"); found = nako_agent.text.trim(lines[lines.len() - 1]) }
     let now = std.sys.Clock.now()
-    realm.with_mutex { mut r => r.release.latest = found.clone(); r.release.checked = .Some(now) }
+    Releases.saw_latest(found, now)
 }
 
-priv fn is_updating(root: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
-    let ran = (try run_program(["systemctl", "--user", "is-active", update_unit(root)], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576, realm)).ok() ?? return false
+priv fn is_updating(root: str) -> bool needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    let ran = (try run_program(["systemctl", "--user", "is-active", update_unit(root)], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576)).ok() ?? return false
     let said = nako_agent.text.trim(std.text.from_utf8_lossy(ran.out))
     said == "activating" || said == "active" || said == "reloading"
 }
 
 /// One request at a time asks or starts, so two presses start one update.
-priv fn claim_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Clock } fails { Refused } {
-    while !is_closing(realm) {
-        if realm.with_mutex({ mut r => let free = !r.release.busy; r.release.busy = true; free }) { return }
+priv fn claim_release() needs { Releases, Closing, std.sys.Clock } fails { Refused } {
+    while !Closing.has_begun() {
+        if Releases.claim() { return }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     fail offline()
 }
 
-priv fn free_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>) { realm.with_mutex { mut r => r.release.busy = false } }
-
-priv fn release_state(root: str, updating: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> ReleaseState
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+priv fn release_state(root: str, updating: bool, site: Site) -> ReleaseState
+    needs { Releases, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     // The proxy switches a little before the installer moves current. Report the build answering this request.
     let installed = if is_own_release(root) { own_build().version } else { installed_release(root) }
     let apps = if is_own_release(root) { beside_program("apps").lines() } else { [] }
-    let (latest, target, error) = realm.with_mutex { mut r => (r.release.latest.clone(), r.release.target.clone(), r.release.error.clone()) }
+    let ReleaseNow { latest, target, error, .. } = Releases.now()
     let available = latest != "" && latest != installed
     ReleaseState {
         installed: some_text(.Some(installed.clone())), latest: some_text(.Some(if updating { target } else { latest.clone() })), available, updating, apps, error: some_text(.Some(error)),
-        changes: if available && !updating { release_changes(root, installed, latest, realm, site) } else { .None },
+        changes: if available && !updating { release_changes(root, installed, latest, site) } else { .None },
     }
 }
 
 /// What is installed, newest and under way. The caller has claimed the board.
-priv fn look_at_release(root: str, fresh: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> ReleaseState
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+priv fn look_at_release(root: str, fresh: bool, site: Site) -> ReleaseState
+    needs { Closing, Releases, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    let (target, started, checked) = realm.with_mutex { mut r => (r.release.target.clone(), r.release.started, r.release.checked) }
+    let ReleaseNow { target, started, checked, .. } = Releases.now()
     // The unit takes a moment to show that it runs.
-    if target != "" && (std.sys.Clock.now() - started < START_GRACE_NS || is_updating(root, realm)) { return release_state(root, true, realm, site) }
+    if target != "" && (std.sys.Clock.now() - started < START_GRACE_NS || is_updating(root)) { return release_state(root, true, site) }
     let due = match checked { .Some(at) => std.sys.Clock.now() - at >= RELEASE_FRESH_NS, .None => true }
-    if due || fresh { check_release(root, realm) }
-    if target != "" {
-        let installed = installed_release(root)
-        realm.with_mutex { mut r =>
-            if installed != target { r.release.error = "The update to $target didn't finish. Still on ${if installed == "" { "unknown" } else { installed }}." }
-            r.release.target = ""
-        }
-    }
-    release_state(root, false, realm, site)
+    if due || fresh { check_release(root) }
+    if target != "" { Releases.finish(installed_release(root)) }
+    release_state(root, false, site)
 }
 
 /// Runs on a worker, since the script asks GitHub.
-pub fn answer_release(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+pub fn answer_release(req: http.Request, site: Site) -> http.Response
+    needs { Closing, Releases, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let root = release_root(site)
     if installed_release(root) == "" { fail Refused { status: 404, message: NO_RELEASE } }
-    claim_release(realm)?
-    defer free_release(realm)
-    json_reply(look_at_release(root, query_value(req, "check") == .Some("1"), realm, site))
+    claim_release()?
+    defer Releases.free()
+    json_reply(look_at_release(root, query_value(req, "check") == .Some("1"), site))
 }
 
 /// Starts the update of the releases this server runs from, or else of the installed TypeScript Nako. Nothing in the request matters.
-pub fn start_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+pub fn start_release(site: Site) -> http.Response
+    needs { Closing, Releases, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let root = release_root(site)
     if installed_release(root) == "" { fail Refused { status: 409, message: "This portal doesn't run from an installed release" } }
     if site.background && !is_own_release(root) { fail Refused { status: 409, message: HOLDS_HOME } }
-    claim_release(realm)?
-    defer free_release(realm)
-    let now = look_at_release(root, true, realm, site)
+    claim_release()?
+    defer Releases.free()
+    let now = look_at_release(root, true, site)
     if now.latest.is_none() { fail Refused { status: 503, message: "Couldn't check for updates" } }
     if now.updating || !now.available { return json_reply(now) }
     let why = try {
-        let ran = run_program(["systemctl", "--user", "start", "--no-block", update_unit(root)], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576, realm)?
+        let ran = run_program(["systemctl", "--user", "start", "--no-block", update_unit(root)], nako_agent.tools.ToolState.env(), "", RELEASE_SECONDS, 1_048_576)?
         if ran.code == "0" { "" } else { let said = nako_agent.text.trim(std.text.from_utf8_lossy(ran.out)); if said == "" { FAILED_START.clone() } else { "$FAILED_START: $said" } }
     } catch { BadCommand { why } => "$FAILED_START: $why", std.sys.IoError { kind, .. } => "$FAILED_START: ${kind.message()}" }
     if why != "" { fail Refused { status: 409, message: why } }
     let at = std.sys.Clock.now()
-    realm.with_mutex { mut r => r.release.target = r.release.latest.clone(); r.release.started = at; r.release.error = "" }
-    json_reply(release_state(root, true, realm, site))
+    Releases.start(at)
+    json_reply(release_state(root, true, site))
 }

@@ -24,19 +24,19 @@ priv fn extract_folder(env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random 
 }
 
 /// Each page with text and its number. A PDF nothing can read answers one page that says so.
-pub fn DocStore.pdf_pages(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, pdf: Vec<u8>) -> Vec<(i64, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+pub fn DocStore.pdf_pages(s: DocStore, pdf: Vec<u8>) -> Vec<(i64, str)> needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     if pdf.len() == 0 { return [] }
     let folder = extract_folder(s.env)?
     defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
     std.sys.Fs.write("$folder/input.pdf", pdf)?
     let out: Vec<(i64, str)> = []
-    let ran: Option<Ran> = try run_program(["pdftotext", "$folder/input.pdf", "-"], s.env, "", 60, FILE_BYTES, realm)
+    let ran: Option<Ran> = try run_program(["pdftotext", "$folder/input.pdf", "-"], s.env, "", 60, FILE_BYTES)
     if ran is .Some(r) { if r.code == "0" {
         let n: i64 = 0
         for page in std.text.from_utf8_lossy(r.out).split("\u{c}") { n += 1; let text = nako_agent.text.trim(page); if text != "" { out.push((n, text)) } }
     } }
     if out.len() > 0 { return out }
-    let drawn: Option<Ran> = try run_program(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=txtwrite", "-sOutputFile=$folder/p%04d.txt", "$folder/input.pdf"], s.env, "", 60, 1_048_576, realm)
+    let drawn: Option<Ran> = try run_program(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=txtwrite", "-sOutputFile=$folder/p%04d.txt", "$folder/input.pdf"], s.env, "", 60, 1_048_576)
     if drawn is .Some(r) { if r.code == "0" {
         for (n, name) in numbered_files(folder, "p", ".txt")? { let text = nako_agent.text.trim(std.text.from_utf8_lossy(std.sys.Fs.read("$folder/$name")?)); if text != "" { out.push((n, text)) } }
     } }
@@ -59,11 +59,11 @@ priv fn numbered_files(folder: str, start: str, end: str) -> Vec<(i64, str)> nee
 }
 
 /// A picture of every page, by Ghostscript.
-pub fn DocStore.pdf_pictures(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, pdf: Vec<u8>) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, BadCommand, std.sys.IoError } {
+pub fn DocStore.pdf_pictures(s: DocStore, pdf: Vec<u8>) -> Vec<Vec<u8>> needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, BadCommand, std.sys.IoError } {
     let folder = extract_folder(s.env)?
     defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
     std.sys.Fs.write("$folder/deck.pdf", pdf)?
-    let ran = run_program(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=png16m", "-r150", "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4", "-sOutputFile=$folder/slide-%04d.png", "$folder/deck.pdf"], s.env, "", 180, 1_048_576, realm)?
+    let ran = run_program(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=png16m", "-r150", "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4", "-sOutputFile=$folder/slide-%04d.png", "$folder/deck.pdf"], s.env, "", 180, 1_048_576)?
     if ran.code != "0" { fail StoreFault { why: "Ghostscript render failed (exit ${ran.code}): ${nako_agent.text.trim(ran.err)}" } }
     let out: Vec<Vec<u8>> = []
     for (_, name) in numbered_files(folder, "slide-", ".png")? { out.push(std.sys.Fs.read("$folder/$name")?) }

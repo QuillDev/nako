@@ -43,7 +43,7 @@ pub fn pass_screen(mut r: Realm, lease: str, mut hand: Option<(u32, u64)>, now: 
 }
 
 /// After a call ended by itself: the computer lets go of what it held, and only then may its viewer do anything else.
-pub fn release_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+pub fn release_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) needs { Closing, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let now = std.sys.Clock.now()
     if realm.with_mutex({ mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].lease.desk.is_some(), .None => false } }) { realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.hear_one(i, now) } }; return }
     let held: Option<(str, str)> = realm.with_mutex { mut r =>
@@ -51,7 +51,7 @@ pub fn release_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) n
         for v in r.machines.viewers { if v.lease == lease { return .Some((v.machine.clone(), v.ticket.clone())) } }
         .None
     }
-    if held is .Some((machine, ticket)) && !is_closing(realm) {
+    if held is .Some((machine, ticket)) && !Closing.has_begun() {
         let done = try { send_input(machine, ticket, "", realm)? } catch { _ => false }
         realm.with_mutex { mut r =>
             let v = r.machines.viewers.find_index({ v => v.lease == lease }) ?? return
@@ -64,7 +64,7 @@ pub fn release_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) n
 }
 
 /// Waits while `release_dive` is at work on this viewer.
-priv fn await_dive_release(ticket: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Clock } fails { Refused } {
+priv fn await_dive_release(ticket: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Closing, std.sys.Clock } fails { Refused } {
     let until = std.sys.Clock.now() + ANSWER_NS + 2_000_000_000
     while realm.with_mutex({ mut r =>
         let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return false
@@ -72,7 +72,7 @@ priv fn await_dive_release(ticket: str, realm: std.sync.Shared<std.sync.Mutex<Re
         let at = r.dives.at(r.machines.viewers[i].lease) ?? return false
         !r.dives.sessions[at].is_live() || r.dives.sessions[at].call.is_closed()
     }) {
-        if std.sys.Clock.now() >= until || is_closing(realm) { fail disconnected() }
+        if std.sys.Clock.now() >= until || Closing.has_begun() { fail disconnected() }
         std.sys.Clock.sleep(std.time.millis(5))
     }
 }

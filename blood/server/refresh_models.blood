@@ -63,7 +63,7 @@ priv fn ask_lists(asks: Vec<nako_agent.model.ListAsk>, reach: nako_agent.model.R
 
 /// Runs on a worker, since a provider may take eight seconds to answer.
 pub fn answer_refresh(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
+    needs { Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
 {
     let ticket = realm.with_mutex({ mut r => r.refreshes.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let call = std.tasks.CancelSource.new()
@@ -72,7 +72,7 @@ pub fn answer_refresh(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>
     defer nako_agent.tools.ToolState.unwatch(watched)
     let lists = ask_lists(ticket.asks, site.reach, call.token())
     realm.with_mutex { mut r => r.refreshes.saves.push(RefreshSave { id: request, ticket: ticket.clone(), lists: lists.clone() }) }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         if realm.with_mutex({ mut r => r.refreshes.answers.remove(request) }) is .Some(a) { return json_reply(a.view.clone() ?? fail refuse(a.why)) }
         std.sys.Clock.sleep(std.time.millis(10))
     }

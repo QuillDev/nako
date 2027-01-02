@@ -49,10 +49,10 @@ priv fn owner_page(site: Site) -> ProviderPage needs { sql.Db, std.sys.Fs, std.s
 }
 
 /// Runs on a worker, since the command may take three seconds.
-pub fn providers_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+pub fn providers_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) -> http.Response needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
     let page = realm.with_mutex({ mut r => r.providers.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let rows = page.rows.clone()
-    if page.agy != "" && (try run_command([page.agy.clone(), "login", "--status"], page.env, 3, realm)).ok() is .Some(said) {
+    if page.agy != "" && (try run_command([page.agy.clone(), "login", "--status"], page.env, 3)).ok() is .Some(said) {
         for r in mut rows { if r.slug == "antigravity" {
             r.connected = true
             r.accounts = .Some([nako_agent.model.ProviderAccount { id: "antigravity", label: "Antigravity", email: nako_agent.model.agy_email(said), plan: "", signed_in: true, removable: .Some(false) }])

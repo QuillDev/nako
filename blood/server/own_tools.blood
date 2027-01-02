@@ -8,7 +8,7 @@ pub fn browser_settings(config: std.json.Value, home: str, secure: nako_agent.mo
 
 /// Answers those and passes the rest on.
 pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, settings: nako_agent.tools.BrowserSettings, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>): nako_agent.tools.HostTools
-    needs { nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Closing, nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     fn specs() -> Vec<nako_agent.tools.ToolSpec> {
         let all = nako_agent.tools.HostTools.specs()

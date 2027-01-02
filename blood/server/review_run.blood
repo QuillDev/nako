@@ -66,7 +66,7 @@ pub fn reviews_rest(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { rea
 
 /// Does what is due, on the thread `plan_reviews` took. Only one pass runs at a time, so two can't report the same thing.
 pub fn run_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let now = std.sys.Clock.now()
     let (wanted, all, ready, sends) = realm.with_mutex { mut r =>
@@ -99,14 +99,14 @@ priv fn send_review(id: str) needs { ReviewWeb, ReviewDesk } fails { ReviewFault
 }
 
 /// Checks the pull requests in `only`, or every watched one.
-priv fn check_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, only: Option<Vec<str>>) needs { ReviewWeb, ReviewDesk, std.sys.Clock, std.sys.Stdio } fails { ReviewFault } {
+priv fn check_reviews(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, only: Option<Vec<str>>) needs { Closing, ReviewWeb, ReviewDesk, std.sys.Clock, std.sys.Stdio } fails { ReviewFault } {
     let .Watches { all } = ReviewDesk.ask(.Watches)? else { return }
     let unread: Vec<str> = []
     for listed in all {
         let key = pr_key(listed.repo, listed.pr)
         if only is .Some(keys) && !keys.contains(key) { continue }
         // Changed settings start over with their own pass.
-        if is_closing(realm) || realm.with_mutex({ mut r => r.review.wanted != Option<ReviewSettings>.Some(s.clone()) }) { return }
+        if Closing.has_begun() || realm.with_mutex({ mut r => r.review.wanted != Option<ReviewSettings>.Some(s.clone()) }) { return }
         let .Watch { watch: .Some(watch) } = ReviewDesk.ask(.Watch { repo: listed.repo.clone(), pr: listed.pr })? else { continue }
         realm.with_mutex { mut r => r.review.checked.insert(key.clone(), std.sys.Clock.now()) }
         let problem = ""
@@ -315,7 +315,7 @@ priv fn take_delivery(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSe
 
 /// Anyone can reach this, so nothing is read before the signature only GitHub can make is checked.
 pub fn answer_review_event(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let s = realm.with_mutex({ mut r => r.review.wanted.clone() }) ?? return http.Response.text(404, "Not found")
     let secret = (nako_agent.vault.read_secret(site.home, s.secret) ?? Option<str>.None) ?? ""
@@ -339,7 +339,7 @@ pub fn review_specs() -> Vec<nako_agent.tools.ToolSpec> {
 }
 
 pub fn use_reviews(site: Site, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let s = review_settings(site) ?? return nako_agent.tools.error("Pull request reviews are off")
     provide { ReviewWeb.Live(realm, site), ReviewDesk.Remote(realm) } { review_tool(s, name, args, ctx) }

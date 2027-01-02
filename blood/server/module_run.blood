@@ -330,7 +330,7 @@ priv fn last_words(home: str, errors: std.bytes.Bytes, logins: Vec<str>) -> str 
 
 /// Runs the program until it is told to leave or stops by itself. Answers why it stopped, or "" when it was told to.
 priv fn serve_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, m: Manifest) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { std.sys.IoError }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { std.sys.IoError }
 {
     let folder = "${site.home}/modules/${m.name}"
     let data = own_data(site.home, m.name)
@@ -358,7 +358,7 @@ priv fn serve_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, m: 
         if p.ended { t.why = "it stopped by itself"; break }
         let now = std.sys.Clock.now()
         if t.pending is .Some(ask) && now >= ask.until { t.why = "it didn't answer while Nako was setting it up"; break }
-        if is_closing(realm) { break }
+        if Closing.has_begun() { break }
         for note in std.mem.replace(mut t.notes, []) { std.sys.Stdio.eprintln("modules: ${m.name}: ${hide_own(site.home, note, realm.with_mutex({ mut r => r.own.hidden(m.name) }))}") }
         for line in realm.with_mutex({ mut r => r.own.beat(mut t, now) }) { p.queue(line) }
         let step = realm.with_mutex { mut r => r.own.step(t, now) }
@@ -431,7 +431,7 @@ pub fn ModuleBoard.ended(mut b: ModuleBoard, name: str, why: str, now: u64) {
 
 /// One program's whole run, on the thread `plan_own` took.
 pub fn run_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
 {
     defer nako_agent.tools.ToolState.give_thread()
     // A task can't be handed a name, so it picks up a module that waits for one.

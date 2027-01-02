@@ -41,7 +41,7 @@ priv fn saved_custom(rows: std.json.Value, slug: str) -> Option<nako_agent.model
 
 /// Runs on a worker, since the address may take eight seconds to answer.
 pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let t = realm.with_mutex({ mut r => r.custom.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let owner = t.account == "default"
@@ -65,7 +65,7 @@ pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std
     let models = if address == "" { [] } else { ask_custom(next.slug, address, key, site.reach.secure, !owner) }
     let catalog = nako_agent.model.custom_catalog_key(next, if owner { "default" } else { t.home.clone() }, key)
     realm.with_mutex { mut r => r.custom.saves.push(CustomSave { id: request, ticket: t.clone(), old: old.clone(), next: next.clone(), api_key: draft.api_key.clone(), catalog: catalog.clone(), models: models.clone() }) }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         if realm.with_mutex({ mut r => r.custom.answers.remove(request) }) is .Some(why) { if why != "" { fail refuse(why) }; return json_reply(CustomSaved { ok: true, slug: next.slug.clone() }) }
         std.sys.Clock.sleep(std.time.millis(10))
     }

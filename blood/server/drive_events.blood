@@ -351,11 +351,11 @@ priv fn event_file(message: std.json.Value) -> str {
     if nako_gateway.text_matches("[A-Za-z0-9_-]+", id) { id } else { "" }
 }
 
-priv fn listens_to(realm: std.sync.Shared<std.sync.Mutex<Realm>>, topic: str) -> bool needs { nako_agent.tools.ToolState } { !is_closing(realm) && !nako_agent.tools.ToolState.stopped(nako_agent.turn.EASING) && realm.with_mutex({ mut r => match r.watch.live { .Some(s) => s.topic == topic, .None => false } }) }
+priv fn listens_to(realm: std.sync.Shared<std.sync.Mutex<Realm>>, topic: str) -> bool needs { Closing, nako_agent.tools.ToolState } { !Closing.has_begun() && !nako_agent.tools.ToolState.stopped(nako_agent.turn.EASING) && realm.with_mutex({ mut r => match r.watch.live { .Some(s) => s.topic == topic, .None => false } }) }
 
 /// Waits for events and checks the files they name. One is acknowledged only once its file was read, so a failure brings it back.
 priv fn receive_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, topic: str, name: str)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let queue = queue_of(topic)
     let batch = queue_call("$queue:pull", js_object([("maxMessages", std.json.Value.from_i64(50))]))?
@@ -384,7 +384,7 @@ priv fn receive_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site
 
 /// Listens to the queue on the thread `plan_comments` took, beside the checks, since one wait can take minutes.
 pub fn hear_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor)
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.watch.run.hearing = false } }
     let live: Option<CommentSettings> = realm.with_mutex { mut r => r.watch.live.clone() }
@@ -393,7 +393,7 @@ pub fn hear_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, 
         while listens_to(realm, s.topic) {
             let done = try receive_events(realm, site, door, s.topic, s.name)
             let next = std.sys.Clock.now() + (if done.is_ok() { SECOND } else { 30 * SECOND })
-            if !is_closing(realm) { say_drive("listening for events", done) }
+            if !Closing.has_begun() { say_drive("listening for events", done) }
             while std.sys.Clock.now() < next && listens_to(realm, s.topic) { std.sys.Clock.sleep(std.time.millis(100)) }
         }
     }
@@ -421,11 +421,11 @@ pub fn answer_drive_event(req: http.Request, realm: std.sync.Shared<std.sync.Mut
 
 /// Reads the files saved events name. One that fails stays for the next pass, and so does one named again meanwhile.
 priv fn read_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, name: str)
-    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+    needs { Closing, GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
 {
     let failed: Option<GoogleFault> = .None
     for (key, value) in kept_rows("event:")? {
-        if is_closing(realm) { return }
+        if Closing.has_begun() { return }
         if (try check_named(realm, site, door, key["event:".len()..].clone(), name)) is .Err(f) { failed = .Some(f.clone()); continue }
         if kept_value(key)?.encode() == value.encode() { keep_value(key, .None)? }
     }

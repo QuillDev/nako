@@ -415,7 +415,7 @@ priv fn repicked(m: ModuleSpec, was: std.json.Value, now: std.json.Value) -> boo
 priv fn token_for(tokens: Vec<(str, str)>, key: str) -> str { for (name, value) in tokens { if name.ends_with(key) { return value.clone() } }; "" }
 
 /// Runs on a worker, since looking up an account asks Slack or Discord.
-pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
     let ticket = realm.with_mutex({ mut r => r.modules.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let given = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
     let tokens: Vec<(str, str)> = match shipped_modules().find({ m => m.name == ticket.keys.platform }) { .Some(m) => picked_tokens(m, ticket.home, nako_gateway.json_get(given, "settings"), ticket.was)?, .None => [] }
@@ -436,7 +436,7 @@ pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.s
         }
     }
     realm.with_mutex { mut r => r.modules.saves.push(ModuleSave { id: request, name: path_param(req), enabled, settings: settings.clone(), account: account.clone(), reconnect: nako_gateway.json_flag(given, "reconnect"), proof: ticket.proof.clone() }) }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         if realm.with_mutex({ mut r => r.modules.answers.shift_remove(request) }) is .Some(done) {
             match done {
                 .Saved { view } => return json_reply(view),

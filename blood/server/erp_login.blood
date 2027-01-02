@@ -124,7 +124,7 @@ pub layer ErpWeb.Https(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>,
 
 /// One sync on the thread `is_due` took.
 pub fn run_erp_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.syncing = false } }
     let set = document_settings(site, "erp") ?? return
@@ -138,9 +138,9 @@ pub fn run_erp_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
 
 /// Syncs under the store's lock and notes how it went. Answers what to tell the owner, or "".
 priv fn sync_erp(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, site: Site, set: DocSettings) -> str
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { StoreFault, std.sys.IoError }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { StoreFault, std.sys.IoError }
 {
-    let lock = s.lock(realm)?
+    let lock = s.lock()?
     defer { let _ = (try std.sys.Fs.remove(lock)).ok() }
     let result = std.json.Value.Null
     let (warnings, errors): (Vec<str>, Vec<str>) = ([], [])
@@ -151,7 +151,7 @@ priv fn sync_erp(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub
         let missing = match place.login { .Saved { name } => if nako_agent.mcp.saved_token(site.home, name) == "" { name.clone() } else { "" }, _ => "" }
         if missing != "" { warnings.push("erp_context: skipped (no saved login for $missing)") } else {
             let rules = ChunkRules.compile() ?? fail StoreFault { why: "A pattern didn't compile" }
-            let y: ErpSync = provide { ErpWeb.Https(hub, site, place) } { sync_erp_docs(s, realm, rules, place.web)? }
+            let y: ErpSync = provide { ErpWeb.Https(hub, site, place) } { sync_erp_docs(s, rules, place.web)? }
             result = y.report(((std.sys.Clock.now() - began) / 1_000_000).to_i64())
             if y.left_alone.len() > 0 { warnings.push("erp_context: ${y.left_alone.len()} dirty doc(s) skipped") }
             if y.errors.len() > 0 { errors.push("erp_context: ${y.errors.len()} error(s), first=${nako_agent.text.head(nako_gateway.json_text(y.errors[0], "error") ?? "", 120)}") }
@@ -162,6 +162,6 @@ priv fn sync_erp(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub
         _ => errors.push("erp_context: The document index couldn't be used"),
     }
     // Stopping isn't a failure.
-    if is_closing(realm) { return "" }
+    if Closing.has_begun() { return "" }
     s.note_pass(ERP_SOURCE, "ERP", result, warnings, errors)?
 }

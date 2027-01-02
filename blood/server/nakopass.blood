@@ -222,7 +222,7 @@ pub fn save_masters(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Porta
     }
 }
 
-priv fn set_master(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+priv fn set_master(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { Closing, std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
     let body = read_vault_body<MasterWrite>(req, ["current"])?
     if body.password == "" { fail refuse(BAD_BODY) }
     if nako_agent.text.units(body.password) > 1024 || nako_agent.text.count_chars(body.password) < 15 || nako_agent.text.is_blank(body.password) { fail refuse("Use at least 15 characters.") }
@@ -235,7 +235,7 @@ priv fn set_master(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Real
         r.nakopass.saves.push(MasterSave { id: r.nakopass.last_save, login: login.clone(), previous: previous.clone(), hash: hash.clone() })
         r.nakopass.last_save
     }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         let status: Option<u16> = realm.with_mutex { mut r => r.nakopass.answers.shift_remove(id) }
         match status {
             .Some(200) => return ok_reply(),
@@ -549,7 +549,7 @@ priv fn use_vault(route: Route, req: http.Request, realm: std.sync.Shared<std.sy
 
 /// Unlocking, a new master password and imports take too long for the main thread.
 pub fn answer_slow_vault(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused }
+    needs { Closing, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused }
 {
     try {
         match route {

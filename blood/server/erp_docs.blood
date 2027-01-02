@@ -36,11 +36,11 @@ priv fn ErpSync.note_failed(mut y: ErpSync, id: str, name: str, why: str) needs 
 }
 
 /// Every document the login can see. An answer that isn't a list fails the whole pass: read as empty, it would remove every document.
-priv fn list_erp_docs(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<std.json.Value> needs { ErpWeb } fails { StoreFault } {
+priv fn list_erp_docs() -> Vec<std.json.Value> needs { Closing, ErpWeb } fails { StoreFault } {
     let out: Vec<std.json.Value> = []
     let page: u64 = 1
     loop {
-        if is_closing(realm) { fail StoreFault { why: "Nako is stopping" } }
+        if Closing.has_begun() { fail StoreFault { why: "Nako is stopping" } }
         let said = ErpWeb.read("/erp-context?search=&page=$page&limit=$ERP_PAGE")?
         let (items, more) = erp_doc_page(said)?
         out.append_move(move items)
@@ -114,18 +114,18 @@ priv fn ErpSync.drop_missing(mut y: ErpSync, s: DocStore, listed: Set<str>)
 }
 
 /// One pass. The caller holds the store's lock and has prepared the store.
-priv fn sync_erp_docs(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, rules: ChunkRules, web: str) -> ErpSync
-    needs { nako_sqlite.C, ErpWeb, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error }
+priv fn sync_erp_docs(s: DocStore, rules: ChunkRules, web: str) -> ErpSync
+    needs { Closing, nako_sqlite.C, ErpWeb, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error }
 {
     provide { nako_sqlite.OpenAs("${s.root}/index.sqlite", false) } {
         let y = ErpSync { rules: rules.clone(), web: web.clone(), failed: load_queue(ERP_FAILED)?, dirty: load_queue(ERP_DIRTY)? }
-        let items = list_erp_docs(realm)?
+        let items = list_erp_docs()?
         y.listed = items.len().to_i64()
         let seen: Set<str> = Set.new()
         for item in items {
             let id = cell_text(nako_gateway.json_get(item, "id"))
             if id == "" { continue }
-            if is_closing(realm) { fail StoreFault { why: "Nako is stopping" } }
+            if Closing.has_begun() { fail StoreFault { why: "Nako is stopping" } }
             let _ = seen.insert(id.clone())
             y.take(s, id, item)?
         }

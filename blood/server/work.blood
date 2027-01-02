@@ -232,9 +232,9 @@ priv fn find_flow(realm: std.sync.Shared<std.sync.Mutex<Realm>>, service: str, w
 // Workers
 
 /// Waits for the database thread. The answer is always collected, even when the browser has gone.
-priv fn ask_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: WorkStep) -> WorkTold needs { std.sys.Clock } fails { Refused, ServiceDown } {
+priv fn ask_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: WorkStep) -> WorkTold needs { Closing, std.sys.Clock } fails { Refused, ServiceDown } {
     let id = realm.with_mutex { mut r => let n = r.work.number(); r.work.steps.push((n, step.clone())); n }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         if realm.with_mutex({ mut r => r.work.told.remove(id) }) is .Some(told) {
             if told is .No { status, message } { fail Refused { status, message: message.clone() } }
             return told
@@ -438,7 +438,7 @@ priv fn replaced_by(flow: WorkFlow, login: WorkLogin) -> Vec<str> needs { std.sy
 
 /// Connects `login`, or without one disconnects the chosen account. The new login is saved before a revision names it, and the old ones go after.
 priv fn switch_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, flow: WorkFlow, login: Option<WorkLogin>)
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LoginRefused, ServiceDown, Refused }
+    needs { Closing, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LoginRefused, ServiceDown, Refused }
 {
     in_turn(site.home, flow.account, flow.service) {
         let state = work_state(site, flow.account, flow.service)?
@@ -471,7 +471,7 @@ priv fn work_cookie(move r: http.Response, service: str, value: str, seconds: u6
 
 /// The link opened in the browser, then the browser's return from the service.
 priv fn answer_return(service: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused, std.os.Errno }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused, std.os.Errno }
 {
     if !(req.method() is .Get) { return go_to(WORK_FAILED) }
     let cookie: Option<str> = match http.Cookie.get(req.header("Cookie") ?? "", cookie_name(site)) { .Some(token) => .Some(nako_gateway.sha256_hex(token)), .None => .None }
@@ -509,12 +509,12 @@ priv fn read_service(req: http.Request) -> SelectService fails { Refused } {
     body
 }
 
-priv fn begin_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: WorkTicket, service: str, target: Option<str>, products: Vec<str>, launch: bool) -> WorkFlow needs { std.sys.Clock } fails { Refused, ServiceDown } {
+priv fn begin_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: WorkTicket, service: str, target: Option<str>, products: Vec<str>, launch: bool) -> WorkFlow needs { Closing, std.sys.Clock } fails { Refused, ServiceDown } {
     match ask_step(realm, .Begin { ticket: ticket.clone(), service: service.clone(), target: target.clone(), products: products.clone(), launch })? { .Flow { flow } => flow.clone(), _ => fail ServiceDown {} }
 }
 
 priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused }
 {
     if route is .ConnectGithub {
         let given = read_body<GithubToken>(req, "")?
@@ -533,7 +533,7 @@ priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm:
 
 /// Runs on a worker, since the services may take 12 seconds to answer and another process may be using the login.
 pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
+    needs { Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
 {
     if route is .GoogleCallback { return (try answer_return("google", req, realm, site)).ok() ?? go_to(WORK_FAILED) }
     let ticket = realm.with_mutex({ mut r => r.work.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }

@@ -83,10 +83,10 @@ pub fn answer_wake(route: Route, req: http.Request, request: u64, realm: std.syn
 }
 
 /// What a phone is owed now, or none when this request isn't one. A phone that was signed out hears nothing more.
-pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { PortalStore, sql.Db, std.sys.Clock } {
+pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { Closing, PortalStore, sql.Db, std.sys.Clock } {
     let found: Option<WakePhone> = realm.with_mutex { mut r => match r.alarm.phones.find({ p => p.request == request }) { .Some(p) => .Some(p.clone()), .None => .None } }
     let phone = found ?? return .None
-    if is_closing(realm) || realm.with_mutex({ mut r => r.handover.moved > 0 }) { return .Some(.Done) }
+    if Closing.has_begun() || realm.with_mutex({ mut r => r.handover.moved > 0 }) { return .Some(.Done) }
     let now = std.sys.Clock.now()
     let beat = now >= phone.beat
     if phone.left == "" && !beat { return .Some(.Wait) }
@@ -144,9 +144,9 @@ priv fn take_wake_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Wake
     }
 }
 
-priv fn ask_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, step: WakeStep) -> WakeTold needs { std.sys.Clock } fails { Refused } {
+priv fn ask_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, step: WakeStep) -> WakeTold needs { Closing, std.sys.Clock } fails { Refused } {
     realm.with_mutex { mut r => r.alarm.steps.push((request, step.clone())) }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         if realm.with_mutex({ mut r => r.alarm.told.remove(request) }) is .Some(told) {
             if told is .Failed { fail Refused { status: 500, message: "The alarm couldn't be saved" } }
             return told
@@ -157,7 +157,7 @@ priv fn ask_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, st
 }
 
 /// Rings, and waits up to ten seconds for a phone to answer. On a worker. `/api/wake/test` rings a test, and `/wake` what an agent wrote.
-pub fn ring_wake(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock } fails { Refused } {
+pub fn ring_wake(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { Closing, std.sys.Clock } fails { Refused } {
     let trial = route is .WakeTest
     let title = "Test alarm"
     let body = "This is how Nako wakes you up."
@@ -171,7 +171,7 @@ pub fn ring_wake(route: Route, req: http.Request, request: u64, realm: std.sync.
     }
     let .Rang { id } = ask_wake(realm, request, .Ring { title, body })? else { fail Refused { status: 500, message: "" } }
     let late = std.sys.Clock.now() + RING_WAIT_NS
-    while std.sys.Clock.now() < late && !is_closing(realm) {
+    while std.sys.Clock.now() < late && !Closing.has_begun() {
         if !realm.with_mutex({ mut r => match r.alarm.now { .Some(w) => w.id == id && w.state == "sent", .None => false } }) { break }
         std.sys.Clock.sleep(std.time.millis(10))
     }

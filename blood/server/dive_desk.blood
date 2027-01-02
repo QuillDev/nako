@@ -103,10 +103,10 @@ priv fn tell_desk_dive(t: DesktopTicket, name: str, ticket: str, current: bool, 
 }
 
 /// The desktop as it looks now, for Nako.
-priv fn look_at_desktop(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, at: DiveDeskSeat) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+priv fn look_at_desktop(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, at: DiveDeskSeat) -> std.json.Value needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
     try {
         let f = dive_facts(realm, lease) ?? fail refuse("Dive stopped.")
-        let png = grab_screen(at.root, viewed_desk(f, at.desk.name)?, realm)?
+        let png = grab_screen(at.root, viewed_desk(f, at.desk.name)?)?
         let _ = viewed_desk(dive_facts(realm, lease) ?? fail refuse("Dive stopped."), at.desk.name)?
         js_object([("content", nako_gateway.json_list([js_object([("type", js_text("image")), ("mimeType", js_text("image/jpeg")), ("base64", js_text(screen_jpeg(png)?))])]))])
     } catch { Refused { message, .. } => nako_agent.tools.error(message) }
@@ -154,7 +154,7 @@ pub fn dive_screen(raw: str) -> Option<(u64, u64)> {
 }
 
 /// The number of the program to run now, once the one before it is gone. None when it isn't wanted anymore.
-priv fn next_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> Option<u64> needs { std.sys.Clock } {
+priv fn next_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> Option<u64> needs { Closing, std.sys.Clock } {
     while true {
         // 0 while the last one is still closing.
         let run: Option<u64> = realm.with_mutex { mut r =>
@@ -166,15 +166,15 @@ priv fn next_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> O
             r.dives.sessions[i].carried = run
             .Some(run)
         }
-        if run != .Some(0) || is_closing(realm) { return if run == .Some(0) { .None } else { run } }
+        if run != .Some(0) || Closing.has_begun() { return if run == .Some(0) { .None } else { run } }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     .None
 }
 
 /// The same for a call with sound, which keeps its threads while Nako drives. None once the call is over.
-priv fn await_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> Option<u64> needs { std.sys.Clock } {
-    while !is_closing(realm) {
+priv fn await_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> Option<u64> needs { Closing, std.sys.Clock } {
+    while !Closing.has_begun() {
         if next_run(realm, lease) is .Some(run) { return .Some(run) }
         if !realm.with_mutex({ mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].is_live(), .None => false } }) { return .None }
         std.sys.Clock.sleep(std.time.millis(20))
@@ -184,7 +184,7 @@ priv fn await_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> 
 
 /// Runs Freefall until the call is over. Its folder holds the few programs it may use, and is gone afterwards.
 priv fn carry_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, run: u64, at: DiveDeskSeat, user_home: str, env: Vec<str>)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { DiveTrouble, Refused, std.sys.IoError }
+    needs { Closing, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { DiveTrouble, Refused, std.sys.IoError }
 {
     let gone = refuse("Desktop changed or closed")
     let program = dive_program(if at.quoted { "freefall-text" } else { "freefall" }, user_home, env) ?? fail DiveTrouble { why: "Install Freefall on the desktop host first." }
@@ -202,7 +202,7 @@ priv fn carry_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, 
     }
     let around_it = [e.clone() for e in env if !seat.any({ s => s.split("=")[0] == e.split("=")[0] })]
     for s in seat { around_it.push(s.clone()) }
-    let seen: Option<Ran> = try run_program([hyprctl, "monitors", "-j"], around_it, "", 1, 1_048_576, realm)
+    let seen: Option<Ran> = try run_program([hyprctl, "monitors", "-j"], around_it, "", 1, 1_048_576)
     if seen is .Some(ran) && ran.code == "0" && dive_screen(std.text.from_utf8_lossy(ran.out.view_of())) is .Some((w, h)) {
         realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.sessions[i].call.drawing.width = w; r.dives.sessions[i].call.drawing.height = h } }
     }
@@ -210,7 +210,7 @@ priv fn carry_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, 
     own.append_move(dive_login_env(folder, user_home, env)?)
     let trace = "$folder/trace.jsonl"
     let (voiced, prompts) = realm.with_mutex { mut r => (match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].voice.is_some(), .None => false }, r.dives.prompts.clone()) }
-    if voiced { make_mic(folder, realm)? }
+    if voiced { make_mic(folder)? }
     let words: Vec<str> = [program, "--mode", "linux", "--interactive"]
     if at.quoted { words.push("--interactive-json") }
     words.append_move(["--trace", trace.clone(), "--context", dive_context(prompts, false), if voiced { "--mic" } else { "--no-mic" }, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"])

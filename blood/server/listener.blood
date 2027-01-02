@@ -91,7 +91,7 @@ priv fn lose_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut ear: Ve
 }
 
 /// One round of the call's worker: takes the words that are there and passes new sound on. Whether that took long enough to matter.
-pub fn run_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>, mut l: Listener) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn run_listener(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, mut ear: Vec<std.sys.IoChild>, mut l: Listener) -> bool needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if ear.len() == 0 {
         if now < l.retry_at || realm.with_mutex({ mut r => r.speech.unread }) { return false }

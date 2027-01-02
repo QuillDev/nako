@@ -23,8 +23,6 @@ priv struct EnvOutcome { run: u64, listing: Option<EnvListing>, error: str }
 /// The last listing, kept for a few seconds, and the run that will replace it.
 pub struct EnvBoard {
     priv cached: Option<EnvListing> = .None, priv at_ns: u64 = 0, priv running: u64 = 0, priv last_run: u64 = 0, priv ended: Vec<EnvOutcome> = [],
-    /// Set when the server stops, so a command still running is ended.
-    pub closing: bool = false,
 }
 
 priv const KEEP_NS: u64 = 5_000_000_000
@@ -164,10 +162,10 @@ priv fn program_path(program: str, env: Vec<str>) -> str needs { std.sys.Fs } fa
 priv struct Ran { code: str, out: std.bytes.Bytes, err: str }
 
 /// What the command printed, once it ended well.
-priv fn run_command(words: Vec<str>, env: Vec<str>, seconds: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand, std.sys.IoError }
+priv fn run_command(words: Vec<str>, env: Vec<str>, seconds: u64) -> str
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand, std.sys.IoError }
 {
-    let ran = run_program(words, env, "", seconds, std.u64.MAX, realm)?
+    let ran = run_program(words, env, "", seconds, std.u64.MAX)?
     if ran.code != "0" {
         let lines = text_lines(nako_agent.text.trim(ran.err))
         let why = if lines.len() == 0 { "exit ${ran.code}" } else { lines[lines.len() - 1].clone() }
@@ -178,8 +176,8 @@ priv fn run_command(words: Vec<str>, env: Vec<str>, seconds: u64, realm: std.syn
 }
 
 /// Runs a program to its end, in `folder` unless that is "". Kills it when it takes too long, prints more than `most` bytes, or the server stops.
-priv fn run_program(words: Vec<str>, env: Vec<str>, folder: str, seconds: u64, most: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Ran
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand, std.sys.IoError }
+priv fn run_program(words: Vec<str>, env: Vec<str>, folder: str, seconds: u64, most: u64) -> Ran
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand, std.sys.IoError }
 {
     let program = words[0].clone()
     let cmd = std.sys.command(program_path(program, env)?)
@@ -203,14 +201,14 @@ priv fn run_program(words: Vec<str>, env: Vec<str>, folder: str, seconds: u64, m
             } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
             if out.len() > most { std.sys.IoChild.abort(move child); fail BadCommand { why: "$program printed too much" } }
             late = open && std.sys.Clock.now() >= deadline
-            closing = realm.with_mutex { mut r => r.environments.closing }
+            closing = Closing.has_begun()
         }
     }
     let exit: Option<std.sys.Exit> = .None
     while exit is .None && !late && !closing {
         exit = child.wait_within(100_000_000) ?? Option<std.sys.Exit>.None
         late = exit is .None && std.sys.Clock.now() >= deadline
-        closing = realm.with_mutex { mut r => r.environments.closing }
+        closing = Closing.has_begun()
     }
     let .Some(ended) = exit else {
         std.sys.IoChild.abort(move child)
@@ -248,13 +246,13 @@ priv fn env_outcome(b: EnvBoard, run: u64) -> Option<EnvOutcome> {
 }
 
 /// The current listing. Requests that come together share one run of the command.
-priv fn list_environments(set: EnvCommand, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> EnvListing needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand } {
+priv fn list_environments(set: EnvCommand, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> EnvListing needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BadCommand } {
     let now = std.sys.Clock.now()
     let turn = realm.with_mutex { mut r => join_run(mut r.environments, now) }
     if turn.cached is .Some(listing) { return listing.clone() }
     if turn.mine {
         let outcome = try {
-            let printed = run_command(set.list, set.env, LIST_SECONDS, realm)?
+            let printed = run_command(set.list, set.env, LIST_SECONDS)?
             EnvOutcome { run: turn.run, listing: .Some(read_listing(printed, set.stop.is_some())?), error: "" }
         } catch {
             BadCommand { why } => EnvOutcome { run: turn.run, listing: .None, error: why }
@@ -276,7 +274,7 @@ priv fn list_environments(set: EnvCommand, realm: std.sync.Shared<std.sync.Mutex
 }
 
 pub fn answer_environments(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused }
 {
     let stopping = route is .StopEnvironment
     let missing = if stopping { "no stop command is set" } else { "no environments command is set" }
@@ -287,7 +285,7 @@ pub fn answer_environments(route: Route, req: http.Request, realm: std.sync.Shar
         let name = path_param(req)
         if !list_environments(set, realm)?.environments.any({ e => e.name == name && e.status != "stopped" }) { fail Refused { status: 404, message: "$name isn't running" } }
         stop.push(name.clone())
-        let _ = run_command(stop, set.env, STOP_SECONDS, realm)?
+        let _ = run_command(stop, set.env, STOP_SECONDS)?
         realm.with_mutex { mut r => r.environments.cached = .None; r.environments.running = 0 }
         json_reply(EnvStopped { stopped: name })
     } catch {

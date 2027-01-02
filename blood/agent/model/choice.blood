@@ -162,7 +162,7 @@ pub fn turn_model(reach: Reach, config: std.json.Value, row: nako_agent.db.Sessi
     needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
 {
     if reach.fixed is .Some(only) { return TurnModel { routes: [only.clone()] } }
-    let pick = Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
+    let pick = chat_choice(row)
     if private { return TurnModel { routes: private_routes(reach, config, pick)?, effort: text_at(section(config, "model"), "reasoning_effort") } }
     pinned_model(reach, config, row, Pin {})?
 }
@@ -192,7 +192,7 @@ pub fn pinned_model(reach: Reach, config: std.json.Value, row: nako_agent.db.Ses
 {
     if reach.fixed is .Some(only) { return TurnModel { routes: [only.clone()] } }
     let use = session_pin(row, pin)
-    let pick = Choice { provider: use.provider.clone(), model: use.model.clone() }
+    let pick = Choice { provider: use.provider.clone(), model: use.model.clone(), only: row.temporary != 0 }
     let standard = first_filled(use.effort, text_at(section(config, "model"), "reasoning_effort"))
     let routes = turn_routes(reach, config, pick)?
     tune(reach, config, mut routes, first_filled(nako_agent.db.get_kv("session_speed:${row.id}")? ?? "", first_filled(use.speed, default_speed(config))))?

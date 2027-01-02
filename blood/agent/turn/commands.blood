@@ -49,7 +49,7 @@ pub fn read_command(reach: nako_agent.model.Reach, config: std.json.Value, row: 
             nako_agent.db.set_kv("session_native:${row.id}", if on { "1" } else { "" })?
             return .Some(.Say { text, failed })
         }
-        let pick = nako_agent.model.Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "" }
+        let pick = nako_agent.model.chat_choice(row)
         let routes = nako_agent.model.turn_routes(reach, config, pick)?
         if name == "/status" {
             let model = if routes.len() > 0 { "${routes[0].model} via ${routes[0].provider}" } else { "none configured" }

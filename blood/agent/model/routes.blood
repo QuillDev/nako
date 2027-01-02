@@ -10,7 +10,11 @@ pub struct Reach { pub home: str, pub proxy: str = "", pub secure: Secure = Secu
 
 pub fn is_local_proxy(url: str) -> bool { like(r"^http://(127\.0\.0\.1|localhost):[0-9]{1,5}(/[A-Za-z0-9._/-]*)?\z", url) }
 
-pub struct Choice { pub provider: str = "", pub model: str = "" }
+/// `only` says no other model may answer in its place.
+pub struct Choice { pub provider: str = "", pub model: str = "", pub only: bool = false }
+
+/// What a chat picked. A temporary chat never moves to another model.
+pub fn chat_choice(row: nako_agent.db.Session) -> Choice { Choice { provider: row.provider.clone() ?? "", model: row.model.clone() ?? "", only: row.temporary != 0 } }
 
 priv fn section(config: std.json.Value, key: str) -> std.json.Value { config.get(key) ?? std.json.Value.Null }
 priv fn text_at(v: std.json.Value, key: str) -> str { nako_agent.tools.arg_text(v, key) }
@@ -124,6 +128,15 @@ pub fn default_routes(reach: Reach, config: std.json.Value, allow_auto: bool) ->
     out
 }
 
+/// The picked model's routes, then the defaults it may fall back to.
+priv fn line_up(picked: Vec<Route>, defaults: Vec<Route>, pick: Choice) -> Vec<Route> {
+    if pick.only && pick.model != "" { return picked.clone() }
+    let out = picked.clone()
+    for r in defaults { if !picked.any({ o => o.same_model(r) }) { out.push(r.clone()) } }
+    if pick.only && out.len() > 0 { let first = out[0].clone(); out.retain { r => r.same_model(first) } }
+    out
+}
+
 /// The chat's own choice first, then the defaults.
 pub fn turn_routes(reach: Reach, config: std.json.Value, pick: Choice) -> Vec<Route>
     needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
@@ -135,9 +148,8 @@ pub fn turn_routes(reach: Reach, config: std.json.Value, pick: Choice) -> Vec<Ro
         if provider == "" || provider == "auto" { provider = auto_provider(reach.home, config) }
         if provider != "" { out = routes_to(reach, config, canonical_provider(provider), pick.model, "", "")? }
     }
-    let picked = out.clone()
-    for r in default_routes(reach, config, true)? { if !picked.any({ o => o.provider == r.provider && o.model == r.model }) { out.push(r.clone()) } }
-    if out.len() == 0 {
+    out = line_up(out, default_routes(reach, config, true)?, pick)
+    if out.len() == 0 && !(pick.only && pick.model != "") {
         let auto = auto_provider(reach.home, config)
         let first = known(auto)
         if first.len() > 0 && route_to(reach, config, auto, first[0].0, "", "")? is .Some(r) { out.push(r.clone()) }
@@ -153,7 +165,7 @@ pub fn private_routes(reach: Reach, config: std.json.Value, pick: Choice) -> Vec
     if pick.provider == "" && pick.model == "" {
         let out = default_routes(reach, config, false)?
         out.retain { r => can_only_reply(r) }
-        return out
+        return line_up([], out, pick)
     }
     let provider = canonical_provider(if pick.provider != "" { pick.provider.clone() } else { text_at(section(config, "model"), "provider") })
     if pick.model == "" || provider == "" || provider == "auto" { return [] }

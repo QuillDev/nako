@@ -118,8 +118,8 @@ priv fn read_service_answer(ask: ServiceAsk, service: ModuleService, v: std.json
 }
 
 /// Asks a module's program and waits, so never on the database thread. It is written to the program at most once. The caller checks who may ask.
-pub fn ask_service(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, service: str, ask: ServiceAsk, ctx: nako_agent.tools.ToolContext, until: u64) -> ServiceSaid
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState }
+pub fn ask_service(site: Site, service: str, ask: ServiceAsk, ctx: nako_agent.tools.ToolContext, until: u64) -> ServiceSaid
+    needs { ModuleRuns, nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState }
 {
     let found = (wanted_own(site, service) ?? return not_asked("The module's settings can't be read")).find({ w => w.m.name == service })
     let .Some(w) = found else { return not_asked("This module is off, or its settings need fixing") }
@@ -127,13 +127,14 @@ pub fn ask_service(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, se
     let about = w.m.service.clone() ?? return not_asked("This module connects no service")
     if !offers_service(about, ask) { return not_asked("This module doesn't offer that") }
     let (method, params, hide) = service_request(ask, ctx)
-    let id = realm.with_mutex({ mut r => r.own.hide(service, hide); r.own.ask(w, params.encode(), method) }) ?? return not_asked("The module isn't running right now")
-    let c = wait_own(realm, id, until, ctx)
+    ModuleRuns.hide(service, hide)
+    let id = ModuleRuns.ask(w, params.encode(), method) ?? return not_asked("The module isn't running right now")
+    let c = wait_own(id, until, ctx)
     let said = provide { ModuleSyntax.Live } { service_response(ask, about, c, w.secrets, hide) }
     if said is .Login { login } {
         let given: Vec<str> = [login.access.clone()]
         if login.refresh is .Some(token) { given.push(token.clone()) }
-        realm.with_mutex { mut r => r.own.hide(service, given) }
+        ModuleRuns.hide(service, given)
     }
     said
 }

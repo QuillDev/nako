@@ -33,13 +33,68 @@ priv enum WorkStep {
 
 priv enum WorkTold { Flow { flow: WorkFlow }, Go { place: str }, Done, Chat { session: str }, No { status: u16, message: str } }
 
-pub struct WorkDesk { catalogs: Vec<ErpCatalog>, priv tickets: Map<u64, WorkTicket>, priv flows: Map<str, WorkFlow>, priv steps: Vec<(u64, WorkStep)>, priv told: Map<u64, WorkTold>, priv last: u64 }
+priv struct WorkDesk { catalogs: Vec<ErpCatalog>, tickets: Map<u64, WorkTicket>, flows: Map<str, WorkFlow>, steps: Vec<(u64, WorkStep)>, told: Map<u64, WorkTold>, last: u64 }
 
-pub fn WorkDesk.new() -> WorkDesk { WorkDesk { catalogs: [], tickets: Map.new(), flows: Map.new(), steps: [], told: Map.new(), last: 0 } }
+priv fn WorkDesk.new() -> WorkDesk { WorkDesk { catalogs: [], tickets: Map.new(), flows: Map.new(), steps: [], told: Map.new(), last: 0 } }
 
-pub fn WorkDesk.forget(mut d: WorkDesk, request: u64) { let _ = d.tickets.remove(request) }
+priv fn WorkDesk.forget(mut d: WorkDesk, request: u64) { let _ = d.tickets.remove(request) }
 
 priv fn WorkDesk.number(mut d: WorkDesk) -> u64 { d.last += 1; d.last }
+
+/// The attempts to connect accounts, and the steps workers ask the database thread to take.
+pub shareable service WorkAccounts {
+    fn keep_ticket(request: u64, ticket: WorkTicket);
+    fn take_ticket(request: u64) -> Option<WorkTicket>;
+    /// A number no other attempt or step has.
+    fn number() -> u64;
+    /// The attempt under way for an account and service.
+    fn flow(account: str, service: str) -> Option<WorkFlow>;
+    fn flows() -> Vec<WorkFlow>;
+    fn keep_flow(flow: WorkFlow);
+    /// Keeps a new attempt and drops those over at `now`.
+    fn start_flow(flow: WorkFlow, now: f64);
+    fn end_flow(id: u64);
+    /// Asks for a step. Its answer comes through `take_told`.
+    fn ask(step: WorkStep) -> u64;
+    fn take_steps() -> Vec<(u64, WorkStep)>;
+    fn tell(step: u64, told: WorkTold);
+    fn take_told(step: u64) -> Option<WorkTold>;
+    /// The ERP tools a turn was given.
+    fn erp_tools(turn: str) -> Option<Vec<nako_agent.mcp.ToolInfo>>;
+    fn keep_erp_tools(catalog: ErpCatalog);
+    fn forget(request: u64);
+}
+
+pub layer WorkAccounts.Memory: WorkAccounts {
+    let desk: std.sync.Mutex<WorkDesk> = std.sync.Mutex.new(WorkDesk.new())
+
+    fn keep_ticket(request: u64, ticket: WorkTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<WorkTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn number() -> u64 { desk.with { mut d => d.number() } }
+    fn flow(account: str, service: str) -> Option<WorkFlow> { desk.with { mut d => d.flows.lookup("$account:$service") } }
+    fn flows() -> Vec<WorkFlow> { desk.with { mut d => [f.clone() for f in d.flows.values_view()] } }
+    fn keep_flow(flow: WorkFlow) { desk.with { mut d => d.flows.insert("${flow.account}:${flow.service}", flow.clone()) } }
+    fn start_flow(flow: WorkFlow, now: f64) { desk.with { mut d => d.flows.retain { _, f => f.expires > now }; d.flows.insert("${flow.account}:${flow.service}", flow.clone()) } }
+    fn end_flow(id: u64) { desk.with { mut d => d.flows.retain { _, f => f.id != id } } }
+    fn ask(step: WorkStep) -> u64 { desk.with { mut d => let n = d.number(); d.steps.push((n, step.clone())); n } }
+    fn take_steps() -> Vec<(u64, WorkStep)> { desk.with { mut d => std.mem.replace(mut d.steps, []) } }
+    fn tell(step: u64, told: WorkTold) { desk.with { mut d => d.told.insert(step, told.clone()) } }
+    fn take_told(step: u64) -> Option<WorkTold> { desk.with { mut d => d.told.remove(step) } }
+    fn erp_tools(turn: str) -> Option<Vec<nako_agent.mcp.ToolInfo>> {
+        desk.with { mut d =>
+            let found: Option<Vec<nako_agent.mcp.ToolInfo>> = .None
+            for c in d.catalogs { if c.turn == turn { found = .Some(c.tools.clone()) } }
+            found
+        }
+    }
+    fn keep_erp_tools(catalog: ErpCatalog) {
+        desk.with { mut d =>
+            if d.catalogs.len() >= CATALOGS { let _ = (try d.catalogs.remove(0)).ok() }
+            d.catalogs.push(catalog.clone())
+        }
+    }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
 
 @derive(std.Json)
 priv struct WorkStatus {
@@ -89,20 +144,20 @@ priv fn work_callback(site: Site, service: str) -> str { "${site.web_origin()}/a
 
 // The database thread
 
-pub fn admit_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, by: Caller, proof: Proof, site: Site) fails { Refused } {
+pub fn admit_work(request: u64, by: Caller, proof: Proof, site: Site) needs { WorkAccounts } fails { Refused } {
     if by.account.person == "" { fail Refused { status: 403, message: "Active member required" } }
     if !is_https(site) { fail Refused { status: 403, message: "Connected accounts require HTTPS" } }
     let ticket = WorkTicket { account: by.account.person.clone(), proof: proof.clone() }
-    realm.with_mutex { mut r => r.work.tickets.insert(request, ticket.clone()) }
+    WorkAccounts.keep_ticket(request, ticket)
 }
 
-pub fn take_work_steps(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    for (id, step) in realm.with_mutex({ mut r => std.mem.replace(mut r.work.steps, []) }) {
+pub fn take_work_steps(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { WorkAccounts, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for (id, step) in WorkAccounts.take_steps() {
         let told = try { take_work_step(realm, step, site, token)? } catch {
             Refused { status, message } => WorkTold.No { status, message },
             _ => { std.sys.Stdio.eprintln("portal: a connected account's step failed"); let r = work_broke(); WorkTold.No { status: r.status, message: r.message.clone() } }
         }
-        realm.with_mutex { mut r => r.work.told.insert(id, told.clone()) }
+        WorkAccounts.tell(id, told)
     }
 }
 
@@ -120,8 +175,8 @@ priv fn logged_in(login: str, account: str) -> bool needs { PortalStore, std.sys
 }
 
 /// Whether an attempt is still the newest for its account and service, and everyone in it is still signed in.
-priv fn flow_holds(realm: std.sync.Shared<std.sync.Mutex<Realm>>, f: WorkFlow) -> bool needs { PortalStore, std.sys.Clock } fails { sql.Error } {
-    let now = realm.with_mutex({ mut r => r.work.flows.lookup("${f.account}:${f.service}") }) ?? return false
+priv fn flow_holds(f: WorkFlow) -> bool needs { WorkAccounts, PortalStore, std.sys.Clock } fails { sql.Error } {
+    let now = WorkAccounts.flow(f.account, f.service) ?? return false
     if now.id != f.id || now.expires <= nako_agent.db.now() || !logged_in(f.login, f.account)? { return false }
     match now.browser { .Some(b) => logged_in(b.login, f.account)?, .None => true }
 }
@@ -148,7 +203,7 @@ priv fn next_revisions(before: Vec<str>, gone: Vec<str>, added: str) -> Vec<str>
 }
 
 priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: WorkStep, site: Site, token: str) -> WorkTold
-    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { WorkAccounts, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let failed = WorkTold.Go { place: WORK_FAILED.clone() }
     match step {
@@ -159,47 +214,47 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
             let chosen: str = match target { .Some(r) => r.clone(), .None => if previous.len() > 0 { previous[0].clone() } else { "" } }
             if chosen != "" && !previous.contains(chosen) { fail work_broke() }
             let flow = WorkFlow {
-                id: realm.with_mutex { mut r => r.work.number() }, service: service.clone(), account: ticket.account.clone(), home: member_home(site.home, ticket.account)?,
+                id: WorkAccounts.number(), service: service.clone(), account: ticket.account.clone(), home: member_home(site.home, ticket.account)?,
                 previous, target: chosen, login: ticket.proof.login.clone(), expires: now + WORK_SECONDS,
                 launch: if launch { new_uuid()? } else { "" }, products: products.clone(),
             }
             // A newer attempt cancels even one whose code is being exchanged.
-            realm.with_mutex { mut r => r.work.flows.retain { _, f => f.expires > now }; r.work.flows.insert("${flow.account}:${flow.service}", flow.clone()) }
+            WorkAccounts.start_flow(flow, now)
             .Flow { flow }
         }
         .Leave { service, launch, cookie } => {
-            let flow = find_flow(realm, service, { f => f.launch == launch }) ?? return failed
-            if launch == "" || !flow_holds(realm, flow)? { return failed }
+            let flow = find_flow(service, { f => f.launch == launch }) ?? return failed
+            if launch == "" || !flow_holds(flow)? { return failed }
             // The app opens this link in another browser, which must be signed in by itself. Holding the link isn't enough.
             let login = cookie ?? ""
             if login == "" || PortalStore.login(login, nako_agent.db.now())?.is_none() { return .Go { place: "/?services=login#service_launch=$service:$launch" } }
             if !logged_in(login, flow.account)? { return failed }
             flow.launch = ""
-            realm.with_mutex { mut r => r.work.flows.insert("${flow.account}:${flow.service}", flow.clone()) }
+            WorkAccounts.keep_flow(flow)
             .Flow { flow }
         }
         .Page { flow, browser } => {
-            if !flow_holds(realm, flow)? || !logged_in(browser.login, flow.account)? { return failed }
+            if !flow_holds(flow)? || !logged_in(browser.login, flow.account)? { return failed }
             let next = flow.clone()
             next.browser = .Some(browser.clone())
-            realm.with_mutex { mut r => r.work.flows.insert("${flow.account}:${flow.service}", next.clone()) }
+            WorkAccounts.keep_flow(next)
             .Done
         }
         .Return { service, state, nonce, cookie } => {
-            let flow = find_flow(realm, service, { f => match f.browser { .Some(b) => b.state == state, .None => false } }) ?? return failed
+            let flow = find_flow(service, { f => match f.browser { .Some(b) => b.state == state, .None => false } }) ?? return failed
             let browser = flow.browser.clone() ?? return failed
-            if state == "" || !flow_holds(realm, flow)? { return failed }
+            if state == "" || !flow_holds(flow)? { return failed }
             if !std.crypto.ct_eq(std.bytes.of_str(nonce), std.bytes.of_str(browser.nonce)) { return failed }
             if cookie is .Some(login) && login != browser.login { return failed }
             // Each return is used once, whatever comes of it.
             let used = flow.clone()
             used.browser = .Some(WorkBrowser { state: "", ..browser })
-            realm.with_mutex { mut r => r.work.flows.insert("${flow.account}:${flow.service}", used.clone()) }
+            WorkAccounts.keep_flow(used)
             .Flow { flow }
         }
         .Commit { flow, next } => {
-            let held = flow_holds(realm, flow)?
-            realm.with_mutex { mut r => r.work.flows.retain { _, f => f.id != flow.id } }
+            let held = flow_holds(flow)?
+            WorkAccounts.end_flow(flow.id)
             if !held { fail work_broke() }
             // The write lock is taken before the checks, so nothing another process does fits in between.
             sql.tx_write { mut tx =>
@@ -223,19 +278,18 @@ priv fn take_work_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: Work
     }
 }
 
-priv fn find_flow(realm: std.sync.Shared<std.sync.Mutex<Realm>>, service: str, wanted: |WorkFlow| -> bool) -> Option<WorkFlow> {
-    let all = realm.with_mutex { mut r => [f.clone() for f in r.work.flows.values_view()] }
-    for f in all { if f.service == service && wanted(f) { return .Some(f.clone()) } }
+priv fn find_flow(service: str, wanted: |WorkFlow| -> bool) -> Option<WorkFlow> needs { WorkAccounts } {
+    for f in WorkAccounts.flows() { if f.service == service && wanted(f) { return .Some(f.clone()) } }
     .None
 }
 
 // Workers
 
 /// Waits for the database thread. The answer is always collected, even when the browser has gone.
-priv fn ask_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: WorkStep) -> WorkTold needs { std.sys.Clock } fails { Refused, ServiceDown } {
-    let id = realm.with_mutex { mut r => let n = r.work.number(); r.work.steps.push((n, step.clone())); n }
-    while !is_closing(realm) {
-        if realm.with_mutex({ mut r => r.work.told.remove(id) }) is .Some(told) {
+priv fn ask_step(step: WorkStep) -> WorkTold needs { WorkAccounts, Closing, std.sys.Clock } fails { Refused, ServiceDown } {
+    let id = WorkAccounts.ask(step)
+    while !Closing.has_begun() {
+        if WorkAccounts.take_told(id) is .Some(told) {
             if told is .No { status, message } { fail Refused { status, message: message.clone() } }
             return told
         }
@@ -437,8 +491,8 @@ priv fn replaced_by(flow: WorkFlow, login: WorkLogin) -> Vec<str> needs { std.sy
 }
 
 /// Connects `login`, or without one disconnects the chosen account. The new login is saved before a revision names it, and the old ones go after.
-priv fn switch_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, flow: WorkFlow, login: Option<WorkLogin>)
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LoginRefused, ServiceDown, Refused }
+priv fn switch_work(site: Site, flow: WorkFlow, login: Option<WorkLogin>)
+    needs { WorkAccounts, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LoginRefused, ServiceDown, Refused }
 {
     in_turn(site.home, flow.account, flow.service) {
         let state = work_state(site, flow.account, flow.service)?
@@ -450,7 +504,7 @@ priv fn switch_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, f
         let added = if login.is_none() && (state.owner || !last || flow.previous.len() == 0) { "" } else { new_uuid() ?? fail ServiceDown {} }
         let next = next_revisions(flow.previous, gone, added)
         if login.is_some() { write_work(flow.home, flow.service, added, login)? }
-        try { let _ = ask_step(realm, .Commit { flow: flow.clone(), next: next.clone() })? } catch {
+        try { let _ = ask_step(.Commit { flow: flow.clone(), next: next.clone() })? } catch {
             Refused { status, message } => {
                 if login.is_some() { write_work(flow.home, flow.service, added, .None)? }
                 fail Refused { status, message }
@@ -470,26 +524,26 @@ priv fn work_cookie(move r: http.Response, service: str, value: str, seconds: u6
 }
 
 /// The link opened in the browser, then the browser's return from the service.
-priv fn answer_return(service: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused, std.os.Errno }
+priv fn answer_return(service: str, req: http.Request, site: Site) -> http.Response
+    needs { WorkAccounts, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused, std.os.Errno }
 {
     if !(req.method() is .Get) { return go_to(WORK_FAILED) }
     let cookie: Option<str> = match http.Cookie.get(req.header("Cookie") ?? "", cookie_name(site)) { .Some(token) => .Some(nako_gateway.sha256_hex(token)), .None => .None }
     let back = work_callback(site, service)
     let launch = query_value(req, "launch") ?? ""
     if launch != "" {
-        let flow = match ask_step(realm, .Leave { service: service.clone(), launch, cookie: cookie.clone() })? { .Flow { flow } => flow.clone(), .Go { place } => return go_to(place), _ => return go_to(WORK_FAILED) }
+        let flow = match ask_step(.Leave { service: service.clone(), launch, cookie: cookie.clone() })? { .Flow { flow } => flow.clone(), .Go { place } => return go_to(place), _ => return go_to(WORK_FAILED) }
         let state = new_uuid()?
         let google = google_client(site, work_state(site, flow.account, service)?.config, back)?
         let (page, verifier) = google_page(google, back, state, flow.products)?
         let nonce = new_uuid()?
         let browser = WorkBrowser { login: cookie ?? "", nonce: nonce.clone(), state, client_id: google.id.clone(), verifier }
-        if !(ask_step(realm, .Page { flow, browser })? is .Done) { return go_to(WORK_FAILED) }
+        if !(ask_step(.Page { flow, browser })? is .Done) { return go_to(WORK_FAILED) }
         // The Portal's own cookie isn't sent on the way back, so this one ties the return to this browser.
         return work_cookie(go_to(page), service, nonce, 600)
     }
     let nonce = http.Cookie.get(req.header("Cookie") ?? "", "__Host-work-$service") ?? ""
-    let .Flow { flow } = ask_step(realm, .Return { service: service.clone(), state: query_value(req, "state") ?? "", nonce, cookie })? else { return go_to(WORK_FAILED) }
+    let .Flow { flow } = ask_step(.Return { service: service.clone(), state: query_value(req, "state") ?? "", nonce, cookie })? else { return go_to(WORK_FAILED) }
     let browser = flow.browser.clone() ?? fail LoginRefused {}
     let code = query_value(req, "code") ?? ""
     let issuer = query_value(req, "iss")
@@ -499,7 +553,7 @@ priv fn answer_return(service: str, req: http.Request, realm: std.sync.Shared<st
     let google = google_client(site, work_state(site, flow.account, service)?.config, back)?
     if google.id != browser.client_id { return go_to(WORK_FAILED) }
     let login = google_login(site.reach, google, flow.products, .Some(true), .Some(2), exchange)?
-    switch_work(realm, site, flow, .Some(login))?
+    switch_work(site, flow, .Some(login))?
     work_cookie(go_to("/?services=connected"), service, "", 0)
 }
 
@@ -509,37 +563,37 @@ priv fn read_service(req: http.Request) -> SelectService fails { Refused } {
     body
 }
 
-priv fn begin_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ticket: WorkTicket, service: str, target: Option<str>, products: Vec<str>, launch: bool) -> WorkFlow needs { std.sys.Clock } fails { Refused, ServiceDown } {
-    match ask_step(realm, .Begin { ticket: ticket.clone(), service: service.clone(), target: target.clone(), products: products.clone(), launch })? { .Flow { flow } => flow.clone(), _ => fail ServiceDown {} }
+priv fn begin_work(ticket: WorkTicket, service: str, target: Option<str>, products: Vec<str>, launch: bool) -> WorkFlow needs { WorkAccounts, Closing, std.sys.Clock } fails { Refused, ServiceDown } {
+    match ask_step(.Begin { ticket: ticket.clone(), service: service.clone(), target: target.clone(), products: products.clone(), launch })? { .Flow { flow } => flow.clone(), _ => fail ServiceDown {} }
 }
 
-priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused }
+priv fn connect_work(route: Route, req: http.Request, ticket: WorkTicket, site: Site)
+    needs { WorkAccounts, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { LoginRefused, ServiceDown, Refused }
 {
     if route is .ConnectGithub {
         let given = read_body<GithubToken>(req, "")?
-        let flow = begin_work(realm, ticket, "github", given.revision, [], false)?
-        return switch_work(realm, site, flow, .Some(github_login(site.reach, nako_agent.text.trim(given.token))?))?
+        let flow = begin_work(ticket, "github", given.revision, [], false)?
+        return switch_work(site, flow, .Some(github_login(site.reach, nako_agent.text.trim(given.token))?))?
     }
     let given = read_body<ServiceApplication>(req, "")?
-    let flow = begin_work(realm, ticket, "erp", .None, [], false)?
+    let flow = begin_work(ticket, "erp", .None, [], false)?
     let state = work_state(site, flow.account, "erp")?
     let h = erp_home(state.config)?
     let login = if given.secrets is .Some(names) { own_secret_login(site, h, state.vaults, names)? } else {
         application_login(site.reach, h, WorkApplication { client_id: given.client_id.clone() ?? fail LoginRefused {}, client_secret: given.client_secret.clone() ?? fail LoginRefused {} })?
     }
-    switch_work(realm, site, flow, .Some(login))?
+    switch_work(site, flow, .Some(login))?
 }
 
 /// Runs on a worker, since the services may take 12 seconds to answer and another process may be using the login.
-pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
+pub fn answer_work(route: Route, req: http.Request, request: u64, site: Site) -> http.Response
+    needs { WorkAccounts, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
 {
-    if route is .GoogleCallback { return (try answer_return("google", req, realm, site)).ok() ?? go_to(WORK_FAILED) }
-    let ticket = realm.with_mutex({ mut r => r.work.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    if route is .GoogleCallback { return (try answer_return("google", req, site)).ok() ?? go_to(WORK_FAILED) }
+    let ticket = WorkAccounts.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     // Neither message says what was wrong, since the reason could hold what was typed.
     if route is .ConnectGithub | .ConnectApplication {
-        let done: Option<()> = try connect_work(route, req, ticket, realm, site)
+        let done: Option<()> = try connect_work(route, req, ticket, site)
         if done.is_some() { return ok_reply() }
         fail refuse(if route is .ConnectGithub { "Could not verify this GitHub token. Check the token and try again." } else { "Could not connect the ERP application. Check the credentials and try again." })
     }
@@ -571,7 +625,7 @@ pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.syn
                 for p in products { let _ = chosen.insert(p.clone()) }
                 if products.len() == 0 || chosen.len() != products.len() { fail refuse("Choose Google services") }
                 let _ = google_client(site, work_state(site, ticket.account, "google")?.config, work_callback(site, "google")) ?? fail refuse("Google isn't configured for this Portal")
-                json_reply(WorkLink { url: "${work_callback(site, "google")}?launch=${begin_work(realm, ticket, "google", body.revision, products, true)?.launch}" })
+                json_reply(WorkLink { url: "${work_callback(site, "google")}?launch=${begin_work(ticket, "google", body.revision, products, true)?.launch}" })
             }
             .GoogleChat => {
                 let none = "Connect Google first"
@@ -581,12 +635,12 @@ pub fn answer_work(route: Route, req: http.Request, request: u64, realm: std.syn
                 if state.revisions.len() == 0 { fail refuse(none) }
                 let revision = wanted ?? state.revisions[0].clone()
                 let _ = active_login(site, ticket.account, "google", revision) ?? fail refuse(none)
-                match ask_step(realm, .Chat { ticket, home: state.home.clone(), revision })? { .Chat { session } => json_reply(WorkChat { session: session.clone() }), _ => fail work_broke() }
+                match ask_step(.Chat { ticket, home: state.home.clone(), revision })? { .Chat { session } => json_reply(WorkChat { session: session.clone() }), _ => fail work_broke() }
             }
             _ => {
                 let body = read_service(req)?
-                let flow = begin_work(realm, ticket, body.service, body.revision, [], false)?
-                switch_work(realm, site, flow, .None)?
+                let flow = begin_work(ticket, body.service, body.revision, [], false)?
+                switch_work(site, flow, .None)?
                 ok_reply()
             }
         }

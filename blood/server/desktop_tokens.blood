@@ -23,7 +23,7 @@ pub fn admit_desk_token(req: http.Request, realm: std.sync.Shared<std.sync.Mutex
 
 /// Whether the token is that of a running desktop the owner opened. Anything unclear means no.
 priv fn is_desk_token(r: DesktopRoot, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState }
 {
     if !token.starts_with(DESK_TOKEN) || token.len() == DESK_TOKEN.len() { return false }
     for d in list_desktops(r) {
@@ -37,7 +37,7 @@ priv fn is_desk_token(r: DesktopRoot, token: str, realm: std.sync.Shared<std.syn
 
 /// Runs on a worker, since asking whether the desktop runs starts a program.
 pub fn answer_desk_token(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { nako_rs256.Native, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState } fails { Refused }
+    needs { Vault, Closing, nako_rs256.Native, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState } fails { Refused }
 {
     let t = realm.with_mutex({ mut r => r.desktops.remove(request) }) ?? fail locked()
     if t.refusal != "" || !takes_desk_token(route) || !is_desk_token(t.root, req.header("X-Nako-Vault") ?? "", realm) { fail locked() }

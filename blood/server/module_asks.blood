@@ -58,12 +58,8 @@ pub fn ModuleBoard.take_ask(mut b: ModuleBoard, name: str, id: std.json.Value, m
 // The database thread
 
 /// Answers what programs asked, and moves waiting posts along. Never blocks.
-priv fn tick_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let asks = realm.with_mutex { mut r =>
-        let all = std.mem.replace(mut r.own.asks, [])
-        if all.len() > ASKS_PER_TICK { r.own.asks = all.slice(ASKS_PER_TICK, all.len()); all = all.slice(0, ASKS_PER_TICK) }
-        all
-    }
+priv fn tick_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { ModuleRuns, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let asks = ModuleRuns.next_asks()
     let posted: Vec<nako_gateway.PortalPost> = []
     for ask in asks {
         let fresh: Vec<nako_gateway.PortalPost> = []
@@ -79,15 +75,13 @@ priv fn tick_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) ne
             nako_gateway.Refused { why } => error_line(id, -32000, why),
             _ => { std.sys.Stdio.eprintln("modules: ${ask.module}: the database failed"); error_line(id, -32000, "The database failed. Nothing was saved") }
         }
-        realm.with_mutex { mut r =>
-            if queued { r.own.post_at = 0 }
-            if r.own.row(ask.module) is .Some(i) && r.own.rows[i].run == ask.run { r.own.replies.push(OwnReply { module: ask.module.clone(), run: ask.run, line: line.clone() }) }
-        }
+        if queued { ModuleRuns.look_for_posts(0) }
+        ModuleRuns.reply(ask, line)
     }
-    let moved: Option<()> = try move_posts(realm, mut posted)
+    let moved: Option<()> = try move_posts(mut posted)
     if moved is .None {
         std.sys.Stdio.eprintln("modules: a module's posts can't be read or saved")
-        realm.with_mutex { mut r => r.own.post_at = work_now() + POST_AGAIN_MS }
+        ModuleRuns.look_for_posts(work_now() + POST_AGAIN_MS)
     }
     for p in posted { let _ = try apply_event(realm, .Outgoing { chat: p.chat.clone(), id: new_id(), text: p.text.clone() }, now_ms) }
     if posted.len() > 0 { changed(realm) }
@@ -193,15 +187,16 @@ priv fn tell_unposted(id: str, entry: std.json.Value, about: str, mut posted: Ve
 }
 
 /// Notes how the last post went, then hands over the next one that is due.
-priv fn move_posts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut posted: Vec<nako_gateway.PortalPost>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
+priv fn move_posts(mut posted: Vec<nako_gateway.PortalPost>) needs { ModuleRuns, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, nako_gateway.Refused } {
     let now = work_now()
-    let (last, due) = realm.with_mutex { mut r => (r.own.send.clone(), now >= r.own.post_at) }
+    let last = ModuleRuns.post()
+    let due = ModuleRuns.posts_due(now)
     if last is .Some(s) && s.said is .None { return }
     if last is .None && !due { return }
     let fresh: Vec<nako_gateway.PortalPost> = []
     let (next, at) = sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { next_post(last, now, mut fresh)? } })?
     posted.append_cloned(fresh)
-    realm.with_mutex { mut r => r.own.send = next.clone(); r.own.post_at = at }
+    ModuleRuns.set_post(next, at)
 }
 
 /// The post to hand over now, and when to look again. It is marked as handed over before it is, so a server that dies meanwhile
@@ -239,12 +234,11 @@ priv fn next_post(last: Option<OwnSend>, now: i64, mut posted: Vec<nako_gateway.
 }
 
 /// Hands the post on the board to its platform and asks how it went. Runs beside the database thread, since both questions wait for it.
-pub fn carry_posts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>, mut going: Option<(str, str)>) {
-    let found: Option<OwnSend> = realm.with_mutex { mut r => r.own.send.clone() }
-    let send = found ?? return
+pub fn carry_posts(calls: std.sync.Channel<nako_gateway.HostCall>, mut going: Option<(str, str)>) needs { ModuleRuns } {
+    let send = ModuleRuns.post() ?? return
     if send.said.is_some() { return }
     let said = match going { .Some(g) => nako_gateway.check_owner_post(calls, g.0, g.1), .None => nako_gateway.start_owner_post(calls, send.target, send.text) }
     if said is .Waiting { platform, id } { going = .Some((platform.clone(), id.clone())); return }
     going = .None
-    realm.with_mutex { mut r => if r.own.send is .Some(s) && s.id == send.id { r.own.send = .Some(OwnSend { said: .Some(said.clone()), ..send.clone() }) } }
+    ModuleRuns.posted(send, said)
 }

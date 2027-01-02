@@ -16,13 +16,44 @@ priv struct NameSave { request: u64, ask: NameAsk, found: nako_gateway.ChannelNa
 /// A save that is over. `name` is None when it wasn't kept.
 priv struct NameSaved { at: u64, name: Option<str> }
 
-pub struct NameDesk { priv tickets: Map<u64, NameTicket>, priv saves: Vec<NameSave>, priv saved: Map<u64, Vec<NameSaved>> }
+priv struct NameDesk { tickets: Map<u64, NameTicket>, saves: Vec<NameSave>, saved: Map<u64, Vec<NameSaved>> }
 
-pub fn NameDesk.new() -> NameDesk { NameDesk { tickets: Map.new(), saves: [], saved: Map.new() } }
+priv fn NameDesk.new() -> NameDesk { NameDesk { tickets: Map.new(), saves: [], saved: Map.new() } }
 
-pub fn NameDesk.forget(mut d: NameDesk, request: u64) { let _ = d.tickets.remove(request) }
+priv fn NameDesk.forget(mut d: NameDesk, request: u64) { let _ = d.tickets.remove(request) }
 
-pub fn admit_filters(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, site: Site) needs { std.sys.Clock, sql.Db, nako_gateway.ConnectorReach, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error } {
+/// Channel names on their way from a worker to the database thread.
+pub shareable service ChannelNames {
+    fn keep_ticket(request: u64, ticket: NameTicket);
+    fn take_ticket(request: u64) -> Option<NameTicket>;
+    /// Asks the database thread to save a name.
+    fn save(one: NameSave);
+    fn take_saves() -> Vec<NameSave>;
+    fn saved(request: u64, one: NameSaved);
+    /// What was saved for a request, once all `count` names are.
+    fn take_saved(request: u64, count: u64) -> Option<Vec<NameSaved>>;
+    fn forget(request: u64);
+}
+
+pub layer ChannelNames.Memory: ChannelNames {
+    let desk: std.sync.Mutex<NameDesk> = std.sync.Mutex.new(NameDesk.new())
+
+    fn keep_ticket(request: u64, ticket: NameTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<NameTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn save(one: NameSave) { desk.with { mut d => d.saves.push(one.clone()) } }
+    fn take_saves() -> Vec<NameSave> { desk.with { mut d => std.mem.replace(mut d.saves, []) } }
+    fn saved(request: u64, one: NameSaved) {
+        desk.with { mut d =>
+            let done = d.saved.lookup(request) ?? []
+            done.push(one.clone())
+            d.saved.insert(request, done)
+        }
+    }
+    fn take_saved(request: u64, count: u64) -> Option<Vec<NameSaved>> { desk.with { mut d => if (d.saved.lookup(request) ?? []).len() == count { d.saved.shift_remove(request) } else { .None } } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
+
+pub fn admit_filters(request: u64, site: Site) needs { ChannelNames, std.sys.Clock, sql.Db, nako_gateway.ConnectorReach, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error } {
     let filters = log_filters()?
     let slack = nako_gateway.ConnectorReach.connection("slack")
     let discord = nako_gateway.ConnectorReach.connection("discord")
@@ -34,30 +65,28 @@ pub fn admit_filters(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64
     }
     let people: Map<str, str> = match slack { .Some(s) => s.people.clone(), .None => Map.new() }
     let ticket = NameTicket { filters, asks, slack: nako_gateway.account_keys(site.home, site.proxies, "slack"), discord: nako_gateway.account_keys(site.home, site.proxies, "discord"), people }
-    realm.with_mutex { mut r => r.names.tickets.insert(request, ticket.clone()) }
+    ChannelNames.keep_ticket(request, ticket)
 }
 
 /// Runs on a worker. A failed lookup is tried again on the next visit.
-pub fn answer_filters(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks } fails { Refused } {
-    let ticket = realm.with_mutex({ mut r => r.names.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+pub fn answer_filters(request: u64) -> http.Response needs { ChannelNames, Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let ticket = ChannelNames.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let sent: u64 = 0
     for ask in ticket.asks {
-        if is_closing(realm) { fail offline() }
+        if Closing.has_begun() { fail offline() }
         let keys = if ask.platform == "slack" { ticket.slack.clone() } else { ticket.discord.clone() }
-        let found = try { nako_gateway.channel_name_on(keys, ask.channel, ticket.people, { => is_closing(realm) })? } catch {
+        let found = try { nako_gateway.channel_name_on(keys, ask.channel, ticket.people, { => Closing.has_begun() })? } catch {
             nako_gateway.Refused { why } => { std.sys.Stdio.eprintln("${ask.platform}: couldn't look up the name of channel ${ask.channel}: $why"); Option<nako_gateway.ChannelName>.None }
         }
         if found is .Some(name) {
-            realm.with_mutex { mut r => r.names.saves.push(NameSave { request, ask: ask.clone(), found: name.clone() }) }
+            ChannelNames.save(NameSave { request, ask: ask.clone(), found: name.clone() })
             sent += 1
         }
     }
     let filters = ticket.filters.clone()
     while sent > 0 {
-        if is_closing(realm) { fail offline() }
-        let done = realm.with_mutex { mut r => r.names.saved.lookup(request) } ?? []
-        if done.len() == sent {
-            let _ = realm.with_mutex { mut r => r.names.saved.shift_remove(request) }
+        if Closing.has_begun() { fail offline() }
+        if ChannelNames.take_saved(request, sent) is .Some(done) {
             for one in done { filters.channels[one.at].name = one.name.clone() }
             break
         }
@@ -67,14 +96,10 @@ pub fn answer_filters(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>
 }
 
 /// Saves what workers found, on the database thread. Never blocks.
-pub fn save_names(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, std.sys.Stdio } {
-    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.names.saves, []) }) {
+pub fn save_names() needs { ChannelNames, sql.Db, std.sys.Stdio } {
+    for one in ChannelNames.take_saves() {
         let kept = try { keep_name(one)? } catch { _ => { std.sys.Stdio.eprintln("${one.ask.platform}: the name of channel ${one.ask.channel} couldn't be saved"); Option<str>.None } }
-        realm.with_mutex { mut r =>
-            let done = r.names.saved.lookup(one.request) ?? []
-            done.push(NameSaved { at: one.ask.at, name: kept.clone() })
-            r.names.saved.insert(one.request, done)
-        }
+        ChannelNames.saved(one.request, NameSaved { at: one.ask.at, name: kept })
     }
 }
 

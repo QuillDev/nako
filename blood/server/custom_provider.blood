@@ -7,11 +7,35 @@ priv struct CustomTicket { account: str, home: str, rows: std.json.Value, revisi
 priv struct CustomSave { id: u64, ticket: CustomTicket, old: Option<nako_agent.model.CustomProvider>, next: nako_agent.model.CustomProvider, api_key: Option<str>, catalog: str, models: Vec<nako_agent.model.CatalogModel> }
 
 /// `answers` hold why a save failed, or "".
-pub struct CustomDesk { priv tickets: Map<u64, CustomTicket>, priv saves: Vec<CustomSave>, priv answers: Map<u64, str> }
+priv struct CustomDesk { tickets: Map<u64, CustomTicket>, saves: Vec<CustomSave>, answers: Map<u64, str> }
 
-pub fn CustomDesk.new() -> CustomDesk { CustomDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
+priv fn CustomDesk.new() -> CustomDesk { CustomDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
 
-pub fn CustomDesk.forget(mut d: CustomDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+priv fn CustomDesk.forget(mut d: CustomDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+
+/// Custom providers on their way from a worker to the database thread.
+pub shareable service CustomProviders {
+    fn keep_ticket(request: u64, ticket: CustomTicket);
+    fn take_ticket(request: u64) -> Option<CustomTicket>;
+    /// Asks the database thread to save, which answers through `take_answer`.
+    fn save(one: CustomSave);
+    fn take_saves() -> Vec<CustomSave>;
+    fn answer(request: u64, why: str);
+    fn take_answer(request: u64) -> Option<str>;
+    fn forget(request: u64);
+}
+
+pub layer CustomProviders.Memory: CustomProviders {
+    let desk: std.sync.Mutex<CustomDesk> = std.sync.Mutex.new(CustomDesk.new())
+
+    fn keep_ticket(request: u64, ticket: CustomTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<CustomTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn save(one: CustomSave) { desk.with { mut d => d.saves.push(one.clone()) } }
+    fn take_saves() -> Vec<CustomSave> { desk.with { mut d => std.mem.replace(mut d.saves, []) } }
+    fn answer(request: u64, why: str) { desk.with { mut d => d.answers.insert(request, why.clone()) } }
+    fn take_answer(request: u64) -> Option<str> { desk.with { mut d => d.answers.remove(request) } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
 
 @derive(std.Json)
 priv struct CustomSaved { ok: bool, slug: str }
@@ -23,14 +47,14 @@ priv const BAD_CUSTOM: str = "Check the provider name, HTTP(S) base URL, API key
 priv const CHANGED_CUSTOM: str = "Provider changed. Reload and try again."
 priv const CATALOG_MS: i64 = 21_600_000
 
-pub fn admit_custom(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, proof: Proof, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+pub fn admit_custom(request: u64, account: str, proof: Proof, site: Site) needs { CustomProviders, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
     let ticket = if account == "default" {
         CustomTicket { account: account.clone(), home: site.home.clone(), rows: nako_gateway.json_get(model_config()?, "custom_providers"), revision: "", proof: proof.clone() }
     } else {
         let home = member_home(site.home, account)?
         CustomTicket { account: account.clone(), rows: nako_agent.model.member_custom_rows(home) ?? fail refuse(NOT_CHANGED), revision: nako_agent.model.member_revision(home) ?? fail refuse(NOT_CHANGED), home, proof: proof.clone() }
     }
-    realm.with_mutex { mut r => r.custom.tickets.insert(request, ticket.clone()) }
+    CustomProviders.keep_ticket(request, ticket)
 }
 
 priv fn saved_custom(rows: std.json.Value, slug: str) -> Option<nako_agent.model.CustomProvider> {
@@ -40,10 +64,10 @@ priv fn saved_custom(rows: std.json.Value, slug: str) -> Option<nako_agent.model
 }
 
 /// Runs on a worker, since the address may take eight seconds to answer.
-pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+pub fn answer_custom(req: http.Request, request: u64, site: Site) -> http.Response
+    needs { CustomProviders, Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
-    let t = realm.with_mutex({ mut r => r.custom.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let t = CustomProviders.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let owner = t.account == "default"
     let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(if owner { "Invalid JSON" } else { "Invalid provider details" })
     if !nako_agent.model.is_custom_shape(raw) { fail refuse(if owner { BAD_CUSTOM.clone() } else { "Invalid provider details" }) }
@@ -64,9 +88,9 @@ pub fn answer_custom(req: http.Request, request: u64, realm: std.sync.Shared<std
     let address = if next.base_url.starts_with("http://") { next.base_url.clone() } else if owner && same_place && site.reach.proxy != "" { "${site.reach.proxy}/${next.slug}" } else if (!owner || site.reach.proxy == "") && site.reach.secure.on { next.base_url.clone() } else { "" }
     let models = if address == "" { [] } else { ask_custom(next.slug, address, key, site.reach.secure, !owner) }
     let catalog = nako_agent.model.custom_catalog_key(next, if owner { "default" } else { t.home.clone() }, key)
-    realm.with_mutex { mut r => r.custom.saves.push(CustomSave { id: request, ticket: t.clone(), old: old.clone(), next: next.clone(), api_key: draft.api_key.clone(), catalog: catalog.clone(), models: models.clone() }) }
-    while !is_closing(realm) {
-        if realm.with_mutex({ mut r => r.custom.answers.remove(request) }) is .Some(why) { if why != "" { fail refuse(why) }; return json_reply(CustomSaved { ok: true, slug: next.slug.clone() }) }
+    CustomProviders.save(CustomSave { id: request, ticket: t, old, next: next.clone(), api_key: draft.api_key, catalog, models })
+    while !Closing.has_begun() {
+        if CustomProviders.take_answer(request) is .Some(why) { if why != "" { fail refuse(why) }; return json_reply(CustomSaved { ok: true, slug: next.slug.clone() }) }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail offline()
@@ -81,17 +105,15 @@ priv fn ask_custom(slug: str, address: str, key: str, secure: nako_agent.model.S
 }
 
 /// Saves what workers checked, on the database thread.
-pub fn save_customs(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.custom.saves, []) }) {
+pub fn save_customs(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { CustomProviders, sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for one in CustomProviders.take_saves() {
         let why: str = try { save_custom(one, site, token)?; "" } catch {
             Refused { message, .. } => message.clone(),
             _ => { std.sys.Stdio.eprintln("portal: saving a custom provider failed"); NOT_CHANGED.clone() }
         }
-        realm.with_mutex { mut r =>
-            r.custom.answers.insert(one.id, why.clone())
-            // Other windows aren't told about a member's providers.
-            if why == "" && one.ticket.account == "default" { r.hub.broadcast(Frame.ProvidersChanged) }
-        }
+        CustomProviders.answer(one.id, why)
+        // Other windows aren't told about a member's providers.
+        if why == "" && one.ticket.account == "default" { realm.with_mutex { mut r => r.hub.broadcast(Frame.ProvidersChanged) } }
     }
 }
 

@@ -87,13 +87,13 @@ priv fn is_owner_sender(s: nako_agent.db.Sender) -> bool { s.kind == "user" && (
 // Her tools
 
 /// Runs on a worker. The chats belong to the database thread, which answers within a tick.
-pub fn use_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+pub fn use_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     let control = name == "skydive_control"
     if ctx.coworker || ctx.platform != "portal" { return nako_agent.tools.error(if control { "Dive stopped." } else { NO_TASK }) }
     let id = new_uuid() ?? return nako_agent.tools.error("Dive stopped.")
     realm.with_mutex { mut r => r.dives.asks.push(DiveToolAsk { id: id.clone(), name: name.clone(), args: args.clone(), session: ctx.session.clone(), chat: ctx.chat_id.clone(), limited: ctx.own.len() > 0 }) }
     defer realm.with_mutex { mut r => r.dives.asks.retain { a => a.id != id } }
-    while !is_closing(realm) && !nako_agent.tools.call_over(ctx) {
+    while !Closing.has_begun() && !nako_agent.tools.call_over(ctx) {
         let said: Option<DiveToolAsk> = realm.with_mutex { mut r => for a in r.dives.asks { if a.id == id && (a.answer.is_some() || a.look.is_some()) { return .Some(a.clone()) } }; .None }
         if said is .Some(a) {
             if a.answer is .Some(answer) { return answer.clone() }

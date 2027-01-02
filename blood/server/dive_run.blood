@@ -3,7 +3,7 @@ namespace nako_server
 
 /// Runs the next call in `due` until it is over, on the two threads `may_run_dive` took. The second one looks after sound.
 pub fn run_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
-    needs { tls.Tls, http.Tls, std.os.Libc, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, tls.Tls, http.Tls, std.os.Libc, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     defer { nako_agent.tools.ToolState.give_thread(); nako_agent.tools.ToolState.give_thread() }
     let lease = realm.with_mutex { mut r => (try r.dives.due.remove(0)).ok() ?? "" }
@@ -36,13 +36,13 @@ pub fn run_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
     }
 }
 
-priv fn run_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, run: u64, at: DiveDeskSeat, user_home: str, env: Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+priv fn run_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, run: u64, at: DiveDeskSeat, user_home: str, env: Vec<str>) needs { Closing, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     let why = try { carry_hosted(realm, lease, run, at, user_home, env)?; "" } catch { DiveTrouble { why } => why, Refused { message, .. } => message, _ => "Check Freefall and the desktop display." }
     end_hosted(realm, lease, run, why)
 }
 
 /// Whether a call waits to be run and two spare threads were taken for it. Calls that find no free threads end at once.
-pub fn may_run_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+pub fn may_run_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { Closing, std.sys.Net, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     while true {
         let lease = realm.with_mutex { mut r => (try r.dives.fresh.remove(0)).ok() ?? "" }
         if lease == "" { return false }
@@ -89,7 +89,7 @@ priv fn ask_signal(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, us
 }
 
 priv fn carry_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, user_home: str, env: Vec<str>)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DiveTrouble, std.sys.IoError }
+    needs { Closing, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DiveTrouble, std.sys.IoError }
 {
     let voiced = realm.with_mutex { mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].voice.is_some(), .None => false } }
     let base = env_in(env, "TMPDIR")
@@ -100,7 +100,7 @@ priv fn carry_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, us
         std.sys.Fs.create_dir_mode(voice_folder, 0o700)?
     }
     defer { if voiced { let _ = (try std.sys.Fs.remove_tree(voice_folder)).ok() } }
-    if voiced { make_mic(voice_folder, realm)? }
+    if voiced { make_mic(voice_folder)? }
     let mic = if voiced { "$voice_folder/mic" } else { "" }
     let pipe: Vec<std.os.Fd> = Vec.new_linear()
     defer close_mic(move pipe)
@@ -143,7 +143,7 @@ priv fn carry_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, us
             r.dives.sessions[i].call.out.clear()
             !r.dives.sessions[i].call.is_closed()
         }
-        if !open || is_closing(realm) { return }
+        if !open || Closing.has_begun() { return }
         let got = try { child.read_stdout_within(mut heard, if unsent.len() > 0 { 1_000_000 } else { 5_000_000 })? } catch { std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }; 1 } }
         if got == 0 { fail DiveTrouble { why: MEDIA_FAILED.clone() } }
     }

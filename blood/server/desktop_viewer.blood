@@ -439,7 +439,7 @@ priv fn holds_for_call(r: Realm, root: str, name: str, instance: str, now: u64) 
 }
 
 priv fn open_view(t: DesktopTicket, name: str, instance: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
     let d = read_desktop(t.root, name) ?? fail refuse(DESK_CHANGED)
@@ -482,9 +482,9 @@ priv fn open_view(t: DesktopTicket, name: str, instance: str, realm: std.sync.Sh
     ViewReply { skydive: desk_dive(t, name, ticket, true, "", .None, .None, realm), ticket, stream: .Some(true) }
 }
 
-priv fn grab_screen(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused } {
+priv fn grab_screen(r: DesktopRoot, d: HostedDesktop) -> std.bytes.Bytes needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused } {
     let (words, env) = grim_command(r, d, ["-c", "-t", "png", "-l", "0", "-"])?
-    let ran = run_program(words, env, "", 2, 33_554_432, realm) ?? fail refuse("Desktop capture unavailable")
+    let ran = run_program(words, env, "", 2, 33_554_432) ?? fail refuse("Desktop capture unavailable")
     if ran.code != "0" || ran.out.len() == 0 { fail refuse("Desktop capture unavailable") }
     ran.out
 }
@@ -499,7 +499,7 @@ priv fn screen_jpeg(png: std.bytes.Bytes) -> str fails { Refused } {
 
 /// The screen as a JPEG, or only its hash when that is what the client has.
 priv fn view_frame(f: ViewFacts, name: str, ticket: str, previous: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused }
 {
     let d = viewed_desk(f, name)?
     let free = realm.with_mutex { mut r =>
@@ -508,7 +508,7 @@ priv fn view_frame(f: ViewFacts, name: str, ticket: str, previous: str, realm: s
     }
     if !free { fail refuse("Desktop capture already in progress") }
     defer realm.with_mutex { mut r => for v in mut r.viewers { if v.ticket == ticket { v.capturing = false } } }
-    let png = grab_screen(f.root, d, realm)?
+    let png = grab_screen(f.root, d)?
     let hash = std.enc.hex_32(std.crypto.sha256(png.view_of()))[..16].clone()
     let jpeg: Option<str> = if hash != previous { .Some(screen_jpeg(png)?) } else { .None }
     if view_facts(realm, f.root.root, name, ticket) is .None { fail refuse("Desktop viewer closed") }
@@ -621,7 +621,7 @@ priv fn hear_viewer(t: DesktopTicket, name: str, ticket: str, realm: std.sync.Sh
 
 /// Runs on a worker, since a capture takes a while.
 priv fn answer_view(t: DesktopTicket, name: str, ask: ViewAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     match ask {
         .Open { instance } => open_view(t, name, instance, realm)?,
@@ -692,7 +692,7 @@ priv fn video_record(packet: Vec<u8>) -> Vec<u8> {
 }
 
 pub fn answer_video(t: DesktopTicket, name: str, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Refused }
+    needs { Closing, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Refused }
 {
     let ticket = read_body<VideoAsk>(req, "Invalid request body")?.ticket
     if t.refusal != "" { fail refuse(t.refusal) }
@@ -704,7 +704,7 @@ pub fn answer_video(t: DesktopTicket, name: str, req: http.Request, request: u64
         true
     }
     if !free { end_view(realm, ticket); fail refuse("Desktop capture already in progress") }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         // A hidden or paused viewer has no packets, so its stream just starts.
         let paused = realm.with_mutex { mut r => r.viewers.any({ v => v.ticket == ticket && (v.hidden || v.paused) }) }
         match next_packet(realm, ticket) {

@@ -36,7 +36,7 @@ pub fn ReaderCrew.release(move c: ReaderCrew) {
 
 /// Searches and error pages have workers and a queue of their own, so many at once wait for each other and hold up nothing else.
 /// "Send now" for a chat this server holds takes no worker at all, see `start_send`.
-pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str): http.WorkerLane needs { nako_rs256.Native, http.SseHub, Gateway, sql.Db, PortalStore, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } {
+pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str): http.WorkerLane needs { Vault, nako_rs256.Native, http.SseHub, Gateway, sql.Db, PortalStore, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool {
         provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.is_closed() } || provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.is_closed() }

@@ -10,16 +10,45 @@ priv struct ModuleTicket { proof: Proof, keys: nako_gateway.AccountKeys, linked:
 
 priv enum ModuleAnswer { Saved { view: std.json.Value }, Failed { status: u16, message: str } }
 
-pub struct ModuleDesk { priv tickets: Map<u64, ModuleTicket>, priv saves: Vec<ModuleSave>, priv answers: Map<u64, ModuleAnswer>, priv waits: Vec<ConnectWait> }
+priv struct ModuleDesk { tickets: Map<u64, ModuleTicket>, saves: Vec<ModuleSave>, answers: Map<u64, ModuleAnswer>, waits: Vec<ConnectWait> }
 
 /// A saved Slack or Discord module, answered once it is connected or `until` has passed.
 priv struct ConnectWait { id: u64, name: str, until: u64 }
 
 priv const MODULE_CONNECT_NS: u64 = 8_000_000_000
 
-pub fn ModuleDesk.new() -> ModuleDesk { ModuleDesk { tickets: Map.new(), saves: [], answers: Map.new(), waits: [] } }
+priv fn ModuleDesk.new() -> ModuleDesk { ModuleDesk { tickets: Map.new(), saves: [], answers: Map.new(), waits: [] } }
 
-pub fn ModuleDesk.forget(mut d: ModuleDesk, request: u64) { let _ = d.tickets.remove(request) }
+priv fn ModuleDesk.forget(mut d: ModuleDesk, request: u64) { let _ = d.tickets.remove(request) }
+
+/// Module settings on their way from a worker to the database thread.
+pub shareable service ModuleSaves {
+    fn keep_ticket(request: u64, ticket: ModuleTicket);
+    fn take_ticket(request: u64) -> Option<ModuleTicket>;
+    /// Asks the database thread to save, which answers through `take_answer`.
+    fn save(one: ModuleSave);
+    fn take_saves() -> Vec<ModuleSave>;
+    /// The answer waits until the module is connected.
+    fn wait(one: ConnectWait);
+    fn take_waits() -> Vec<ConnectWait>;
+    fn answer(request: u64, answer: ModuleAnswer);
+    fn take_answer(request: u64) -> Option<ModuleAnswer>;
+    fn forget(request: u64);
+}
+
+pub layer ModuleSaves.Memory: ModuleSaves {
+    let desk: std.sync.Mutex<ModuleDesk> = std.sync.Mutex.new(ModuleDesk.new())
+
+    fn keep_ticket(request: u64, ticket: ModuleTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<ModuleTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn save(one: ModuleSave) { desk.with { mut d => d.saves.push(one.clone()) } }
+    fn take_saves() -> Vec<ModuleSave> { desk.with { mut d => std.mem.replace(mut d.saves, []) } }
+    fn wait(one: ConnectWait) { desk.with { mut d => d.waits.push(one.clone()) } }
+    fn take_waits() -> Vec<ConnectWait> { desk.with { mut d => std.mem.replace(mut d.waits, []) } }
+    fn answer(request: u64, answer: ModuleAnswer) { desk.with { mut d => d.answers.insert(request, answer.clone()) } }
+    fn take_answer(request: u64) -> Option<ModuleAnswer> { desk.with { mut d => d.answers.shift_remove(request) } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
 
 @derive(std.Json)
 priv struct PickedAccount { id: str, label: str }
@@ -287,7 +316,7 @@ priv fn dm_channel(platform: str, chat: str) -> str {
     nako_gateway.chat_channel(chat)
 }
 
-priv fn module_choices(m: ModuleSpec, f: FieldSpec, home: str, config: std.json.Value, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<Vec<PickedAccount>> needs { std.sys.Fs, nako_agent.tools.ToolState } {
+priv fn module_choices(m: ModuleSpec, f: FieldSpec, home: str, config: std.json.Value) -> Option<Vec<PickedAccount>> needs { ModuleRuns, std.sys.Fs, nako_agent.tools.ToolState } {
     if f.rule is .Providers(options) {
         let out: Vec<PickedAccount> = []
         for (id, label) in options {
@@ -298,11 +327,11 @@ priv fn module_choices(m: ModuleSpec, f: FieldSpec, home: str, config: std.json.
         return .Some(out)
     }
     let choices = own_limit(f, "choices")
-    if choices.as_str() == .Some("ask") { return realm.with_mutex({ mut r => r.own.choices(m.name, f.key) }) }
+    if choices.as_str() == .Some("ask") { return ModuleRuns.choices(m.name, f.key) }
     read_choices(choices)
 }
 
-priv fn module_views(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { sql.Db, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+priv fn module_views(site: Site) -> std.json.Value needs { ModuleRuns, sql.Db, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let config = model_config()?
     let names = vault_names(site.home) ?? []
     let places = alert_places(config)?
@@ -322,12 +351,12 @@ priv fn module_views(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
                 key: f.key.clone(), label: f.label.clone(), kind: f.kind.clone(), setup_prompt: some_text(.Some(f.setup.clone())),
                 destinations: if f.destinations { .Some(places.clone()) } else { .None },
                 accounts: if f.key == "my_account" { .Some(account_choices(m, value)?) } else { .None },
-                choices: module_choices(m, f, site.home, config, realm),
+                choices: module_choices(m, f, site.home, config),
                 in_env: match m.tokens.find({ t => t.key == f.key }) { .Some(t) => .Some(trimmed_setting(site.home, t.env) != ""), .None => .None },
             })
             shown.push(f.key, value)
         }
-        let error: Option<str> = if !enabled && one.broken == "" { if one.own.is_some() { nako_agent.db.get_kv(stopped_key(m.name))? } else { .None } } else { match settings_problem(one, config, names, site.home) { .Some(why) => .Some(why.clone()), .None => if one.own.is_some() && site.background { realm.with_mutex({ mut r => r.own.problem(m.name) }) } else { idle_reason(m.name)? } } }
+        let error: Option<str> = if !enabled && one.broken == "" { if one.own.is_some() { nako_agent.db.get_kv(stopped_key(m.name))? } else { .None } } else { match settings_problem(one, config, names, site.home) { .Some(why) => .Some(why.clone()), .None => if one.own.is_some() && site.background { ModuleRuns.problem(m.name) } else { idle_reason(m.name)? } } }
         let client: Option<ClientView> = if one.own is .Some(own) && own.client is .Some(c) && shares_client(own, config, names, site.home)? { .Some(ClientView { programs: c.programs.clone(), files: c.files.clone(), can: c.can.clone() }) } else { .None }
         out.push(ModuleView { client, name: m.name.clone(), title: m.title.clone(), custom: if one.custom { .Some(true) } else { .None }, enabled, error, fields, settings: shown.finish(), guide: m.guide.clone(), reconnects: enabled && m.tokens.len() > 0 })
     }
@@ -355,15 +384,15 @@ pub fn send_module_file(req: http.Request, request_id: u64, realm: std.sync.Shar
     send_path(req, request_id, "${site.home}/modules/$name/client/$file", "application/octet-stream", headers, .None, realm)?
 }
 
-pub fn modules_reply(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, Gateway, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+pub fn modules_reply(site: Site) -> http.Response needs { ModuleRuns, sql.Db, Gateway, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     if !Gateway.online() { fail offline() }
-    json_reply(module_views(site, realm)?)
+    json_reply(module_views(site)?)
 }
 
-pub fn admit_module(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, name: str, proof: Proof, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+pub fn admit_module(request: u64, name: str, proof: Proof, site: Site) needs { ModuleSaves, sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let talks = name == "slack" || name == "discord"
     let ticket = ModuleTicket { proof: proof.clone(), keys: nako_gateway.account_keys(site.home, site.proxies, name), linked: if talks { linked_ids(name)? } else { [] }, home: site.home.clone(), was: nako_gateway.json_get(saved_module(model_config()?, name), "settings") }
-    realm.with_mutex { mut r => r.modules.tickets.insert(request, ticket.clone()) }
+    ModuleSaves.keep_ticket(request, ticket)
 }
 
 /// The account behind an ID, after checking that it isn't a member's.
@@ -415,8 +444,8 @@ priv fn repicked(m: ModuleSpec, was: std.json.Value, now: std.json.Value) -> boo
 priv fn token_for(tokens: Vec<(str, str)>, key: str) -> str { for (name, value) in tokens { if name.ends_with(key) { return value.clone() } }; "" }
 
 /// Runs on a worker, since looking up an account asks Slack or Discord.
-pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
-    let ticket = realm.with_mutex({ mut r => r.modules.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+pub fn answer_module(route: Route, req: http.Request, request: u64) -> http.Response needs { ModuleSaves, Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let ticket = ModuleSaves.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let given = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
     let tokens: Vec<(str, str)> = match shipped_modules().find({ m => m.name == ticket.keys.platform }) { .Some(m) => picked_tokens(m, ticket.home, nako_gateway.json_get(given, "settings"), ticket.was)?, .None => [] }
     let bot = token_for(tokens, "_BOT_TOKEN")
@@ -435,9 +464,9 @@ pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.s
             if id != "" { account = .Some(look_up(ticket, id)?) }
         }
     }
-    realm.with_mutex { mut r => r.modules.saves.push(ModuleSave { id: request, name: path_param(req), enabled, settings: settings.clone(), account: account.clone(), reconnect: nako_gateway.json_flag(given, "reconnect"), proof: ticket.proof.clone() }) }
-    while !is_closing(realm) {
-        if realm.with_mutex({ mut r => r.modules.answers.shift_remove(request) }) is .Some(done) {
+    ModuleSaves.save(ModuleSave { id: request, name: path_param(req), enabled, settings, account, reconnect: nako_gateway.json_flag(given, "reconnect"), proof: ticket.proof })
+    while !Closing.has_begun() {
+        if ModuleSaves.take_answer(request) is .Some(done) {
             match done {
                 .Saved { view } => return json_reply(view),
                 .Failed { status, message } => fail Refused { status, message: message.clone() },
@@ -449,31 +478,31 @@ pub fn answer_module(route: Route, req: http.Request, request: u64, realm: std.s
 }
 
 /// Saves what workers checked, on the database thread. Never blocks.
-pub fn save_modules(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers } {
-    for w in realm.with_mutex({ mut r => std.mem.replace(mut r.modules.waits, []) }) {
+pub fn save_modules(site: Site, token: str) needs { ModuleRuns, ModuleSaves, sql.Db, PortalStore, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers } {
+    for w in ModuleSaves.take_waits() {
         let connected = nako_gateway.ConnectorReach.delivers(w.name) ?? true
-        if !connected && std.sys.Clock.now() < w.until { realm.with_mutex { mut r => r.modules.waits.push(w.clone()) }; continue }
-        let done = try { ModuleAnswer.Saved { view: module_views(site, realm)? } } catch { _ => ModuleAnswer.Failed { status: 500, message: "The database failed" } }
-        realm.with_mutex { mut r => r.modules.answers.insert(w.id, done.clone()) }
+        if !connected && std.sys.Clock.now() < w.until { ModuleSaves.wait(w); continue }
+        let done = try { ModuleAnswer.Saved { view: module_views(site)? } } catch { _ => ModuleAnswer.Failed { status: 500, message: "The database failed" } }
+        ModuleSaves.answer(w.id, done)
     }
-    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.modules.saves, []) }) {
+    for one in ModuleSaves.take_saves() {
         let done = try {
             // Access may have ended while the worker asked.
             check_member(.SetModule, caller_by(one.proof, token)? ?? fail Refused { status: 401, message: "sign in" })?
             save_module(one, site)?
             follow_servers(site)?
-            realm.with_mutex { mut r => r.own.saved(one.name, one.enabled == .Some(true)) }
+            ModuleRuns.saved(one.name, one.enabled == .Some(true))
             // Connecting takes a moment, and the answer should say whether it worked.
             if (one.name == "slack" || one.name == "discord") && nako_gateway.ConnectorReach.here() && nako_gateway.json_flag(saved_module(model_config()?, one.name), "enabled") {
-                realm.with_mutex { mut r => r.modules.waits.push(ConnectWait { id: one.id, name: one.name.clone(), until: std.sys.Clock.now() + MODULE_CONNECT_NS }) }
+                ModuleSaves.wait(ConnectWait { id: one.id, name: one.name.clone(), until: std.sys.Clock.now() + MODULE_CONNECT_NS })
                 continue
             }
-            ModuleAnswer.Saved { view: module_views(site, realm)? }
+            ModuleAnswer.Saved { view: module_views(site)? }
         } catch {
             Refused { status, message } => ModuleAnswer.Failed { status, message }
             _ => { std.sys.Stdio.eprintln("portal: saving a module failed"); ModuleAnswer.Failed { status: 500, message: "The database failed" } }
         }
-        realm.with_mutex { mut r => r.modules.answers.insert(one.id, done.clone()) }
+        ModuleSaves.answer(one.id, done)
     }
 }
 

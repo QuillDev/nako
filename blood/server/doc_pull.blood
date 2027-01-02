@@ -196,8 +196,8 @@ priv fn deck_key(meta: std.json.Value, head: str) -> str {
     std.text.join(parts, "|")
 }
 
-pub fn DocStore.read_file(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, login: str, doc: str, meta: std.json.Value, rules: ChunkRules) -> PulledDoc
-    needs { GoogleWeb, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, std.sys.IoError }
+pub fn DocStore.read_file(s: DocStore, login: str, doc: str, meta: std.json.Value, rules: ChunkRules) -> PulledDoc
+    needs { Closing, GoogleWeb, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, std.sys.IoError }
 {
     let id = nako_gateway.json_text(meta, "id") ?? ""
     let mime = nako_gateway.json_text(meta, "mimeType") ?? ""
@@ -213,14 +213,14 @@ pub fn DocStore.read_file(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Rea
         let pdf: Vec<u8> = []
         if slide_preview(s.root, doc) is .Some(p) { if key != "" && p.revision_key == key && p.pdf != "" { pdf = std.sys.Fs.read("${p.dir}/${p.pdf}") ?? [] } }
         if pdf.len() == 0 { pdf = export_deck(login, id, nako_gateway.json_text(nako_gateway.json_get(meta, "exportLinks"), "application/pdf") ?? "") ?? [] }
-        let got = if pdf.len() > 0 { pdf_slides(s.pdf_pages(realm, pdf)?) } else { pptx_slides(export_file(login, id, PPTX_MIME)?) }
+        let got = if pdf.len() > 0 { pdf_slides(s.pdf_pages(pdf)?) } else { pptx_slides(export_file(login, id, PPTX_MIME)?) }
         return PulledDoc { files: [("content.md", got.markdown.clone())], chunks: chunk_markdown(rules, got.markdown, at), head, pdf, slides: got.slides.clone() }
     }
     if kind == "other" { return PulledDoc { files: [], chunks: [DocChunk { location: "Metadata", link, content: "$name ($mime)" }], head } }
     let raw = download_file(login, id)?
     if kind == "slides" { let text = pptx_slides(raw).markdown; return PulledDoc { files: [("content.md", text.clone())], chunks: chunk_markdown(rules, text, at), head } }
     if kind == "pdf" {
-        let pages = s.pdf_pages(realm, raw)?
+        let pages = s.pdf_pages(raw)?
         let text = std.text.join(["--- Page $n ---\n$t" for (n, t) in pages], "\n\n")
         return PulledDoc { files: [("content.txt", end_line(text))], chunks: chunk_pages(pages, id), head }
     }
@@ -231,9 +231,9 @@ pub fn DocStore.read_file(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Rea
 }
 
 /// Draws a deck's pages for the document viewer. They are swapped in whole.
-pub fn DocStore.keep_pages(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, doc: str, key: str, pulled: PulledDoc) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, BadCommand, std.sys.IoError } {
+pub fn DocStore.keep_pages(s: DocStore, doc: str, key: str, pulled: PulledDoc) needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, BadCommand, std.sys.IoError } {
     if slide_preview(s.root, doc) is .Some(p) { if p.revision_key == key { return } }
-    let pictures = s.pdf_pictures(realm, pulled.pdf)?
+    let pictures = s.pdf_pictures(pulled.pdf)?
     let shown = "${s.root}/previews"
     std.sys.Fs.make_dir_all(shown)?
     let fresh = "$shown/.staging-${nako_agent.tools.random_name()}"
@@ -280,14 +280,14 @@ priv fn learn_folders(login: str, account: str, parents: Vec<str>) -> str needs 
 priv fn file_parents(meta: std.json.Value) -> Vec<str> { nako_gateway.string_list(nako_gateway.json_get(meta, "parents")) ?? [] }
 
 /// Reads a file that isn't a folder or trashed, and saves it.
-pub fn DocStore.pull(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, login: str, account: str, meta: std.json.Value, reason: str, rules: ChunkRules)
-    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { DirtyDoc, StoreFault, GoogleFault, std.sys.IoError, sql.Error }
+pub fn DocStore.pull(s: DocStore, login: str, account: str, meta: std.json.Value, reason: str, rules: ChunkRules)
+    needs { Closing, GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { DirtyDoc, StoreFault, GoogleFault, std.sys.IoError, sql.Error }
 {
     let id = nako_gateway.json_text(meta, "id") ?? fail GoogleFault { why: "Google named no file" }
     let doc = drive_doc_id(account, id)
     let parents = file_parents(meta)
     let folder = learn_folders(login, account, parents)?
-    let pulled = s.read_file(realm, login, doc, meta, rules)?
+    let pulled = s.read_file(login, doc, meta, rules)?
     let owners: Vec<str> = []
     for o in json_items(nako_gateway.json_get(meta, "owners")) { let who = first_filled([nako_gateway.json_text(o, "emailAddress") ?? "", nako_gateway.json_text(o, "displayName") ?? ""]); if who != "" { owners.push(who) } }
     let by = nako_gateway.json_get(meta, "lastModifyingUser")
@@ -302,7 +302,7 @@ pub fn DocStore.pull(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>,
     if pulled.pdf.len() > 0 {
         let key = deck_key(meta, pulled.head)
         // The text is saved. Without pictures the viewer shows that.
-        let _: Option<()> = try s.keep_pages(realm, doc, if key == "" { "c=$commit" } else { key }, pulled)
+        let _: Option<()> = try s.keep_pages(doc, if key == "" { "c=$commit" } else { key }, pulled)
     }
 }
 

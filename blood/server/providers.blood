@@ -18,12 +18,25 @@ pub fn models_account(req: http.Request, by: Account) -> str fails { Refused } {
     by.person.clone()
 }
 
+/// Provider lists on their way to a worker, by request.
+pub shareable service ProviderPages {
+    fn keep(request: u64, one: ProviderPage);
+    fn take(request: u64) -> Option<ProviderPage>;
+}
+
+pub layer ProviderPages.Memory: ProviderPages {
+    let waiting: std.sync.Mutex<Map<u64, ProviderPage>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(request: u64, one: ProviderPage) { waiting.with { mut w => w.insert(request, one.clone()) } }
+    fn take(request: u64) -> Option<ProviderPage> { waiting.with { mut w => w.remove(request) } }
+}
+
 /// Whether this sign-in may still save into `account`.
 priv fn speaks_for_account(by: Account, account: str) -> bool { account != "" && (by.account_id == account || by.person == account) }
 
 /// Reads everything that needs the database or this server's environment, before the request leaves for a worker.
-pub fn admit_providers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, site: Site)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+pub fn admit_providers(request: u64, account: str, site: Site)
+    needs { ProviderPages, sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let page = if account == "default" { owner_page(site)? } else {
         let home = member_home(site.home, account)?
@@ -32,7 +45,7 @@ pub fn admit_providers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u
         if nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? == .Some(account.clone()) { rows.retain { r => r.slug != "antigravity" } }
         ProviderPage { rows, agy: "", env: [] }
     }
-    realm.with_mutex { mut r => r.providers.insert(request, page.clone()) }
+    ProviderPages.keep(request, page)
 }
 
 priv fn owner_page(site: Site) -> ProviderPage needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
@@ -49,10 +62,10 @@ priv fn owner_page(site: Site) -> ProviderPage needs { sql.Db, std.sys.Fs, std.s
 }
 
 /// Runs on a worker, since the command may take three seconds.
-pub fn providers_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
-    let page = realm.with_mutex({ mut r => r.providers.remove(request) }) ?? fail Refused { status: 500, message: "" }
+pub fn providers_reply(request: u64) -> http.Response needs { ProviderPages, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let page = ProviderPages.take(request) ?? fail Refused { status: 500, message: "" }
     let rows = page.rows.clone()
-    if page.agy != "" && (try run_command([page.agy.clone(), "login", "--status"], page.env, 3, realm)).ok() is .Some(said) {
+    if page.agy != "" && (try run_command([page.agy.clone(), "login", "--status"], page.env, 3)).ok() is .Some(said) {
         for r in mut rows { if r.slug == "antigravity" {
             r.connected = true
             r.accounts = .Some([nako_agent.model.ProviderAccount { id: "antigravity", label: "Antigravity", email: nako_agent.model.agy_email(said), plan: "", signed_in: true, removable: .Some(false) }])

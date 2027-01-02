@@ -424,7 +424,7 @@ priv fn is_stale_lock(path: str) -> bool needs { std.sys.Fs, std.sys.Process, st
 }
 
 /// Takes the lock the TypeScript also takes, waiting up to 30 seconds. The caller removes the file it names.
-pub fn DocStore.lock(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, std.sys.IoError } {
+pub fn DocStore.lock(s: DocStore) -> str needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, std.sys.IoError } {
     std.sys.Fs.make_dir_all(s.root)?
     let lock = "${s.root}/sync.lock.active"
     // Linked into place whole, so nobody reads it before it names this process.
@@ -435,7 +435,7 @@ pub fn DocStore.lock(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
     loop {
         if (try std.sys.Fs.link_os(std.path.OsPath.from_str(mine), std.path.OsPath.from_str(lock))).is_ok() { return lock }
         if is_stale_lock(lock) { let _ = (try std.sys.Fs.remove(lock)).ok(); continue }
-        if std.sys.Clock.now() >= late || is_closing(realm) { fail StoreFault { why: "Timed out waiting for doc-store lock after 30.0s" } }
+        if std.sys.Clock.now() >= late || Closing.has_begun() { fail StoreFault { why: "Timed out waiting for doc-store lock after 30.0s" } }
         std.sys.Clock.sleep(std.time.millis(50))
     }
 }

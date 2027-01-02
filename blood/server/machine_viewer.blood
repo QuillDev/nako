@@ -285,7 +285,7 @@ priv fn MachineDesk.view_at(d: MachineDesk, id: str, account: str, login: str, t
 }
 
 pub fn answer_machine_view(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
+    needs { Closing, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
 {
     let t = realm.with_mutex({ mut r => r.machines.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
     let id = path_param(req)
@@ -380,7 +380,7 @@ priv fn send_input(id: str, ticket: str, packed: str, realm: std.sync.Shared<std
 }
 
 priv fn drive_machine(t: MachineTicket, id: str, ticket: str, events: Vec<DeskEvent>, hidden: bool, dive: str, given: Option<str>, pcm: Option<str>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> MachineView
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
+    needs { Closing, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
 {
     if dive == "guided_call" { fail bad_ask() }
     let to_dive = dive == "direct" || dive == "call" || dive == "audio"

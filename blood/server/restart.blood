@@ -8,8 +8,20 @@ priv const GONE_ACTION: str = "This restart action is no longer available"
 priv const RESTART_FAILED: str = "A new gateway did not reconnect within five minutes. Check the gateway before retrying."
 priv const REVIEW: str = "Needs review"
 
-/// `instance` names this run of the server.
-pub struct RestartBoard { priv instance: str = "", priv look_at: u64 = 0 }
+pub shareable service Restarts {
+    /// The name of this run of the server: `fresh`, unless it already has one.
+    fn run_name(fresh: str) -> str;
+    /// Whether the plan is due for its look, at most once a second.
+    fn take_due(now: u64) -> bool;
+}
+
+pub layer Restarts.Memory: Restarts {
+    let run: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    let look_at: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn run_name(fresh: str) -> str { run.with { mut r => if r == "" { r = fresh.clone() }; r.clone() } }
+    fn take_due(now: u64) -> bool { look_at.with { mut at => let ready = now >= at; if ready { at = now + 1_000_000_000 }; ready } }
+}
 
 @derive(std.Json)
 pub struct RestartRow { title: str, tool: str, status: str, @std.Json(omit_empty: true) turn: Option<str> = .None }
@@ -39,10 +51,7 @@ priv fn read_plan(site: Site) -> RestartPlan needs { PortalStore } fails { sql.E
 
 priv fn save_plan(site: Site, p: RestartPlan) needs { PortalStore } fails { sql.Error } { PortalStore.set_meta(plan_key(site), std.json.encode(p))? }
 
-priv fn this_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { std.sys.Random } {
-    let fresh = new_id()
-    realm.with_mutex { mut r => if r.restart.instance == "" { r.restart.instance = fresh.clone() }; r.restart.instance.clone() }
-}
+priv fn this_run() -> str needs { Restarts, std.sys.Random } { Restarts.run_name(new_id()) }
 
 /// Everything a restart would cut off. A teammate's private chat isn't named, and neither is a shared computer.
 priv fn restart_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<RestartRow> needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
@@ -77,14 +86,14 @@ priv fn read_action(req: http.Request) -> (str, str) fails { Refused } {
 
 /// Answers the owner's restart panel. It never starts the command itself, see `tick_restart`.
 pub fn answer_restart(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
+    needs { Restarts, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
     let (action, turn) = if route is .Restart { read_action(req)? } else { ("", "") }
     if site.restart.len() == 0 { fail refuse(NO_RESTART) }
     let plan = read_plan(site)?
     let work = restart_work(realm)?
     if action != "" {
-        plan = next_plan(plan, action, turn, this_run(realm), work)?
+        plan = next_plan(plan, action, turn, this_run(), work)?
         save_plan(site, plan)?
     }
     json_reply(RestartView { phase: plan.phase.clone(), instance: plan.instance.clone(), started: plan.started, error: plan.error.clone(), threads: plan.threads.clone(), online: true, work })
@@ -118,17 +127,16 @@ pub fn advance_plan(plan: RestartPlan, instance: str, busy: bool, now: f64) -> O
 }
 
 /// Once a second on the main thread, where turns are started too, so none can begin between the last look and the command.
-pub fn tick_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+pub fn tick_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { Restarts, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
     if site.read_only || site.restart.len() == 0 { return }
     let now = std.sys.Clock.now()
-    let due = realm.with_mutex { mut r => let ready = now >= r.restart.look_at; if ready { r.restart.look_at = now + 1_000_000_000 }; ready }
-    if due && (try step_restart(realm, site)).is_err() { std.sys.Stdio.eprintln("restart: the plan couldn't be read or saved") }
+    if Restarts.take_due(now) && (try step_restart(realm, site)).is_err() { std.sys.Stdio.eprintln("restart: the plan couldn't be read or saved") }
 }
 
-priv fn step_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error } {
+priv fn step_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { Restarts, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error } {
     let plan = read_plan(site)?
     if plan.phase != "waiting" && plan.phase != "restarting" { return }
-    let next = advance_plan(plan, this_run(realm), Gateway.busy().len() > 0 || shared_computers(realm) > 0, nako_agent.db.now()) ?? return
+    let next = advance_plan(plan, this_run(), Gateway.busy().len() > 0 || shared_computers(realm) > 0, nako_agent.db.now()) ?? return
     save_plan(site, next)?
     // Computers may share again once the restart is given up on.
     if next.phase != "restarting" { realm.with_mutex { mut r => r.machines.unretire() }; return }

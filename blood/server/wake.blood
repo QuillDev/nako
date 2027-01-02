@@ -25,9 +25,9 @@ priv enum WakeStep { Ring { title: str, body: str }, GiveUp { id: str }, Status 
 
 priv enum WakeTold { Rang { id: str }, Status { status: WakeStatus, gave_up: bool }, Failed }
 
-pub struct WakeDesk { priv phones: Vec<WakePhone> = [], priv recent: Vec<PhoneAlert> = [], priv last_alert: i64 = 0, priv now: Option<Wake> = .None, priv steps: Vec<(u64, WakeStep)> = [], priv told: Map<u64, WakeTold> = Map.new(), priv web: WebPushes = WebPushes {} }
+priv struct WakeDesk { phones: Vec<WakePhone> = [], recent: Vec<PhoneAlert> = [], last_alert: i64 = 0, now: Option<Wake> = .None, steps: Vec<(u64, WakeStep)> = [], told: Map<u64, WakeTold> = Map.new() }
 
-pub fn WakeDesk.forget(mut d: WakeDesk, request: u64) {
+priv fn WakeDesk.forget(mut d: WakeDesk, request: u64) {
     d.phones.retain { p => p.request != request }
     d.steps.retain { s => s.0 != request }
     let _ = d.told.remove(request)
@@ -35,34 +35,98 @@ pub fn WakeDesk.forget(mut d: WakeDesk, request: u64) {
 
 priv fn stream_line<T: std.Json>(value: T) -> str { "data: ${std.json.encode(value)}\n\n" }
 
+/// The phones that wait for alarms, and what workers ask about one.
+pub shareable service Alarms {
+    /// Passes an alarm on to every phone.
+    fn ring(wake: Wake);
+    /// Whether this alarm is still unanswered.
+    fn is_unanswered(id: str) -> bool;
+    fn phones() -> u64;
+    /// It first hears the alerts after `since`, which is in milliseconds. `now` is in seconds.
+    fn connect(phone: WakePhone, since: f64, now: f64);
+    fn phone(request: u64) -> Option<WakePhone>;
+    /// What a phone is owed. `beat` is when it has to hear something again, when that changes.
+    fn take_owed(request: u64, beat: Option<u64>) -> str;
+    fn alert(session: str, title: str, body: str, now: i64);
+    /// Asks the database thread, which answers through `take_told`.
+    fn ask(request: u64, step: WakeStep);
+    fn take_steps() -> Vec<(u64, WakeStep)>;
+    fn tell(request: u64, told: WakeTold);
+    fn take_told(request: u64) -> Option<WakeTold>;
+    fn forget(request: u64);
+}
+
+pub layer Alarms.Memory: Alarms {
+    let desk: std.sync.Mutex<WakeDesk> = std.sync.Mutex.new(WakeDesk {})
+
+    fn ring(wake: Wake) {
+        desk.with { mut d =>
+            let line = stream_line(wake)
+            d.now = .Some(wake.clone())
+            for p in mut d.phones { p.left.push(line) }
+        }
+    }
+    fn is_unanswered(id: str) -> bool { desk.with { mut d => match d.now { .Some(w) => w.id == id && w.state == "sent", .None => false } } }
+    fn phones() -> u64 { desk.with { mut d => d.phones.len() } }
+    fn connect(phone: WakePhone, since: f64, now: f64) {
+        desk.with { mut d =>
+            let p = phone.clone()
+            if since > 0.0 { for a in d.recent { if a.id.to_f64() > since && a.id.to_f64() > (now - PENDING_SECONDS) * 1000.0 { p.left.push(stream_line(a)) } } }
+            d.phones.push(p)
+        }
+    }
+    fn phone(request: u64) -> Option<WakePhone> { desk.with { mut d => match d.phones.find({ p => p.request == request }) { .Some(p) => .Some(p.clone()), .None => .None } } }
+    fn take_owed(request: u64, beat: Option<u64>) -> str {
+        desk.with { mut d =>
+            let owed = ""
+            for p in mut d.phones { if p.request == request { owed = std.mem.take(mut p.left); if beat is .Some(at) { p.beat = at } } }
+            owed
+        }
+    }
+    fn alert(session: str, title: str, body: str, now: i64) {
+        desk.with { mut d =>
+            // Later alerts keep later IDs even if the clock moves back.
+            d.last_alert = std.num.max<i64>(now, d.last_alert + 1)
+            let alert = PhoneAlert { kind: "alert", id: d.last_alert, session: session.clone(), title: title.clone(), body: body.clone() }
+            d.recent.retain { a => a.id.to_f64() > now.to_f64() - PENDING_SECONDS * 1000.0 }
+            d.recent.push(alert.clone())
+            for p in mut d.phones { if p.alerts { p.left.push(stream_line(alert)) } }
+        }
+    }
+    fn ask(request: u64, step: WakeStep) { desk.with { mut d => d.steps.push((request, step.clone())) } }
+    fn take_steps() -> Vec<(u64, WakeStep)> { desk.with { mut d => std.mem.replace(mut d.steps, []) } }
+    fn tell(request: u64, told: WakeTold) { desk.with { mut d => d.told.insert(request, told.clone()) } }
+    fn take_told(request: u64) -> Option<WakeTold> { desk.with { mut d => d.told.remove(request) } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
+
 priv fn last_wake() -> Option<Wake> needs { PortalStore } fails { sql.Error } { std.json.decode<Option<Wake>>(PortalStore.meta("wake")? ?? "null") ?? Option<Wake>.None }
 
-priv fn save_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, wake: Wake) needs { PortalStore } fails { sql.Error } {
+priv fn save_wake(wake: Wake) needs { Alarms, PortalStore } fails { sql.Error } {
     PortalStore.set_meta("wake", std.json.encode(wake))?
-    let line = stream_line(wake)
-    realm.with_mutex { mut r => r.alarm.now = .Some(wake.clone()); for p in mut r.alarm.phones { p.left.push(line) } }
+    Alarms.ring(wake)
 }
 
 /// A report about an alarm that was replaced or already ended changes nothing.
-priv fn report_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, state: str) needs { PortalStore } fails { sql.Error } {
+priv fn report_wake(id: str, state: str) needs { Alarms, PortalStore } fails { sql.Error } {
     let wake = last_wake()? ?? return
     if wake.id != id || wake.state == state || wake.state == "stopped" || wake.state == "missed" { return }
-    save_wake(realm, Wake { state: state.clone(), ..wake })?
+    save_wake(Wake { state: state.clone(), ..wake })?
 }
 
-priv fn wake_status(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> WakeStatus needs { PortalStore } fails { sql.Error } {
-    WakeStatus { wake: last_wake()?, phones_connected: realm.with_mutex { mut r => r.alarm.phones.len() } }
+priv fn wake_status() -> WakeStatus needs { Alarms, PortalStore } fails { sql.Error } {
+    WakeStatus { wake: last_wake()?, phones_connected: Alarms.phones() }
 }
 
 /// `/api/wake/stream` and a phone's report. Owner only.
-pub fn answer_wake(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { PortalStore, std.sys.Clock } fails { sql.Error, Refused }
+pub fn answer_wake(route: Route, req: http.Request, request: u64, site: Site) -> http.Outcome
+    needs { Alarms, PortalStore, std.sys.Clock } fails { sql.Error, Refused }
 {
     if route is .ReportWake {
         let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
         let state = nako_gateway.json_text(body, "state") ?? ""
         if state != "ringing" && state != "missed" && state != "stopped" { fail refuse("Unknown alarm state") }
-        report_wake(realm, path_param(req), state)?
+        report_wake(path_param(req), state)?
         return .Reply(ok_reply())
     }
     if req.method() is .Head { return .Reply(http.Response.empty(200).with_content_type("text/event-stream")) }
@@ -75,79 +139,63 @@ pub fn answer_wake(route: Route, req: http.Request, request: u64, realm: std.syn
     let after = query_value(req, "alerts")
     let since = std.num.parse_f64(nako_agent.text.trim(after ?? "")) ?? 0.0
     let phone = WakePhone { request, proof: Proof.of(req, site), alerts: after.is_some(), left, beat: std.sys.Clock.now() + BEAT_NS }
-    realm.with_mutex { mut r =>
-        if since > 0.0 { for a in r.alarm.recent { if a.id.to_f64() > since && a.id.to_f64() > (now - PENDING_SECONDS) * 1000.0 { phone.left.push(stream_line(a)) } } }
-        r.alarm.phones.push(phone.clone())
-    }
+    Alarms.connect(phone, since, now)
     .Pull { head }
 }
 
 /// What a phone is owed now, or none when this request isn't one. A phone that was signed out hears nothing more.
-pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { PortalStore, sql.Db, std.sys.Clock } {
-    let found: Option<WakePhone> = realm.with_mutex { mut r => match r.alarm.phones.find({ p => p.request == request }) { .Some(p) => .Some(p.clone()), .None => .None } }
-    let phone = found ?? return .None
-    if is_closing(realm) || realm.with_mutex({ mut r => r.handover.moved > 0 }) { return .Some(.Done) }
+pub fn send_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, token: str, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { Alarms, Closing, PortalStore, sql.Db, std.sys.Clock } {
+    let phone = Alarms.phone(request) ?? return .None
+    if Closing.has_begun() || realm.with_mutex({ mut r => r.handover.moved > 0 }) { return .Some(.Done) }
     let now = std.sys.Clock.now()
     let beat = now >= phone.beat
     if phone.left == "" && !beat { return .Some(.Wait) }
     let allowed = try { if caller_by(phone.proof, token)? is .Some(by) { check_member(.WakeStream, by)?; true } else { false } } catch { _ => false }
     if !allowed { return .Some(.Done) }
-    let text = realm.with_mutex { mut r =>
-        let owed = ""
-        for p in mut r.alarm.phones { if p.request == request { owed = std.mem.take(mut p.left); if beat { p.beat = now + BEAT_NS } } }
-        owed
-    }
+    let text = Alarms.take_owed(request, if beat { .Some(now + BEAT_NS) } else { .None })
     if beat { text.push(":\n\n") }
     out.push_bytes(std.bytes.of_str(text))
     .Some(.More)
 }
 
 /// Passes on what the hub told people about the owner's own chats, and answers waiting workers. Runs on the database thread.
-pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn tick_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { PushQueue, Alarms, sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     for (session, title, body) in realm.with_mutex({ mut r => std.mem.replace(mut r.hub.phone_alerts, []) }) {
         // The server that took over tells people now.
         if realm.with_mutex({ mut r => r.handover.moved > 0 }) { continue }
         let mine = alert_owner((try nako_agent.db.get_session(session)).ok() ?? .None)
         if !mine { continue }
-        queue_push(realm, site, session, title, body)
-        let now = nearest(nako_agent.db.now() * 1000.0).to_i64()
-        realm.with_mutex { mut r =>
-            // Later alerts keep later IDs even if the clock moves back.
-            r.alarm.last_alert = std.num.max<i64>(now, r.alarm.last_alert + 1)
-            let alert = PhoneAlert { kind: "alert", id: r.alarm.last_alert, session: session.clone(), title: title.clone(), body: body.clone() }
-            r.alarm.recent.retain { a => a.id.to_f64() > now.to_f64() - PENDING_SECONDS * 1000.0 }
-            r.alarm.recent.push(alert.clone())
-            for p in mut r.alarm.phones { if p.alerts { p.left.push(stream_line(alert)) } }
-        }
+        queue_push(site, session, title, body)
+        Alarms.alert(session, title, body, nearest(nako_agent.db.now() * 1000.0).to_i64())
     }
-    drop_gone_pushes(realm)
-    for (request, step) in realm.with_mutex({ mut r => std.mem.replace(mut r.alarm.steps, []) }) {
-        let told = try { take_wake_step(realm, step)? } catch { _ => { std.sys.Stdio.eprintln("portal: an alarm couldn't be saved"); WakeTold.Failed } }
-        realm.with_mutex { mut r => r.alarm.told.insert(request, told.clone()) }
+    drop_gone_pushes()
+    for (request, step) in Alarms.take_steps() {
+        let told = try { take_wake_step(step)? } catch { _ => { std.sys.Stdio.eprintln("portal: an alarm couldn't be saved"); WakeTold.Failed } }
+        Alarms.tell(request, told)
     }
 }
 
-priv fn take_wake_step(realm: std.sync.Shared<std.sync.Mutex<Realm>>, step: WakeStep) -> WakeTold needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+priv fn take_wake_step(step: WakeStep) -> WakeTold needs { Alarms, PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     match step {
         .Ring { title, body } => {
             let id = new_uuid()?
-            save_wake(realm, Wake { id: id.clone(), title: title.clone(), body: body.clone(), state: "sent", sent_at: nearest(nako_agent.db.now()).to_i64() })?
+            save_wake(Wake { id: id.clone(), title: title.clone(), body: body.clone(), state: "sent", sent_at: nearest(nako_agent.db.now()).to_i64() })?
             .Rang { id }
         }
         .GiveUp { id } => {
             // Marked missed, so a phone that connects later doesn't ring for an old test.
             let unanswered = match last_wake()? { .Some(w) => w.id == id && w.state == "sent", .None => false }
-            if unanswered { report_wake(realm, id, "missed")? }
-            .Status { status: wake_status(realm)?, gave_up: unanswered }
+            if unanswered { report_wake(id, "missed")? }
+            .Status { status: wake_status()?, gave_up: unanswered }
         }
-        .Status => .Status { status: wake_status(realm)?, gave_up: false },
+        .Status => .Status { status: wake_status()?, gave_up: false },
     }
 }
 
-priv fn ask_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, step: WakeStep) -> WakeTold needs { std.sys.Clock } fails { Refused } {
-    realm.with_mutex { mut r => r.alarm.steps.push((request, step.clone())) }
-    while !is_closing(realm) {
-        if realm.with_mutex({ mut r => r.alarm.told.remove(request) }) is .Some(told) {
+priv fn ask_wake(request: u64, step: WakeStep) -> WakeTold needs { Alarms, Closing, std.sys.Clock } fails { Refused } {
+    Alarms.ask(request, step)
+    while !Closing.has_begun() {
+        if Alarms.take_told(request) is .Some(told) {
             if told is .Failed { fail Refused { status: 500, message: "The alarm couldn't be saved" } }
             return told
         }
@@ -157,7 +205,7 @@ priv fn ask_wake(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, st
 }
 
 /// Rings, and waits up to ten seconds for a phone to answer. On a worker. `/api/wake/test` rings a test, and `/wake` what an agent wrote.
-pub fn ring_wake(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock } fails { Refused } {
+pub fn ring_wake(route: Route, req: http.Request, request: u64, site: Site) -> http.Response needs { Alarms, Closing, std.sys.Clock } fails { Refused } {
     let trial = route is .WakeTest
     let title = "Test alarm"
     let body = "This is how Nako wakes you up."
@@ -167,15 +215,15 @@ pub fn ring_wake(route: Route, req: http.Request, request: u64, realm: std.sync.
         body = nako_agent.text.head(nako_agent.text.trim(nako_gateway.json_text(raw, "body") ?? ""), 1000)
         if title == "" { fail refuse("Say what the alarm is for") }
         // Beside another Nako, phones usually wait there, and an alarm nobody hears must not look sent.
-        if !site.background && realm.with_mutex({ mut r => r.alarm.phones.len() }) == 0 { fail Refused { status: 503, message: "The main Nako rings alarms. Ask it instead" } }
+        if !site.background && Alarms.phones() == 0 { fail Refused { status: 503, message: "The main Nako rings alarms. Ask it instead" } }
     }
-    let .Rang { id } = ask_wake(realm, request, .Ring { title, body })? else { fail Refused { status: 500, message: "" } }
+    let .Rang { id } = ask_wake(request, .Ring { title, body })? else { fail Refused { status: 500, message: "" } }
     let late = std.sys.Clock.now() + RING_WAIT_NS
-    while std.sys.Clock.now() < late && !is_closing(realm) {
-        if !realm.with_mutex({ mut r => match r.alarm.now { .Some(w) => w.id == id && w.state == "sent", .None => false } }) { break }
+    while std.sys.Clock.now() < late && !Closing.has_begun() {
+        if !Alarms.is_unanswered(id) { break }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    let .Status { status, gave_up } = ask_wake(realm, request, if trial { .GiveUp { id } } else { .Status })? else { fail Refused { status: 500, message: "" } }
+    let .Status { status, gave_up } = ask_wake(request, if trial { .GiveUp { id } } else { .Status })? else { fail Refused { status: 500, message: "" } }
     if gave_up { fail Refused { status: 503, message: "No phone answered the test alarm" } }
     if trial { ok_reply() } else { json_reply(status) }
 }

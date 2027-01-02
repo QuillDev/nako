@@ -117,6 +117,19 @@ pub fn speech_words(chars: Vec<nako_agent.model.SpokenChar>, offset: f64) -> Vec
 
 /// The provider and key a worker needs, read before the request leaves the database thread. An empty key means none is saved.
 /// `delivery` is how a module's voice talks, and `line` is what it has to word.
+/// What a worker needs to reach the voice provider, by request.
+pub shareable service VoiceTickets {
+    fn keep(request: u64, one: VoiceTicket);
+    fn take(request: u64) -> Option<VoiceTicket>;
+}
+
+pub layer VoiceTickets.Memory: VoiceTickets {
+    let waiting: std.sync.Mutex<Map<u64, VoiceTicket>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(request: u64, one: VoiceTicket) { waiting.with { mut w => w.insert(request, one.clone()) } }
+    fn take(request: u64) -> Option<VoiceTicket> { waiting.with { mut w => w.remove(request) } }
+}
+
 pub struct VoiceTicket { priv provider: VoiceProvider, priv key: str, priv delivery: str = "", priv line: Option<LineAsk> = .None }
 
 priv struct LineAsk { session: str, moment: str, system: str, about: str, model: Option<nako_agent.model.TurnModel> }
@@ -127,7 +140,7 @@ priv struct SpeakText { text: str }
 @derive(std.Json)
 priv struct SpokenClip { clip: str, words: std.json.Value }
 
-pub fn admit_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, route: Route, req: http.Request, request: u64, site: Site) needs { PortalStore, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+pub fn admit_voice(route: Route, req: http.Request, request: u64, site: Site) needs { VoiceTickets, PortalStore, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
     let saved = saved_voice()?
     let id = if route is .Speak { saved.active.clone() ?? fail refuse("No voice provider is on") } else { path_param(req) }
     let provider = saved.providers.find({ p => p.id == id }) ?? fail refuse("No such voice provider")
@@ -135,11 +148,11 @@ pub fn admit_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, route: Route, 
     if route is .Speak && provider.voice == "" { fail refuse("Pick a voice in Settings") }
     let key = nako_agent.vault.read_secret(site.home, provider.secret) ?? fail Refused { status: 500, message: "The saved API key couldn't be read" }
     let ticket = VoiceTicket { provider: provider.clone(), key: key ?? "" }
-    realm.with_mutex { mut r => r.voices.insert(request, ticket.clone()) }
+    VoiceTickets.keep(request, ticket)
 }
 
 /// Reads the voice from the module's own settings, so it needs no voice provider in Settings.
-pub fn admit_module_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, req: http.Request, request: u64, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+pub fn admit_module_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, req: http.Request, request: u64, site: Site) needs { VoiceTickets, sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
     let missing = Refused { status: 404, message: "This module has no voice" }
     let one = (listed_modules(site.home).find({ l => l.spec.name == name }) ?? fail missing).clone()
     let m = one.own.clone() ?? fail missing
@@ -152,7 +165,7 @@ pub fn admit_module_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: s
     let key = nako_agent.vault.read_secret(site.home, VOICE_KEY) ?? fail Refused { status: 500, message: "The saved API key couldn't be read" }
     let provider = VoiceProvider { id: "", kind: "elevenlabs", secret: VOICE_KEY.clone(), model: "", voice, voice_name: "" }
     let ticket = VoiceTicket { provider, key: key ?? "", delivery: voice_words(nako_gateway.json_text(set, "voice_delivery") ?? ""), line: line_ask(realm, req, nako_gateway.json_text(set, "voice_model") ?? "", config, site)? }
-    realm.with_mutex { mut r => r.voices.insert(request, ticket.clone()) }
+    VoiceTickets.keep(request, ticket)
 }
 
 /// None when work hasn't started, so there is nothing to say yet.
@@ -187,10 +200,10 @@ priv fn line_ask(realm: std.sync.Shared<std.sync.Mutex<Realm>>, req: http.Reques
 priv fn voice_refusal(why: str, refused: bool) -> Refused { Refused { status: if refused { 400 } else { 500 }, message: why.clone() } }
 
 /// Runs on a worker, since it waits for the voice provider.
-pub fn answer_speak(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
+pub fn answer_speak(route: Route, req: http.Request, request: u64, site: Site) -> http.Response
+    needs { VoiceTickets, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
 {
-    let ticket = realm.with_mutex({ mut r => r.voices.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let ticket = VoiceTickets.take(request) ?? fail Refused { status: 500, message: "" }
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch(HELPERS_OVER, call)

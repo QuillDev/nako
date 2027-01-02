@@ -66,12 +66,12 @@ priv fn sign_in_desktop(site: Site, calls: std.sync.Channel<nako_gateway.HostCal
 
 /// Connects to the desktop's Chrome and runs `work`, with the desktop private where it can be. `strict` is for passkeys, which need that.
 priv fn on_desktop(r: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.ToolContext, label: str, wanted: str, strict: bool, wait: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, told: |std.json.Value| -> str, work: |mut SignInTab, mut PrivateHold| -> std.json.Value) -> std.json.Value
-    needs { tls.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Chromes, Closing, tls.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
 {
     if strict && (d.name == "main" || d.pinned) { return nako_agent.tools.error("Nako passkeys cannot run on the main or pinned desktop; use a task desktop.") }
     let key = chrome_key(r, d)
-    if !claim_for_sign_in(realm, key, ctx.turn) { return nako_agent.tools.error("Desktop busy or changed. Try again.") }
-    defer free_chrome(realm, key)
+    if !claim_for_sign_in(key, ctx.turn) { return nako_agent.tools.error("Desktop busy or changed. Try again.") }
+    defer Chromes.free(key)
     if is_private_seat(d) && private_host(r) {
         let end = with_private_desktop(r, d, ctx.turn, label, realm, told, { mut h => in_chrome(d, ctx.turn, wanted, wait, mut h, work) })
         // What happened is told even when sharing it again failed. The desktop is refused from then on.
@@ -113,7 +113,7 @@ priv fn time_for(args: std.json.Value) -> u64 {
 }
 
 priv fn sign_in_there(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
 {
     let (r, d) = try { sign_in_desktop(site, calls, args, ctx, realm)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
     let url = nako_agent.text.trim(nako_agent.tools.arg_text(args, "url"))
@@ -168,7 +168,7 @@ priv fn unlock_login(home: str, l: LoginSummary) -> (SignInLogin, Option<Passkey
 }
 
 priv fn register_there(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
 {
     let (r, d) = try { sign_in_desktop(site, calls, args, ctx, realm)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
     let url = nako_agent.text.trim(nako_agent.tools.arg_text(args, "url"))

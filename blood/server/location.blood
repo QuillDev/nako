@@ -60,18 +60,18 @@ priv fn read_fix(req: http.Request, now: f64) -> LocationFix fails { Refused } {
 
 priv fn saved_fix() -> Option<LocationFix> needs { PortalStore } fails { sql.Error } { std.json.decode<Option<LocationFix>>(PortalStore.meta("location")? ?? "null") ?? Option<LocationFix>.None }
 
-pub fn answer_location(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { PortalStore, std.sys.Clock } fails { sql.Error, Refused } {
+pub fn answer_location(route: Route, req: http.Request) -> http.Response needs { Locations, PortalStore, std.sys.Clock } fails { sql.Error, Refused } {
     let now = nako_agent.db.now()
     match route {
         .ReportLocation => {
             let fix = read_fix(req, now)?
             PortalStore.set_meta("location", std.json.encode(fix))?
-            realm.with_mutex { mut r => r.whereabouts.fix = .Some(fix.clone()); r.whereabouts.reports += 1 }
+            Locations.report(fix)
             snapshot(fix, now)
         }
         .ClearLocation => {
             PortalStore.set_meta("location", "null")?
-            realm.with_mutex { mut r => r.whereabouts.fix = .None }
+            Locations.set_fix(.None)
             ok_reply()
         }
         _ => {
@@ -85,38 +85,63 @@ pub fn answer_location(route: Route, req: http.Request, realm: std.sync.Shared<s
 priv struct LocationAsk { reports: u64, wait_ms: u64 }
 
 /// The last known fix, how often phones have reported, and who is waiting for a new one, by request.
-pub struct Whereabouts { priv fix: Option<LocationFix>, priv reports: u64, priv asks: Map<u64, LocationAsk> }
+priv struct Whereabouts { fix: Option<LocationFix>, reports: u64, asks: Map<u64, LocationAsk> }
 
-pub fn Whereabouts.new() -> Whereabouts { Whereabouts { fix: .None, reports: 0, asks: Map.new() } }
+priv fn Whereabouts.new() -> Whereabouts { Whereabouts { fix: .None, reports: 0, asks: Map.new() } }
 
-pub fn Whereabouts.forget(mut w: Whereabouts, request: u64) { let _ = w.asks.remove(request) }
+priv fn Whereabouts.forget(mut w: Whereabouts, request: u64) { let _ = w.asks.remove(request) }
+
+/// Where the phone was last, and who waits to hear it again.
+pub shareable service Locations {
+    /// A phone said where it is.
+    fn report(fix: LocationFix);
+    fn set_fix(fix: Option<LocationFix>);
+    fn fix() -> Option<LocationFix>;
+    /// How often phones have reported.
+    fn reports() -> u64;
+    /// A request waits up to `wait_ms` for the next report.
+    fn wait(request: u64, wait_ms: u64);
+    fn take_ask(request: u64) -> Option<LocationAsk>;
+    fn forget(request: u64);
+}
+
+pub layer Locations.Memory: Locations {
+    let desk: std.sync.Mutex<Whereabouts> = std.sync.Mutex.new(Whereabouts.new())
+
+    fn report(fix: LocationFix) { desk.with { mut d => d.fix = .Some(fix.clone()); d.reports += 1 } }
+    fn set_fix(fix: Option<LocationFix>) { desk.with { mut d => d.fix = fix.clone() } }
+    fn fix() -> Option<LocationFix> { desk.with { mut d => d.fix.clone() } }
+    fn reports() -> u64 { desk.with { mut d => d.reports } }
+    fn wait(request: u64, wait_ms: u64) { desk.with { mut d => d.asks.insert(request, LocationAsk { reports: d.reports, wait_ms }) } }
+    fn take_ask(request: u64) -> Option<LocationAsk> { desk.with { mut d => d.asks.remove(request) } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
 
 @derive(std.Json)
 priv struct Located { location: Option<LocationFix>, age_seconds: Option<i64>, refreshed: bool }
 
 /// Reads the saved fix and asks open windows for a new one, on the database thread.
-pub fn admit_locate(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, req: http.Request) needs { PortalStore } fails { sql.Error, Refused } {
+pub fn admit_locate(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, req: http.Request) needs { Locations, PortalStore } fails { sql.Error, Refused } {
     let refresh = query_value(req, "refresh") ?? ""
     let wait = if refresh == "0" || refresh == "false" { 0 } else { bounded(query_value(req, "timeout_ms"), 4000, 100, 10_000)? }
     let fix = saved_fix()?
-    realm.with_mutex { mut r =>
-        r.whereabouts.fix = fix.clone()
-        if r.hub.viewers.len() == 0 { wait = 0 }
-        r.whereabouts.asks.insert(request, LocationAsk { reports: r.whereabouts.reports, wait_ms: wait.to_u64() })
-        if wait > 0 { r.hub.broadcast(Frame.LocationRequest) }
-    }
+    Locations.set_fix(fix)
+    if realm.with_mutex({ mut r => r.hub.viewers.len() == 0 }) { wait = 0 }
+    // Before the windows are asked, so their report isn't missed.
+    Locations.wait(request, wait.to_u64())
+    if wait > 0 { realm.with_mutex { mut r => r.hub.broadcast(Frame.LocationRequest) } }
 }
 
 /// Waits on a worker for a phone to report.
-pub fn answer_locate(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { std.sys.Clock } fails { Refused } {
-    let ask = realm.with_mutex({ mut r => r.whereabouts.asks.remove(request) }) ?? fail Refused { status: 500, message: "" }
+pub fn answer_locate(request: u64) -> http.Response needs { Locations, Closing, std.sys.Clock } fails { Refused } {
+    let ask = Locations.take_ask(request) ?? fail Refused { status: 500, message: "" }
     let end = std.sys.Clock.now() + ask.wait_ms * 1_000_000
     let refreshed = false
-    while !refreshed && std.sys.Clock.now() < end && !is_closing(realm) {
+    while !refreshed && std.sys.Clock.now() < end && !Closing.has_begun() {
         std.sys.Clock.sleep(std.time.millis(20))
-        refreshed = realm.with_mutex { mut r => r.whereabouts.reports != ask.reports }
+        refreshed = Locations.reports() != ask.reports
     }
-    let fix = realm.with_mutex { mut r => r.whereabouts.fix.clone() }
+    let fix = Locations.fix()
     let age: Option<i64> = match fix { .Some(f) => .Some(std.num.max<i64>(nearest(nako_agent.db.now() - f.captured_at.to_f64()).to_i64(), 0)), .None => .None }
     json_reply(Located { location: fix, age_seconds: age, refreshed })
 }

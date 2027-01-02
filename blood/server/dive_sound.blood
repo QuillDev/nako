@@ -9,8 +9,8 @@ priv const PACAT: str = "#!/bin/sh\nfor arg do\n  case \"$$arg\" in\n    --recor
 
 // The microphone
 
-pub fn make_mic(folder: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DiveTrouble, std.sys.IoError } {
-    let made: Option<Ran> = try run_program(["/usr/bin/mkfifo", "-m", "600", "$folder/mic"], [], "", 2, 4096, realm)
+pub fn make_mic(folder: str) needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DiveTrouble, std.sys.IoError } {
+    let made: Option<Ran> = try run_program(["/usr/bin/mkfifo", "-m", "600", "$folder/mic"], [], "", 2, 4096)
     if !(made is .Some(ran) && ran.code == "0") { fail DiveTrouble { why: MIC_LOST.clone() } }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/pacat"), .CreateNew, 0o700)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -179,13 +179,13 @@ pub fn drop_builtin(mut child: Vec<std.sys.IoChild>) needs { std.sys.Process } {
 
 /// Looks after a call's sound until the call ends or `over`. Transcribing holds up her voice, but she is quiet while the owner talks.
 pub fn keep_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)
-    needs { tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     carry_sound(realm, lease, site, over)
 }
 
 priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, site: Site, over: std.tasks.CancelToken)
-    needs { tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Closing, tls.Tls, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let (speaks, hears) = realm.with_mutex { mut r =>
         let i = r.dives.at(lease) ?? return (false, false)
@@ -207,7 +207,7 @@ priv fn carry_sound(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, s
         let good = open_live(mut conn, mut st, set)
         set_live(realm, lease, [], if good { 0 } else { std.sys.Clock.now() + LIVE_RETRY_NS })
     }
-    while !over.is_cancelled() && !is_closing(realm) {
+    while !over.is_cancelled() && !Closing.has_begun() {
         let work: Option<(u64, Vec<VoiceLine>, Option<HeardClip>)> = realm.with_mutex { mut r =>
             let i = r.dives.at(lease) ?? return .None
             if !r.dives.sessions[i].is_live() { return .None }

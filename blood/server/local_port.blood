@@ -153,12 +153,12 @@ priv layer LocalApi(token: str, main_port: u16, main_token: str): http.Exchange 
 }
 
 /// Ends the private API with the rest of the server.
-priv layer LocalTick(realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Ticker {
-    fn on_tick(_now_ms: u64) -> http.TickAction { if is_closing(realm) { .Stop } else { .Continue } }
+priv layer LocalTick(realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Ticker needs { Closing } {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if Closing.has_begun() { .Stop } else { .Continue } }
 }
 
 /// Serves the private API until the server stops. When its port can't be had, the whole server stops, since a caller can't tell a missing one from another program's.
-pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<LocalPort>, held: u64, main_port: u16, main_token: str, reserved: Option<i32>) needs { tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
+pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<LocalPort>, held: u64, main_port: u16, main_token: str, reserved: Option<i32>) needs { Closing, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
     let local = set.clone() ?? return
     let config = http.PipeConfig { client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 } }
     try {
@@ -170,7 +170,7 @@ pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<Loc
     } catch {
         _ => {}
     }
-    if !is_closing(realm) {
+    if !Closing.has_begun() {
         std.sys.Stdio.eprintln("nako stopped: the private API can't use port ${local.listens}")
         realm.with_mutex { mut r => r.local_failed = true }
     }

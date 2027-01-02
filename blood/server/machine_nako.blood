@@ -120,11 +120,11 @@ pub fn use_machine(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, arg
 // Her chat
 
 /// Runs on a worker. The chat and its turn belong to the database thread, which answers within a tick.
-priv fn ask_nako(ticket: str, lease: str, text: str, cancel: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { std.sys.Clock, std.sys.Random } fails { Refused } {
+priv fn ask_nako(ticket: str, lease: str, text: str, cancel: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { Closing, std.sys.Clock, std.sys.Random } fails { Refused } {
     let id = new_uuid() ?? fail Refused { status: 500, message: "" }
     realm.with_mutex { mut r => r.machines.asks.push(NakoAsk { id: id.clone(), ticket: ticket.clone(), lease: lease.clone(), text: text.clone(), cancel }) }
     defer realm.with_mutex { mut r => r.machines.asks.retain { a => a.id != id } }
-    while !is_closing(realm) {
+    while !Closing.has_begun() {
         let said: Option<NakoAnswer> = realm.with_mutex { mut r => for a in r.machines.asks { if a.id == id { return a.answer.clone() } }; .None }
         if said is .Some(a) { if a.status != 200 { fail Refused { status: a.status, message: a.message.clone() } }; return a.shown.clone() }
         std.sys.Clock.sleep(std.time.millis(5))

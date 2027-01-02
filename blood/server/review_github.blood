@@ -17,6 +17,37 @@ priv struct GitHubPage { url: str, etag: str, said: GitHubSaid }
 
 priv struct ReviewFault { why: str, limited: bool = false }
 
+priv struct ReachDesk { login: str = "", pages: Vec<GitHubPage> = [], door: Option<nako_gateway.PortalDoor> = .None }
+
+/// The logins reviews use, and the answers GitHub gave lately.
+pub shareable service ReviewReach {
+    /// The login `gh` is signed in with, or "" before it was asked.
+    fn login() -> str;
+    fn set_login(token: str);
+    fn page(url: str) -> Option<GitHubPage>;
+    fn keep_page(page: GitHubPage);
+    /// This server's own API. None while it is starting.
+    fn door() -> Option<nako_gateway.PortalDoor>;
+    fn set_door(door: nako_gateway.PortalDoor);
+}
+
+pub layer ReviewReach.Memory: ReviewReach {
+    let desk: std.sync.Mutex<ReachDesk> = std.sync.Mutex.new(ReachDesk {})
+
+    fn login() -> str { desk.with { mut d => d.login.clone() } }
+    fn set_login(token: str) { desk.with { mut d => d.login = token.clone() } }
+    fn page(url: str) -> Option<GitHubPage> { desk.with { mut d => match d.pages.find({ p => p.url == url }) { .Some(p) => .Some(p.clone()), .None => .None } } }
+    fn keep_page(page: GitHubPage) {
+        desk.with { mut d =>
+            d.pages.retain { p => p.url != page.url }
+            d.pages.push(page.clone())
+            if d.pages.len() > GITHUB_PAGES { let _ = (try d.pages.remove(0)).ok() }
+        }
+    }
+    fn door() -> Option<nako_gateway.PortalDoor> { desk.with { mut d => d.door.clone() } }
+    fn set_door(door: nako_gateway.PortalDoor) { desk.with { mut d => d.door = .Some(door.clone()) } }
+}
+
 /// Everything reviews reach outside this server's database. Tests answer it themselves.
 pub service ReviewWeb {
     /// One try. A GET when `body` is "".
@@ -31,13 +62,13 @@ pub service ReviewWeb {
     fn rest(ms: u64) -> bool;
 }
 
-pub layer ReviewWeb.Live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site): ReviewWeb
-    needs { nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub layer ReviewWeb.Live(site: Site): ReviewWeb
+    needs { ReviewReach, Closing, nako_sqlite.C, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    fn github(url: str, body: str) -> GitHubSaid fails { nako_gateway.Refused } { ask_github(realm, site, url, body)? }
-    fn forget_login() { realm.with_mutex { mut r => r.review.login = "" } }
+    fn github(url: str, body: str) -> GitHubSaid fails { nako_gateway.Refused } { ask_github(site, url, body)? }
+    fn forget_login() { ReviewReach.set_login("") }
     fn portal(path: str, body: std.json.Value) -> std.json.Value fails { nako_gateway.Refused } {
-        let door = realm.with_mutex({ mut r => r.review.door.clone() }) ?? fail nako_gateway.Refused { why: "Nako is still starting" }
+        let door = ReviewReach.door() ?? fail nako_gateway.Refused { why: "Nako is still starting" }
         nako_gateway.call_portal(door, path, .Some(body.clone()))?
     }
     fn slack(channel: str, user: str, ts: str) -> Vec<str> fails { nako_gateway.Refused } {
@@ -47,7 +78,7 @@ pub layer ReviewWeb.Live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
     fn rest(ms: u64) -> bool {
         let until = std.sys.Clock.now() + ms * 1_000_000
         while std.sys.Clock.now() < until {
-            if is_closing(realm) || nako_agent.tools.ToolState.stopped(HELPERS_OVER) { return false }
+            if Closing.has_begun() || nako_agent.tools.ToolState.stopped(HELPERS_OVER) { return false }
             std.sys.Clock.sleep(std.time.millis(50))
         }
         true
@@ -55,16 +86,16 @@ pub layer ReviewWeb.Live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Si
 }
 
 /// The login `gh` is signed in with, kept until GitHub refuses it.
-priv fn gh_login(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_gateway.Refused } {
-    let known = realm.with_mutex { mut r => r.review.login.clone() }
+priv fn gh_login() -> str needs { ReviewReach, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_gateway.Refused } {
+    let known = ReviewReach.login()
     if known != "" { return known }
     let out = nako_gateway.Refused { why: "gh isn't signed in to GitHub" }
     let env = nako_agent.tools.ToolState.env()
     let program = program_path("gh", env) ?? "/usr/bin/gh"
-    let ran = run_program([program, "auth", "token"], env, "", 30, 100_000, realm) ?? fail out
+    let ran = run_program([program, "auth", "token"], env, "", 30, 100_000) ?? fail out
     let token = nako_agent.text.trim(std.text.from_utf8_lossy(ran.out))
     if ran.code != "0" || token == "" { fail nako_gateway.Refused { why: "gh isn't signed in to GitHub" } }
-    realm.with_mutex { mut r => r.review.login = token.clone() }
+    ReviewReach.set_login(token)
     token
 }
 
@@ -78,12 +109,12 @@ priv fn github_moved(status: i64, posted: bool, target: str, proxy: str) -> Opti
 }
 
 /// The login is only ever sent to GitHub's own address, or to the proxy that stands for it.
-priv fn ask_github(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, url: str, body: str) -> GitHubSaid
-    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { nako_gateway.Refused }
+priv fn ask_github(site: Site, url: str, body: str) -> GitHubSaid
+    needs { ReviewReach, Closing, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { nako_gateway.Refused }
 {
     let lost = nako_gateway.Refused { why: "GitHub couldn't be reached" }
-    let token = gh_login(realm)?
-    let saved = if body == "" { realm.with_mutex { mut r => r.review.pages.find({ p => p.url == url }) } } else { Option<GitHubPage>.None }
+    let token = gh_login()?
+    let saved = if body == "" { ReviewReach.page(url) } else { Option<GitHubPage>.None }
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch_until(HELPERS_OVER, call, std.sys.Clock.now() + GITHUB_MS * 1_000_000)
@@ -108,11 +139,7 @@ priv fn ask_github(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, ur
     }
     if saved is .Some(p) && said.status == 304 { return p.said.clone() }
     if body == "" && said.status == 200 && etag != "" {
-        realm.with_mutex { mut r =>
-            r.review.pages.retain { p => p.url != url }
-            r.review.pages.push(GitHubPage { url: url.clone(), etag, said: said.clone() })
-            if r.review.pages.len() > GITHUB_PAGES { let _ = (try r.review.pages.remove(0)).ok() }
-        }
+        ReviewReach.keep_page(GitHubPage { url: url.clone(), etag, said: said.clone() })
     }
     said
 }

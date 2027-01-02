@@ -453,7 +453,7 @@ priv fn is_platform(s: str) -> bool {
     true
 }
 
-pub fn answer_log(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, Gateway, nako_gateway.ConnectorReach } fails { sql.Error, Refused } {
+pub fn answer_log(route: Route, req: http.Request) -> http.Response needs { DriveChannel, ReviewRuns, sql.Db, Gateway, nako_gateway.ConnectorReach } fails { sql.Error, Refused } {
     if !Gateway.online() { fail offline() }
     if route is .Log {
         let f = LogFilter {
@@ -464,8 +464,8 @@ pub fn answer_log(route: Route, req: http.Request, realm: std.sync.Shared<std.sy
         let page = read_log(f)?
         // By label, as the app shows them.
         if nako_gateway.ConnectorReach.runs("discord") { page.sources.push(LogSource { id: "discord", label: "Discord" }) }
-        if realm.with_mutex({ mut r => r.review.wanted.is_some() }) { page.sources.push(LogSource { id: "github", label: "GitHub" }) }
-        if realm.with_mutex({ mut r => r.watch.live.is_some() }) { page.sources.push(LogSource { id: "drive", label: "Google Drive" }) }
+        if ReviewRuns.wanted().is_some() { page.sources.push(LogSource { id: "github", label: "GitHub" }) }
+        if DriveChannel.live().is_some() { page.sources.push(LogSource { id: "drive", label: "Google Drive" }) }
         if nako_gateway.ConnectorReach.runs("slack") { page.sources.push(LogSource { id: "slack", label: "Slack" }) }
         return json_reply(page)
     }

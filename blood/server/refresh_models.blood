@@ -9,14 +9,38 @@ priv struct RefreshSave { id: u64, ticket: RefreshTicket, lists: Vec<Vec<nako_ag
 /// `view` is none when it was refused, and `why` says why.
 priv struct RefreshAnswer { why: str, view: Option<nako_agent.model.ModelView> }
 
-pub struct RefreshDesk { priv tickets: Map<u64, RefreshTicket>, priv saves: Vec<RefreshSave>, priv answers: Map<u64, RefreshAnswer> }
+priv struct RefreshDesk { tickets: Map<u64, RefreshTicket>, saves: Vec<RefreshSave>, answers: Map<u64, RefreshAnswer> }
 
-pub fn RefreshDesk.new() -> RefreshDesk { RefreshDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
+priv fn RefreshDesk.new() -> RefreshDesk { RefreshDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
 
-pub fn RefreshDesk.forget(mut d: RefreshDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+priv fn RefreshDesk.forget(mut d: RefreshDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
 
-pub fn admit_refresh(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, proof: Proof, site: Site)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+/// Model lists on their way from a worker to the database thread.
+pub shareable service ModelRefreshes {
+    fn keep_ticket(request: u64, ticket: RefreshTicket);
+    fn take_ticket(request: u64) -> Option<RefreshTicket>;
+    /// Asks the database thread to save, which answers through `take_answer`.
+    fn save(one: RefreshSave);
+    fn take_saves() -> Vec<RefreshSave>;
+    fn answer(request: u64, answer: RefreshAnswer);
+    fn take_answer(request: u64) -> Option<RefreshAnswer>;
+    fn forget(request: u64);
+}
+
+pub layer ModelRefreshes.Memory: ModelRefreshes {
+    let desk: std.sync.Mutex<RefreshDesk> = std.sync.Mutex.new(RefreshDesk.new())
+
+    fn keep_ticket(request: u64, ticket: RefreshTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<RefreshTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn save(one: RefreshSave) { desk.with { mut d => d.saves.push(one.clone()) } }
+    fn take_saves() -> Vec<RefreshSave> { desk.with { mut d => std.mem.replace(mut d.saves, []) } }
+    fn answer(request: u64, answer: RefreshAnswer) { desk.with { mut d => d.answers.insert(request, answer.clone()) } }
+    fn take_answer(request: u64) -> Option<RefreshAnswer> { desk.with { mut d => d.answers.remove(request) } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
+
+pub fn admit_refresh(request: u64, account: str, proof: Proof, site: Site)
+    needs { ModelRefreshes, sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let ticket = if account == "default" {
         RefreshTicket { account: account.clone(), home: "", revision: "", asks: owner_lists(site)?, proof: proof.clone() }
@@ -27,7 +51,7 @@ pub fn admit_refresh(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64
             asks: nako_agent.model.member_asks(home) ?? fail refuse(NO_MODEL), home, proof: proof.clone(),
         }
     }
-    realm.with_mutex { mut r => r.refreshes.tickets.insert(request, ticket.clone()) }
+    ModelRefreshes.keep_ticket(request, ticket)
 }
 
 priv fn owner_lists(site: Site) -> Vec<nako_agent.model.ListAsk> needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
@@ -62,31 +86,31 @@ priv fn ask_lists(asks: Vec<nako_agent.model.ListAsk>, reach: nako_agent.model.R
 }
 
 /// Runs on a worker, since a provider may take eight seconds to answer.
-pub fn answer_refresh(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
+pub fn answer_refresh(request: u64, site: Site) -> http.Response
+    needs { ModelRefreshes, Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
 {
-    let ticket = realm.with_mutex({ mut r => r.refreshes.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let ticket = ModelRefreshes.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch(HELPERS_OVER, call)
     defer nako_agent.tools.ToolState.unwatch(watched)
     let lists = ask_lists(ticket.asks, site.reach, call.token())
-    realm.with_mutex { mut r => r.refreshes.saves.push(RefreshSave { id: request, ticket: ticket.clone(), lists: lists.clone() }) }
-    while !is_closing(realm) {
-        if realm.with_mutex({ mut r => r.refreshes.answers.remove(request) }) is .Some(a) { return json_reply(a.view.clone() ?? fail refuse(a.why)) }
+    ModelRefreshes.save(RefreshSave { id: request, ticket, lists })
+    while !Closing.has_begun() {
+        if ModelRefreshes.take_answer(request) is .Some(a) { return json_reply(a.view.clone() ?? fail refuse(a.why)) }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail offline()
 }
 
 /// Saves what workers read, on the database thread.
-pub fn save_refreshes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
-    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.refreshes.saves, []) }) {
+pub fn save_refreshes(site: Site, token: str) needs { ModelRefreshes, sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+    for one in ModelRefreshes.take_saves() {
         let answer = try { RefreshAnswer { why: "", view: .Some(save_refresh(one, site, token)?) } } catch {
             Refused { message, .. } => RefreshAnswer { why: message.clone(), view: .None },
             _ => { std.sys.Stdio.eprintln("portal: saving refreshed model lists failed"); RefreshAnswer { why: NO_MODEL.clone(), view: .None } }
         }
-        realm.with_mutex { mut r => r.refreshes.answers.insert(one.id, answer.clone()) }
+        ModelRefreshes.answer(one.id, answer)
     }
 }
 

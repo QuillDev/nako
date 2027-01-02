@@ -8,7 +8,7 @@ pub fn browser_settings(config: std.json.Value, home: str, secure: nako_agent.mo
 
 /// Answers those and passes the rest on.
 pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, settings: nako_agent.tools.BrowserSettings, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>): nako_agent.tools.HostTools
-    needs { nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Chromes, ModuleRuns, ReviewAsks, DriveAsks, ReviewReach, WorkAccounts, Closing, nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     fn specs() -> Vec<nako_agent.tools.ToolSpec> {
         let all = nako_agent.tools.HostTools.specs()
@@ -20,7 +20,7 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if module_config(site, "skydive") is .Some(_) { all.append_move(dive_specs()) }
         if module_config(site, CHANNEL) is .Some(_) { all.push(nako_agent.tools.ToolSpec { name: "drive_comments_watch", description: WATCH_ABOUT.clone(), schema: WATCH_SCHEMA.clone(), deferred: true }) }
         if review_settings(site).is_some() { all.append_move(review_specs()) }
-        for s in own_tool_specs(realm) { if !all.any({ t => t.name == s.name }) { all.push(s.clone()) } }
+        for s in own_tool_specs() { if !all.any({ t => t.name == s.name }) { all.push(s.clone()) } }
         if module_config(site, "image") is .Some(_) { all.push(nako_agent.tools.ToolSpec { name: "image_generate", description: nako_agent.model.IMAGE_ABOUT.clone(), schema: nako_agent.model.IMAGE_SCHEMA.clone(), deferred: true }) }
         if module_config(site, "sound").is_some() { all.push(nako_agent.model.sound_tool()) }
         all
@@ -40,8 +40,8 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         if name == "browser_sign_in" { return sign_in_there(site, calls, args, ctx, realm) }
         if name == "browser_register_passkey" { return register_there(site, calls, args, ctx, realm) }
         if name == "mcp_manage" { return manage_servers(site, calls, args, ctx) }
-        if name == "drive_comments_watch" { return use_watch(site, args, ctx, realm) }
-        if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx, realm) }
+        if name == "drive_comments_watch" { return use_watch(site, args, ctx) }
+        if name == "review_watch" || name == "review_done" || name == "review_list" { return use_reviews(site, name, args, ctx) }
         if name == "desktop" { return use_desktop(site, args, ctx, realm) }
         if name == "sound_generate" {
             let config = module_config(site, "sound") ?? return nako_agent.tools.error("Sound generation is off")
@@ -49,8 +49,8 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
         }
         if name != "image_generate" {
             // Nako's own tools keep their names.
-            let own = own_module_of(realm, name) != "" && !nako_agent.tools.HostTools.specs().any({ s => s.name == name })
-            return if own { use_own(site, realm, name, args, ctx) } else { nako_agent.tools.HostTools.call(name, args, ctx) }
+            let own = own_module_of(name) != "" && !nako_agent.tools.HostTools.specs().any({ s => s.name == name })
+            return if own { use_own(site, name, args, ctx) } else { nako_agent.tools.HostTools.call(name, args, ctx) }
         }
         let config = module_config(site, "image") ?? return nako_agent.tools.error("Image generation is off")
         nako_agent.model.image_generate(site.reach, config, provider_order(config, "image"), args, ctx)
@@ -71,7 +71,7 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
     }
     fn login(service: str, revision: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin> { lend_login(site, calls, service, revision, ctx) }
     fn own_secrets(ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.vault.Secret> { lend_secrets(site, calls, ctx) }
-    fn work_specs(ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec> { erp_specs(site, calls, realm, ctx) }
+    fn work_specs(ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec> { erp_specs(site, calls, ctx) }
     fn may_work(ctx: nako_agent.tools.ToolContext) -> bool { nako_gateway.turn_may_work(calls, ctx) }
 }
 

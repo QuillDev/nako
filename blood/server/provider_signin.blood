@@ -12,14 +12,77 @@ priv struct SignInTry {
     code: str, submitted: bool, may_save: MaySave, until: u64,
 }
 
-pub struct SignInDesk { priv all: Vec<SignInTry>, priv fresh: Vec<str>, priv tickets: Map<u64, SignInTicket>, priv running: bool }
+priv struct SignInDesk { all: Vec<SignInTry>, fresh: Vec<str>, tickets: Map<u64, SignInTicket>, running: bool }
 
 /// Whose sign-in a request is about, read before it leaves the database thread.
 priv struct SignInTicket { account: str, home: str }
 
-pub fn SignInDesk.new() -> SignInDesk { SignInDesk { all: [], fresh: [], tickets: Map.new(), running: false } }
+priv fn SignInDesk.new() -> SignInDesk { SignInDesk { all: [], fresh: [], tickets: Map.new(), running: false } }
 
-pub fn SignInDesk.forget(mut d: SignInDesk, request: u64) { let _ = d.tickets.remove(request) }
+priv fn SignInDesk.forget(mut d: SignInDesk, request: u64) { let _ = d.tickets.remove(request) }
+
+/// The attempts to sign in to a provider, and whether their commands are being run.
+pub shareable service SignInTries {
+    fn keep_ticket(request: u64, ticket: SignInTicket);
+    fn take_ticket(request: u64) -> Option<SignInTicket>;
+    fn find(id: str) -> Option<SignInTry>;
+    /// False when it is `alone` and the same home already signs in to that provider.
+    fn add(a: SignInTry, alone: bool) -> bool;
+    fn remove(id: str);
+    /// Only the first code counts.
+    fn submit(id: str, code: str);
+    /// The command has the code.
+    fn code_sent(id: str);
+    fn show(id: str, prompt: nako_agent.model.SignInPrompt);
+    /// Members only hear that it failed.
+    fn fail_try(id: str, why: str);
+    fn finish(id: str, done: nako_agent.model.SignedIn);
+    /// Asks the database thread whether it may be saved.
+    fn ask_to_save(id: str);
+    fn allow_save(id: str, good: bool);
+    /// Drops those over at `now`. Returns the ones that ask to be saved.
+    fn asking(now: u64) -> Vec<SignInTry>;
+    fn are_waiting() -> bool;
+    fn take_fresh() -> Vec<str>;
+    fn set_running(on: bool);
+    fn are_running() -> bool;
+    fn forget(request: u64);
+}
+
+pub layer SignInTries.Memory: SignInTries {
+    let desk: std.sync.Mutex<SignInDesk> = std.sync.Mutex.new(SignInDesk.new())
+
+    fn keep_ticket(request: u64, ticket: SignInTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<SignInTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn find(id: str) -> Option<SignInTry> { desk.with { mut d => match d.all.find({ a => a.id == id }) { .Some(a) => .Some(a.clone()), .None => .None } } }
+    fn add(a: SignInTry, alone: bool) -> bool {
+        desk.with { mut d =>
+            if alone && d.all.any({ o => o.home == a.home && o.provider == a.provider && o.result.is_none() && o.error == "" }) { return false }
+            d.all.push(a.clone())
+            d.fresh.push(a.id.clone())
+            true
+        }
+    }
+    fn remove(id: str) { desk.with { mut d => d.all.retain { a => a.id != id } } }
+    fn submit(id: str, code: str) { desk.with { mut d => for a in mut d.all { if a.id == id && !a.submitted { a.submitted = true; a.code = code.clone() } } } }
+    fn code_sent(id: str) { desk.with { mut d => for a in mut d.all { if a.id == id { a.code = "" } } } }
+    fn show(id: str, prompt: nako_agent.model.SignInPrompt) { desk.with { mut d => for a in mut d.all { if a.id == id { a.prompt = .Some(prompt.clone()) } } } }
+    fn fail_try(id: str, why: str) { desk.with { mut d => for a in mut d.all { if a.id == id { a.error = if a.account == "default" { why.clone() } else { "Sign-in failed" } } } } }
+    fn finish(id: str, done: nako_agent.model.SignedIn) { desk.with { mut d => for a in mut d.all { if a.id == id { a.result = .Some(done.clone()) } } } }
+    fn ask_to_save(id: str) { desk.with { mut d => for a in mut d.all { if a.id == id { a.may_save = .Asked } } } }
+    fn allow_save(id: str, good: bool) { desk.with { mut d => for a in mut d.all { if a.id == id { a.may_save = if good { .Yes } else { .No } } } } }
+    fn asking(now: u64) -> Vec<SignInTry> {
+        desk.with { mut d =>
+            d.all.retain { a => a.until > now }
+            [a.clone() for a in d.all if a.may_save is .Asked]
+        }
+    }
+    fn are_waiting() -> bool { desk.with { mut d => d.fresh.len() > 0 && !d.running } }
+    fn take_fresh() -> Vec<str> { desk.with { mut d => std.mem.replace(mut d.fresh, []) } }
+    fn set_running(on: bool) { desk.with { mut d => d.running = on } }
+    fn are_running() -> bool { desk.with { mut d => d.running } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
 
 @derive(std.Json)
 priv struct TryPrompt {
@@ -48,37 +111,31 @@ priv const CODE_SECONDS: u64 = 90
 priv const UNFINISHED: str = "Sign-in did not complete. Start it again."
 priv const TRY_GONE: str = "This sign-in expired. Start again."
 
-pub fn admit_signin(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, site: Site) needs { sql.Db } fails { sql.Error, Refused } {
+pub fn admit_signin(request: u64, account: str, site: Site) needs { SignInTries, sql.Db } fails { sql.Error, Refused } {
     let ticket = SignInTicket { account: account.clone(), home: if account == "default" { site.home.clone() } else { member_home(site.home, account)? } }
-    realm.with_mutex { mut r => r.signs.tickets.insert(request, ticket.clone()) }
+    SignInTries.keep_ticket(request, ticket)
 }
 
 /// Members only hear that it failed, since the reason can name a path or a login.
 priv fn try_failure(account: str, why: str) -> Refused { refuse(if account == "default" { why.clone() } else { NOT_CHANGED.clone() }) }
 
-priv fn find_try(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str) -> Option<SignInTry> {
-    realm.with_mutex { mut r => match r.signs.all.find({ a => a.id == id }) { .Some(a) => .Some(a.clone()), .None => .None } }
-}
-
 /// Only whoever started an attempt can reach it.
-priv fn own_try(realm: std.sync.Shared<std.sync.Mutex<Realm>>, account: str, home: str, provider: str, id: str) -> SignInTry fails { Refused } {
-    let a = find_try(realm, id) ?? fail try_failure(account, TRY_GONE)
+priv fn own_try(account: str, home: str, provider: str, id: str) -> SignInTry needs { SignInTries } fails { Refused } {
+    let a = SignInTries.find(id) ?? fail try_failure(account, TRY_GONE)
     if a.account != account || a.home != home || a.provider != provider { fail try_failure(account, TRY_GONE) }
     a
 }
 
-priv fn drop_try(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str) { realm.with_mutex { mut r => r.signs.all.retain { a => a.id != id } } }
-
 /// Runs on a worker, since the provider may take 25 seconds to give a link, or 90 to check a code.
-pub fn answer_signin(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
+pub fn answer_signin(route: Route, req: http.Request, request: u64) -> http.Response
+    needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
 {
-    let t = realm.with_mutex({ mut r => r.signs.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let t = SignInTries.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let provider = param_at(req, 0)
-    if route is .FinishSignIn { return finish_try(t, provider, param_at(req, 1), req, realm)? }
+    if route is .FinishSignIn { return finish_try(t, provider, param_at(req, 1), req)? }
     if route is .StartDevice {
         if provider != "openai-codex" { fail refuse("Open the provider's account panel to sign in") }
-        let a = start_try(t, provider, realm)?
+        let a = start_try(t, provider)?
         if a.prompt is .Some(.Code { code, page }) { return json_reply(DeviceStart { session_id: a.id.clone(), verification_url: page.clone(), user_code: code.clone(), poll_interval: 3, expires_in: 900 }) }
         fail refuse("This provider requires an account sign-in")
     }
@@ -86,7 +143,7 @@ pub fn answer_signin(route: Route, req: http.Request, request: u64, realm: std.s
         let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
         if !raw.is_object() || !(nako_gateway.json_get(raw, "target").is_null() || nako_gateway.json_get(raw, "target").is_str()) { fail refuse("Invalid request body") }
     }
-    let a = start_try(t, provider, realm)?
+    let a = start_try(t, provider)?
     json_reply(match a.prompt {
         .Some(.Paste { url }) => TryPrompt { attempt: a.id.clone(), mode: "paste", url: .Some(url.clone()) },
         .Some(.Code { code, page }) => TryPrompt { attempt: a.id.clone(), mode: "code", user_code: .Some(code.clone()), verification_url: .Some(page.clone()), poll_interval: .Some(3) },
@@ -95,15 +152,15 @@ pub fn answer_signin(route: Route, req: http.Request, request: u64, realm: std.s
 }
 
 /// Why a member's sign-in can't use this machine's agy, or "".
-priv fn member_agy_problem(command: str, folder: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn member_agy_problem(command: str, folder: str) -> str needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if std.sys.Fs.exists("/etc/antigravity/admin_settings.json") ?? true { return "Cannot isolate system-wide Antigravity settings." }
-    let ran = (try run_program([command.clone(), "--version"], nako_agent.model.member_agy_env(folder), folder, 3, 65_536, realm)).ok()
+    let ran = (try run_program([command.clone(), "--version"], nako_agent.model.member_agy_env(folder), folder, 3, 65_536)).ok()
     let good = match ran { .Some(r) => r.code == "0" && nako_agent.model.is_member_agy(std.text.from_utf8_lossy(r.out)), .None => false }
     if good { "" } else { "Personal Antigravity requires agy 1.5.32 or newer on Linux." }
 }
 
-priv fn start_try(t: SignInTicket, provider: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> SignInTry
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
+priv fn start_try(t: SignInTicket, provider: str) -> SignInTry
+    needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
 {
     let member = t.account != "default"
     if provider != "antigravity" && provider != "claude-subscription" && provider != "openai-codex" { fail try_failure(t.account, "Unsupported sign-in provider") }
@@ -111,43 +168,38 @@ priv fn start_try(t: SignInTicket, provider: str, realm: std.sync.Shared<std.syn
     if command == "" { fail try_failure(t.account, "Install the Antigravity CLI (agy) on the host first.") }
     let root = "${t.home}/.provider-signins"
     make_private_dirs(root) ?? fail try_failure(t.account, "A folder for the sign-in couldn't be made")
-    if member && provider == "antigravity" { let why = member_agy_problem(command, root, realm); if why != "" { fail refuse(why) } }
+    if member && provider == "antigravity" { let why = member_agy_problem(command, root); if why != "" { fail refuse(why) } }
     let id = new_uuid() ?? fail try_failure(t.account, "The sign-in couldn't be started")
     let folder = "$root/login-${nako_agent.tools.random_name()}"
     let a = SignInTry {
         id: id.clone(), account: t.account.clone(), home: t.home.clone(), provider: provider.clone(), folder: folder.clone(), command,
         prompt: .None, result: .None, error: "", code: "", submitted: false, may_save: .Unasked, until: std.sys.Clock.now() + TRY_SECONDS * SIGN_SECOND,
     }
-    let taken = realm.with_mutex { mut r =>
-        if member && r.signs.all.any({ o => o.home == a.home && o.provider == a.provider && o.result.is_none() && o.error == "" }) { return true }
-        r.signs.all.push(a.clone())
-        r.signs.fresh.push(a.id.clone())
-        false
-    }
+    let taken = !SignInTries.add(a, member)
     if taken { fail refuse("Finish or cancel the pending sign-in first") }
-    while !is_closing(realm) {
-        let now = find_try(realm, id) ?? fail try_failure(t.account, UNFINISHED)
+    while !Closing.has_begun() {
+        let now = SignInTries.find(id) ?? fail try_failure(t.account, UNFINISHED)
         if now.prompt.is_some() { return now }
-        if now.error != "" { drop_try(realm, id); fail try_failure(t.account, now.error) }
+        if now.error != "" { SignInTries.remove(id); fail try_failure(t.account, now.error) }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail offline()
 }
 
-priv fn finish_try(t: SignInTicket, provider: str, id: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { std.sys.Clock } fails { Refused } {
+priv fn finish_try(t: SignInTicket, provider: str, id: str, req: http.Request) -> http.Response needs { SignInTries, Closing, std.sys.Clock } fails { Refused } {
     let given = (try read_body<PastedCode>(req, "Paste the authorization code")).map_err({ move e => if t.account == "default" { e } else { refuse("Paste the authorization code") } })?.code
-    try { json_reply(send_code(t, provider, id, given, realm)?) } catch { Refused { status, message } => fail Refused { status, message: hide_key(message, given) } }
+    try { json_reply(send_code(t, provider, id, given)?) } catch { Refused { status, message } => fail Refused { status, message: hide_key(message, given) } }
 }
 
-priv fn send_code(t: SignInTicket, provider: str, id: str, given: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> nako_agent.model.SignedIn needs { std.sys.Clock } fails { Refused } {
-    let _ = own_try(realm, t.account, t.home, provider, id)?
+priv fn send_code(t: SignInTicket, provider: str, id: str, given: str) -> nako_agent.model.SignedIn needs { SignInTries, Closing, std.sys.Clock } fails { Refused } {
+    let _ = own_try(t.account, t.home, provider, id)?
     if provider == "openai-codex" { fail try_failure(t.account, "Complete the OpenAI sign-in on the provider page") }
     let code = nako_agent.text.trim(given)
     if code == "" || code.contains("\n") || code.contains("\r") { fail try_failure(t.account, "Paste a single authorization code or callback URL.") }
     // Only the first code counts. Another request waits for the same answer.
-    realm.with_mutex { mut r => for a in mut r.signs.all { if a.id == id && !a.submitted { a.submitted = true; a.code = code.clone() } } }
-    while !is_closing(realm) {
-        let now = find_try(realm, id) ?? fail try_failure(t.account, UNFINISHED)
+    SignInTries.submit(id, code)
+    while !Closing.has_begun() {
+        let now = SignInTries.find(id) ?? fail try_failure(t.account, UNFINISHED)
         if now.result is .Some(done) { return done.clone() }
         if now.error != "" { fail try_failure(t.account, now.error) }
         std.sys.Clock.sleep(std.time.millis(10))
@@ -156,12 +208,12 @@ priv fn send_code(t: SignInTicket, provider: str, id: str, given: str, realm: st
 }
 
 /// Looks at an attempt or cancels it. Neither waits, so this runs on the database thread.
-pub fn answer_try(route: Route, req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { sql.Db, Gateway } fails { sql.Error, Refused } {
+pub fn answer_try(route: Route, req: http.Request, account: str, site: Site) -> http.Response needs { SignInTries, sql.Db, Gateway } fails { sql.Error, Refused } {
     if !Gateway.online() { fail offline() }
     let home = if account == "default" { site.home.clone() } else { member_home(site.home, account)? }
-    let found = try own_try(realm, account, home, param_at(req, 0), param_at(req, 1))
+    let found = try own_try(account, home, param_at(req, 0), param_at(req, 1))
     if route is .CancelSignIn {
-        drop_try(realm, found?.id)
+        SignInTries.remove(found?.id)
         return ok_reply()
     }
     let a = match found { .Ok(a) => a.clone(), .Err(e) => fail Refused { status: 404, message: e.message.clone() } }
@@ -171,18 +223,14 @@ pub fn answer_try(route: Route, req: http.Request, account: str, realm: std.sync
 }
 
 /// Drops expired attempts, which ends their commands. Also answers, on the database thread, whether members' finished sign-ins may be saved: the account must still have the same folder.
-pub fn check_tries(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, std.sys.Clock } {
+pub fn check_tries(site: Site) needs { SignInTries, sql.Db, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let asked: Vec<SignInTry> = realm.with_mutex { mut r =>
-        r.signs.all.retain { a => a.until > now }
-        [a.clone() for a in r.signs.all if a.may_save is .Asked]
-    }
-    for one in asked {
+    for one in SignInTries.asking(now) {
         let good = try {
             let role = nako_agent.db.get_kv("portal:role:${one.account}")? ?? ""
             (role == "admin" || role == "user" || role == "owner") && member_home(site.home, one.account)? == one.home
         } catch { _ => false }
-        realm.with_mutex { mut r => for a in mut r.signs.all { if a.id == one.id { a.may_save = if good { .Yes } else { .No } } } }
+        SignInTries.allow_save(one.id, good)
     }
 }
 
@@ -212,52 +260,48 @@ priv fn start_signin(a: SignInTry) -> SignInRun needs { std.sys.Fs, std.sys.Proc
     SignInRun { id: a.id.clone(), folder: a.folder.clone(), child: std.sys.spawn_io(cmd, options)?, said: std.bytes.Bytes.new(), open: true, shown: false, started: std.sys.Clock.now(), sent: 0 }
 }
 
-priv fn fail_try(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, why: str) {
-    realm.with_mutex { mut r => for a in mut r.signs.all { if a.id == id { a.error = if a.account == "default" { why.clone() } else { "Sign-in failed" } } } }
-}
-
 /// Moves one command along. True once it is over.
 priv fn step_signin(mut k: SignInRun, a: SignInTry, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     if k.open {
         k.open = try { k.child.read_stdout_within(mut k.said, 1_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
         if k.said.len() > 16_384 { k.said.consume(k.said.len() - 16_384) }
         if !k.shown && nako_agent.model.read_prompt(a.provider, std.text.from_utf8_lossy(k.said.view_of())) is .Some(p) {
             k.shown = true
-            realm.with_mutex { mut r => for o in mut r.signs.all { if o.id == k.id { o.prompt = .Some(p.clone()) } } }
+            SignInTries.show(k.id, p)
         }
         // It may say where it sent the code, which isn't kept.
         if k.shown { k.said.clear() }
     }
     let now = std.sys.Clock.now()
-    if !k.shown && now - k.started >= LINK_SECONDS * SIGN_SECOND { fail_try(realm, k.id, "The provider did not return a sign-in link in time. Try again."); return true }
+    if !k.shown && now - k.started >= LINK_SECONDS * SIGN_SECOND { SignInTries.fail_try(k.id, "The provider did not return a sign-in link in time. Try again."); return true }
     if a.submitted && k.sent == 0 {
         k.sent = now
         let sent = (try k.child.write_all(std.bytes.of_str("${a.code}\n"))).is_ok()
         k.child.close_stdin()
-        realm.with_mutex { mut r => for o in mut r.signs.all { if o.id == k.id { o.code = "" } } }
-        if !sent { fail_try(realm, k.id, UNFINISHED); return true }
+        SignInTries.code_sent(k.id)
+        if !sent { SignInTries.fail_try(k.id, UNFINISHED); return true }
     }
-    if k.sent != 0 && now - k.sent >= CODE_SECONDS * SIGN_SECOND { fail_try(realm, k.id, UNFINISHED); return true }
+    if k.sent != 0 && now - k.sent >= CODE_SECONDS * SIGN_SECOND { SignInTries.fail_try(k.id, UNFINISHED); return true }
     if k.open { return false }
     let exit: Option<std.sys.Exit> = k.child.try_wait() ?? .Some(std.sys.Exit.Unknown)
     let ended = exit ?? return false
     let good = ended is .Code { code } && code == 0
-    if !good || !k.shown { fail_try(realm, k.id, UNFINISHED); return true }
+    if !good || !k.shown { SignInTries.fail_try(k.id, UNFINISHED); return true }
     let why = try { keep_login(a, realm)?; "" } catch {
         nako_agent.model.SignInFailed { why } => why.clone(),
         nako_agent.model.BadSignIns { .. } => "Could not read the provider credential file",
         nako_agent.model.LoginInUse { .. } => "Antigravity is using this login. Try again when it finishes.",
         _ => "The login couldn't be saved",
     }
-    if why != "" { fail_try(realm, k.id, why) }
+    if why != "" { SignInTries.fail_try(k.id, why) }
     true
 }
 
 /// Saves what the command left, unless the attempt was cancelled or the member's access ended meanwhile.
 priv fn keep_login(a: SignInTry, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
     fails { nako_agent.model.SignInFailed, nako_agent.model.BadSignIns, nako_agent.model.LoginInUse, std.sys.IoError, std.os.Errno }
 {
     let member = a.account != "default"
@@ -265,63 +309,59 @@ priv fn keep_login(a: SignInTry, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
     let email = ""
     if agy {
         let env = if member { nako_agent.model.member_agy_env(a.folder) } else { nako_agent.model.owner_agy_env() }
-        let ran = if a.submitted { (try run_program([a.command.clone(), "login", "--status"], env, if member { a.folder.clone() } else { "" }, 3, 65_536, realm)).ok() } else { Option<Ran>.None }
+        let ran = if a.submitted { (try run_program([a.command.clone(), "login", "--status"], env, if member { a.folder.clone() } else { "" }, 3, 65_536)).ok() } else { Option<Ran>.None }
         let said = match ran { .Some(r) if r.code == "0" => Option<str>.Some(std.text.from_utf8_lossy(r.out)), _ => Option<str>.None }
         email = nako_agent.model.agy_email(said ?? fail nako_agent.model.SignInFailed { why: "Antigravity is not signed in. Try again." })
     }
     if member {
-        realm.with_mutex { mut r => for o in mut r.signs.all { if o.id == a.id { o.may_save = .Asked } } }
+        SignInTries.ask_to_save(a.id)
         while true {
-            let now = find_try(realm, a.id) ?? fail nako_agent.model.SignInFailed { why: UNFINISHED }
+            let now = SignInTries.find(a.id) ?? fail nako_agent.model.SignInFailed { why: UNFINISHED }
             if now.may_save is .Yes { break }
-            if now.may_save is .No || is_closing(realm) { fail nako_agent.model.SignInFailed { why: "Sign-in expired" } }
+            if now.may_save is .No || Closing.has_begun() { fail nako_agent.model.SignInFailed { why: "Sign-in expired" } }
             std.sys.Clock.sleep(std.time.millis(5))
         }
     }
-    if find_try(realm, a.id).is_none() { fail nako_agent.model.SignInFailed { why: UNFINISHED } }
+    if SignInTries.find(a.id).is_none() { fail nako_agent.model.SignInFailed { why: UNFINISHED } }
     let done = if agy && member { nako_agent.model.save_member_agy(a.home, a.folder, email)? } else if agy { nako_agent.model.agy_signed_in(email) } else { nako_agent.model.save_signed_in(a.home, a.provider, a.folder)? }
-    realm.with_mutex { mut r =>
-        for o in mut r.signs.all { if o.id == a.id { o.result = .Some(done.clone()) } }
-        // Other windows aren't told about a member's providers.
-        if !member { r.hub.broadcast(Frame.ProvidersChanged) }
-    }
+    SignInTries.finish(a.id, done)
+    // Other windows aren't told about a member's providers.
+    if !member { realm.with_mutex { mut r => r.hub.broadcast(Frame.ProvidersChanged) } }
 }
 
 /// Whether sign-ins wait to be run and a spare thread was taken for it. Without a free thread they fail at once, since they might wait forever for one.
-pub fn may_run_signins(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { nako_agent.tools.ToolState } {
-    if !realm.with_mutex({ mut r => r.signs.fresh.len() > 0 && !r.signs.running }) { return false }
+pub fn may_run_signins() -> bool needs { SignInTries, nako_agent.tools.ToolState } {
+    if !SignInTries.are_waiting() { return false }
     let got = nako_agent.tools.ToolState.take_thread()
-    let left: Vec<str> = realm.with_mutex { mut r =>
-        r.signs.running = got
-        if got { [] } else { std.mem.replace(mut r.signs.fresh, []) }
-    }
-    for id in left { fail_try(realm, id, "The server is too busy to start a sign-in. Try again in a moment.") }
+    SignInTries.set_running(got)
+    let left: Vec<str> = if got { [] } else { SignInTries.take_fresh() }
+    for id in left { SignInTries.fail_try(id, "The server is too busy to start a sign-in. Try again in a moment.") }
     got
 }
 
-pub fn runs_signins(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool { realm.with_mutex { mut r => r.signs.running } }
+pub fn runs_signins() -> bool needs { SignInTries } { SignInTries.are_running() }
 
 /// Runs sign-in commands on the thread `may_run_signins` took, until none are left or the server stops, which ends them all.
 pub fn run_signins(realm: std.sync.Shared<std.sync.Mutex<Realm>>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { SignInTries, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
-    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.signs.running = false } }
+    defer { nako_agent.tools.ToolState.give_thread(); SignInTries.set_running(false) }
     let runs: Vec<SignInRun> = Vec.new_linear()
     defer Vec.drain_with(move runs, { move k => end_signin(move k) })
-    while !is_closing(realm) {
-        let fresh: Vec<str> = realm.with_mutex { mut r => std.mem.replace(mut r.signs.fresh, []) }
+    while !Closing.has_begun() {
+        let fresh = SignInTries.take_fresh()
         // One that comes in after this gets a new run.
         if fresh.len() == 0 && runs.len() == 0 { return }
         for id in fresh {
-            let a = find_try(realm, id) ?? continue
+            let a = SignInTries.find(id) ?? continue
             match try_start(a) {
                 .Some(k) => runs.push_linear(move k),
-                .None => fail_try(realm, id, "Could not start the ${match a.provider { "antigravity" => "Antigravity (agy)", "claude-subscription" => "Claude", _ => "Codex" }} CLI"),
+                .None => SignInTries.fail_try(id, "Could not start the ${match a.provider { "antigravity" => "Antigravity (agy)", "claude-subscription" => "Claude", _ => "Codex" }} CLI"),
             }
         }
         let i: u64 = 0
         while i < runs.len() {
-            let over = match find_try(realm, runs[i].id) { .Some(a) => step_signin(mut runs[i], a, realm), .None => true }
+            let over = match SignInTries.find(runs[i].id) { .Some(a) => step_signin(mut runs[i], a, realm), .None => true }
             if !over { i += 1; continue }
             if (try runs.swap_remove(i)) is .Ok(k) { end_signin(move k) }
         }

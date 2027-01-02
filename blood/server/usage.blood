@@ -9,18 +9,57 @@ priv struct AccountCheck { id: u64, account: str, home: str }
 
 priv struct KnownGrants { until_ns: u64, grants: Vec<nako_agent.model.ResetGrant> }
 
-pub struct UsageDesk {
-    priv tickets: Map<u64, UsageTicket>, priv checks: Vec<AccountCheck>, priv answers: Map<u64, str>,
+priv struct UsageDesk {
+    tickets: Map<u64, UsageTicket>, checks: Vec<AccountCheck>, answers: Map<u64, str>,
     /// The logins being reset now.
-    priv resetting: Set<str>,
+    resetting: Set<str>,
     /// Claude resets by account, kept for five minutes. None are kept as an empty list.
-    priv grants: Map<str, KnownGrants>,
-    priv claude_version: str,
+    grants: Map<str, KnownGrants>,
+    claude_version: str,
 }
 
-pub fn UsageDesk.new() -> UsageDesk { UsageDesk { tickets: Map.new(), checks: [], answers: Map.new(), resetting: Set.new(), grants: Map.new(), claude_version: "" } }
+priv fn UsageDesk.new() -> UsageDesk { UsageDesk { tickets: Map.new(), checks: [], answers: Map.new(), resetting: Set.new(), grants: Map.new(), claude_version: "" } }
 
-pub fn UsageDesk.forget(mut d: UsageDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+priv fn UsageDesk.forget(mut d: UsageDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+
+/// Usage requests on their way to a worker and back, and what is known about resets.
+pub shareable service Usages {
+    fn keep_ticket(request: u64, ticket: UsageTicket);
+    fn take_ticket(request: u64) -> Option<UsageTicket>;
+    /// Asks the database thread, which answers through `take_answer`.
+    fn check(ask: AccountCheck);
+    fn take_checks() -> Vec<AccountCheck>;
+    fn answer(request: u64, why: str);
+    fn take_answer(request: u64) -> Option<str>;
+    fn grants(key: str) -> Option<KnownGrants>;
+    fn keep_grants(key: str, grants: KnownGrants);
+    fn forget_grants(key: str);
+    fn claude_version() -> str;
+    fn set_claude_version(version: str);
+    /// False while this login is already being reset.
+    fn start_reset(key: str) -> bool;
+    fn end_reset(key: str);
+    fn forget(request: u64);
+}
+
+pub layer Usages.Memory: Usages {
+    let desk: std.sync.Mutex<UsageDesk> = std.sync.Mutex.new(UsageDesk.new())
+
+    fn keep_ticket(request: u64, ticket: UsageTicket) { desk.with { mut d => d.tickets.insert(request, ticket.clone()) } }
+    fn take_ticket(request: u64) -> Option<UsageTicket> { desk.with { mut d => d.tickets.remove(request) } }
+    fn check(ask: AccountCheck) { desk.with { mut d => d.checks.push(ask.clone()) } }
+    fn take_checks() -> Vec<AccountCheck> { desk.with { mut d => std.mem.replace(mut d.checks, []) } }
+    fn answer(request: u64, why: str) { desk.with { mut d => d.answers.insert(request, why.clone()) } }
+    fn take_answer(request: u64) -> Option<str> { desk.with { mut d => d.answers.remove(request) } }
+    fn grants(key: str) -> Option<KnownGrants> { desk.with { mut d => d.grants.lookup(key) } }
+    fn keep_grants(key: str, grants: KnownGrants) { desk.with { mut d => d.grants.insert(key.clone(), grants.clone()) } }
+    fn forget_grants(key: str) { desk.with { mut d => let _ = d.grants.remove(key) } }
+    fn claude_version() -> str { desk.with { mut d => d.claude_version.clone() } }
+    fn set_claude_version(version: str) { desk.with { mut d => d.claude_version = version.clone() } }
+    fn start_reset(key: str) -> bool { desk.with { mut d => d.resetting.insert(key.clone()) } }
+    fn end_reset(key: str) { desk.with { mut d => let _ = d.resetting.remove(key) } }
+    fn forget(request: u64) { desk.with { mut d => d.forget(request) } }
+}
 
 @derive(std.Json)
 priv struct UsageSection { provider: str, label: str, accounts: Vec<nako_agent.model.UsageAccount> }
@@ -33,8 +72,8 @@ priv struct ResetDone { message: str, providers: Vec<UsageSection> }
 
 priv const KEEP_GRANTS_NS: u64 = 300_000_000_000
 
-pub fn admit_usage(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, site: Site)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+pub fn admit_usage(request: u64, account: str, site: Site)
+    needs { Usages, sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let ticket = if account == "default" {
         let config = model_config()?
@@ -47,7 +86,7 @@ pub fn admit_usage(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, 
             revision: nako_agent.model.member_revision(home) ?? fail refuse(NOT_CHANGED), home,
         }
     }
-    realm.with_mutex { mut r => r.usage.tickets.insert(request, ticket.clone()) }
+    Usages.keep_ticket(request, ticket)
 }
 
 /// The sections this person's logins give, in the page's order.
@@ -60,8 +99,8 @@ priv fn usage_sections(t: UsageTicket) -> Vec<UsageSection> {
     out
 }
 
-priv fn read_usage_of(t: UsageTicket, provider: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> Vec<nako_agent.model.UsageAccount>
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+priv fn read_usage_of(t: UsageTicket, provider: str, site: Site, cancel: std.tasks.CancelToken) -> Vec<nako_agent.model.UsageAccount>
+    needs { Usages, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
     fails { nako_agent.model.UsageFailed, nako_agent.model.BadSignIns }
 {
     let owner = t.account == "default"
@@ -75,7 +114,7 @@ priv fn read_usage_of(t: UsageTicket, provider: str, realm: std.sync.Shared<std.
             for i in 0..limits.len() {
                 let login = t.logins.claude[i].clone()
                 let row = nako_agent.model.claude_row(login, limits[i])?
-                if owner && nako_agent.model.reset_login(t.home, t.config, login)? is .Some(who) { row.resets = nako_agent.model.reset_choices(who.key, open_grants(who, reach, realm, cancel)) }
+                if owner && nako_agent.model.reset_login(t.home, t.config, login)? is .Some(who) { row.resets = nako_agent.model.reset_choices(who.key, open_grants(who, reach, cancel)) }
                 out.push(row)
             }
             out
@@ -91,44 +130,44 @@ priv fn read_usage_of(t: UsageTicket, provider: str, realm: std.sync.Shared<std.
     }
 }
 
-priv fn open_grants(who: nako_agent.model.ResetLogin, reach: nako_agent.model.Reach, realm: std.sync.Shared<std.sync.Mutex<Realm>>, cancel: std.tasks.CancelToken) -> Vec<nako_agent.model.ResetGrant>
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+priv fn open_grants(who: nako_agent.model.ResetLogin, reach: nako_agent.model.Reach, cancel: std.tasks.CancelToken) -> Vec<nako_agent.model.ResetGrant>
+    needs { Usages, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     let now = std.sys.Clock.now()
-    let known: Option<KnownGrants> = realm.with_mutex { mut r => r.usage.grants.lookup(who.key) }
+    let known = Usages.grants(who.key)
     if known is .Some(k) && k.until_ns > now { return k.grants.clone() }
-    let grants = nako_agent.model.claude_grants(reach, who, claude_release(realm, cancel), cancel) ?? []
-    realm.with_mutex { mut r => r.usage.grants.insert(who.key.clone(), KnownGrants { until_ns: now + KEEP_GRANTS_NS, grants: grants.clone() }) }
+    let grants = nako_agent.model.claude_grants(reach, who, claude_release(cancel), cancel) ?? []
+    Usages.keep_grants(who.key, KnownGrants { until_ns: now + KEEP_GRANTS_NS, grants: grants.clone() })
     grants
 }
 
 /// The installed Claude Code's version, asked once.
-priv fn claude_release(realm: std.sync.Shared<std.sync.Mutex<Realm>>, cancel: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
-    let known: str = realm.with_mutex { mut r => r.usage.claude_version.clone() }
+priv fn claude_release(cancel: std.tasks.CancelToken) -> str needs { Usages, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    let known = Usages.claude_version()
     if known != "" { return known }
     let found = nako_agent.model.claude_version(cancel)
-    realm.with_mutex { mut r => r.usage.claude_version = found.clone() }
+    Usages.set_claude_version(found)
     found
 }
 
-priv fn read_section(t: UsageTicket, section: UsageSection, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> UsageSection
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+priv fn read_section(t: UsageTicket, section: UsageSection, site: Site, cancel: std.tasks.CancelToken) -> UsageSection
+    needs { Usages, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
-    let accounts = read_usage_of(t, section.provider, realm, site, cancel) ?? [nako_agent.model.UsageAccount { label: "", windows: [], note: .Some("Usage could not be read from ${section.label}") }]
+    let accounts = read_usage_of(t, section.provider, site, cancel) ?? [nako_agent.model.UsageAccount { label: "", windows: [], note: .Some("Usage could not be read from ${section.label}") }]
     UsageSection { accounts, ..section.clone() }
 }
 
-priv fn read_section_aside(t: UsageTicket, all: Vec<UsageSection>, at: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> UsageSection
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+priv fn read_section_aside(t: UsageTicket, all: Vec<UsageSection>, at: u64, site: Site, cancel: std.tasks.CancelToken) -> UsageSection
+    needs { Usages, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
-    let done = read_section(t, all[at], realm, site, cancel)
+    let done = read_section(t, all[at], site, cancel)
     nako_agent.tools.ToolState.give_thread()
     done
 }
 
 /// Reads the sections side by side while threads are free, and the rest in turn.
-priv fn read_sections(t: UsageTicket, wanted: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> Vec<UsageSection>
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+priv fn read_sections(t: UsageTicket, wanted: str, site: Site, cancel: std.tasks.CancelToken) -> Vec<UsageSection>
+    needs { Usages, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     let all = usage_sections(t)
     if wanted == "list" { return all }
@@ -138,9 +177,9 @@ priv fn read_sections(t: UsageTicket, wanted: str, realm: std.sync.Shared<std.sy
     let out: Vec<UsageSection> = []
     scope {
         let crew: Vec<std.tasks.Task<UsageSection, std.tasks.NoError>> = Vec.new_linear()
-        for i in 0..aside { crew.push_linear(fork { read_section_aside(t, all, i, realm, site, cancel) }) }
+        for i in 0..aside { crew.push_linear(fork { read_section_aside(t, all, i, site, cancel) }) }
         let rest: Vec<UsageSection> = []
-        for i in aside..all.len() { rest.push(read_section(t, all[i], realm, site, cancel)) }
+        for i in aside..all.len() { rest.push(read_section(t, all[i], site, cancel)) }
         Vec.drain_with(move crew, { move w => out.push(w.join_ok()) })
         out.append_move(move rest)
     }
@@ -148,10 +187,10 @@ priv fn read_sections(t: UsageTicket, wanted: str, realm: std.sync.Shared<std.sy
 }
 
 /// Refuses when a member's sign-ins are no longer the ones just read.
-priv fn need_same_logins(t: UsageTicket, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
-    realm.with_mutex { mut r => r.usage.checks.push(AccountCheck { id: request, account: t.account.clone(), home: t.home.clone() }) }
-    while !is_closing(realm) {
-        if realm.with_mutex({ mut r => r.usage.answers.remove(request) }) is .Some(why) {
+priv fn need_same_logins(t: UsageTicket, request: u64) needs { Usages, Closing, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    Usages.check(AccountCheck { id: request, account: t.account.clone(), home: t.home.clone() })
+    while !Closing.has_begun() {
+        if Usages.take_answer(request) is .Some(why) {
             if why == "" && (nako_agent.model.member_revision(t.home) ?? "") != t.revision { why = NOT_CHANGED.clone() }
             if why != "" { fail refuse(why) }
             return
@@ -162,13 +201,13 @@ priv fn need_same_logins(t: UsageTicket, request: u64, realm: std.sync.Shared<st
 }
 
 /// Answers `need_same_logins` on the database thread with why not, or "". Never blocks.
-pub fn check_usage_accounts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db } {
-    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.usage.checks, []) }) {
+pub fn check_usage_accounts(site: Site) needs { Usages, sql.Db } {
+    for one in Usages.take_checks() {
         let why: str = try {
             let role = nako_agent.db.get_kv("portal:role:${one.account}")? ?? ""
             if role != "admin" && role != "user" && role != "owner" { "Member account unavailable" } else if member_home(site.home, one.account)? != one.home { NOT_CHANGED.clone() } else { "" }
         } catch { _ => NOT_CHANGED.clone() }
-        realm.with_mutex { mut r => r.usage.answers.insert(one.id, why.clone()) }
+        Usages.answer(one.id, why)
     }
 }
 
@@ -185,8 +224,8 @@ priv fn read_reset(req: http.Request) -> ResetAsk fails { Refused } {
 }
 
 /// Uses one of the owner's resets. Only what the page showed for this exact login can be spent.
-priv fn use_reset(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> str
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+priv fn use_reset(t: UsageTicket, ask: ResetAsk, site: Site, cancel: std.tasks.CancelToken) -> str
+    needs { Usages, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
     fails { nako_agent.model.UsageFailed, nako_agent.model.BadSignIns }
 {
     if ask.provider == "openai-codex" {
@@ -197,40 +236,40 @@ priv fn use_reset(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.sync
     let found: Option<nako_agent.model.ResetLogin> = .None
     for login in t.logins.claude { if found.is_none() && nako_agent.model.reset_login(t.home, t.config, login)? is .Some(who) && who.key == ask.account { found = .Some(who.clone()) } }
     let who = found ?? fail nako_agent.model.UsageFailed { why: "Refresh usage and select a linked Claude account" }
-    defer realm.with_mutex { mut r => let _ = r.usage.grants.remove(who.key) }
-    let said = nako_agent.model.redeem_claude(site.reach, who, claude_release(realm, cancel), ask.grant, cancel)?
+    defer Usages.forget_grants(who.key)
+    let said = nako_agent.model.redeem_claude(site.reach, who, claude_release(cancel), ask.grant, cancel)?
     nako_agent.model.ClaudePool.forget(who.source)
     said
 }
 
-priv fn reset_once(t: UsageTicket, ask: ResetAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, cancel: std.tasks.CancelToken) -> str
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+priv fn reset_once(t: UsageTicket, ask: ResetAsk, site: Site, cancel: std.tasks.CancelToken) -> str
+    needs { Usages, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
     fails { Refused }
 {
     let pair: Vec<str> = [ask.provider.clone(), ask.account.clone()]
     let key = std.json.encode(pair)
-    if !realm.with_mutex({ mut r => r.usage.resetting.insert(key.clone()) }) { fail refuse("A reset request is already in progress for this account") }
-    defer realm.with_mutex { mut r => let _ = r.usage.resetting.remove(key) }
-    try { use_reset(t, ask, realm, site, cancel)? } catch {
+    if !Usages.start_reset(key) { fail refuse("A reset request is already in progress for this account") }
+    defer Usages.end_reset(key)
+    try { use_reset(t, ask, site, cancel)? } catch {
         nako_agent.model.UsageFailed { why } => fail refuse(why),
         nako_agent.model.BadSignIns { .. } => fail refuse("Could not read the provider credential file"),
     }
 }
 
 /// Runs on a worker, since it waits for providers and their programs.
-pub fn answer_usage(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
+pub fn answer_usage(route: Route, req: http.Request, request: u64, site: Site) -> http.Response
+    needs { Usages, Closing, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
 {
-    let ticket = realm.with_mutex({ mut r => r.usage.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let ticket = Usages.take_ticket(request) ?? fail Refused { status: 500, message: "" }
     let call = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move call)
     let watched = nako_agent.tools.ToolState.watch(HELPERS_OVER, call)
     defer nako_agent.tools.ToolState.unwatch(watched)
     if route is .UseReset {
-        let message = reset_once(ticket, read_reset(req)?, realm, site, call.token())?
-        return json_reply(ResetDone { message, providers: read_sections(ticket, "", realm, site, call.token()) })
+        let message = reset_once(ticket, read_reset(req)?, site, call.token())?
+        return json_reply(ResetDone { message, providers: read_sections(ticket, "", site, call.token()) })
     }
-    let providers = read_sections(ticket, query_value(req, "provider") ?? "", realm, site, call.token())
-    if ticket.account != "default" { need_same_logins(ticket, request, realm)? }
+    let providers = read_sections(ticket, query_value(req, "provider") ?? "", site, call.token())
+    if ticket.account != "default" { need_same_logins(ticket, request)? }
     json_reply(UsagePage { providers })
 }

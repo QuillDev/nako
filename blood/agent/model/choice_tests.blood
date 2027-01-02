@@ -23,3 +23,14 @@ test "a personal login answers before the shared one, which takes over when it i
     assert revoked.moves_on(own, shared) && !revoked.moves_on(own, stuck("gemini", "g", ""))
     assert !http_error("openai", 400, "unknown field", .None).moves_on(own, shared)
 }
+
+test "a temporary chat stays on its own model, and a normal one falls back" {
+    let defaults: Vec<Route> = [stuck("anthropic", "main", ""), Route { key: "shared", ..stuck("anthropic", "main", "") }, stuck("openai", "backup", "")]
+    let pick = Choice { provider: "gemini", model: "g" }
+    assert [r.model.clone() for r in line_up([stuck("gemini", "g", "")], defaults, pick)] == ["g", "main", "main", "backup"]
+    assert [r.model.clone() for r in line_up([stuck("gemini", "g", "")], defaults, Choice { only: true, ..pick.clone() })] == ["g"]
+    // A picked model nothing can reach isn't swapped for the default.
+    assert line_up([], defaults, Choice { only: true, ..pick.clone() }).len() == 0
+    // Without a pick it keeps both logins of the default model.
+    assert [r.model.clone() for r in line_up([], defaults, Choice { only: true })] == ["main", "main"]
+}

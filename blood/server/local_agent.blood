@@ -169,7 +169,7 @@ priv fn handoff_options(setup: AgentSetup, config: std.json.Value, row: nako_age
     let .Some(left) = nako_agent.model.left_model(row.id)? else { return .Some(nako_agent.turn.HandoffOptions {}) }
     .Some(nako_agent.turn.HandoffOptions {
         now: .Some(nako_agent.prompts.prompt(config, "handoff.reason_model", [("from", left.model.clone()), ("to", if now_on == "" { "another model" } else { now_on.clone() })])),
-        note_routes: nako_agent.model.turn_routes(setup.reach, config, left)?,
+        note_routes: nako_agent.model.turn_routes(setup.reach, config, nako_agent.model.Choice { only: row.temporary != 0, ..left.clone() })?,
     })
 }
 

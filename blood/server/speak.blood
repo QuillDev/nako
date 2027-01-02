@@ -1,4 +1,4 @@
-/// Reads replies aloud. Clips are named after their text and kept in a folder the TypeScript server also uses, so the text has to come out as it does there.
+/// Reads replies aloud. Clips are named after their text and how it is said, and kept.
 namespace nako_server
 
 priv const PIECE_CHARS: u64 = 4500
@@ -233,8 +233,8 @@ pub fn answer_speak(route: Route, req: http.Request, request: u64, site: Site) -
 priv const NO_VOICE_KEY: str = "Add your ElevenLabs key in Settings > Modules > Voice replies"
 priv const NOTHING_TO_SAY: str = "Nothing in that reply to read aloud"
 
-pub fn clip_name(kind: str, voice: str, model: str, spoken: str) -> str {
-    let parts: Vec<str> = [kind.clone(), voice.clone(), model.clone(), spoken.clone()]
+pub fn clip_name(p: VoiceProvider, spoken: str) -> str {
+    let parts: Vec<str> = [p.kind.clone(), p.voice.clone(), p.model.clone(), p.delivery.clone(), "${p.stability}", "${p.similarity}", spoken.clone()]
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(parts))))
 }
 
@@ -245,7 +245,7 @@ priv fn speak(ticket: VoiceTicket, text: str, site: Site, cancel: std.tasks.Canc
     let spoken = nako_agent.text.head_chars(speakable(site.speech, text)?, MAX_SPEECH)
     if spoken == "" { fail refuse(NOTHING_TO_SAY) }
     let p = ticket.provider.clone()
-    let clip = clip_name(p.kind, p.voice, p.model, spoken)
+    let clip = clip_name(p, spoken)
     let path = "${site.clips}/$clip"
     if std.sys.Fs.exists("$path.mp3")? && std.sys.Fs.exists("$path.json")? {
         if (try std.json.Value.parse(std.text.from_utf8_lossy(std.sys.Fs.read("$path.json")?))).ok() is .Some(words) { return SpokenClip { clip, words } }
@@ -255,7 +255,7 @@ priv fn speak(ticket: VoiceTicket, text: str, site: Site, cancel: std.tasks.Canc
     let words: Vec<(str, f64, f64)> = []
     let offset = 0.0
     for piece in speech_pieces(spoken, PIECE_CHARS) {
-        let said = nako_agent.model.speak_piece(site.reach, ticket.key, p.voice, p.model, piece, cancel)?
+        let said = nako_agent.model.speak_piece(site.reach, ticket.key, nako_agent.model.Sound { voice: p.voice.clone(), model: p.model.clone(), delivery: p.delivery.clone(), stability: p.stability, similarity: p.similarity }, piece, cancel)?
         audio.append_cloned(said.audio)
         words.append_move(speech_words(said.chars, offset))
         let longest = 0.0

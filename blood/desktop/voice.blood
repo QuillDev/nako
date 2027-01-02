@@ -1,7 +1,7 @@
 /// Voice replies and Dictation on the Modules page. Both are built in, so each has a dialog of its own.
 namespace nako_desktop
 
-pub enum VoiceOp { Open, Hear, On(bool), SaveKey, Pick { value: str, name: str }, Speed(str), Speech(str), Retry }
+pub enum VoiceOp { Open, Hear, On(bool), Save, Pick { value: str, name: str }, Speed(str), Speech(str), Retry }
 
 priv const SPEEDS: [(str, str); 6] = [("1", "1.0x"), ("1.25", "1.25x"), ("1.5", "1.5x"), ("2", "2.0x"), ("2.5", "2.5x"), ("3", "3.0x")]
 priv const VOICE_MENU: str = "voice-voice"
@@ -38,7 +38,7 @@ priv fn open_dialog(mut s: State, move m: Modal) {
 
 pub fn act_voice(mut s: State, move op: VoiceOp) {
     match move op {
-        .Open => { open_dialog(mut s, .Voice); s.code_shown = !s.on_phone; fill_voice(mut s) },
+        .Open => { for f in SOUND_FIELDS { let _ = s.set.typed.remove(f.0) }; open_dialog(mut s, .Voice); s.code_shown = !s.on_phone; fill_voice(mut s) },
         .Hear => {
             open_dialog(mut s, .Dictation)
             s.tab_asks.push(.Read { part: "dictation", path: "/api/dictation?models=1" })
@@ -48,10 +48,19 @@ pub fn act_voice(mut s: State, move op: VoiceOp) {
             if !on { post_tab(mut s, "/api/voice/active", "{\"active\":null}"); return }
             if holds_key(v) && current(v) is .Some(p) && p.voice.len() > 0 { post_tab(mut s, "/api/voice/active", json_id("active", p.id)) } else { act_voice(mut s, .Open) }
         },
-        .SaveKey => {
+        .Save => {
+            if s.set.busy { return }
             let key = s.secret.trim().clone()
-            if key.len() == 0 || s.set.busy { return }
-            post_tab(mut s, "/api/providers/elevenlabs/key", json_id("value", key))
+            let sound = typed_sound(s)
+            if sound is .Some(p) {
+                let .Some(stability) = (try std.num.parse_f64(sound_text(s, p, "voice-stability"))).ok() else { s.set.error = "Stability and similarity go from 0 to 1"; return }
+                let .Some(similarity) = (try std.num.parse_f64(sound_text(s, p, "voice-similarity"))).ok() else { s.set.error = "Stability and similarity go from 0 to 1"; return }
+                let delivery = std.json.encode<str>(sound_text(s, p, "voice-delivery"))
+                post_tab(mut s, "/api/voice/providers", "{\"kind\":\"elevenlabs\",\"id\":${std.json.encode<str>(p.id)},\"delivery\":$delivery,\"stability\":$stability,\"similarity\":$similarity}")
+            }
+            if key.len() == 0 { return }
+            s.set.busy = true
+            s.tab_asks.push(.Post { tab: s.tab.clone(), path: "/api/providers/elevenlabs/key", body: json_id("value", key) })
             clear_secret(mut s)
             // The new key may be for an account with other voices.
             s.set.voices = .None
@@ -68,6 +77,20 @@ pub fn act_voice(mut s: State, move op: VoiceOp) {
         .Speech(id) => { s.set.unfolded = ""; post_tab(mut s, "/api/dictation", json_id("model", id)) },
         .Retry => post_tab(mut s, "/api/dictation", "{\"prepare\":true}"),
     }
+}
+
+/// How the voice sounds: each box's key and label.
+priv const SOUND_FIELDS: [(str, str); 3] = [("voice-delivery", "How she talks"), ("voice-stability", "Stability"), ("voice-similarity", "Similarity")]
+
+priv fn saved_sound(p: VoiceProvider, key: str) -> str { match key { "voice-delivery" => p.delivery.clone(), "voice-stability" => "${p.stability}", _ => "${p.similarity}" } }
+
+priv fn sound_text(s: State, p: VoiceProvider, key: str) -> str { (s.set.typed.lookup(key) ?? saved_sound(p, key)).trim().clone() }
+
+/// The voice in use, when what is typed about it isn't saved yet.
+priv fn typed_sound(s: State) -> Option<VoiceProvider> {
+    let p = current(s.set.voice.clone() ?? return .None) ?? return .None
+    for f in SOUND_FIELDS { if sound_text(s, p, f.0) != saved_sound(p, f.0) { return .Some(p) } }
+    .None
 }
 
 priv fn speed_name(v: Voice) -> str {
@@ -91,9 +114,20 @@ priv fn draw_voice(s: State, mut v: ui.View<Msg>) needs { Theme } {
     module_frame(s, mut v, "Voice replies", "", MODELS_W, false, true, { mut v =>
         v.col("all", ui.Box { gap: 8.0 }) { mut v =>
             v.row("key-label", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v => words_in(mut v, "text", "ElevenLabs API key", 13.0, SANS, TEXT) }
-            draw_secret_entry(s, mut v, if has_key { "Saved. Paste a new key to replace it." } else { "Paste your API key" }, .Some(Msg.Voice(.SaveKey)))
+            draw_secret_entry(s, mut v, if has_key { "Saved. Paste a new key to replace it." } else { "Paste your API key" }, .Some(Msg.Voice(.Save)))
             option_row(mut v, "voice", "Voice") { mut v => menu_opener(s, mut v, VOICE_MENU, "Voice", if now.voice.len() > 0 { voice_label(now) } else { "Choose" }, 300.0, true, ready) }
             option_row(mut v, "speed", "Speed") { mut v => menu_opener(s, mut v, PACE_MENU, "Speed", speed_name(voice), 160.0, true, ready) }
+            if ready {
+                for f in SOUND_FIELDS {
+                    let key = f.0.clone()
+                    option_row(mut v, key, f.1) { mut v =>
+                        v.row("place", ui.Box { w: .Fixed(if key == "voice-delivery" { 300.0 } else { 96.0 }) }) { mut v =>
+                            field_in(mut v, "typed", f.1, s.set.typed.lookup(key) ?? saved_sound(now, key)) { move text => Msg.TypeIn { key: key.clone(), text } }
+                            v.on_key(.Enter, ui.Mods {}, .Voice(.Save))
+                        }
+                    }
+                }
+            }
             if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
         }
     }) { mut v =>
@@ -101,7 +135,7 @@ priv fn draw_voice(s: State, mut v: ui.View<Msg>) needs { Theme } {
             bare_button(s, mut v, "remove", "", "Remove key", !s.set.busy, .Post { path: "/api/providers/elevenlabs/remove", body: "{}" })
             v.spacer("between", .Fill, .Fixed(1.0))
         }
-        big_button(mut v, "save", "Save key", PRIMARY, !s.set.busy && s.secret.trim().len() > 0, .Voice(.SaveKey))
+        big_button(mut v, "save", "Save", PRIMARY, !s.set.busy && (s.secret.trim().len() > 0 || typed_sound(s).is_some()), .Voice(.Save))
     }
     let query = lower(typed_in(s, "menu-filter").trim())
     if s.set.unfolded == PACE_MENU {

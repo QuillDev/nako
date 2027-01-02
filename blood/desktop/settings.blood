@@ -41,7 +41,7 @@ pub struct CatalogModel { pub id: str, pub name: str = "", pub efforts: Vec<str>
 pub struct ProviderModels { pub provider: str, pub label: str = "", pub models: Vec<str>, pub catalog: Vec<CatalogModel> = [] }
 
 @derive(std.Json)
-pub struct VoiceProvider { pub id: str, pub kind: str, pub voice: str, pub voice_name: str }
+pub struct VoiceProvider { pub id: str, pub kind: str, pub voice: str, pub voice_name: str, pub delivery: str = "", pub stability: f64 = 0.5, pub similarity: f64 = 0.88 }
 
 @derive(std.Json)
 pub struct VoiceKind { pub kind: str, pub has_key: bool = false }

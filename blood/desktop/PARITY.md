@@ -87,7 +87,7 @@ What the Rust desktop app at `d75c799d:clients/` does, and where the Blood app s
 | Italics | Real server | Desktop app on both servers. `fonts/slant.py` leans Inter 12 degrees, as the Rust app does while drawing |
 | Load older messages | Real server | Browser app on the TypeScript server, desktop app on both servers |
 | Copy a message, reply or code block | Real server | Desktop app on the TypeScript server, on X11 |
-| Read a reply aloud | Real server | Browser app on the Blood server, with a made-up voice: loading, playing at the set speed, stopping, and playing the saved clip again. Windows plays at normal speed |
+| Read a reply aloud | Real server | Browser app on the Blood server, with a made-up voice: loading, playing at the set speed, pausing, seeking, closing, and lighting each word as it is said. Windows plays at normal speed |
 | Select text and copy it | Real server | Desktop app on both servers, on X11, across two messages. Selecting by word, paragraph or all, and scrolling while dragging, were only tried on the fake |
 | Open links | Real server | Browser app on the TypeScript server, desktop app on both servers. Desktop with a stand-in for the browser |
 | Chat, group and page tags as pills that open in the app | Real server | Chat and group pills and a settings page link in the desktop app on both servers, chat pill in the browser app on the TypeScript server. A full address of the server in use opens in the app; another server's opens in the browser. A group with no main chat does not open, as in the Rust app |

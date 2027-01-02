@@ -47,7 +47,7 @@ pub fn open_player(mut s: State, move file: FileRef, move reel: Vec<FileRef>) ne
     drop_player_picture(mut s)
     s.film_px = .None
     s.revs += 1
-    s.reading = ReadOut {}
+    end_reading(mut s)
     let at = reel.find_index({ f => f.path == file.path }) ?? 0
     s.modal = .Player
     s.look.sides = true
@@ -203,7 +203,7 @@ priv fn part_of(p: Player) -> f32 { if p.now.len > 0 { std.num.clamp((p.position
 
 priv fn play_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } { icon_button(s, mut v, key, icon, label, move msg, 1.0, false, .Auto, true, 34.0) }
 
-priv fn draw_slider(mut v: ui.View<Msg>, key: str, w: f32, part: f32, send: |f32, bool| -> Msg) needs { Theme } {
+pub fn draw_slider(mut v: ui.View<Msg>, key: str, w: f32, part: f32, send: |f32, bool| -> Msg) needs { Theme } {
     let look = nako.ui.Slider { track: ink(RAISED), fill: ink(PRIMARY), knob: .Some(ui.Color.from_rgb(0xffffff, 1.0)), edge: veil(0.08) }
     nako.ui.slider(mut v, key, if key == "volume" { "Volume" } else { "Seek" }, w, part, look) { part, done => send(part, done) }
 }

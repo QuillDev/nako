@@ -152,6 +152,7 @@ pub enum Msg {
     Toggle(str),
     Copy(str),
     ReadOut(str),
+    Reading(ReadOp),
     OpenLink(str),
     /// Opens an address in the browser, even one of this portal.
     OpenOutside(str),
@@ -1392,7 +1393,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Full { path, art } => if s.modal is .Picture { files, at } && at < files.len() && files[at].path == path { s.look.full_px = .Some(move art) },
         .Paper { path, at, pages, art, no_tool } => learn_paper(mut s, path, at, pages, move art, no_tool),
         .Playing { id, now } => if is_panels(s, id) { s.for_panel.push(.Playing { id, now }) } else { heard_player(mut s, id, now); heard_reading(mut s, id, now) },
-        .Clip { id, clip } => heard_clip(mut s, id, clip),
+        .Clip { id, clip, words } => heard_clip(mut s, id, clip, move words),
         .NotRead { id, error } => not_read(mut s, id, error),
         .Film { id, art } => if is_panels(s, id) { s.for_panel.push(.Film { id, art: move art }) } else if s.player is .Some(p) && p.id == id { s.film_px = .Some(move art) },
         .Previewed { path, sheet, page } => if s.modal is .Preview { file } && file.path == path && s.preview.sheet == sheet { s.preview = Preview { failed: page is .None, page, sheet } },
@@ -1791,6 +1792,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Toggle(key) => if s.expanded.contains(key) { let _ = s.expanded.remove(key) } else { let _ = s.expanded.insert(move key) },
         .Copy(text) => s.copy = .Some(text),
         .ReadOut(text) => return read_out(mut s, text),
+        .Reading(op) => act_reading(mut s, op),
         .OpenOutside(url) => s.link = .Some(url),
         .OpenLink(url) => {
             if target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) }

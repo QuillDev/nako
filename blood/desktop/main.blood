@@ -167,6 +167,7 @@ priv fn prepare(asks: std.sync.Channel<Ask>, pages: std.sync.Channel<Ask>, mut r
             s.player = .Some(p)
             changed = true
         }
+        if s.reading.held && !lw.session.scene.is_dragging() { s.reading.held = false; changed = true }
         if std.mem.replace(mut s.film_px, .None) is .Some(f) && s.player is .Some(had) {
             let p = had.clone()
             let old = if p.picture is .Some(x) { x.id } else { ui.ImageId.none() }
@@ -466,7 +467,7 @@ priv fn update_panel(main: Lines, l: Lines, mut a: Apps, move msg: Msg, mut cmds
 /// There is one microphone and one player, so what one window starts ends the other's.
 priv fn take_turns(from: State, mut other: State) {
     if from.voice_asks.any({ ask => ask is .Start { .. } }) { cancel_dictation(mut other) }
-    if from.media_asks.any({ ask => ask is .Open { .. } }) { let_go_of_player(mut other); other.reading = ReadOut {} }
+    if from.media_asks.any({ ask => ask is .Open { .. } }) { let_go_of_player(mut other); end_reading(mut other) }
 }
 
 /// The window over a module's figure. Returns whether anything changed.

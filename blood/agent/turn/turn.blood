@@ -213,6 +213,9 @@ pub const HANDED_OVER: str = "server-handed-over"
 /// Stopped in the tool state while this server starts none of that work, because the next one is about to take it over.
 pub const EASING: str = "server-easing"
 
+/// Stopped in the tool state once the next server may do all the work here, so threads that begin now begin there.
+pub const REPLACED: str = "server-replaced"
+
 /// Starts the turn, or leaves it for the next start while the server is stopping.
 pub fn Turn.begin(mut t: Turn) needs { TurnStore, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
     if nako_agent.tools.ToolState.stopped(DRAINING) { t.pause() }

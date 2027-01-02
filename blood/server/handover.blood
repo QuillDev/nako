@@ -130,7 +130,10 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
                         nako_agent.db.set_kv(LISTENER, wanted)?
                         Handing.set_hears(false)
                     }
-                    .LetGo => nako_gateway.drop_lease(Handing.let_go(now))
+                    .LetGo => {
+                        nako_gateway.drop_lease(Handing.let_go(now))
+                        nako_agent.tools.ToolState.stop(nako_agent.turn.REPLACED)
+                    }
                     .Hear => {
                         nako_gateway.load_place(slack_seat, discord_seat)?
                         nako_agent.db.delete_kv(LISTENER)?
@@ -185,6 +188,7 @@ priv fn listen_here(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) ne
 
 priv fn go_on_here(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>) needs { Handing, nako_agent.tools.ToolState } {
     nako_agent.tools.ToolState.go_on(nako_agent.turn.EASING)
+    nako_agent.tools.ToolState.go_on(nako_agent.turn.REPLACED)
     nako_gateway.undrain_cron(news)
     listen_here(hub)
     Handing.stay()

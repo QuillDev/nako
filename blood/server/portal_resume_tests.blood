@@ -88,3 +88,18 @@ test "a resumed model call sees its own pending work once and never the private 
         }
     }
 }
+
+test "a replaced server leaves the owner's next thread to the new one, and no other chat" {
+    let mine = portal_row("owner", "default", "owner", "mine")
+    assert begins_there(true, mine) && !begins_there(false, mine)
+    assert !begins_there(true, my_topic())
+    assert !begins_there(true, nako_agent.db.Session { source: "slack", ..mine })
+}
+
+test "a left thread begins for the same person, and a turn cut off by a restart for nobody" {
+    let row = portal_row("owner", "default", "owner", "mine")
+    let left = nako_gateway.parse_json(thread_record(row, nako_agent.db.Sender { kind: "user", id: .Some("owner") }).encode())?
+    check_saved(row, left)?
+    assert saved_sender(left) is .Some(s) && s.kind == "user" && s.id == .Some("owner")
+    assert saved_sender(portal_record(row, "")).is_none()
+}

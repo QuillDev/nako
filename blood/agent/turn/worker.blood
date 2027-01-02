@@ -28,6 +28,13 @@ priv fn tell(news: std.sync.Channel<News>, job: Job, what: What) {
     let _ = news.send(News { turn: job.turn.clone(), step: job.step, what: what.clone() })
 }
 
+/// Models don't know their own name, and the one in the config may not be the one answering.
+priv fn system_for(system: str, preset: str, model: str) -> str {
+    let parts: Vec<str> = [system.clone(), preset.clone(), if model == "" { "" } else { "You are running on the model $model." }]
+    parts.retain { p => p != "" }
+    std.text.join(parts, "\n\n")
+}
+
 /// Tries each route until one answers. A dropped connection is tried twice more on the same route. So is a server error on the
 /// last one, since no other route can answer then.
 /// Once output has started, an error ends the reply.
@@ -36,7 +43,7 @@ priv fn reply(job: Job, routes: Vec<nako_agent.model.Route>, request: nako_agent
 {
     for i in 0..routes.len() {
         let asked = request.clone()
-        if preset != "" && routes[i].same_model(routes[0]) { asked.system = if asked.system == "" { preset.clone() } else { "${asked.system}\n\n$preset" } }
+        asked.system = system_for(request.system, if routes[i].same_model(routes[0]) { preset } else { "" }, routes[i].model)
         let waits: [u64; 2] = [1_000_000_000, 3_000_000_000]
         for attempt in 0..3 {
             let started = false

@@ -42,7 +42,7 @@ priv fn run_hosted(lease: str, run: u64, at: DiveDeskSeat, user_home: str, env: 
 }
 
 /// Whether a call waits to be run and two spare threads were taken for it. Calls that find no free threads end at once.
-pub fn may_run_dive() -> bool needs { Screens, Closing, std.sys.Net, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+pub fn may_run_dive() -> bool needs { std.os.Libc, Screens, Closing, std.sys.Net, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     while true {
         let lease = with_screens { mut r => (try r.dives.fresh.remove(0)).ok() ?? "" }
         if lease == "" { return false }

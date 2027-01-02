@@ -14,7 +14,7 @@ pub fn passed_sockets(for_pid: str, count: str, pid: u64) -> u64 {
 pub fn held_sockets() -> u64 needs { std.sys.Env, std.sys.Process } { passed_sockets(std.sys.Env.var("LISTEN_PID") ?? "", std.sys.Env.var("LISTEN_FDS") ?? "", std.sys.Process.pid().to_u64()) }
 
 /// The descriptor of the socket systemd holds for `port`, or none.
-pub fn held_socket(held: u64, port: u16) -> Option<i32> needs { std.sys.Net } {
+pub fn held_socket(held: u64, port: u16) -> Option<i32> needs { std.os.Libc, std.sys.Net } {
     for i in 0..held {
         let raw = FIRST_PASSED + i.to_i32()
         let fd = std.os.from_raw(raw)
@@ -34,7 +34,7 @@ priv fn reserve_listener() -> (u16, i32) needs { std.sys.Net } fails { std.sys.I
 }
 
 /// Prefer the reserved listener, then a socket passed by systemd. Otherwise bind the configured port.
-pub fn bind_or_take(held: u64, move config: http.ServerConfig, reserved: Option<i32> = .None) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn bind_or_take(held: u64, move config: http.ServerConfig, reserved: Option<i32> = .None) -> (http.BoundServer, http.ServerHandle) needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
     let listener = if reserved.is_some() { reserved } else { held_socket(held, config.port) }
     if listener is .Some(raw) {
         let fd = std.os.from_raw(raw)

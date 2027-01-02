@@ -156,7 +156,7 @@ priv fn fresh_mask() -> [u8; 4] needs { std.sys.Random } {
 }
 
 /// Starts connecting. The handshake ends in later calls to `poll`.
-priv fn dial_desk(port: u64, target: str) -> Option<DeskWire> needs { std.sys.Net, std.sys.Random } {
+priv fn dial_desk(port: u64, target: str) -> Option<DeskWire> needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     if port == 0 || port > 65_535 { return .None }
     let seed = std.sys.Random.bytes(16) ?? return .None
     let nonce: [u8; 16] = [0u8; 16]
@@ -169,14 +169,14 @@ priv fn dial_desk(port: u64, target: str) -> Option<DeskWire> needs { std.sys.Ne
     .Some(w)
 }
 
-priv fn send_part(raw: i32, bytes: [u8]) -> Option<u64> needs { std.sys.Net } {
+priv fn send_part(raw: i32, bytes: [u8]) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     try { .Some(std.sys.Net.send_vectored2(fd, bytes, [])?) } catch { err => if err.kind is .WouldBlock { .Some(0) } else { .None } }
 }
 
 /// Writes what the socket will take now.
-priv fn DeskWire.flush(mut w: DeskWire) needs { std.sys.Net, std.sys.Random } {
+priv fn DeskWire.flush(mut w: DeskWire) needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     while w.ws.has_pending_reply() { if !w.ws.encode_next_reply(fresh_mask()) { break } }
     while !w.over && w.ws.has_tx() {
         match send_part(w.raw, w.ws.tx_view()) {
@@ -186,13 +186,13 @@ priv fn DeskWire.flush(mut w: DeskWire) needs { std.sys.Net, std.sys.Random } {
     }
 }
 
-pub fn DeskWire.say(mut w: DeskWire, text: str) needs { std.sys.Net, std.sys.Random } {
+pub fn DeskWire.say(mut w: DeskWire, text: str) needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     if (try w.ws.send_text(text, fresh_mask())).is_err() { w.over = true }
     w.flush()
 }
 
 /// Reads what has arrived. Never waits.
-priv fn DeskWire.poll(mut w: DeskWire, mut events: Vec<http.WsEvent>) needs { std.sys.Net, std.sys.Random } {
+priv fn DeskWire.poll(mut w: DeskWire, mut events: Vec<http.WsEvent>) needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     let bytes = std.bytes.Bytes.new()
     while !w.over {
         bytes.clear()
@@ -203,10 +203,10 @@ priv fn DeskWire.poll(mut w: DeskWire, mut events: Vec<http.WsEvent>) needs { st
     w.flush()
 }
 
-pub fn DeskWire.drop(w: DeskWire) needs { std.sys.Net } { if w.raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.raw)) } }
+pub fn DeskWire.drop(w: DeskWire) needs { std.os.Libc, std.sys.Net } { if w.raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.raw)) } }
 
 /// Drops the connection but keeps its place.
-pub fn DeskWire.cut(mut w: DeskWire) needs { std.sys.Net } { w.drop(); w.raw = -1; w.over = true }
+pub fn DeskWire.cut(mut w: DeskWire) needs { std.os.Libc, std.sys.Net } { w.drop(); w.raw = -1; w.over = true }
 
 /// The state in a control message, or "".
 priv fn control_state(e: http.WsEvent) -> str {
@@ -216,7 +216,7 @@ priv fn control_state(e: http.WsEvent) -> str {
 }
 
 /// Takes the mouse and keyboard, within three seconds.
-priv fn acquire_desk(port: u64) -> DeskWire needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Refused } {
+priv fn acquire_desk(port: u64) -> DeskWire needs { std.os.Libc, std.sys.Net, std.sys.Random, std.sys.Clock } fails { Refused } {
     let w = dial_desk(port, "/control") ?? fail refuse(NO_CONTROL)
     let deadline = std.sys.Clock.now() + 3_000_000_000
     let events: Vec<http.WsEvent> = []
@@ -244,7 +244,7 @@ pub fn control_record(kind: u8, down: bool, a: u32, b: u32, sequence: u32) -> Ve
 priv fn wheel(n: f64) -> u32 { std.f32.to_bits(std.num.clamp(n, -4096.0, 4096.0).to_f32()) }
 
 /// Sends one event, or answers why it can't.
-priv fn send_event(mut v: DeskViewer, e: DeskEvent) -> str needs { std.sys.Net, std.sys.Random } {
+priv fn send_event(mut v: DeskViewer, e: DeskEvent) -> str needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     if !(e is .Release) { v.sequence += 1 }
     let n = v.sequence
     let most: u64 = 65_535
@@ -262,7 +262,7 @@ priv fn send_event(mut v: DeskViewer, e: DeskEvent) -> str needs { std.sys.Net, 
 }
 
 /// Releases the mouse and keyboard and ends the viewer. Its connection stays until the desktop has read that.
-priv fn end_viewer(mut v: DeskViewer, now: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn end_viewer(mut v: DeskViewer, now: u64) needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     if v.over { return }
     v.over = true
     v.until = now + 1_000_000_000
@@ -273,7 +273,7 @@ priv fn end_viewer(mut v: DeskViewer, now: u64) needs { std.sys.Net, std.sys.Ran
     v.control.flush()
 }
 
-priv fn drop_video(mut v: DeskViewer) needs { std.sys.Net } {
+priv fn drop_video(mut v: DeskViewer) needs { std.os.Libc, std.sys.Net } {
     for f in v.video { f.wire.drop() }
     v.video = []
     v.picture = []
@@ -301,7 +301,7 @@ priv fn VideoFeed.accept(mut f: VideoFeed, packet: Vec<u8>) -> bool {
     true
 }
 
-priv fn VideoFeed.poll(mut f: VideoFeed, now: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn VideoFeed.poll(mut f: VideoFeed, now: u64) needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     let events: Vec<http.WsEvent> = []
     f.wire.poll(mut events)
     for e in events {
@@ -344,7 +344,7 @@ priv fn VideoFeed.next(mut f: VideoFeed, now: u64) -> Packet {
 }
 
 /// Reads every viewer's connections, connects video a stream asked for, and ends viewers whose client went away. Never waits.
-pub fn tick_viewers() needs { Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
+pub fn tick_viewers() needs { std.os.Libc, Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let fresh = new_uuid() ?? ""
     with_screens { mut r =>
@@ -401,7 +401,7 @@ priv fn viewed_desk(f: ViewFacts, name: str) -> HostedDesktop needs { std.sys.Fs
 }
 
 /// Lets go of the mouse and keyboard and keeps the desktop for Dive. The old ticket is worth nothing.
-priv fn park_viewer(mut v: DeskViewer, id: str) needs { std.sys.Net, std.sys.Random } {
+priv fn park_viewer(mut v: DeskViewer, id: str) needs { std.os.Libc, std.sys.Net, std.sys.Random } {
     v.ticket = "${v.dive}-$id"
     v.parked = true
     v.until = u64.MAX
@@ -412,7 +412,7 @@ priv fn park_viewer(mut v: DeskViewer, id: str) needs { std.sys.Net, std.sys.Ran
 }
 
 /// A client left. Only work that goes on can keep the desktop.
-priv fn leave_view(ticket: str) needs { Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
+priv fn leave_view(ticket: str) needs { std.os.Libc, Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let fresh = new_uuid() ?? ""
     with_screens { mut r =>
@@ -426,7 +426,7 @@ priv fn leave_view(ticket: str) needs { Screens, std.sys.Net, std.sys.Random, st
     }
 }
 
-priv fn end_view(ticket: str) needs { Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
+priv fn end_view(ticket: str) needs { std.os.Libc, Screens, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let now = std.sys.Clock.now()
     with_screens { mut r => for v in mut r.viewers { if v.ticket == ticket { end_viewer(mut v, now) } } }
 }
@@ -439,7 +439,7 @@ priv fn holds_for_call(r: ScreenRoom, root: str, name: str, instance: str, now: 
 }
 
 priv fn open_view(t: DesktopTicket, name: str, instance: str) -> ViewReply
-    needs { OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+    needs { std.os.Libc, OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
     let d = read_desktop(t.root, name) ?? fail refuse(DESK_CHANGED)
@@ -546,7 +546,7 @@ priv fn front_page(port: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.
 }
 
 /// Whether typing would go into a field. Only a hint, so any trouble is no answer.
-priv fn takes_typing(port: u64) -> Option<bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn takes_typing(port: u64) -> Option<bool> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
     let deadline = std.sys.Clock.now() + 350_000_000
     let id = front_page(port)
     if id == "" { return .None }
@@ -571,7 +571,7 @@ priv fn takes_typing(port: u64) -> Option<bool> needs { std.sys.Net, std.sys.Pol
 }
 
 priv fn view_input(f: ViewFacts, name: str, ticket: str, events: Vec<DeskEvent>, hidden: bool, revision: Option<u64>, focus: bool) -> ViewReply
-    needs { Screens, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { Refused }
+    needs { std.os.Libc, Screens, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { Refused }
 {
     with_screens { mut r => for v in mut r.viewers { if v.ticket == ticket { v.hidden = hidden; if hidden { drop_video(mut v) } } } }
     let _ = same_desk(f, name)?
@@ -621,7 +621,7 @@ priv fn hear_viewer(t: DesktopTicket, name: str, ticket: str) -> ViewFacts needs
 
 /// Runs on a worker, since a capture takes a while.
 priv fn answer_view(t: DesktopTicket, name: str, ask: ViewAsk) -> ViewReply
-    needs { OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+    needs { std.os.Libc, OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     match ask {
         .Open { instance } => open_view(t, name, instance)?,
@@ -692,7 +692,7 @@ priv fn video_record(packet: Vec<u8>) -> Vec<u8> {
 }
 
 pub fn answer_video(t: DesktopTicket, name: str, req: http.Request, request: u64, site: Site) -> http.Outcome
-    needs { Screens, Closing, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Refused }
+    needs { std.os.Libc, Screens, Closing, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Refused }
 {
     let ticket = read_body<VideoAsk>(req, "Invalid request body")?.ticket
     if t.refusal != "" { fail refuse(t.refusal) }

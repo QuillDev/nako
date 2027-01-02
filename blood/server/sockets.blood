@@ -26,12 +26,17 @@ pub struct Heard { pub text: bool, pub data: Vec<u8> }
 
 pub struct Received { pub client: u64, pub text: str }
 
-pub fn Socket.new(client: u64, by: SocketLogin, move conn: http.DetachedConn) -> Socket {
-    let (fd, rx) = http.DetachedConn.into_fd(move conn)
-    Socket { client, by: by.clone(), fd: std.os.into_raw(move fd), rx, tx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() }
+pub fn Socket.new(client: u64, by: SocketLogin, move conn: http.DetachedConn) -> Result<Socket, http.DetachedConn> {
+    match move http.DetachedConn.into_fd(move conn) {
+        .Ok(got) => {
+            let (fd, rx) = move got
+            .Ok(Socket { client, by: by.clone(), fd: std.os.into_raw(move fd), rx, tx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() })
+        }
+        .Err(back) => .Err(move back),
+    }
 }
 
-priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     try { .Some(std.sys.Net.recv_upto(fd, mut into, 65_536)?) } catch {
@@ -40,7 +45,7 @@ priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { st
 }
 
 /// How much was sent, or none when the socket failed.
-priv fn write_some(raw: i32, tx: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+priv fn write_some(raw: i32, tx: std.bytes.Bytes) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     try { .Some(std.sys.Net.send_from(fd, tx, 0)?) } catch {
@@ -91,7 +96,7 @@ priv fn next_message(mut s: Socket) -> Option<Heard> {
 }
 
 /// Reads what arrived. False once the connection is over.
-pub fn Socket.receive(mut s: Socket, mut out: Vec<Received>) -> bool needs { std.sys.Net } {
+pub fn Socket.receive(mut s: Socket, mut out: Vec<Received>) -> bool needs { std.os.Libc, std.sys.Net } {
     let heard: Vec<Heard> = []
     let open = s.take(mut heard)
     for h in heard { out.push(Received { client: s.client, text: std.bytes.to_str(h.data) ?? "" }) }
@@ -99,7 +104,7 @@ pub fn Socket.receive(mut s: Socket, mut out: Vec<Received>) -> bool needs { std
 }
 
 /// `receive` for messages of either kind.
-pub fn Socket.take(mut s: Socket, mut out: Vec<Heard>) -> bool needs { std.sys.Net } {
+pub fn Socket.take(mut s: Socket, mut out: Vec<Heard>) -> bool needs { std.os.Libc, std.sys.Net } {
     while !s.closing {
         let got = read_some(s.fd, mut s.rx) ?? break
         if got == 0 { return false }
@@ -111,7 +116,7 @@ pub fn Socket.take(mut s: Socket, mut out: Vec<Heard>) -> bool needs { std.sys.N
 }
 
 /// Writes what the socket will take. False once the connection is over.
-pub fn Socket.flush(mut s: Socket) -> bool needs { std.sys.Net } {
+pub fn Socket.flush(mut s: Socket) -> bool needs { std.os.Libc, std.sys.Net } {
     while s.tx.len() > 0 {
         let sent = write_some(s.fd, s.tx) ?? return false
         if sent == 0 { return true }
@@ -120,4 +125,4 @@ pub fn Socket.flush(mut s: Socket) -> bool needs { std.sys.Net } {
     !s.closing
 }
 
-pub fn Socket.drop(s: Socket) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(s.fd)) }
+pub fn Socket.drop(s: Socket) needs { std.os.Libc, std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(s.fd)) }

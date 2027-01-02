@@ -61,7 +61,7 @@ priv fn watch(mut poll: std.sys.Poller, mut e: End, token: u64, want: std.sys.In
     e.watched = want
 }
 
-priv fn drop_end(mut poll: std.sys.Poller, mut e: End) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_end(mut poll: std.sys.Poller, mut e: End) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     if e.raw < 0 { return }
     std.sys.Poll.deregister(mut poll, e.raw) ?? ()
     std.sys.Net.close_quiet(move std.os.from_raw(e.raw))
@@ -70,14 +70,14 @@ priv fn drop_end(mut poll: std.sys.Poller, mut e: End) needs { std.sys.Net, std.
 }
 
 /// Reads what `from` said for `to`. False when the connection broke.
-priv fn take_in(mut from: End, mut to: End) -> bool needs { std.sys.Net } {
+priv fn take_in(mut from: End, mut to: End) -> bool needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(from.raw)
     defer { let _ = std.os.into_raw(move fd) }
     try { if std.sys.Net.recv_upto(fd, mut to.out, RELAY_CHUNK)? == 0 { from.ended = true }; true } catch { err => err.kind is .WouldBlock }
 }
 
 /// Sends what waits, then passes on that the other side ended. False when the connection broke.
-priv fn send_out(mut e: End, other_ended: bool) -> bool needs { std.sys.Net } {
+priv fn send_out(mut e: End, other_ended: bool) -> bool needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(e.raw)
     defer { let _ = std.os.into_raw(move fd) }
     if e.left() > 0 {
@@ -101,14 +101,14 @@ priv fn dial_nako(mut l: Link, port: u16) -> bool needs { std.sys.Net } {
     } catch { _ => false }
 }
 
-priv fn finish_dial(mut l: Link) -> bool needs { std.sys.Net } {
+priv fn finish_dial(mut l: Link) -> bool needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(l.nako.raw)
     defer { let _ = std.os.into_raw(move fd) }
     (try std.sys.Net.connect_finish(fd)).is_ok()
 }
 
 /// Moves one connection along after `ready`. False once it is over.
-priv fn move_link(mut poll: std.sys.Poller, mut l: Link, id: u64, goal: Goal, now: u64, caller_ready: bool, nako_ready: bool) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn move_link(mut poll: std.sys.Poller, mut l: Link, id: u64, goal: Goal, now: u64, caller_ready: bool, nako_ready: bool) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     if l.nako.raw < 0 {
         if now >= l.until { return false }
         if now >= l.due { l.due = now + RELAY_RETRY_NS; let _ = dial_nako(mut l, goal.now()) }
@@ -130,7 +130,7 @@ priv fn move_link(mut poll: std.sys.Poller, mut l: Link, id: u64, goal: Goal, no
     true
 }
 
-priv fn drop_links(mut poll: std.sys.Poller, mut links: Map<u64, Link>) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_links(mut poll: std.sys.Poller, mut links: Map<u64, Link>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let ids = links.keys()
     for id in ids {
         let .Some(l) = links.remove(id) else { continue }
@@ -140,7 +140,7 @@ priv fn drop_links(mut poll: std.sys.Poller, mut links: Map<u64, Link>) needs { 
 }
 
 /// Keeps the Portal's port open and relays it to Nako's. A failure is logged and the port is opened again, since the rest of the proxy goes on.
-pub fn keep_relay(port: u16, held: u64, to: Goal, over: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn keep_relay(port: u16, held: u64, to: Goal, over: std.tasks.CancelToken) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while !over.is_cancelled() {
         try {
             let mine = held_socket(held, port)
@@ -155,7 +155,7 @@ pub fn keep_relay(port: u16, held: u64, to: Goal, over: std.tasks.CancelToken) n
 }
 
 /// Relays every connection on `listener` to the serving Nako until `over`.
-pub fn run_relay(listener: std.os.Fd, to: Goal, over: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run_relay(listener: std.os.Fd, to: Goal, over: std.tasks.CancelToken) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }

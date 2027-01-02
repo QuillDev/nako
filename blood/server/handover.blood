@@ -88,7 +88,7 @@ priv fn send_windows_on(realm: std.sync.Shared<std.sync.Mutex<Realm>>) {
 }
 
 pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, port: u16, local: u16, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.SlackState>>>, slack_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, discord_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, drive_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>): http.Ticker
-    needs { Handing, SpareTasks, ModuleRuns, DriveChannel, ReviewRuns, http.Ticker, sql.Db, Gateway, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.os.Libc, Handing, SpareTasks, ModuleRuns, DriveChannel, ReviewRuns, http.Ticker, sql.Db, Gateway, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     fn on_tick(now_ms: u64) -> http.TickAction {
         let now = std.sys.Clock.now()

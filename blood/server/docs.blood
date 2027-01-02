@@ -278,7 +278,7 @@ priv fn deck_name(name: str) -> str {
 
 priv fn trimmed_query(req: http.Request, key: str) -> str { nako_agent.text.trim(query_value(req, key) ?? "") }
 
-priv fn asset_reply(req: http.Request, request_id: u64, store: str) -> http.Outcome needs { Downloads, nako_sqlite.C, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+priv fn asset_reply(req: http.Request, request_id: u64, store: str) -> http.Outcome needs { std.os.Libc, Downloads, nako_sqlite.C, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
     let id = trimmed_query(req, "id")
     let name = trimmed_query(req, "name")
     if id == "" || nako_agent.text.units(id) > 500 || name.len() > 120 || !is_asset_name(name) { fail refuse("Invalid document asset request") }
@@ -298,7 +298,7 @@ priv fn asset_reply(req: http.Request, request_id: u64, store: str) -> http.Outc
 
 /// Doc reads, environment commands, dictation and master passwords can take seconds, so they run on worker threads. The server's
 /// main thread has already checked who is asking.
-pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>): http.WorkerHandler needs { MemberForms, PreviewJobs, Downloads, DesktopTickets, OldDesks, Pictures, Askers, Screens, Speech, Chromes, Vault, ModuleSaves, DriveChannel, ReviewAsks, ReviewRuns, Alarms, ReviewReach, DriveWatches, VoiceTickets, ModelRefreshes, ProviderPages, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, Environments, CustomProviders, Closing, Releases, tls.Tls, nako_tls.Native, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>): http.WorkerHandler needs { std.os.Libc, MemberForms, PreviewJobs, Downloads, DesktopTickets, OldDesks, Pictures, Askers, Screens, Speech, Chromes, Vault, ModuleSaves, DriveChannel, ReviewAsks, ReviewRuns, Alarms, ReviewReach, DriveWatches, VoiceTickets, ModelRefreshes, ProviderPages, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, Environments, CustomProviders, Closing, Releases, tls.Tls, nako_tls.Native, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         // WorkerHandler cannot carry http.Tls across workers. Its calls don't keep any streams.
         provide { http.tls.Live } {
@@ -311,7 +311,7 @@ pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, 
 }
 
 priv fn answer_slow(meta: http.RequestMeta, req: http.Request, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>) -> http.Outcome
-    needs { Downloads, OldDesks, Pictures, Askers, DesktopTickets, PreviewJobs, MemberForms, Speech, Screens, Chromes, Vault, DriveChannel, ReviewAsks, ReviewReach, ModuleSaves, Alarms, DriveWatches, ReviewRuns, Environments, ChannelNames, Locations, VoiceTickets, Usages, CustomProviders, ModelRefreshes, WorkAccounts, SignInTries, ProviderPages, Releases, Closing, tls.Tls, http.Tls, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.Servers, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.os.Libc, Downloads, OldDesks, Pictures, Askers, DesktopTickets, PreviewJobs, MemberForms, Speech, Screens, Chromes, Vault, DriveChannel, ReviewAsks, ReviewReach, ModuleSaves, Alarms, DriveWatches, ReviewRuns, Environments, ChannelNames, Locations, VoiceTickets, Usages, CustomProviders, ModelRefreshes, WorkAccounts, SignInTries, ProviderPages, Releases, Closing, tls.Tls, http.Tls, nako_rs256.Native, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.Servers, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     try {
         if route_of(meta) is .Create || is_shared_route(route_of(meta)) { return .Reply(answer_shared(route_of(meta), req, meta.request_id, line, realm, site)?) }
@@ -350,7 +350,7 @@ priv fn answer_slow(meta: http.RequestMeta, req: http.Request, site: Site, realm
 }
 
 priv fn answer_docs(route: Route, req: http.Request, request_id: u64, site: Site) -> http.Outcome
-    needs { Downloads, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refused }
+    needs { std.os.Libc, Downloads, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refused }
 {
     let query = trimmed_query(req, "q")
     let limit: u64 = 30

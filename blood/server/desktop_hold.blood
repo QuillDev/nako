@@ -101,7 +101,7 @@ priv fn share_again(r: DesktopRoot, d: HostedDesktop, generation: str) needs { C
 /// Runs `work` while the desktop is private, then shares it again, also when the turn was stopped. The caller has checked who asks.
 /// A Dive call there goes on afterwards, and `told` puts the result into words for it.
 pub fn with_private_desktop<R>(r: DesktopRoot, d: HostedDesktop, turn: str, label: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, told: |R| -> str, work: |mut PrivateHold| -> R) -> PrivateEnd<R>
-    needs { Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { std.os.Libc, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     if d.instance == "" || !is_private_seat(d) || !private_host(r) { return PrivateEnd { result: .None, problem: NO_HOLD.clone() } }
     // Held to the end, so no tool of either server gets in, nor stops or starts the desktop.
@@ -148,7 +148,7 @@ pub fn DeskViewer.pause(mut v: DeskViewer, r: DesktopRoot, d: HostedDesktop) -> 
 
 /// Lets go of the mouse, keyboard and picture of every open viewer. They keep their tickets and send nothing. A Dive call there stops now,
 /// not at the next tick, so even a short hold stops it.
-priv fn pause_viewers(r: DesktopRoot, d: HostedDesktop) needs { Screens, std.sys.Net, std.sys.Random } {
+priv fn pause_viewers(r: DesktopRoot, d: HostedDesktop) needs { std.os.Libc, Screens, std.sys.Net, std.sys.Random } {
     with_screens { mut all =>
         for i in calls_on(all.dives, r, d) { all.dives.sessions[i].hold_for_sign_in() }
         for v in mut all.viewers {
@@ -188,7 +188,7 @@ priv fn end_paused(r: DesktopRoot, d: HostedDesktop) needs { Screens } {
 }
 
 /// Gives each paused viewer the desktop back. One that can't get it ends.
-priv fn resume_viewers(r: DesktopRoot, d: HostedDesktop) needs { Screens, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+priv fn resume_viewers(r: DesktopRoot, d: HostedDesktop) needs { std.os.Libc, Screens, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let generation = shared_generation(r, d) ?? { end_paused(r, d); return }
     for ticket in with_screens({ mut all => [v.ticket.clone() for v in all.viewers if v.paused && v.shows(r, d)] }) {
         let control: Option<DeskWire> = (try acquire_desk(d.viewer_port)).ok()

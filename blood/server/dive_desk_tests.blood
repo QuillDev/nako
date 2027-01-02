@@ -36,7 +36,7 @@ test "a sign-in hold stops dive on its desktop until its viewer has it back, and
         let here = open_viewer(r, d)?
         here.stream = 6
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root: r.clone(), desk: d.clone(), instance: d.instance.clone(), quoted: true }) }
-        let all = Realm.new()
+        let all = ScreenRoom.new()
         all.viewers = [away.clone(), here.clone()]
         let started = all.dives.command(lease, "direct", .Some("open settings"), .None, false, "", 0)
         assert nako_gateway.json_flag(started, "active")
@@ -59,13 +59,13 @@ test "a sign-in hold stops dive on its desktop until its viewer has it back, and
     }
 }
 
-priv fn dive_says(mut r: Realm, text: str) needs { std.sys.Random } { r.dives.sessions[0].call.news.push(DiveNews.Reply { text: text.clone() }); r.dives.hear_all(1) }
+priv fn dive_says(mut r: ScreenRoom, text: str) needs { std.sys.Random } { r.dives.sessions[0].call.news.push(DiveNews.Reply { text: text.clone() }); r.dives.hear_all(1) }
 
 test "dive hands the desktop over only for what the owner typed, and nako has it until her turn is done" {
     provide { std.sys.Random.Fixed } {
         let (root, desk) = work_desktop()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root: root.clone(), desk: desk.clone(), instance: "one", quoted: true }) }
-        let r = Realm.new()
+        let r = ScreenRoom.new()
         let hers = nako_agent.tools.ToolContext { session: "s", root_home: "/", cwd: "/", platform: "portal", chat_id: lease.chat() }
         {
             let _ = r.dives.command(lease, "direct", .None, .None, false, "", 0)
@@ -106,7 +106,7 @@ test "in a call nako leads she takes the desktop for what the owner typed, and d
     provide { std.sys.Random.Fixed } {
         let (root, desk) = work_desktop()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root, desk, instance: "one", quoted: true }) }
-        let r = Realm.new()
+        let r = ScreenRoom.new()
         assert r.dives.command(lease, "nako", .Some("tidy up"), .None, false, "", 0).encode().contains(r#""nako":true"#)
         // Dive hears nothing of it, can't hand anything over, and its own request gives her no desktop.
         assert r.dives.sessions[0].call.out.len() == 0
@@ -136,7 +136,7 @@ test "in a call nako leads she takes the desktop for what the owner typed, and d
 }
 
 /// 300 ms at one loudness, `n` times, on a call that hears the owner. Every clip is transcribed as `text`.
-priv fn call_hears(mut r: Realm, level: u64, n: u64, text: str) needs { std.sys.Random } fails { DiveTrouble } {
+priv fn call_hears(mut r: ScreenRoom, level: u64, n: u64, text: str) needs { std.sys.Random } fails { DiveTrouble } {
     for _ in 0..n {
         r.dives.sessions[0].exchange(.Some(loud(level)), .None, 1)?
         let h = std.mem.replace(mut r.dives.sessions[0].hearing, Option<DiveHearing>.None) ?? return
@@ -151,7 +151,7 @@ test "on a spoken call a handoff waits until the owner is done, and their words 
     provide { std.sys.Random.Fixed } {
         let (root, desk) = work_desktop()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root, desk, instance: "one", quoted: true }) }
-        let r = Realm.new()
+        let r = ScreenRoom.new()
         assert r.dives.command(lease, "call", .None, .None, false, "", 0).encode().contains(r#""active":true"#)
         call_hears(mut r, 3000, 1, "")?
         dive_says(mut r, "nako_agent handoff")
@@ -170,7 +170,7 @@ test "on a spoken call a handoff waits until the owner is done, and their words 
 test "a desktop whose client left is kept for its live call until that call or its hold is over, and nobody else is refused" {
     provide { std.sys.Random.Fixed } {
         let (r, d) = work_desktop()
-        let all = Realm.new()
+        let all = ScreenRoom.new()
         let lease = DiveLease { id: "a", account: "default", machine: "work", display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(DiveDeskSeat { root: r.clone(), desk: d.clone(), instance: d.instance.clone(), quoted: true }) }
         let _ = all.dives.command(lease, "direct", .Some("open settings"), .None, false, "", 0)
         let now = 1u64
@@ -196,7 +196,7 @@ test "a desktop whose client left is kept for its live call until that call or i
 test "a desktop's chat with dive is named only to the open viewer of that very desktop" {
     provide { std.sys.Random.Fixed } {
         let (r, d) = work_desktop()
-        let all = Realm.new()
+        let all = ScreenRoom.new()
         let v = open_viewer(r, d)?
         let t = DesktopTicket { root: r.clone(), rows: [], live: Map.new(), scope: .None, refusal: "", dive: true, dive_session: "chat-1" }
         let elsewhere = t.clone()

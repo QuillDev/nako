@@ -48,25 +48,25 @@ priv fn pick_by_site(home: str, provider: str, url: str, account: str) -> Picked
 }
 
 /// The desktop these tools may use now. Dive's own chats wait until it hands the desktop over.
-priv fn sign_in_desktop(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> (DesktopRoot, HostedDesktop)
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
+priv fn sign_in_desktop(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> (DesktopRoot, HostedDesktop)
+    needs { Screens, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
 {
     if !nako_gateway.is_owner_turn(calls, ctx) { fail refuse(OWNER_ONLY) }
     let name = nako_agent.tools.arg_text(args, "desktop")
     if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
-    let found: Option<(DesktopRoot, HostedDesktop)> = try { provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, true, realm)? } } catch {
+    let found: Option<(DesktopRoot, HostedDesktop)> = try { provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, true)? } } catch {
         Refused { status, message } => fail Refused { status, message },
         _ => fail refuse("The database failed."),
     }
     let (r, d) = found ?? fail refuse("No desktop \"$name\"; open it with the desktop tool first.")
-    if ctx.platform == "portal" && is_dive_chat(ctx.chat_id) && !has_dive_desktop(realm, r, d, ctx) { fail refuse("Wait for the desktop handoff before using sign-in tools.") }
+    if ctx.platform == "portal" && is_dive_chat(ctx.chat_id) && !has_dive_desktop(r, d, ctx) { fail refuse("Wait for the desktop handoff before using sign-in tools.") }
     try { use_seat(r, d, ctx)? } catch { Refused { status, message } => fail Refused { status, message }, _ => fail refuse("The desktop's files can't be changed") }
     (r, d)
 }
 
 /// Connects to the desktop's Chrome and runs `work`, with the desktop private where it can be. `strict` is for passkeys, which need that.
 priv fn on_desktop(r: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.ToolContext, label: str, wanted: str, strict: bool, wait: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, told: |std.json.Value| -> str, work: |mut SignInTab, mut PrivateHold| -> std.json.Value) -> std.json.Value
-    needs { Chromes, Closing, tls.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Screens, Chromes, Closing, tls.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
 {
     if strict && (d.name == "main" || d.pinned) { return nako_agent.tools.error("Nako passkeys cannot run on the main or pinned desktop; use a task desktop.") }
     let key = chrome_key(r, d)
@@ -113,9 +113,9 @@ priv fn time_for(args: std.json.Value) -> u64 {
 }
 
 priv fn sign_in_there(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
 {
-    let (r, d) = try { sign_in_desktop(site, calls, args, ctx, realm)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
+    let (r, d) = try { sign_in_desktop(site, calls, args, ctx)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
     let url = nako_agent.text.trim(nako_agent.tools.arg_text(args, "url"))
     let account = nako_agent.text.trim(nako_agent.tools.arg_text(args, "account"))
     let provider = nako_agent.tools.arg_text(args, "provider")
@@ -168,9 +168,9 @@ priv fn unlock_login(home: str, l: LoginSummary) -> (SignInLogin, Option<Passkey
 }
 
 priv fn register_there(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, nako_agent.tools.ToolState }
 {
-    let (r, d) = try { sign_in_desktop(site, calls, args, ctx, realm)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
+    let (r, d) = try { sign_in_desktop(site, calls, args, ctx)? } catch { Refused { message, .. } => return nako_agent.tools.error(message) }
     let url = nako_agent.text.trim(nako_agent.tools.arg_text(args, "url"))
     if url != "" && (try passkey_page(url)).is_err() { return nako_agent.tools.error("Target URL must use https (or http://localhost for local testing)") }
     let address = match (try std.url.parse(url)).ok() { .Some(u) => u.href(), .None => "" }

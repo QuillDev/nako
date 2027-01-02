@@ -14,37 +14,37 @@ pub fn is_held(r: DesktopRoot, d: HostedDesktop, generation: str) -> bool needs 
 
 /// Runs `work` while open viewers get their preview. Without a free thread there is none, and they are told what goes on instead.
 pub fn run_watched<R>(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop, generation: str, turn: str, mut h: PrivateHold, work: |mut PrivateHold| -> R) -> R
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Screens, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    let open = realm.with_mutex { mut all => all.viewers.any({ v => v.paused && v.shows(r, d) }) }
+    let open = with_screens { mut all => all.viewers.any({ v => v.paused && v.shows(r, d) }) }
     if !open || !nako_agent.tools.ToolState.take_thread() { return work(mut h) }
-    realm.with_mutex { mut all => for v in mut all.viewers { if v.paused && v.shows(r, d) { v.watched = generation.clone() } } }
+    with_screens { mut all => for v in mut all.viewers { if v.paused && v.shows(r, d) { v.watched = generation.clone() } } }
     let over = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move over)
     let result = scope {
-        let painter = fork { keep_picture(realm, r, d, generation, turn, over.token()) }
+        let painter = fork { keep_picture(r, d, generation, turn, over.token()) }
         let made = work(mut h)
         over.cancel()
         painter.join_ok()
         move made
     }
     // After the painter ended, so nothing it made late stays behind.
-    realm.with_mutex { mut all => for v in mut all.viewers { if v.watched == generation { v.watched = ""; v.signing = ""; v.picture = [] } } }
+    with_screens { mut all => for v in mut all.viewers { if v.watched == generation { v.watched = ""; v.signing = ""; v.picture = [] } } }
     nako_agent.tools.ToolState.give_thread()
     move result
 }
 
 /// A few pictures a second, and none while nobody looks.
-priv fn keep_picture(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop, generation: str, turn: str, over: std.tasks.CancelToken)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+priv fn keep_picture(r: DesktopRoot, d: HostedDesktop, generation: str, turn: str, over: std.tasks.CancelToken)
+    needs { Screens, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     while !over.is_cancelled() && !nako_agent.tools.ToolState.stopped(turn) {
         std.sys.Clock.sleep(std.time.millis(150))
-        let looking = realm.with_mutex { mut all => all.viewers.any({ v => v.is_watching(generation) }) }
+        let looking = with_screens { mut all => all.viewers.any({ v => v.is_watching(generation) }) }
         if !looking || !is_held(r, d, generation) { continue }
         let .Some(picture) = paint(r, d, generation, over) else { continue }
         if over.is_cancelled() || nako_agent.tools.ToolState.stopped(turn) || !is_held(r, d, generation) { continue }
-        realm.with_mutex { mut all => for v in mut all.viewers { if v.is_watching(generation) { v.picture = [picture.clone()] } } }
+        with_screens { mut all => for v in mut all.viewers { if v.is_watching(generation) { v.picture = [picture.clone()] } } }
     }
 }
 

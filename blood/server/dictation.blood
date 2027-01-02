@@ -91,11 +91,11 @@ priv fn installed_program(name: str, user_home: str, env: Vec<str>) -> Option<st
 // Main thread
 
 /// Reads the saved settings and who is asking, before a request leaves for a worker.
-pub fn admit_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>, route: Route, request: u64, owner: bool) needs { PortalStore } fails { sql.Error } {
+pub fn admit_speech(route: Route, request: u64, owner: bool) needs { Speech, PortalStore } fails { sql.Error } {
     let settings = saved_speech()?
-    realm.with_mutex { mut r =>
-        r.speech.settings = settings.clone()
-        if owner && route is .Dictation { let _ = r.speech.owners.insert(request) }
+    with_voice { mut r =>
+        r.dictation.settings = settings.clone()
+        if owner && route is .Dictation { let _ = r.dictation.owners.insert(request) }
     }
 }
 
@@ -111,15 +111,15 @@ priv fn saved_speech() -> SpeechSettings needs { PortalStore } fails { sql.Error
 }
 
 /// Saves what workers changed. The database belongs to the main thread.
-pub fn save_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PortalStore } fails { sql.Error } {
+pub fn save_speech() needs { Speech, PortalStore } fails { sql.Error } {
     // A call that hears the owner needs them too.
-    if realm.with_mutex({ mut r => r.speech.unread }) { let now_set = saved_speech()?; realm.with_mutex { mut r => r.speech.settings = now_set.clone(); r.speech.unread = false } }
-    let waiting = realm.with_mutex { mut r => std.mem.replace(mut r.speech.saves, []) }
+    if with_voice({ mut r => r.dictation.unread }) { let now_set = saved_speech()?; with_voice { mut r => r.dictation.settings = now_set.clone(); r.dictation.unread = false } }
+    let waiting = with_voice { mut r => std.mem.replace(mut r.dictation.saves, []) }
     for one in waiting {
         let ok = (try PortalStore.set_meta("dictation", std.json.encode(one.settings))).is_ok()
-        realm.with_mutex { mut r =>
-            if ok { r.speech.settings = one.settings.clone() } else { r.speech.unsaved.push(one.id) }
-            r.speech.saved = one.id
+        with_voice { mut r =>
+            if ok { r.dictation.settings = one.settings.clone() } else { r.dictation.unsaved.push(one.id) }
+            r.dictation.saved = one.id
         }
     }
 }
@@ -127,21 +127,21 @@ pub fn save_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Portal
 // The program
 
 /// Runs Hex whenever a request asks for it, until the server stops.
-pub fn keep_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn keep_hex(command: Option<HexCommand>) needs { Speech, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let set = command.clone() ?? return
     while !Closing.has_begun() {
-        if !realm.with_mutex({ mut r => r.speech.starting }) { std.sys.Clock.sleep(std.time.millis(25)); continue }
-        let why = try { if set.models == "" { run_hex(realm, set)? } else { run_blood_hex(realm, set)? }; "" } catch {
+        if !with_voice({ mut r => r.dictation.starting }) { std.sys.Clock.sleep(std.time.millis(25)); continue }
+        let why = try { if set.models == "" { run_hex(set)? } else { run_blood_hex(set)? }; "" } catch {
             HexTrouble { why } => why,
             BadCommand { why } => why,
             std.sys.IoError { kind, .. } => "can't run ${set.words[0]}: ${kind.message()}",
         }
-        realm.with_mutex { mut r =>
-            r.speech.hex = .None
-            r.speech.models = .None
+        with_voice { mut r =>
+            r.dictation.hex = .None
+            r.dictation.models = .None
             // Blood Hex ends without trouble when another model is wanted, and `starting` is that request.
-            if why != "" { r.speech.starting = false }
-            r.speech.start_error = why.clone()
+            if why != "" { r.dictation.starting = false }
+            r.dictation.start_error = why.clone()
         }
     }
 }
@@ -157,7 +157,7 @@ priv fn ready_line(line: str) -> Option<Hex> {
     .Some(Hex { url, token })
 }
 
-priv fn run_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCommand) needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HexTrouble, BadCommand, std.sys.IoError } {
+priv fn run_hex(set: HexCommand) needs { Speech, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HexTrouble, BadCommand, std.sys.IoError } {
     let cmd = std.sys.command(program_path(set.words[0], set.env)?)
     for i in 1..set.words.len() { std.sys.arg(mut cmd, set.words[i].clone()) }
     cmd.env = .Some(set.env.clone())
@@ -181,7 +181,7 @@ priv fn run_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCommand) 
         for line in std.text.from_utf8_lossy(printed.view_of()).split("\n") {
             if !ready && ready_line(nako_agent.text.trim(line)) is .Some(hex) {
                 ready = true
-                realm.with_mutex { mut r => r.speech.hex = .Some(hex.clone()); r.speech.starting = false }
+                with_voice { mut r => r.dictation.hex = .Some(hex.clone()); r.dictation.starting = false }
             }
         }
         if ready { continue }
@@ -219,8 +219,8 @@ priv fn models_on_disk(folder: str) -> Vec<SpeechModel> needs { std.sys.Fs } {
 }
 
 /// Runs Blood Hex with the chosen model until another one is asked for or the server stops.
-priv fn run_blood_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCommand) needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HexTrouble, BadCommand, std.sys.IoError } {
-    let model = realm.with_mutex { mut r => r.speech.settings.model.clone() }
+priv fn run_blood_hex(set: HexCommand) needs { Speech, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HexTrouble, BadCommand, std.sys.IoError } {
+    let model = with_voice { mut r => r.dictation.settings.model.clone() }
     let files = model_files()
     let at = files.find_index({ m => m.id == model }) ?? fail HexTrouble { why: "Blood Hex doesn't have the model $model" }
     let runtime = env_in(set.env, "XDG_RUNTIME_DIR")
@@ -249,10 +249,10 @@ priv fn run_blood_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: HexCom
         if got == 0 { fail HexTrouble { why: "Blood Hex stopped" } }
         if ready {
             printed.clear()
-            if realm.with_mutex({ mut r => r.speech.hex.is_none() }) { return }
+            if with_voice({ mut r => r.dictation.hex.is_none() }) { return }
         } else if std.text.from_utf8_lossy(printed.view_of()).contains("daemon ready:") {
             ready = true
-            realm.with_mutex { mut r => r.speech.hex = .Some(Hex { folder: folder.clone(), model: model.clone() }); r.speech.starting = false }
+            with_voice { mut r => r.dictation.hex = .Some(Hex { folder: folder.clone(), model: model.clone() }); r.dictation.starting = false }
         } else if std.sys.Clock.now() >= deadline { fail HexTrouble { why: "Blood Hex took too long to start" } }
     }
 }
@@ -327,19 +327,19 @@ priv fn silent_wav() -> Vec<u8> {
 }
 
 /// The running Hex, started if need be.
-priv fn need_hex(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Hex needs { Closing, std.sys.Clock } fails { HexTrouble } {
-    let running: Option<Hex> = realm.with_mutex { mut r =>
+priv fn need_hex() -> Hex needs { Speech, Closing, std.sys.Clock } fails { HexTrouble } {
+    let running: Option<Hex> = with_voice { mut r =>
         // Blood Hex holds one model, so another choice needs a new one.
-        if r.speech.hex is .Some(h) && h.folder != "" && h.model != r.speech.settings.model { r.speech.hex = .None }
-        if r.speech.hex.is_none() && !r.speech.starting { r.speech.starting = true; r.speech.start_error = "" }
-        r.speech.hex.clone()
+        if r.dictation.hex is .Some(h) && h.folder != "" && h.model != r.dictation.settings.model { r.dictation.hex = .None }
+        if r.dictation.hex.is_none() && !r.dictation.starting { r.dictation.starting = true; r.dictation.start_error = "" }
+        r.dictation.hex.clone()
     }
     if running is .Some(hex) { return hex.clone() }
     while !Closing.has_begun() {
         std.sys.Clock.sleep(std.time.millis(10))
-        let now: Option<Hex> = realm.with_mutex { mut r => r.speech.hex.clone() }
+        let now: Option<Hex> = with_voice { mut r => r.dictation.hex.clone() }
         if now is .Some(hex) { return hex.clone() }
-        let why = realm.with_mutex { mut r => if r.speech.starting { "" } else if r.speech.start_error == "" { "Hex stopped" } else { r.speech.start_error.clone() } }
+        let why = with_voice { mut r => if r.dictation.starting { "" } else if r.dictation.start_error == "" { "Hex stopped" } else { r.dictation.start_error.clone() } }
         if why != "" { fail HexTrouble { why } }
     }
     fail HexTrouble { why: "Dictation is shutting down" }
@@ -370,16 +370,16 @@ priv fn read_model(v: std.json.Value) -> Option<SpeechModel> {
     })
 }
 
-priv fn speech_models(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> Vec<SpeechModel> needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { HexTrouble } {
+priv fn speech_models(command: Option<HexCommand>) -> Vec<SpeechModel> needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { HexTrouble } {
     if command is .Some(set) && set.models != "" { return models_on_disk(set.models) }
-    let known: Option<Vec<SpeechModel>> = realm.with_mutex { mut r => r.speech.models.clone() }
+    let known: Option<Vec<SpeechModel>> = with_voice { mut r => r.dictation.models.clone() }
     if known is .Some(all) { return all.clone() }
-    let hex = need_hex(realm)?
+    let hex = need_hex()?
     let reply = ask_hex(hex, http.ClientRequest.get("${hex.url}/models"), 10_000)?
     if reply.status < 200 || reply.status > 299 { fail HexTrouble { why: "Hex models list failed (${reply.status})" } }
     let out: Vec<SpeechModel> = []
     for v in list_items(reply.body) { if read_model(v) is .Some(m) { out.push(m.clone()) } }
-    realm.with_mutex { mut r => r.speech.models = .Some(out.clone()) }
+    with_voice { mut r => r.dictation.models = .Some(out.clone()) }
     out
 }
 
@@ -387,33 +387,33 @@ priv fn speech_models(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Op
 
 priv fn is_preparing(p: Preparing) -> bool { p.status == "downloading" || p.status == "verifying" || p.status == "loading" }
 
-priv fn start_preparing(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: SpeechSettings) {
-    realm.with_mutex { mut r =>
-        let p = r.speech.prep.clone()
+priv fn start_preparing(s: SpeechSettings) needs { Speech } {
+    with_voice { mut r =>
+        let p = r.dictation.prep.clone()
         if !(is_preparing(p) && p.model == s.model && p.language == s.language) {
-            r.speech.prep = Preparing { round: p.round + 1, model: s.model.clone(), language: s.language.clone(), status: "loading" }
+            r.dictation.prep = Preparing { round: p.round + 1, model: s.model.clone(), language: s.language.clone(), status: "loading" }
         }
     }
 }
 
 /// Changes the shown progress, unless a newer round has replaced this one.
-priv fn show_progress(realm: std.sync.Shared<std.sync.Mutex<Realm>>, round: u64, status: str, progress: Option<f64>, error: Option<str>) {
-    realm.with_mutex { mut r =>
-        if r.speech.prep.round == round { r.speech.prep.status = status.clone(); r.speech.prep.progress = progress; r.speech.prep.error = error.clone() }
+priv fn show_progress(round: u64, status: str, progress: Option<f64>, error: Option<str>) needs { Speech } {
+    with_voice { mut r =>
+        if r.dictation.prep.round == round { r.dictation.prep.status = status.clone(); r.dictation.prep.progress = progress; r.dictation.prep.error = error.clone() }
     }
 }
 
-priv fn watch_round(realm: std.sync.Shared<std.sync.Mutex<Realm>>, round: u64, call: std.tasks.CancelSource, over: std.tasks.CancelSource) needs { Closing, std.tasks.Tasks } {
+priv fn watch_round(round: u64, call: std.tasks.CancelSource, over: std.tasks.CancelSource) needs { Speech, Closing, std.tasks.Tasks } {
     while !over.token().wait_timeout(50_000_000) {
-        if Closing.has_begun() || realm.with_mutex({ mut r => r.speech.prep.round != round }) { call.cancel(); return }
+        if Closing.has_begun() || with_voice({ mut r => r.dictation.prep.round != round }) { call.cancel(); return }
     }
 }
 
 /// Follows one download until Hex says the model is ready.
-priv fn prepare_model(realm: std.sync.Shared<std.sync.Mutex<Realm>>, job: Preparing, cancel: std.tasks.CancelToken)
-    needs { Closing, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { HexTrouble }
+priv fn prepare_model(job: Preparing, cancel: std.tasks.CancelToken)
+    needs { Speech, Closing, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { HexTrouble }
 {
-    let hex = need_hex(realm)?
+    let hex = need_hex()?
     let url = "${hex.url}/models/"
     std.url.encode_component(mut url, job.model)
     url.push("/prepare?language=")
@@ -434,10 +434,10 @@ priv fn prepare_model(realm: std.sync.Shared<std.sync.Mutex<Realm>>, job: Prepar
                     "downloading" => {
                         let total = json_at(v, "totalBytes").as_f64() ?? 0.0
                         let part = (json_at(v, "downloadedBytes").as_f64() ?? 0.0) / total
-                        show_progress(realm, job.round, "downloading", if total > 0.0 { .Some(if part > 1.0 { 1.0 } else if part < 0.0 { 0.0 } else { part }) } else { .None }, .None)
+                        show_progress(job.round, "downloading", if total > 0.0 { .Some(if part > 1.0 { 1.0 } else if part < 0.0 { 0.0 } else { part }) } else { .None }, .None)
                     }
-                    "verifying" => show_progress(realm, job.round, "verifying", .None, .None),
-                    "loading" => show_progress(realm, job.round, "loading", .None, .None),
+                    "verifying" => show_progress(job.round, "verifying", .None, .None),
+                    "loading" => show_progress(job.round, "loading", .None, .None),
                     "ok" => return,
                     "error" => fail HexTrouble { why: hex_message(v, "Model preparation failed") },
                     _ => {}
@@ -458,10 +458,10 @@ priv fn hex_message(body: std.json.Value, otherwise: str) -> str {
 }
 
 /// Gets models ready one at a time, until the server stops.
-pub fn prepare_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+pub fn prepare_speech(command: Option<HexCommand>) needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     let done: u64 = 0
     while !Closing.has_begun() {
-        let job = realm.with_mutex { mut r => r.speech.prep.clone() }
+        let job = with_voice { mut r => r.dictation.prep.clone() }
         if job.round == done { std.sys.Clock.sleep(std.time.millis(25)); continue }
         done = job.round
         if job.status == "idle" { continue }
@@ -470,33 +470,33 @@ pub fn prepare_speech(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Op
         let over = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move over)
         let trouble = scope {
-            let watcher = fork { watch_round(realm, job.round, call, over) }
+            let watcher = fork { watch_round(job.round, call, over) }
             let why = try {
-                if command is .Some(set) && set.models != "" { let _ = transcribe_queued(realm, command, silent_wav())? } else { prepare_model(realm, job, call.token())? }
+                if command is .Some(set) && set.models != "" { let _ = transcribe_queued(command, silent_wav())? } else { prepare_model(job, call.token())? }
                 ""
             } catch { HexTrouble { why } => why, Refused { message, .. } => message }
             over.cancel()
             watcher.join_ok()
             why
         }
-        if trouble != "" { show_progress(realm, job.round, "error", .None, .Some(trouble)); continue }
+        if trouble != "" { show_progress(job.round, "error", .None, .Some(trouble)); continue }
         // The list still says the model isn't installed.
-        realm.with_mutex { mut r => r.speech.models = .None }
-        show_progress(realm, job.round, "ready", .Some(1.0), .None)
+        with_voice { mut r => r.dictation.models = .None }
+        show_progress(job.round, "ready", .Some(1.0), .None)
     }
 }
 
 // Routes
 
-priv fn speech_state(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, with_models: bool) -> SpeechState needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
-    let settings = realm.with_mutex { mut r => r.speech.settings.clone() }
+priv fn speech_state(command: Option<HexCommand>, with_models: bool) -> SpeechState needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let settings = with_voice { mut r => r.dictation.settings.clone() }
     let state = SpeechState { settings: settings.clone(), available: command.is_some(), status: "idle", progress: .None, error: .None, models: .None }
     if command.is_none() { return state }
     let models: Vec<SpeechModel> = []
     if with_models || settings.enabled {
-        models = try { speech_models(realm, command)? } catch { HexTrouble { why } => return SpeechState { status: "error", error: .Some(why), ..state } }
+        models = try { speech_models(command)? } catch { HexTrouble { why } => return SpeechState { status: "error", error: .Some(why), ..state } }
     }
-    let prep = realm.with_mutex { mut r => r.speech.prep.clone() }
+    let prep = with_voice { mut r => r.dictation.prep.clone() }
     if prep.status != "idle" && prep.model == settings.model && prep.language == settings.language {
         state.status = prep.status.clone()
         state.progress = prep.progress
@@ -516,15 +516,15 @@ priv fn model_language(m: SpeechModel, wanted: str) -> str {
 }
 
 /// Hands new settings to the main thread and waits until they are saved.
-priv fn save_settings(realm: std.sync.Shared<std.sync.Mutex<Realm>>, next: SpeechSettings) needs { Closing, std.sys.Clock } fails { Refused } {
-    let id = realm.with_mutex { mut r =>
-        r.speech.last_save += 1
-        r.speech.saves.push(PendingSave { id: r.speech.last_save, settings: next.clone() })
-        r.speech.last_save
+priv fn save_settings(next: SpeechSettings) needs { Speech, Closing, std.sys.Clock } fails { Refused } {
+    let id = with_voice { mut r =>
+        r.dictation.last_save += 1
+        r.dictation.saves.push(PendingSave { id: r.dictation.last_save, settings: next.clone() })
+        r.dictation.last_save
     }
     while !Closing.has_begun() {
-        if realm.with_mutex({ mut r => r.speech.saved >= id }) {
-            if realm.with_mutex({ mut r => r.speech.unsaved.contains(id) }) { break }
+        if with_voice({ mut r => r.dictation.saved >= id }) {
+            if with_voice({ mut r => r.dictation.unsaved.contains(id) }) { break }
             return
         }
         std.sys.Clock.sleep(std.time.millis(10))
@@ -532,8 +532,8 @@ priv fn save_settings(realm: std.sync.Shared<std.sync.Mutex<Realm>>, next: Speec
     fail Refused { status: 500, message: "The dictation settings couldn't be saved" }
 }
 
-priv fn update_speech(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> SpeechState
-    needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+priv fn update_speech(req: http.Request, command: Option<HexCommand>) -> SpeechState
+    needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     let wrong = "Invalid dictation settings"
     let body = read_body<SpeechUpdate>(req, wrong)?
@@ -541,8 +541,8 @@ priv fn update_speech(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<R
     if !(raw is .Object { .. }) { fail refuse(wrong) }
     refuse_null(raw, ["enabled", "model", "language", "prepare"], wrong)?
     if command.is_none() { fail refuse("Hex is not installed on this server") }
-    let models = try { speech_models(realm, command)? } catch { HexTrouble { why } => fail Refused { status: 500, message: why } }
-    let old = realm.with_mutex { mut r => r.speech.settings.clone() }
+    let models = try { speech_models(command)? } catch { HexTrouble { why } => fail Refused { status: 500, message: why } }
+    let old = with_voice { mut r => r.dictation.settings.clone() }
     let next = old.clone()
     next.enabled = body.enabled ?? old.enabled
     let model = nako_agent.text.trim(body.model ?? "")
@@ -559,28 +559,28 @@ priv fn update_speech(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<R
         next.model = found.id.clone()
         next.language = model_language(found, old.language)
     }
-    save_settings(realm, next)?
+    save_settings(next)?
     if next.enabled {
-        let failed = realm.with_mutex { mut r => r.speech.prep.status == "error" }
+        let failed = with_voice { mut r => r.dictation.prep.status == "error" }
         let ready = models.any({ m => m.id == next.model && m.installed })
-        if body.prepare == .Some(true) || !ready || failed || next.model != old.model || next.language != old.language { start_preparing(realm, next) }
+        if body.prepare == .Some(true) || !ready || failed || next.model != old.model || next.language != old.language { start_preparing(next) }
     } else {
-        realm.with_mutex { mut r => r.speech.prep = Preparing { round: r.speech.prep.round + 1 } }
+        with_voice { mut r => r.dictation.prep = Preparing { round: r.dictation.prep.round + 1 } }
     }
-    speech_state(realm, command, true)
+    speech_state(command, true)
 }
 
 priv fn is_wav(b: [u8]) -> bool { b.len() >= 44 && std.bytes.eq(b[0..4], std.bytes.of_str("RIFF")) && std.bytes.eq(b[8..12], std.bytes.of_str("WAVE")) }
 
-priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, audio: [u8]) -> Transcript
-    needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused, HexTrouble }
+priv fn transcribe_clip(command: Option<HexCommand>, audio: [u8]) -> Transcript
+    needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused, HexTrouble }
 {
     if command.is_none() { fail refuse("Hex is not installed on this server") }
-    let settings = realm.with_mutex { mut r => r.speech.settings.clone() }
+    let settings = with_voice { mut r => r.dictation.settings.clone() }
     if !settings.enabled { fail refuse("Dictation is turned off in Settings > Modules") }
     if audio.len() == 0 { fail refuse("No audio recorded") }
     if !is_wav(audio) { fail refuse("Expected WAV audio") }
-    let hex = need_hex(realm)?
+    let hex = need_hex()?
     if hex.folder != "" { return Transcript { transcript: ask_blood_hex(hex.folder, audio)?, duration_ms: wav_ms(audio) } }
     let url = "${hex.url}/transcriptions?model="
     std.url.encode_component(mut url, settings.model)
@@ -599,65 +599,65 @@ priv fn transcribe_clip(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: 
 }
 
 /// Hex hears one clip at a time. A few more wait their turn.
-priv fn transcribe_in_turn(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> Transcript
-    needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+priv fn transcribe_in_turn(req: http.Request, command: Option<HexCommand>) -> Transcript
+    needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     let kind = std.text.ascii_lower_str(nako_agent.text.trim((req.header("Content-Type") ?? "").split(";")[0]))
     if kind != "audio/wav" && kind != "audio/wave" && kind != "audio/x-wav" { fail refuse("Expected audio/wav body") }
     if req.body_bytes().len() > MAX_AUDIO { fail Refused { status: 413, message: "Recording is too large" } }
-    let said = transcribe_queued(realm, command, req.body_bytes())?
-    Transcript { transcript: clean_words(realm, command, said.transcript), ..said }
+    let said = transcribe_queued(command, req.body_bytes())?
+    Transcript { transcript: clean_words(command, said.transcript), ..said }
 }
 
-pub fn transcribe_queued(realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>, audio: [u8]) -> Transcript
-    needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+pub fn transcribe_queued(command: Option<HexCommand>, audio: [u8]) -> Transcript
+    needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
-    let given: Option<u64> = realm.with_mutex { mut r =>
-        if r.speech.clips >= MAX_CLIPS { Option<u64>.None } else {
-            r.speech.clips += 1
-            r.speech.next_ticket += 1
-            Option<u64>.Some(r.speech.next_ticket - 1)
+    let given: Option<u64> = with_voice { mut r =>
+        if r.dictation.clips >= MAX_CLIPS { Option<u64>.None } else {
+            r.dictation.clips += 1
+            r.dictation.next_ticket += 1
+            Option<u64>.Some(r.dictation.next_ticket - 1)
         }
     }
     let ticket = given ?? fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." }
     // Tickets are served in order, so every one taken has to be given up, even when the server is stopping.
-    while realm.with_mutex({ mut r => r.speech.serving != ticket }) { std.sys.Clock.sleep(std.time.millis(10)) }
-    defer realm.with_mutex { mut r => r.speech.serving += 1; r.speech.clips -= 1 }
+    while with_voice({ mut r => r.dictation.serving != ticket }) { std.sys.Clock.sleep(std.time.millis(10)) }
+    defer with_voice { mut r => r.dictation.serving += 1; r.dictation.clips -= 1 }
     if Closing.has_begun() { fail Refused { status: 503, message: "Dictation is shutting down" } }
-    try { transcribe_clip(realm, command, audio)? } catch {
+    try { transcribe_clip(command, audio)? } catch {
         HexTrouble { why } => fail Refused { status: 500, message: why }
         Refused { status, message } => fail Refused { status, message }
     }
 }
 
 pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+    needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     match route {
-        .UpdateDictation => json_reply(update_speech(req, realm, site.hex)?),
+        .UpdateDictation => json_reply(update_speech(req, site.hex)?),
         .LiveSpeech => answer_live(req, request, realm, site.hex)?,
-        .Transcribe => json_reply(transcribe_in_turn(req, realm, site.hex)?),
+        .Transcribe => json_reply(transcribe_in_turn(req, site.hex)?),
         _ => {
-            let owner = realm.with_mutex { mut r => r.speech.owners.shift_remove(request) }
-            json_reply(speech_state(realm, site.hex, owner && query_value(req, "models") == .Some("1")))
+            let owner = with_voice { mut r => r.dictation.owners.shift_remove(request) }
+            json_reply(speech_state(site.hex, owner && query_value(req, "models") == .Some("1")))
         }
     }
 }
 
 /// Takes a recording to send as a message, and answers before it is transcribed.
 pub fn take_spoken(route: Route, req: http.Request, request: u64, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Closing, std.sys.Clock } fails { Refused }
+    needs { Speech, Closing, std.sys.Clock } fails { Refused }
 {
     if site.hex.is_none() { fail refuse("Hex is not installed on this server") }
-    if !realm.with_mutex({ mut r => r.speech.settings.enabled }) { fail refuse("Dictation is turned off in Settings > Modules") }
+    if !with_voice({ mut r => r.dictation.settings.enabled }) { fail refuse("Dictation is turned off in Settings > Modules") }
     let form = read_form(req.header("Content-Type") ?? "", req.body_bytes(), true)?
     if form.live == "" && !is_wav(form.speech) { fail refuse("Expected WAV audio") }
     let id = form.id.clone() ?? fail refuse("The message has no id")
-    let admitted = realm.with_mutex { mut r =>
-        r.hub.spoken.len() + r.speech.admitting.len() < MAX_CLIPS && !r.hub.spoken.any({ s => s.1.id == id }) && r.speech.admitting.insert(id.clone())
-    }
-    if !admitted { fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." } }
-    defer realm.with_mutex { mut r => let _ = r.speech.admitting.remove(id) }
+    let busy = Refused { status: 429, message: "Dictation is busy. Try again in a moment." }
+    // Noted here before the hub is asked. One that is done here is in the hub by then, so the same message can't get in twice.
+    let others = with_voice { mut r => let n = r.dictation.admitting.len(); if r.dictation.admitting.insert(id.clone()) { Option<u64>.Some(n) } else { Option<u64>.None } } ?? fail busy
+    defer with_voice { mut r => let _ = r.dictation.admitting.remove(id) }
+    if realm.with_mutex({ mut r => r.hub.spoken.len() + others >= MAX_CLIPS || r.hub.spoken.any({ s => s.1.id == id }) }) { fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." } }
     let live: Option<LiveSpeech> = if form.live == "" { .None } else { .Some(claim_live(realm, form.live, request)?) }
     let proof = Proof.of(req, site)
     let session = if route is .SendSpoken { session_param(req)? } else {
@@ -669,29 +669,28 @@ pub fn take_spoken(route: Route, req: http.Request, request: u64, line: std.sync
         }
     }
     let message = QueuedMessage { id: id.clone(), text: nako_agent.text.trim(form.text), timestamp: nako_agent.db.now() }
-    realm.with_mutex { mut r =>
-        r.speech.spoken.push(Spoken { id: id.clone(), session: session.clone(), text: message.text.clone(), files: form.files.clone(), sound: form.speech.clone(), live: live.clone(), voice: form.voice, proof: proof.clone() })
-        r.hub.hearing(session, message)
-    }
+    // The hub hears of it first, because it may be transcribed as soon as it is queued.
+    realm.with_mutex { mut r => r.hub.hearing(session, message) }
+    with_voice { mut r => r.dictation.spoken.push(Spoken { id: id.clone(), session: session.clone(), text: message.text.clone(), files: form.files.clone(), sound: form.speech.clone(), live: live.clone(), voice: form.voice, proof: proof.clone() }) }
     json_reply(CreatedDelivery { session, sent: DeliveryFields { status: "hearing", id: .Some(id.clone()), row_id: .None, timestamp: .Some(message.timestamp) } })
 }
 
 /// Sends recordings as words, one at a time, until the server stops.
-pub fn keep_spoken(realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+pub fn keep_spoken(realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     while !Closing.has_begun() {
-        let waiting = realm.with_mutex { mut r => std.mem.replace(mut r.speech.spoken, []) }
+        let waiting = with_voice { mut r => std.mem.replace(mut r.dictation.spoken, []) }
         if waiting.len() == 0 { std.sys.Clock.sleep(std.time.millis(25)); continue }
         for one in waiting {
             try {
-                let (words, row_id) = send_spoken(one, realm, line, site)?
+                let (words, row_id) = send_spoken(one, line, site)?
                 realm.with_mutex { mut r => r.hub.heard(one.id, words, row_id) }
             } catch { Refused { message, .. } => realm.with_mutex { mut r => r.hub.unheard(one.id, message) } }
         }
     }
 }
 
-priv fn send_spoken(one: Spoken, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>, site: Site) -> (str, Option<i64>) needs { Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
-    let words = if one.live is .Some(l) { words_of_live(realm, site.hex, l)? } else { clean_words(realm, site.hex, transcribe_queued(realm, site.hex, one.sound)?.transcript) }
+priv fn send_spoken(one: Spoken, line: std.sync.Channel<PeerWork>, site: Site) -> (str, Option<i64>) needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+    let words = if one.live is .Some(l) { words_of_live(site.hex, l)? } else { clean_words(site.hex, transcribe_queued(site.hex, one.sound)?.transcript) }
     if words == "" { fail refuse("No speech detected") }
     let text = if one.text == "" { words } else { "${one.text} $words" }
     let step = settle_ask(line, PeerFrom { route: .SendSpoken, proof: one.proof.clone(), voice: one.voice }, .Say { session: one.session.clone(), text: text.clone(), files: one.files.clone(), id: .Some(one.id.clone()), from: .None })?

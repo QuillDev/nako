@@ -33,7 +33,6 @@ pub struct Realm {
     pub files: Vec<FileWait>,
     /// Files the owner's chats showed lately, oldest first.
     pub shown_files: Vec<ShownFile>,
-    pub speech: SpeechDesk,
     pub handover: HandoverDesk,
     /// The private API couldn't start, so the server stops.
     pub local_failed: bool,
@@ -44,14 +43,9 @@ pub struct Realm {
     pub desktops: Map<u64, DesktopTicket>,
     /// Which allocation each desktop without an id of its own was when a worker last looked, by folder.
     pub old_desks: Map<str, str>,
-    pub viewers: Vec<DeskViewer>,
-    pub machines: MachineDesk,
-    pub dives: DiveDesk,
-    pub live_voice: LiveVoiceDesk,
-    pub streams: Vec<VideoStream>,
 }
 
-pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], speech: SpeechDesk.new(), handover: HandoverDesk {}, sends: [], sends_done: [], local_failed: false, desktops: Map.new(), old_desks: Map.new(), viewers: [], machines: MachineDesk.new(), dives: DiveDesk {}, live_voice: LiveVoiceDesk.new(), streams: [] } }
+pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], handover: HandoverDesk {}, sends: [], sends_done: [], local_failed: false, desktops: Map.new(), old_desks: Map.new() } }
 
 pub fn owner_session(id: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
     let .Some(row) = nako_agent.db.get_session(id)? else { return .None }
@@ -393,15 +387,15 @@ pub fn said_by(text: str, from: Option<str>) -> Said needs { sql.Db } fails { sq
 /// Sends the owner's message, or /stop, to a chat's agent. `from` is the thread that sent it instead. `direct` when the owner is
 /// signed in and sent it themselves.
 pub fn send_to_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, raw: str, move files: Vec<Upload>, client_id: Option<str>, from: Option<str>, direct: bool = false) -> Delivery
-    needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused }
 {
     let text = nako_agent.text.trim(raw)
     if text == "" && files.len() == 0 { fail refuse("Nothing to send") }
     let chat = chat_of(id)? ?? fail refuse("This chat isn't a portal thread, so it can't take new messages here")
     let session = session_of(chat)? ?? id.clone()
     let said = said_by(text, from)?
-    let desktop = desktop_seat(realm, session, chat, said.text, files.len() > 0, direct)?
-    let ack = Gateway.inbound(Inbound { session: session.clone(), chat: chat.clone(), text: said.text.clone(), files, id: client_id.clone(), sender: said.sender.clone(), desktop, dive: dive_seat(realm, chat, said.sender) })?
+    let desktop = desktop_seat(session, chat, said.text, files.len() > 0, direct)?
+    let ack = Gateway.inbound(Inbound { session: session.clone(), chat: chat.clone(), text: said.text.clone(), files, id: client_id.clone(), sender: said.sender.clone(), desktop, dive: dive_seat(chat, said.sender) })?
     if (nako_agent.db.get_session(session)?) is .Some(row) && row.snoozed_until.is_some() {
         nako_agent.db.set_snoozed_until(session, .None)?
         changed(realm)
@@ -454,7 +448,7 @@ pub fn start_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, new: NewChat, s
 }
 
 pub fn create_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, text: str, move files: Vec<Upload>, new: NewChat, site: Site) -> (str, Delivery)
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let session = start_chat(realm, new, site)?
     let sent = send_to_chat(realm, session, text, move files, .None, new.from)?
@@ -494,7 +488,7 @@ pub fn checked_answer(request: PortalRequest, result: std.json.Value) -> std.jso
 }
 
 /// Applies one piece of turn news to the live state.
-pub fn apply_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, e: AgentEvent, now_ms: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn apply_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, e: AgentEvent, now_ms: u64) needs { Speech, Screens, sql.Db, std.sys.Clock } fails { sql.Error } {
     match e {
         .TurnStarted(chat) => if stream_session(chat)? is .Some(id) {
             realm.with_mutex { mut r => r.hub.turn_started(chat, id) }
@@ -503,23 +497,22 @@ pub fn apply_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, e: AgentEvent,
         .TurnFinished { chat, outcome } => {
             let id = stream_session(chat)?
             let quiet = if id is .Some(s) { is_quiet(s)? } else { false }
-            realm.with_mutex { mut r => r.hub.turn_finished(chat, id, outcome, quiet); r.dives.turn_over(chat, outcome) }
+            realm.with_mutex { mut r => r.hub.turn_finished(chat, id, outcome, quiet) }
+            with_screens { mut r => r.dives.turn_over(chat, outcome) }
             if is_live_voice_chat(chat) {
-                live_voice_turn_finished(realm, chat, outcome)?
+                live_voice_turn_finished(chat, outcome)?
             } else if id is .Some(s) && !quiet && outcome != "cancelled" {
                 live_voice_fleet_event(realm, FleetSignal { session: s, chat: chat.clone(), status: if outcome == "failure" { FAILED } else { DONE } })?
             }
         }
         .Outgoing { chat, id, text } => if stream_session(chat)? is .Some(s) {
             let quiet = is_quiet(s)?
-            realm.with_mutex { mut r =>
-                r.hub.outgoing(chat, s, id, text, quiet, now_ms)
-                if is_live_voice_chat(chat) && r.live_voice.state.chat == chat { r.live_voice.last_reply = text.clone() }
-            }
+            realm.with_mutex { mut r => r.hub.outgoing(chat, s, id, text, quiet, now_ms) }
+            if is_live_voice_chat(chat) { with_voice { mut r => if r.live.state.chat == chat { r.live.last_reply = text.clone() } } }
         },
         .Tool { session, tool } => {
             realm.with_mutex { mut r => r.hub.tool(session, tool) }
-            live_voice_tool_event(realm, session, tool)
+            live_voice_tool_event(session, tool)
         },
         .Ask { chat, request } => if stream_session(chat)? is .Some(s) {
             realm.with_mutex { mut r => r.hub.ask(chat, s, request) }
@@ -535,15 +528,13 @@ pub fn apply_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, e: AgentEvent,
         .Settled(id) => realm.with_mutex { mut r => r.hub.settle(id) },
         .Draft { chat, text } => {
             let now = std.sys.Clock.now()
-            realm.with_mutex { mut r =>
-                r.dives.draft(chat, text, now)
-                if is_live_voice_chat(chat) && r.live_voice.state.chat == chat { r.live_voice.state.on_draft(text, now) }
-            }
+            with_screens { mut r => r.dives.draft(chat, text, now) }
+            if is_live_voice_chat(chat) { with_voice { mut r => if r.live.state.chat == chat { r.live.state.on_draft(text, now) } } }
         },
-        .LiveSent { session, started, title } => realm.with_mutex { mut r => r.live_voice.state.note_sent(session, started, title, now_ms) },
-        .LiveShow { title, files } => realm.with_mutex { mut r => r.live_voice.state.show(title, files, now_ms) },
-        .LiveAck { seqs, note } => realm.with_mutex { mut r => r.live_voice.state.ack_updates(seqs, note) },
-        .Steered { chat, id, row_id } => { realm.with_mutex { mut r => r.dives.steered(chat, id) }; if stream_session(chat)? is .Some(s) { realm.with_mutex { mut r => r.hub.steered(chat, s, id, row_id) } } }
+        .LiveSent { session, started, title } => with_voice { mut r => r.live.state.note_sent(session, started, title, now_ms) },
+        .LiveShow { title, files } => with_voice { mut r => r.live.state.show(title, files, now_ms) },
+        .LiveAck { seqs, note } => with_voice { mut r => r.live.state.ack_updates(seqs, note) },
+        .Steered { chat, id, row_id } => { with_screens { mut r => r.dives.steered(chat, id) }; if stream_session(chat)? is .Some(s) { realm.with_mutex { mut r => r.hub.steered(chat, s, id, row_id) } } }
     }
 }
 

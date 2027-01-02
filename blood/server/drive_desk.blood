@@ -162,7 +162,7 @@ priv fn wait_for_desk(ask: DriveAsk) -> DriveAnswer needs { DriveAsks, Closing, 
 }
 
 /// Answers the waiting tasks and tools.
-pub fn tick_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { DriveChannel, DriveAsks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+pub fn tick_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { Screens, Speech, DriveChannel, DriveAsks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
     for (id, ask) in DriveAsks.take_asks() {
         let told = answer_drive(ask, realm, site, now_ms)
         DriveAsks.answer(id, told)
@@ -172,7 +172,7 @@ pub fn tick_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now
     }
 }
 
-priv fn answer_drive(ask: DriveAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) -> DriveAnswer needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+priv fn answer_drive(ask: DriveAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) -> DriveAnswer needs { Screens, Speech, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
     let posted: Vec<nako_gateway.PortalPost> = []
     let told = try { sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { take_drive_ask(ask, mut posted, site)? } })? } catch {
         Refused { status, message } => DriveAnswer.No { status, why: message },

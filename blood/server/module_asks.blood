@@ -58,7 +58,7 @@ pub fn ModuleBoard.take_ask(mut b: ModuleBoard, name: str, id: std.json.Value, m
 // The database thread
 
 /// Answers what programs asked, and moves waiting posts along. Never blocks.
-priv fn tick_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { ModuleRuns, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn tick_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { Screens, Speech, ModuleRuns, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let asks = ModuleRuns.next_asks()
     let posted: Vec<nako_gateway.PortalPost> = []
     for ask in asks {

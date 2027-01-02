@@ -8,7 +8,7 @@ pub fn browser_settings(config: std.json.Value, home: str, secure: nako_agent.mo
 
 /// Answers those and passes the rest on.
 pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<nako_agent.tools.BrowserRoom>>, settings: nako_agent.tools.BrowserSettings, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, calls: std.sync.Channel<nako_gateway.HostCall>): nako_agent.tools.HostTools
-    needs { Chromes, ModuleRuns, ReviewAsks, DriveAsks, ReviewReach, WorkAccounts, Closing, nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+    needs { Screens, Chromes, ModuleRuns, ReviewAsks, DriveAsks, ReviewReach, WorkAccounts, Closing, nako_agent.tools.HostTools, tls.Tls, http.Tls, std.tasks.Tasks, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
 {
     fn specs() -> Vec<nako_agent.tools.ToolSpec> {
         let all = nako_agent.tools.HostTools.specs()
@@ -33,8 +33,8 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
             let (repo, ref) = nako_gateway.app_repo(config, ctx.chat_id) ?? return nako_agent.tools.error("No repository is set for this channel")
             return nako_agent.tools.read_repo(args, repo, ref)
         }
-        if name == "machine_desktop" || name == "machine_terminal" { return use_machine(realm, name, args, ctx) }
-        if name == "skydive_control" || name == "skydive_report" { return use_dive(realm, name, args, ctx) }
+        if name == "machine_desktop" || name == "machine_terminal" { return use_machine(name, args, ctx) }
+        if name == "skydive_control" || name == "skydive_report" { return use_dive(name, args, ctx) }
         if name == "browser_list_logins" { return list_saved_logins(site, calls, args, ctx) }
         if name == "nakopass_link_app" { return link_login_app(site, calls, args, ctx) }
         if name == "browser_sign_in" { return sign_in_there(site, calls, args, ctx, realm) }
@@ -58,11 +58,11 @@ pub layer nako_agent.tools.HostTools.Local(room: std.sync.Shared<std.sync.Mutex<
     fn open(links: Vec<nako_agent.tools.LinkAsk>, turn: str) -> Vec<nako_agent.tools.LinkReply> { nako_agent.tools.HostTools.open(links, turn) }
     fn browse(ask: nako_agent.tools.BrowserAsk) -> nako_agent.tools.BrowserSaid {
         let said = nako_agent.tools.browse(room, settings, ask)
-        if said.hand is .Some(at) { show_hand(realm, ask.page.key, at) }
+        if said.hand is .Some(at) { show_hand(ask.page.key, at) }
         said
     }
     fn desktop(name: str, ctx: nako_agent.tools.ToolContext) -> nako_agent.tools.DesktopClaim {
-        let claim = claim_desktop(site, name, ctx, realm)
+        let claim = claim_desktop(site, name, ctx)
         nako_agent.tools.note_desktop(room, name, move claim)
     }
     fn let_go(move hold: nako_agent.tools.DesktopHold) {
@@ -86,11 +86,11 @@ priv fn module_config(site: Site, module: str) -> Option<std.json.Value> needs {
     if nako_gateway.json_flag(saved_module(config, module), "enabled") { .Some(config) } else { .None }
 }
 
-priv fn claim_desktop(site: Site, name: str, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> nako_agent.tools.DesktopClaim
-    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState }
+priv fn claim_desktop(site: Site, name: str, ctx: nako_agent.tools.ToolContext) -> nako_agent.tools.DesktopClaim
+    needs { Screens, nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState }
 {
     let found: Option<(DesktopRoot, HostedDesktop)> = .None
-    try { found = provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, true, realm)? } } catch {
+    try { found = provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, true)? } } catch {
         Refused { message, .. } => return nako_agent.tools.refuse_desktop(message),
         _ => return nako_agent.tools.refuse_desktop("The database failed."),
     }
@@ -102,14 +102,14 @@ priv fn claim_desktop(site: Site, name: str, ctx: nako_agent.tools.ToolContext, 
 }
 
 /// None when no desktop has the name. `owned` also refuses another chat's desktop, unless Dive handed it to this one.
-pub fn may_drive(site: Site, name: str, ctx: nako_agent.tools.ToolContext, owned: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<(DesktopRoot, HostedDesktop)>
-    needs { sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+pub fn may_drive(site: Site, name: str, ctx: nako_agent.tools.ToolContext, owned: bool) -> Option<(DesktopRoot, HostedDesktop)>
+    needs { Screens, sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let r = desktops_on(site)?
     let d = read_desktop(r, name) ?? return .None
     if needs_desktop_owner(d, ctx, owned) {
         let open = desktop_owner(d.owner)?.open
-        check_desktop_owner(d, ctx, open, open != ctx.session && has_dive_desktop(realm, r, d, ctx))?
+        check_desktop_owner(d, ctx, open, open != ctx.session && has_dive_desktop(r, d, ctx))?
     }
     check_desktop_vault(name, ctx.coworker, ctx.coworker && is_vault_desktop(r, name))?
     .Some((r, d))
@@ -160,11 +160,11 @@ priv fn hold_desktop(r: DesktopRoot, d: HostedDesktop, ctx: nako_agent.tools.Too
 priv fn desk_key(d: HostedDesktop) -> str { "desktop.${d.name}-${d.cdp_port}-${if d.instance == "" { "legacy" } else { d.instance.clone() }}" }
 
 /// Shows a Dive call's viewer where Nako's mouse is on its desktop, while she drives there. `key` names the Chrome she used.
-pub fn show_hand(realm: std.sync.Shared<std.sync.Mutex<Realm>>, key: str, at: nako_agent.tools.BrowserHand) {
-    realm.with_mutex { mut r => r.show_cursor(key, at) }
+pub fn show_hand(key: str, at: nako_agent.tools.BrowserHand) needs { Screens } {
+    with_screens { mut r => r.show_cursor(key, at) }
 }
 
-pub fn Realm.show_cursor(mut r: Realm, key: str, at: nako_agent.tools.BrowserHand) {
+pub fn ScreenRoom.show_cursor(mut r: ScreenRoom, key: str, at: nako_agent.tools.BrowserHand) {
     for i in 0..r.dives.sessions.len() {
         let desk = match r.dives.sessions[i].lease.desk { .Some(d) => "desktop:${desk_key(d.desk)}", .None => "" }
         if desk != "" && r.dives.sessions[i].takeover.is_some() && (key == desk || key.starts_with("$desk-")) { r.dives.sessions[i].hand = .Some(at.clone()) }

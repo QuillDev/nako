@@ -9,7 +9,7 @@ priv const SHARING_PAUSED: str = "Sharing paused. Wait for sign-in to finish. Ne
 priv const CAPTURE_FAILED: str = "Desktop capture unavailable"
 
 pub fn use_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     try { run_desktop(site, args, ctx, realm)? } catch {
         Refused { message, .. } => nako_agent.tools.error(message),
@@ -20,7 +20,7 @@ pub fn use_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolC
 }
 
 priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
     fails { sql.Error, Refused, std.sys.IoError, std.os.Errno }
 {
     let action = nako_agent.tools.arg_text(args, "action")
@@ -33,7 +33,7 @@ priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.Tool
     if action == "list" { return list_for(site, ctx, realm)? }
     if name == "" { fail refuse("$action needs a desktop name") }
     if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
-    let found = provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, action != "info", realm)? }
+    let found = provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, action != "info")? }
     if action == "open" {
         let r = match found { .Some(f) => f.0.clone(), .None => provide { nako_sqlite.OpenAs(site.db, true) } { desktops_on(site)? } }
         let by = DesktopClaims { owner: match found { .Some(f) => f.1.owner.clone(), .None => ctx.session.clone() }, task, stack }

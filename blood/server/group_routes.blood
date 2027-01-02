@@ -137,7 +137,7 @@ priv fn overview_reply(ref: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, 
 }
 
 priv fn spawn_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let group = find_group(ref)?
     let body = read_body<GroupSpawn>(req, "Write a prompt first")?
@@ -181,7 +181,7 @@ pub fn plan_broadcast(ref: str, given: [u8], realm: std.sync.Shared<std.sync.Mut
 }
 
 priv fn broadcast_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
 {
     let plan = plan_broadcast(ref, req.body_bytes(), realm, site)?
     let out = plan.result.clone()
@@ -245,7 +245,7 @@ priv fn set_meta_reply(session: str, req: http.Request, realm: std.sync.Shared<s
 
 /// Answers a group route.
 pub fn answer_group(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let ref = path_param(req)
     match route {

@@ -97,7 +97,7 @@ priv fn asks_in(answer: PeerAnswer) -> Option<Vec<PeerAskRow>> {
 
 /// Makes the calls the database thread plans, until the server stops. It also starts web pushes, provider sign-ins, Dive calls, checks of Drive comments and pull requests, document syncs, the owner's own modules and passes over idle desktops, on spare threads
 /// that are taken only while one runs, and writes the logs of Dive calls.
-pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
+pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { Speech, Screens, Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
     let logs: Vec<(str, DiveLog)> = []
     let reap_at = std.sys.Clock.now() + REAP_NS
     let docs = DocTimer {}
@@ -120,8 +120,8 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
             if may_run_signins() { due.push(.SignIns) }
             for _ in 0..plan_own(site) { due.push(.Own) }
             carry_posts(calls, mut going)
-            while may_run_dive(realm) { due.push(.Dive) }
-            if may_run_live_voice(realm) { due.push(.LiveVoice) }
+            while may_run_dive() { due.push(.Dive) }
+            if may_run_live_voice() { due.push(.LiveVoice) }
             // These start all day, so finished ones are let go here.
             if checks.len() > 0 && comments_rest() { while (try checks.pop_linear()).ok() is .Some(w) { w.join_ok() } }
             if alerts.len() > 0 && pushes_rest() { while (try alerts.pop_linear()).ok() is .Some(w) { w.join_ok() } }
@@ -149,13 +149,13 @@ pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, si
                     .SignIns | .Own | .Dive | .LiveVoice | .Reaper => crew.push_linear(move started),
                 }
             }
-            write_dive_notes(realm, site.home, mut logs)
+            write_dive_notes(site.home, mut logs)
             ask_servers(shared)
         }
-        stop_dives(realm)
-        stop_live_voice(realm)
+        stop_dives()
+        stop_live_voice()
     }
-    write_dive_notes(realm, site.home, mut logs)
+    write_dive_notes(site.home, mut logs)
 }
 
 /// Work `keep_asks` starts beside itself.
@@ -165,13 +165,13 @@ priv enum Errand { SignIns, Own, Dive, LiveVoice, Pushes, Reviews, Comments, Hea
 priv const ERRANDS: [Errand; 11] = [.SignIns, .Own, .Dive, .LiveVoice, .Pushes, .Reviews, .Comments, .HearComments, .Documents, .ErpDocuments, .Reaper]
 
 priv fn run_errand(errand: Errand, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
-    needs { Chromes, SpareTasks, ModuleRuns, DriveAsks, DriveChannel, ReviewAsks, ReviewRuns, ReviewReach, PushQueue, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { Speech, Screens, Chromes, SpareTasks, ModuleRuns, DriveAsks, DriveChannel, ReviewAsks, ReviewRuns, ReviewReach, PushQueue, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     match errand {
         .SignIns => run_signins(realm),
         .Own => run_own(site),
-        .Dive => run_dive(realm, site),
-        .LiveVoice => run_live_voice(realm, site),
+        .Dive => run_dive(site),
+        .LiveVoice => run_live_voice(site),
         .Pushes => send_pushes(site),
         .Reviews => run_reviews(site),
         .Comments => run_comments(site, door),

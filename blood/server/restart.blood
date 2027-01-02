@@ -54,7 +54,7 @@ priv fn save_plan(site: Site, p: RestartPlan) needs { PortalStore } fails { sql.
 priv fn this_run() -> str needs { Restarts, std.sys.Random } { Restarts.run_name(new_id()) }
 
 /// Everything a restart would cut off. A teammate's private chat isn't named, and neither is a shared computer.
-priv fn restart_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<RestartRow> needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
+priv fn restart_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<RestartRow> needs { Screens, sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
     let out: Vec<RestartRow> = []
     for b in Gateway.busy() {
         let title = b.name.clone()
@@ -64,13 +64,13 @@ priv fn restart_work(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<Resta
         let tools: Vec<str> = realm.with_mutex { mut r => match r.hub.progress.lookup(b.session) { .Some(p) => [t.name.clone() for t in p.tools if t.state == "running"], .None => [] } }
         out.push(RestartRow { title, tool: if b.turn == "" { "" } else { std.text.join(tools, ", ") }, status: b.status.clone(), turn: some_text(.Some(b.turn.clone())) })
     }
-    for _ in 0..shared_computers(realm) { out.push(RestartRow { title: "A shared computer", tool: "", status: "Sharing" }) }
+    for _ in 0..shared_computers() { out.push(RestartRow { title: "A shared computer", tool: "", status: "Sharing" }) }
     out
 }
 
-priv fn shared_computers(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> u64 needs { std.sys.Clock } {
+priv fn shared_computers() -> u64 needs { Screens, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    realm.with_mutex { mut r => r.machines.shared(now) }
+    with_screens { mut r => r.machines.shared(now) }
 }
 
 /// The action asked for and its turn, or "" to only look.
@@ -86,7 +86,7 @@ priv fn read_action(req: http.Request) -> (str, str) fails { Refused } {
 
 /// Answers the owner's restart panel. It never starts the command itself, see `tick_restart`.
 pub fn answer_restart(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Restarts, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
+    needs { Screens, Restarts, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
     let (action, turn) = if route is .Restart { read_action(req)? } else { ("", "") }
     if site.restart.len() == 0 { fail refuse(NO_RESTART) }
@@ -127,25 +127,25 @@ pub fn advance_plan(plan: RestartPlan, instance: str, busy: bool, now: f64) -> O
 }
 
 /// Once a second on the main thread, where turns are started too, so none can begin between the last look and the command.
-pub fn tick_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { Restarts, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+pub fn tick_restart(site: Site) needs { Screens, Restarts, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
     if site.read_only || site.restart.len() == 0 { return }
     let now = std.sys.Clock.now()
-    if Restarts.take_due(now) && (try step_restart(realm, site)).is_err() { std.sys.Stdio.eprintln("restart: the plan couldn't be read or saved") }
+    if Restarts.take_due(now) && (try step_restart(site)).is_err() { std.sys.Stdio.eprintln("restart: the plan couldn't be read or saved") }
 }
 
-priv fn step_restart(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { Restarts, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error } {
+priv fn step_restart(site: Site) needs { Screens, Restarts, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error } {
     let plan = read_plan(site)?
     if plan.phase != "waiting" && plan.phase != "restarting" { return }
-    let next = advance_plan(plan, this_run(), Gateway.busy().len() > 0 || shared_computers(realm) > 0, nako_agent.db.now()) ?? return
+    let next = advance_plan(plan, this_run(), Gateway.busy().len() > 0 || shared_computers() > 0, nako_agent.db.now()) ?? return
     save_plan(site, next)?
     // Computers may share again once the restart is given up on.
-    if next.phase != "restarting" { realm.with_mutex { mut r => r.machines.unretire() }; return }
+    if next.phase != "restarting" { with_screens { mut r => r.machines.unretire() }; return }
     // A scheduled job starts on a thread of its own, so it may have begun while that was saved. A computer may have started sharing too.
     let now = std.sys.Clock.now()
-    if Gateway.busy().len() > 0 || !realm.with_mutex({ mut r => r.machines.retire(now) }) { save_plan(site, plan)?; return }
+    if Gateway.busy().len() > 0 || !with_screens({ mut r => r.machines.retire(now) }) { save_plan(site, plan)?; return }
     std.sys.Stdio.eprintln("restart: running the command in NAKO_BLOOD_RESTART")
     let why = try { run_restart(site.restart)?; "" } catch { BadCommand { why } => why, std.sys.IoError { kind, .. } => "can't run ${site.restart[0]}: ${kind.message()}" }
-    if why != "" { realm.with_mutex { mut r => r.machines.unretire() }; save_plan(site, RestartPlan { phase: "failed", error: .Some(why), ..next.clone() })? }
+    if why != "" { with_screens { mut r => r.machines.unretire() }; save_plan(site, RestartPlan { phase: "failed", error: .Some(why), ..next.clone() })? }
 }
 
 /// Starts the owner's own command, word for word and without a shell, in a session of its own, so it outlives this server.

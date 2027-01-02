@@ -139,7 +139,7 @@ pub fn chat_marker(platform: str, chat: str) -> str {
 }
 
 pub fn admit_desktops(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, site: Site)
-    needs { sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+    needs { Screens, sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let scope: Option<DesktopScope> = .None
     if route is .ChatDesktops {
@@ -156,7 +156,8 @@ pub fn admit_desktops(route: Route, req: http.Request, realm: std.sync.Shared<st
         for d in ticket.rows { if d.owner != "" && !ticket.live.contains(d.owner) { ticket.live.insert(d.owner.clone(), desktop_owner(d.owner)?) } }
     }
     if route is .ViewDesktop && ticket.dive && ticket.refusal == "" { note_dive_chat(mut ticket, path_param(req), realm)? }
-    realm.with_mutex { mut r => if ticket.dive { r.dives.reword(nako_agent.prompts.own_prompts(config)) }; r.desktops.insert(request, ticket.clone()) }
+    if ticket.dive { with_screens { mut r => r.dives.reword(nako_agent.prompts.own_prompts(config)) } }
+    realm.with_mutex { mut r => r.desktops.insert(request, ticket.clone()) }
 }
 
 /// Looks up the owner's chat with Dive on this desktop. One without an id of its own is known once it was listed or opened here.
@@ -659,10 +660,10 @@ priv fn remove_desktop(r: DesktopRoot, d: HostedDesktop) needs { Closing, std.sy
 
 /// Runs on a worker, since starting a desktop waits for its browser.
 pub fn answer_desktops(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { Chromes, Closing, tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+    needs { Screens, Chromes, Closing, tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let t = realm.with_mutex({ mut r => r.desktops.remove(request) }) ?? fail Refused { status: 500, message: "" }
-    if route is .VideoDesktop { return answer_video(t, path_param(req), req, request, realm, site)? }
+    if route is .VideoDesktop { return answer_video(t, path_param(req), req, request, site)? }
     if route is .ViewDesktop {
         let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
         let ask = read_view(raw) ?? fail refuse("Invalid desktop request")

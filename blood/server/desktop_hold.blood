@@ -101,7 +101,7 @@ priv fn share_again(r: DesktopRoot, d: HostedDesktop, generation: str) needs { C
 /// Runs `work` while the desktop is private, then shares it again, also when the turn was stopped. The caller has checked who asks.
 /// A Dive call there goes on afterwards, and `told` puts the result into words for it.
 pub fn with_private_desktop<R>(r: DesktopRoot, d: HostedDesktop, turn: str, label: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, told: |R| -> str, work: |mut PrivateHold| -> R) -> PrivateEnd<R>
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, nako_agent.tools.ToolState }
+    needs { Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     if d.instance == "" || !is_private_seat(d) || !private_host(r) { return PrivateEnd { result: .None, problem: NO_HOLD.clone() } }
     // Held to the end, so no tool of either server gets in, nor stops or starts the desktop.
@@ -109,19 +109,19 @@ pub fn with_private_desktop<R>(r: DesktopRoot, d: HostedDesktop, turn: str, labe
     defer SeatLock.release(move seat)
     let before = shared_generation(r, d) ?? ""
     if !may_sign_in(before, nako_agent.tools.ToolState.stopped(turn)) { return PrivateEnd { result: .None, problem: "Desktop is unavailable." } }
-    pause_viewers(realm, r, d)
+    pause_viewers(r, d)
     let result: Option<R> = .None
     let shared = false
     try {
         let h = take_private(r, d, before, turn)?
         let generation = h.generation.clone()
-        name_pause(realm, r, d, label)
+        name_pause(r, d, label)
         if h.is_good() { result = .Some(run_watched(realm, r, d, generation, turn, mut h, work)) }
         if end_private(move h) { share_again(r, d, generation)?; shared = true }
     } catch { _ => {} }
-    if shared { resume_viewers(realm, r, d) } else { end_paused(realm, r, d) }
+    if shared { resume_viewers(r, d) } else { end_paused(r, d) }
     let notice = match result { .Some(got) => told(got), .None => NAKO_DONE.clone() }
-    free_dives(realm, r, d, notice)
+    free_dives(r, d, notice)
     PrivateEnd { result: move result, problem: if shared { "" } else { HOLD_BROKEN.clone() } }
 }
 
@@ -148,8 +148,8 @@ pub fn DeskViewer.pause(mut v: DeskViewer, r: DesktopRoot, d: HostedDesktop) -> 
 
 /// Lets go of the mouse, keyboard and picture of every open viewer. They keep their tickets and send nothing. A Dive call there stops now,
 /// not at the next tick, so even a short hold stops it.
-priv fn pause_viewers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop) needs { std.sys.Net, std.sys.Random } {
-    realm.with_mutex { mut all =>
+priv fn pause_viewers(r: DesktopRoot, d: HostedDesktop) needs { Screens, std.sys.Net, std.sys.Random } {
+    with_screens { mut all =>
         for i in calls_on(all.dives, r, d) { all.dives.sessions[i].hold_for_sign_in() }
         for v in mut all.viewers {
             if !v.pause(r, d) { continue }
@@ -162,19 +162,19 @@ priv fn pause_viewers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopR
 }
 
 /// Tells paused viewers why, once the desktop really is private.
-priv fn name_pause(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop, label: str) {
-    realm.with_mutex { mut all =>
+priv fn name_pause(r: DesktopRoot, d: HostedDesktop, label: str) needs { Screens } {
+    with_screens { mut all =>
         for v in mut all.viewers { if v.paused && v.shows(r, d) { v.signing = label.clone() } }
         for i in calls_on(all.dives, r, d) { all.dives.sessions[i].sign_in_began() }
     }
 }
 
 /// Lets the calls there go on, where their viewer got the desktop back.
-priv fn free_dives(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop, notice: str) {
-    realm.with_mutex { mut all => all.return_calls(r, d, notice) }
+priv fn free_dives(r: DesktopRoot, d: HostedDesktop, notice: str) needs { Screens } {
+    with_screens { mut all => all.return_calls(r, d, notice) }
 }
 
-pub fn Realm.return_calls(mut all: Realm, r: DesktopRoot, d: HostedDesktop, notice: str) {
+pub fn ScreenRoom.return_calls(mut all: ScreenRoom, r: DesktopRoot, d: HostedDesktop, notice: str) {
     for i in calls_on(all.dives, r, d) {
         let lease = all.dives.sessions[i].lease.id.clone()
         let back = all.viewers.any({ v => v.dive == lease && v.is_open() && !v.paused })
@@ -183,16 +183,16 @@ pub fn Realm.return_calls(mut all: Realm, r: DesktopRoot, d: HostedDesktop, noti
 }
 
 /// The next tick ends them.
-priv fn end_paused(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop) {
-    realm.with_mutex { mut all => for v in mut all.viewers { if v.paused && v.shows(r, d) { v.until = 0 } } }
+priv fn end_paused(r: DesktopRoot, d: HostedDesktop) needs { Screens } {
+    with_screens { mut all => for v in mut all.viewers { if v.paused && v.shows(r, d) { v.until = 0 } } }
 }
 
 /// Gives each paused viewer the desktop back. One that can't get it ends.
-priv fn resume_viewers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
-    let generation = shared_generation(r, d) ?? { end_paused(realm, r, d); return }
-    for ticket in realm.with_mutex({ mut all => [v.ticket.clone() for v in all.viewers if v.paused && v.shows(r, d)] }) {
+priv fn resume_viewers(r: DesktopRoot, d: HostedDesktop) needs { Screens, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let generation = shared_generation(r, d) ?? { end_paused(r, d); return }
+    for ticket in with_screens({ mut all => [v.ticket.clone() for v in all.viewers if v.paused && v.shows(r, d)] }) {
         let control: Option<DeskWire> = (try acquire_desk(d.viewer_port)).ok()
-        let used = realm.with_mutex { mut all =>
+        let used = with_screens { mut all =>
             for v in mut all.viewers {
                 if v.ticket != ticket || !v.is_open() { continue }
                 let .Some(wire) = control else { v.until = 0; return false }

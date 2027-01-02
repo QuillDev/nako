@@ -201,7 +201,7 @@ priv fn ask_desk(line: std.sync.Channel<PeerWork>, from: PeerFrom, ask: PeerAsk)
 }
 
 /// Answers the workers, on the database thread. Never blocks.
-pub fn tick_peers(line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+pub fn tick_peers(line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { Screens, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
     while line.try_recv() is .Ok(w) {
         let PeerWork { from, ask, back } = move w
         let step = try { step_for(from, ask, realm, site, token)? } catch {
@@ -220,7 +220,7 @@ pub fn held_by(session: str, site: Site) -> Option<str> needs { sql.Db, Gateway,
     nako_agent.db.claim_holder(row, site.server)?
 }
 
-priv fn step_for(from: PeerFrom, ask: PeerAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> PeerStep needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+priv fn step_for(from: PeerFrom, ask: PeerAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> PeerStep needs { Screens, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
     let by = caller_by(from.proof, token)? ?? fail Refused { status: 401, message: "sign in" }
     check_member(from.route, by)?
     if by.account.role == "owner" && ask is .Start { form } {
@@ -233,7 +233,7 @@ priv fn step_for(from: PeerFrom, ask: PeerAsk, realm: std.sync.Shared<std.sync.M
 }
 
 /// A member's ask, only ever about a chat of their own.
-priv fn member_step(route: Route, ask: PeerAsk, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+priv fn member_step(route: Route, ask: PeerAsk, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { Screens, sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
     let missing = Refused { status: 404, message: "" }
     match ask {
         .Open { form } => { let (session, how) = create_member_chat(realm, form, account, site)?; .Opened { session, how } }
@@ -283,7 +283,7 @@ priv fn delete_step(live: nako_agent.db.Session, realm: std.sync.Shared<std.sync
 }
 
 /// The owner's ask.
-priv fn peer_step(ask: PeerAsk, direct: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused } {
+priv fn peer_step(ask: PeerAsk, direct: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { Screens, sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused } {
     match ask {
         .Answer { id, result } => {
             let held = realm.with_mutex({ mut r => r.hub.requests.lookup(id) }) ?? fail refuse("That request is no longer open")

@@ -9,7 +9,7 @@ pub struct DiveOver { pub lease: str, pub why: str, pub framed_at: u64, pub poll
 pub fn MachineViewer.free(mut v: MachineViewer) { v.lease = ""; v.mode = ""; v.for_dive = [] }
 
 /// Ends the calls whose viewer is gone.
-pub fn tie_dives(mut r: Realm, now: u64) needs { std.sys.Random } {
+pub fn tie_dives(mut r: ScreenRoom, now: u64) needs { std.sys.Random } {
     for o in std.mem.replace(mut r.machines.dives_over, []) {
         let n: Vec<std.json.Value> = [std.json.Value.from_u64(ms_since(at, now)) for at in [o.framed_at, o.polled_at, o.asked_at]]
         r.dives.stop_for(o.lease, js_object([("reason", js_text(o.why)), ("sinceVideoMs", n[0].clone()), ("sinceCheckInMs", n[1].clone()), ("sinceUpdateMs", n[2].clone()), ("waitingForInput", std.json.Value.from_u64(o.waiting))]))
@@ -19,7 +19,7 @@ pub fn tie_dives(mut r: Realm, now: u64) needs { std.sys.Random } {
 }
 
 /// Gives the call the newest picture and the computer its next input. `hand` is the input it hasn't confirmed, and when that was sent.
-pub fn pass_screen(mut r: Realm, lease: str, mut hand: Option<(u32, u64)>, now: u64) needs { std.sys.Net } {
+pub fn pass_screen(mut r: ScreenRoom, lease: str, mut hand: Option<(u32, u64)>, now: u64) needs { std.sys.Net } {
     let i = r.dives.at(lease) ?? return
     let machine = r.dives.sessions[i].lease.machine.clone()
     r.machines.hear_view(machine, now)
@@ -43,30 +43,30 @@ pub fn pass_screen(mut r: Realm, lease: str, mut hand: Option<(u32, u64)>, now: 
 }
 
 /// After a call ended by itself: the computer lets go of what it held, and only then may its viewer do anything else.
-pub fn release_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) needs { Closing, std.sys.Net, std.sys.Clock, std.sys.Random } {
+pub fn release_dive(lease: str) needs { Screens, Closing, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let now = std.sys.Clock.now()
-    if realm.with_mutex({ mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].lease.desk.is_some(), .None => false } }) { realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.hear_one(i, now) } }; return }
-    let held: Option<(str, str)> = realm.with_mutex { mut r =>
+    if with_screens({ mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].lease.desk.is_some(), .None => false } }) { with_screens { mut r => if r.dives.at(lease) is .Some(i) { r.dives.hear_one(i, now) } }; return }
+    let held: Option<(str, str)> = with_screens { mut r =>
         if r.dives.at(lease) is .Some(i) { r.dives.hear_one(i, now) }
         for v in r.machines.viewers { if v.lease == lease { return .Some((v.machine.clone(), v.ticket.clone())) } }
         .None
     }
     if held is .Some((machine, ticket)) && !Closing.has_begun() {
-        let done = try { send_input(machine, ticket, "", realm)? } catch { _ => false }
-        realm.with_mutex { mut r =>
+        let done = try { send_input(machine, ticket, "")? } catch { _ => false }
+        with_screens { mut r =>
             let v = r.machines.viewers.find_index({ v => v.lease == lease }) ?? return
             if !done { r.machines.close_view(machine, 1011, NOT_LET_GO); return }
             if r.dives.at(lease) is .Some(i) { r.machines.viewers[v].status = .Some(r.dives.sessions[i].status(now)) }
             r.machines.viewers[v].free()
         }
     }
-    realm.with_mutex { mut r => r.dives.stop(lease, "Dive ended") }
+    with_screens { mut r => r.dives.stop(lease, "Dive ended") }
 }
 
 /// Waits while `release_dive` is at work on this viewer.
-priv fn await_dive_release(ticket: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Closing, std.sys.Clock } fails { Refused } {
+priv fn await_dive_release(ticket: str) needs { Screens, Closing, std.sys.Clock } fails { Refused } {
     let until = std.sys.Clock.now() + ANSWER_NS + 2_000_000_000
-    while realm.with_mutex({ mut r =>
+    while with_screens({ mut r =>
         let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return false
         if !r.machines.viewers[i].is_diving() { return false }
         let at = r.dives.at(r.machines.viewers[i].lease) ?? return false
@@ -78,15 +78,15 @@ priv fn await_dive_release(ticket: str, realm: std.sync.Shared<std.sync.Mutex<Re
 }
 
 /// Starts Dive on a viewer's computer or tells it something more.
-priv fn tell_dive_session(t: MachineTicket, id: str, ticket: str, kind: str, text: Option<str>, pcm: Option<str>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused } {
-    let running = realm.with_mutex { mut r => r.machines.viewers.any({ v => v.ticket == ticket && v.lease != "" }) }
+priv fn tell_dive_session(t: MachineTicket, id: str, ticket: str, kind: str, text: Option<str>, pcm: Option<str>) needs { Screens, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let running = with_screens { mut r => r.machines.viewers.any({ v => v.ticket == ticket && v.lease != "" }) }
     // The computer has to drop what the owner was doing first.
-    if !running && !send_input(id, ticket, "", realm)? { fail disconnected() }
+    if !running && !send_input(id, ticket, "")? { fail disconnected() }
     let fresh = new_uuid() ?? fail Refused { status: 500, message: "" }
     let started_at = nako_gateway.iso_time(std.sys.Clock.wall().ns / 1_000_000).replace("+00:00", "Z")
     let now = std.sys.Clock.now()
     // 0 when it is gone, 1 while the call goes on, 2 when it couldn't start.
-    let came: u64 = realm.with_mutex { mut r =>
+    let came: u64 = with_screens { mut r =>
         let i = r.machines.viewers.find_index({ v => v.ticket == ticket && v.peer.len() > 0 }) ?? return 0
         let (w, h) = r.machines.viewers[i].screen ?? return 0
         // It ended meanwhile, and its viewer is about to be let go.
@@ -106,5 +106,5 @@ priv fn tell_dive_session(t: MachineTicket, id: str, ticket: str, kind: str, tex
         2
     }
     if came == 0 { fail disconnected() }
-    if came == 2 && !send_input(id, ticket, "", realm)? { realm.with_mutex { mut r => r.machines.close_view(id, 1011, NOT_LET_GO) }; fail disconnected() }
+    if came == 2 && !send_input(id, ticket, "")? { with_screens { mut r => r.machines.close_view(id, 1011, NOT_LET_GO) }; fail disconnected() }
 }

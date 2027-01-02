@@ -110,18 +110,18 @@ priv fn read_whole<T: std.Json>(req: http.Request) -> T fails { Refused } {
 }
 
 /// Everyone reaches only their own computers. Another account's reads as missing.
-pub fn answer_machines(route: Route, req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Closing, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+pub fn answer_machines(route: Route, req: http.Request, by: Caller, site: Site) -> http.Response
+    needs { Screens, Closing, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     let account = by.account.account_id.clone()
     match route {
         .PairMachine => return pair_computer(req, by, site)?,
-        .PollMachine => return poll_computer(req, by, realm, site)?,
-        .ReportMachine => return report_machine(req, by, realm, site)?,
+        .PollMachine => return poll_computer(req, by, site)?,
+        .ReportMachine => return report_machine(req, by, site)?,
         .Machines => {
             let out: Vec<LocalMachine> = []
             for m in PortalStore.machines(account)? {
-                let p = present(realm, account, m.id)?
+                let p = present(account, m.id)?
                 let grant: Option<Grant> = match p { .Some(here) => here.grant.clone(), .None => .None }
                 let state = if grant.is_some() { "available" } else if p.is_some() { "online" } else { "offline" }
                 out.push(LocalMachine { id: m.id.clone(), name: m.name.clone(), platform: m.platform.clone(), state, terminal: match grant { .Some(g) => g.terminal, .None => false } })
@@ -132,7 +132,7 @@ pub fn answer_machines(route: Route, req: http.Request, by: Caller, realm: std.s
     }
     let id = path_param(req)
     if route is .ForgetMachine { if !PortalStore.forget_machine(account, id)? { fail no_machine() } } else if !PortalStore.has_machine(account, id, .None)? { fail no_machine() }
-    realm.with_mutex { mut r =>
+    with_screens { mut r =>
         r.machines.close_view(id, 1000, if route is .ForgetMachine { "The computer was removed" } else { "Sharing was turned off" })
         r.machines.end_share(id)
         if route is .ForgetMachine { let _ = r.machines.live.remove(id) }
@@ -141,9 +141,9 @@ pub fn answer_machines(route: Route, req: http.Request, by: Caller, realm: std.s
 }
 
 /// The computer, while it is heard from and the sign-in it uses stands.
-priv fn present(realm: std.sync.Shared<std.sync.Mutex<Realm>>, account: str, id: str) -> Option<Presence> needs { PortalStore, std.sys.Clock } fails { sql.Error } {
+priv fn present(account: str, id: str) -> Option<Presence> needs { Screens, PortalStore, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.now()
-    let p = realm.with_mutex({ mut r => r.machines.live.lookup(id) }) ?? return .None
+    let p = with_screens({ mut r => r.machines.live.lookup(id) }) ?? return .None
     if p.account == account && p.until > now && PortalStore.login_active(account, p.login, nako_agent.db.now())? { .Some(p) } else { .None }
 }
 
@@ -260,8 +260,8 @@ priv fn MachineDesk.exchange(mut d: MachineDesk, id: str, result: Option<ActionR
     job
 }
 
-priv fn poll_computer(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Closing, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+priv fn poll_computer(req: http.Request, by: Caller, site: Site) -> http.Response
+    needs { Screens, Closing, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
 {
     need_app(req, site)?
     need_login(by)?
@@ -281,7 +281,7 @@ priv fn poll_computer(req: http.Request, by: Caller, realm: std.sync.Shared<std.
     let challenge = ask.challenge.clone() ?? ""
     let offered = ask.grant.clone() ?? ""
     let over = Closing.has_begun()
-    let (sharing, due) = realm.with_mutex { mut r =>
+    let (sharing, due) = with_screens { mut r =>
         // A result only counts from the computer being watched.
         let has_result = ask.result.is_some() && r.machines.viewers.any({ v => v.machine == id && v.publisher == by.login && v.grant == offered })
         if !has_result { ask.result = .None }
@@ -290,7 +290,7 @@ priv fn poll_computer(req: http.Request, by: Caller, realm: std.sync.Shared<std.
     }
     // Asked again for every action, right before it leaves and when its result comes in.
     let allowed = due == "" || Gateway.may_drive(due)
-    let reply = realm.with_mutex { mut r =>
+    let reply = with_screens { mut r =>
         if sharing && !allowed { r.machines.end_share(id); sharing = false }
         let job = if sharing && due != "" { r.machines.exchange(id, ask.result) } else { Option<std.json.Value>.None }
         let viewer = r.machines.polled(id, by.login, if sharing { ask.grant.clone() } else { .None }, now)

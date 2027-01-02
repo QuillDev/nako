@@ -111,9 +111,9 @@ pub fn keep_member_form(route: Route, req: http.Request, request: u64, realm: st
 }
 
 /// Sends a member's message to the thread that continues their chat, and tells their windows.
-pub fn send_member(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.db.Session, text: str, files: Vec<Upload>, id: Option<str>) -> Delivery needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
+pub fn send_member(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.db.Session, text: str, files: Vec<Upload>, id: Option<str>) -> Delivery needs { Screens, sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
     if nako_gateway.is_google_chat(row.chat_id ?? "") && text != "/stop" && !(nako_gateway.google_chat_open(row) ?? false) { fail refuse(GOOGLE_READ_ONLY) }
-    let desktop = desktop_seat(realm, row.id, row.chat_id ?? "", text, files.len() > 0, true)?
+    let desktop = desktop_seat(row.id, row.chat_id ?? "", text, files.len() > 0, true)?
     let ack = Gateway.inbound(Inbound { session: row.id.clone(), chat: row.chat_id.clone() ?? "", text: text.clone(), files: files.clone(), id: id.clone(), sender: nako_agent.db.Sender { kind: "user", id: .Some("member") }, desktop })?
     // Their work scope may have moved the chat to a new thread.
     let at: str = match nako_agent.db.live_session(row.id)? { .Some(live) => live.id.clone(), .None => row.id.clone() }
@@ -132,7 +132,7 @@ pub fn send_member(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agen
 }
 
 pub fn create_member_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, form: MessageForm, account: str, site: Site) -> (str, Delivery)
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let model = initial_model(form.model)?
     if !Gateway.online() { fail offline() }
@@ -148,7 +148,7 @@ pub fn create_member_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, form: M
 }
 
 pub fn answer_member(route: Route, req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     if route is .Create {
         let (session, sent) = create_member_chat(realm, member_form(req, account, "")?, account, site)?

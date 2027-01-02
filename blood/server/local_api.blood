@@ -97,7 +97,7 @@ priv fn work_folder(given: str, user_home: str) -> str needs { std.sys.Fs } fail
 }
 
 priv fn local_create(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let wrong = "Invalid request body"
     let body = read_body<LocalSpawn>(req, wrong)?
@@ -292,7 +292,7 @@ priv struct LocalMember { account_id: str, name: str, role: str }
 
 /// Answers the private API's own routes. The caller has shown the main port's token.
 pub fn answer_local(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Alarms, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Screens, Alarms, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     match route {
         .LocalPresets => json_reply(saved_picks("presets", "default")?),

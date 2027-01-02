@@ -191,6 +191,10 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Nati
         defer std.sync.Shared.release_mutex(move desk)
         let realm = std.sync.Shared.new_mutex(Realm.new())
         defer std.sync.Shared.release_mutex(move realm)
+        let screens = std.sync.Shared.new_mutex(ScreenRoom.new())
+        defer std.sync.Shared.release_mutex(move screens)
+        let speech = std.sync.Shared.new_mutex(SpeechRoom.new())
+        defer std.sync.Shared.release_mutex(move speech)
         let build = own_build()
         realm.with_mutex { mut r => r.hub.build = .Some(build.clone()); r.handover.lease = lease; r.handover.hears = lease >= 0; r.handover.on = setup.background && setup.site.server != "" }
         let hub = std.sync.Shared.new_mutex(nako_agent.mcp.Hub.new(setup.background && !waits, setup.site.reach.secure, setup.site.web_origin()))
@@ -225,7 +229,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.Native, nako_rs256.Nati
                     write_setup_link(setup.site, std.path.parent(setup.portal_db) ?? ".")?
                 }
                 if sample_cpu() is .Some(first) { realm.with_mutex { mut r => r.cpu.push(first.clone()) } }
-                provide { nako_sqlite.OpenAs(setup.db, read_only), http.SseHub.None, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()), Pieces, nako_agent.tools.CodeWorkers.Memory, nako_agent.tools.Servers.Mcp(hub, launches, setup.site.home.clone()), nako_agent.tools.HostTools.Gateway(host_calls, setup.db, setup.site.doc_store, setup.site.reach, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }), nako_agent.model.ClaudePool.Memory, nako_agent.model.AgyDesk.Memory(agy, agy_address) } {
+                provide { nako_sqlite.OpenAs(setup.db, read_only), http.SseHub.None, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()), Pieces, Screens.Of(screens), Speech.Of(speech), nako_agent.tools.CodeWorkers.Memory, nako_agent.tools.Servers.Mcp(hub, launches, setup.site.home.clone()), nako_agent.tools.HostTools.Gateway(host_calls, setup.db, setup.site.doc_store, setup.site.reach, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }), nako_agent.model.ClaudePool.Memory, nako_agent.model.AgyDesk.Memory(agy, agy_address) } {
                     if setup.site.server != "" { nako_agent.model.ClaudePool.share_logins() }
                     if waits { nako_agent.tools.ToolState.stop(nako_agent.turn.EASING); nako_agent.tools.ToolState.stop(nako_agent.turn.HANDED_OVER); nako_gateway.drain_cron(host.news) }
                     if read_only { let parts = nako_agent.db.missing_schema()?; if parts.len() > 0 { fail OldSchema { file: setup.db, parts } } } else { nako_agent.db.migrate()? }
@@ -306,7 +310,7 @@ priv fn plan_crews(background: bool, chats: nako_gateway.ConnectorKeys, jobs: bo
 
 /// Runs Slack and Discord beside the server. They start in their own function because Blood 0.0.20 refuses to build this many tasks in one.
 priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
-    needs { Chromes, Vault, SpareTasks, ModuleRuns, ModuleSaves, DriveAsks, DriveChannel, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, ReviewReach, Alarms, DriveWatches, ModelRefreshes, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, Environments, VoiceTickets, CustomProviders, ProviderPages, Restarts, Releases, Closing, std.os.Libc, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { Speech, Screens, Chromes, Vault, SpareTasks, ModuleRuns, ModuleSaves, DriveAsks, DriveChannel, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, ReviewReach, Alarms, DriveWatches, ModelRefreshes, WorkAccounts, SignInTries, Usages, Locations, ChannelNames, Environments, VoiceTickets, CustomProviders, ProviderPages, Restarts, Releases, Closing, std.os.Libc, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
     let slack_news = slack.news
@@ -380,18 +384,18 @@ priv fn help_models(agy_calls: std.os.Fd)
 /// The three speech tasks, and the one that loads Nakopass into desktops, and the one that starts provider sign-ins, Dive calls and passes over idle desktops and on a shared home asks other servers for approvals, and the private API if it has a port. All end once the realm is closing.
 /// In their own function for the same reason as `serve_all`.
 priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
-    needs { Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, ReviewRuns, DriveChannel, PeerLooks, PushQueue, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { Screens, Speech, Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, ReviewRuns, DriveChannel, PeerLooks, PushQueue, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     scope {
-        let hearing = fork { keep_hex(realm, setup.site.hex) }
-        let cleaning = fork { keep_cleaner(realm, setup.site.hex) }
+        let hearing = fork { keep_hex(setup.site.hex) }
+        let cleaning = fork { keep_cleaner(setup.site.hex) }
         let sending = fork { keep_spoken(realm, line, setup.site) }
         let asking = fork { keep_asks(realm, setup.site.server != "" && !setup.site.read_only, setup.site, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }, calls, hub) }
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
         if setup.local.is_some() { crew.push_linear(fork { keep_local(realm, setup.local, setup.held, setup.port, setup.token, setup.private_listener) }) }
         if loads_nakopass(setup.site) { crew.push_linear(fork { keep_desktops(realm, setup.site) }) }
-        prepare_speech(realm, setup.site.hex)
+        prepare_speech(setup.site.hex)
         hearing.join_ok()
         cleaning.join_ok()
         sending.join_ok()
@@ -401,7 +405,7 @@ priv fn keep_voice(realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.
 
 /// The turns' workers, the model helpers, the speech tasks and the one that writes answers to help requests. In their own function for the same reason as `serve_all`.
 priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, setup: Setup, workers: u64, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, calls: std.sync.Channel<nako_gateway.HostCall>, line: std.sync.Channel<PeerWork>)
-    needs { Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, ReviewRuns, DriveChannel, PeerLooks, PushQueue, ReviewReach, SignInTries, Closing, nako_sqlite.C, std.os.Libc, tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { Screens, Speech, Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, ReviewRuns, DriveChannel, PeerLooks, PushQueue, ReviewReach, SignInTries, Closing, nako_sqlite.C, std.os.Libc, tls.Tls, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
 {
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -415,7 +419,7 @@ priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<
 
 /// Starts every task, then serves until a stop signal.
 priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
-    needs { Chromes, Vault, SpareTasks, ModuleRuns, ReviewAsks, DriveAsks, ModuleSaves, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, Alarms, DriveWatches, ModelRefreshes, WorkAccounts, Usages, Locations, ChannelNames, SignInTries, CustomProviders, VoiceTickets, ProviderPages, Restarts, Closing, std.os.Libc, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+    needs { Speech, Screens, Chromes, Vault, SpareTasks, ModuleRuns, ReviewAsks, DriveAsks, ModuleSaves, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, Alarms, DriveWatches, ModelRefreshes, WorkAccounts, Usages, Locations, ChannelNames, SignInTries, CustomProviders, VoiceTickets, ProviderPages, Restarts, Closing, std.os.Libc, nako_tls.Native, nako_rs256.Native, tls.Tls, http.Tls, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
     let host_calls = host.calls

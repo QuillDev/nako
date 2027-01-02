@@ -1,0 +1,48 @@
+namespace nako_agent.model
+
+priv fn grok_talk() -> GrokTalk { GrokTalk { native: NativeTalk { session: NativeSession { id: "s", source: "", cwd: "/w", file: "" } } } }
+
+priv fn grok_heard(mut talk: GrokTalk, session: str, update: str) -> Vec<StreamEvent> { hear_grok(mut talk, json("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"$session\",\"update\":$update}}")) }
+
+test "a tool Grok ran for Nako is saved under Nako's own name, with what it answered" {
+    let talk = grok_talk()
+    let began = grok_heard(mut talk, "s", r#"{"sessionUpdate":"tool_call","toolCallId":"c","title":"use_tool","rawInput":{"tool_name":"nako__search_context","tool_input":{"query":"door"}}}"#)
+    assert began.len() == 1 && began[0] is .ToolStart { call } && call.name == "search_context" && nako_agent.tools.arg_text(call.arguments, "query") == "door"
+    let ended = grok_heard(mut talk, "s", r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","rawOutput":{"type":"MCP","output":{"OkayOutput":"the blue door"}}}"#)
+    assert ended.len() == 1 && ended[0] is .ToolEnd { call, content, failed } && call.id == "c" && content == "the blue door" && !failed
+}
+
+test "a command that ends badly shows its exit code" {
+    let talk = grok_talk()
+    let _ = grok_heard(mut talk, "s", r#"{"sessionUpdate":"tool_call","toolCallId":"c","title":"run_terminal_command","rawInput":{"command":"ls /x"}}"#)
+    let running = grok_heard(mut talk, "s", r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"in_progress","rawOutput":{"type":"Bash","exit_code":0}}"#)
+    assert running.len() == 0
+    let ended = grok_heard(mut talk, "s", r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","content":[{"type":"content","content":{"type":"text","text":"no such file"}}],"rawOutput":{"type":"Bash","output":[110],"exit_code":2}}"#)
+    assert ended.len() == 1 && ended[0] is .ToolEnd { content, .. } && content == "no such file\n[exit code 2]"
+}
+
+test "what Grok's helpers say stays out of the reply" {
+    let talk = grok_talk()
+    assert grok_heard(mut talk, "helper", r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"mine"}}"#).len() == 0
+    let own = grok_heard(mut talk, "s", r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}"#)
+    assert own.len() == 1 && own[0] is .Text { text } && text == "hi"
+}
+
+priv fn first_sent(text: str) -> str { nako_agent.tools.arg_text(grok_input([native_said("user", text)])[0], "text") }
+
+test "a message that starts with a slash isn't run as one of Grok's commands, except /compact" {
+    assert !first_sent("/feedback this is broken").starts_with("/")
+    assert first_sent("/compact") == "/compact"
+    assert first_sent("hello") == "hello"
+}
+
+test "a refused Grok login and a used up plan are told apart" {
+    let refused = grok_failed(json(r#"{"code":-32603,"message":"no model at https://x can start: its /models list answered 401 Unauthorized"}"#))
+    assert refused.kind == .Http && refused.status == 401
+    assert grok_failed(json(r#"{"code":-32003,"message":"limit reached"}"#)).status == 429
+}
+
+test "Grok runs in its own program until that is turned off, and the others only once it is turned on" {
+    assert runs_native("grok", .None) && runs_native("grok", .Some("1")) && !runs_native("grok", .Some(""))
+    assert !runs_native("openai-codex", .None) && runs_native("openai-codex", .Some("1")) && !runs_native("gemini", .Some("1"))
+}

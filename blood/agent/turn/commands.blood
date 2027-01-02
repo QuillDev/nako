@@ -17,13 +17,13 @@ pub fn command_name(body: str) -> str {
     if first == "/status" || first == "/compact" || first == "/model" || first == "/native" { first } else { "" }
 }
 
-/// Whether this thread opted in to its provider's own session, tools and compaction.
-pub fn native_on(session: str) -> bool needs { sql.Db } fails { sql.Error } { nako_agent.db.get_kv("session_native:$session")? == .Some("1") }
+/// Whether this thread uses its provider's own session, tools and compaction.
+pub fn native_on(session: str, provider: str) -> bool needs { sql.Db } fails { sql.Error } { nako_agent.model.runs_native(provider, nako_agent.db.get_kv("session_native:$session")?) }
 
 /// What `/native` leaves the thread on, its answer, and whether it was refused.
 priv fn native_choice(asked: str, now: bool) -> (bool, str, bool) {
     match std.text.lower(asked) {
-        "on" => (true, "native mode is on for this thread. it's experimental and works with claude, chatgpt and antigravity. use /native off to go back.", false),
+        "on" => (true, "native mode is on for this thread. it's experimental and works with claude, chatgpt, grok and antigravity. use /native off to go back.", false),
         "off" => (false, "native mode is off for this thread.", false),
         "" => (now, "native mode is ${if now { "on" } else { "off" }} for this thread. use /native on or /native off.", false),
         _ => (now, "use /native on or /native off.", true),
@@ -42,20 +42,21 @@ pub fn read_command(reach: nako_agent.model.Reach, config: std.json.Value, row: 
             let (text, failed) = nako_agent.model.model_command(reach, config, row, std.text.join(words.slice(1, words.len()), " "))?
             return .Some(.Say { text, failed })
         }
+        let pick = nako_agent.model.chat_choice(row)
+        let routes = nako_agent.model.turn_routes(reach, config, pick)?
+        let native = routes.len() > 0 && native_on(row.id, routes[0].provider)?
         if name == "/native" {
             if row.source != "portal" || !nako_agent.db.is_owners(row.account_id) || (row.user_id ?? "") == "member" { return .Some(.Say { text: "native mode only works in your own portal chats.", failed: true }) }
             let words = nako_agent.text.words(body)
-            let (on, text, failed) = native_choice(if words.len() > 1 { words[1].clone() } else { "" }, native_on(row.id)?)
-            nako_agent.db.set_kv("session_native:${row.id}", if on { "1" } else { "" })?
+            let (on, text, failed) = native_choice(if words.len() > 1 { words[1].clone() } else { "" }, native)
+            if words.len() > 1 && !failed { nako_agent.db.set_kv("session_native:${row.id}", if on { "1" } else { "" })? }
             return .Some(.Say { text, failed })
         }
-        let pick = nako_agent.model.chat_choice(row)
-        let routes = nako_agent.model.turn_routes(reach, config, pick)?
         if name == "/status" {
             let model = if routes.len() > 0 { "${routes[0].model} via ${routes[0].provider}" } else { "none configured" }
             return .Some(.Status { model, messages: nako_agent.db.get_messages(row.id, true)?.len() })
         }
-        if routes.len() > 0 && (routes[0].claude.is_some() || routes[0].provider == "openai-codex" || routes[0].agy.is_some()) && native_on(row.id)? { return .None }
+        if native { return .None }
         if routes.len() == 0 { return .Some(.Say { text: "no model configured to summarize history.", failed: true }) }
         let window = nako_agent.model.model_options(reach, config, routes[0].provider, routes[0].model)?.context_window
         .Some(.Compact { routes, window })

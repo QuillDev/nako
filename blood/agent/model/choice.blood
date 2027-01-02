@@ -60,6 +60,12 @@ pub struct SessionModel {
     pub native: bool,
 }
 
+/// Whether a chat runs in its provider's own program, from what `/native` saved for it. Grok does unless it was turned off. The others opt in.
+pub fn runs_native(provider: str, saved: Option<str>) -> bool {
+    if provider == "grok" { return saved is .None || saved == .Some("1") }
+    (provider == "claude-subscription" || provider == "openai-codex" || provider == "antigravity") && saved == .Some("1")
+}
+
 priv fn owner_chat(session: str) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, NoChoice } {
     let row = nako_agent.db.live_session(session)? ?? fail NoChoice { why: "No chat with that id" }
     if !nako_agent.db.is_owners(row.account_id) || (row.user_id ?? "") == "member" { fail NoChoice { why: "No chat with that id" } }
@@ -81,7 +87,7 @@ pub fn session_model(reach: Reach, config: std.json.Value, session: str) -> Sess
         preset: unless_blank(preset_id(row.id, chosen)?), overridden: chosen || saved != "",
         speed: first_filled(nako_agent.db.get_kv("session_speed:${row.id}")? ?? "", default_speed(config)),
         efforts: o.efforts.clone(), speeds: o.speeds.clone(), context_window: o.context_window,
-        native: (provider == "claude-subscription" || provider == "openai-codex" || provider == "antigravity") && nako_agent.db.get_kv("session_native:${row.id}")? == .Some("1"), provider, model,
+        native: runs_native(provider, nako_agent.db.get_kv("session_native:${row.id}")?), provider, model,
     }
 }
 

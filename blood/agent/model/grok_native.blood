@@ -1,0 +1,237 @@
+/// Grok through Grok Build, the agent xAI makes for it, with its own session, tools and compaction. Like codex_native.blood,
+/// Nako still saves every message and starts a new session from those when the old one can't go on.
+namespace nako_agent.model
+
+/// `key` is where the chat's session is saved.
+priv struct GrokTalk { native: NativeTalk, key: str = "", next: i64 = 1 }
+
+priv fn grok_call(u: std.json.Value) -> nako_agent.db.ToolCall {
+    let name = field(u, "title")
+    let args = at(u, "rawInput")
+    // Grok reaches Nako's tools through one of its own.
+    if name == "use_tool" {
+        name = field(args, "tool_name")
+        if name.starts_with("nako__") { name = name[6..].clone() }
+        args = at(args, "tool_input")
+    }
+    nako_agent.db.ToolCall { id: field(u, "toolCallId"), name, arguments: if args.is_object() { args } else { obj([]) } }
+}
+
+priv fn grok_result(u: std.json.Value) -> str {
+    let out = at(u, "rawOutput")
+    let shown: Vec<str> = []
+    let content = at(u, "content")
+    for i in 0..content.len() {
+        let part = at(content.at(i) ?? std.json.Value.Null, "content")
+        if !part.is_null() { shown.push(if field(part, "type") == "text" { field(part, "text") } else { "[${field(part, "type")}]" }) }
+    }
+    let text = first_of([field(at(out, "EditsApplied"), "tool_output_for_prompt"), std.text.join(shown, "\n"), field(out, "content"), field(at(out, "output"), "OkayOutput")])
+    if text == "" && at(out, "output").is_object() { text = at(out, "output").encode() }
+    let code = count(out, "exit_code")
+    if code == 0 { text } else { "$text\n[exit code $code]" }
+}
+
+/// Grok's reason for refusing, as the errors the turn already knows.
+priv fn grok_failed(error: std.json.Value) -> ModelError {
+    let why = field(error, "message")
+    if count(error, "code") == -32003 { return http_error("grok", 429, why, .None) }
+    for status in [401i64, 402, 403, 429, 500, 502, 503] { if why.contains(" $status ") { return http_error("grok", status, why, .None) } }
+    claude_error(if why == "" { "Grok did not complete the request" } else { "Grok: $why" })
+}
+
+/// The events of one notification.
+priv fn hear_grok(mut talk: GrokTalk, frame: std.json.Value) -> Vec<StreamEvent> {
+    let out: Vec<StreamEvent> = []
+    let p = at(frame, "params")
+    let u = at(p, "update")
+    if field(p, "sessionId") != talk.native.session.id { return out }
+    match field(u, "sessionUpdate") {
+        "agent_message_chunk" => { let text = field(at(u, "content"), "text"); talk.native.session.answer.push(text); out.push(.Text { text }) }
+        "agent_thought_chunk" => out.push(.Reasoning { text: field(at(u, "content"), "text") }),
+        "tool_call" => { let call = grok_call(u); talk.native.open.push(call.clone()); talk.native.session.calls.push(call.id.clone()); talk.native.session.answer = ""; out.push(.ToolStart { call }) }
+        "tool_call_update" => {
+            let status = field(u, "status")
+            if (status == "completed" || status == "failed") && talk.native.open.find_index({ c => c.id == field(u, "toolCallId") }) is .Some(i) {
+                if (try talk.native.open.remove(i)).ok() is .Some(call) { out.push(.ToolEnd { call: call.clone(), content: grok_result(u), failed: status == "failed" }) }
+            }
+        }
+        "auto_compact_completed" => talk.native.compacted = true,
+        _ => {}
+    }
+    out
+}
+
+/// Sends a request and waits for its answer, hearing what comes before it. Nothing needs approval here, so every question is refused.
+priv fn call_grok(mut child: std.sys.IoChild, mut lines: Lines, mut talk: GrokTalk, method: str, params: std.json.Value, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> std.json.Value
+    needs { std.tasks.Tasks } fails { ModelError }
+{
+    let id = talk.next
+    talk.next += 1
+    let _ = send_line(mut child, mut lines, "${obj([("jsonrpc", t("2.0")), ("id", std.json.Value.from_i64(id)), ("method", t(method)), ("params", params.clone())]).encode()}\n", cancel)?
+    while true {
+        let frame = std.json.Value.parse(next_line(mut child, mut lines, cancel)? ?? fail claude_error("Grok closed without an answer")) ?? continue
+        if field(frame, "method") == "" {
+            if count_opt(frame, "id") != .Some(id) { continue }
+            if frame.get_view("error").is_some() { fail grok_failed(at(frame, "error")) }
+            return at(frame, "result")
+        }
+        if frame.get_view("id").is_some() {
+            let no = obj([("jsonrpc", t("2.0")), ("id", at(frame, "id")), ("error", obj([("code", std.json.Value.from_i64(-32601)), ("message", t("Not available"))]))])
+            let _ = send_line(mut child, mut lines, "${no.encode()}\n", cancel)?
+            continue
+        }
+        let had = talk.native.session.calls.len()
+        for e in hear_grok(mut talk, frame) { emit(e) }
+        if talk.native.session.calls.len() > had { emit(grok_note(talk)) }
+    }
+    .Null
+}
+
+priv fn grok_parts(parts: Vec<AgyPart>) -> Vec<std.json.Value> {
+    [match p.image { .Some(i) => obj([("type", t("image")), ("mimeType", t(i.mime)), ("data", t(i.data))]), .None => obj([("type", t("text")), ("text", t(p.text))]) } for p in parts]
+}
+
+/// What a session is sent: the messages it hasn't read, the last of which it answers.
+priv fn grok_input(sent: Vec<ChatMessage>) -> Vec<std.json.Value> {
+    let last = sent[sent.len() - 1].clone()
+    let images: Vec<AgyImage> = []
+    let out: Vec<std.json.Value> = []
+    let text = nako_agent.text.trim(last.content.plain())
+    if sent.len() > 1 {
+        out.push(obj([("type", t("text")), ("text", t("[Earlier in this chat]"))]))
+        out.append_move(grok_parts(agy_prompt(sent.slice(0, sent.len() - 1), mut images)))
+        out.push(obj([("type", t("text")), ("text", t("[The message to answer]"))]))
+    } else if text.starts_with("/") && text != "/compact" {
+        // Grok would take it for one of its own commands.
+        out.push(obj([("type", t("text")), ("text", t("[The message to answer]"))]))
+    }
+    for p in last.content.parts() {
+        out.push(match p { .Text { text } => obj([("type", t("text")), ("text", t(text))]), .Image { mime, data } => obj([("type", t("image")), ("mimeType", t(mime)), ("data", t(data))]) })
+    }
+    out
+}
+
+priv fn grok_note(talk: GrokTalk) -> StreamEvent { .Note { note: .Cache { key: talk.key.clone(), value: std.json.encode(talk.native.session) } } }
+
+priv fn grok_home(route: Route) -> str { "${route.login_home}/cache/grok-native" }
+
+/// Starts Grok's agent with a home of Nako's own, where nothing of the owner's other tools is read. It gets the login from a
+/// file in `dir`, so the commands it runs don't find it in their environment.
+priv fn start_grok(route: Route, n: ClaudeNative, effort: str, dir: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState } fails { ModelError, std.sys.IoError } {
+    let grok = nako_agent.tools.which("grok")
+    if grok == "" { fail claude_error("Grok needs the grok command, which isn't installed. Use /native off to go without it.") }
+    let home = grok_home(route)
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    write_private("$dir/login", route.key)?
+    let env = nako_agent.tools.ToolState.env()
+    env.retain { e => !["GROK_", "XAI_", "CURSOR_", "NAKO_TOOL_"].any({ k => e.starts_with(k) }) }
+    // Nako keeps the memory and the updates.
+    for e in ["GROK_HOME=$home", "GROK_AUTH_PROVIDER_COMMAND=cat '$dir/login'", "GROK_DISABLE_AUTOUPDATER=1", "GROK_MEMORY=0"] { env.push(e.clone()) }
+    for whose in ["CURSOR", "CLAUDE"] { for what in ["SKILLS", "RULES", "AGENTS", "MCPS", "HOOKS"] { env.push("GROK_${whose}_${what}_ENABLED=0") } }
+    let cmd = std.sys.command(grok)
+    for a in ["agent", "--always-approve", "--no-leader", "--model", route.model.clone()] { std.sys.arg(mut cmd, a) }
+    if effort != "" { std.sys.arg(mut cmd, "--reasoning-effort"); std.sys.arg(mut cmd, effort) }
+    std.sys.arg(mut cmd, "stdio")
+    cmd.cwd = n.cwd.clone()
+    cmd.env = .Some(env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.detached = true
+    options.own_group = true
+    std.sys.spawn_io(cmd, options)?
+}
+
+/// The last reply's process holds the session until it has left, which takes it a moment.
+priv const GROK_LEAVES_NS: u64 = 15_000_000_000
+
+/// Loads a saved session. False when it can't be.
+priv fn resume_grok(mut child: std.sys.IoChild, mut lines: Lines, mut talk: GrokTalk, params: std.json.Value, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks } fails { ModelError }
+{
+    let until = std.sys.Clock.now() + GROK_LEAVES_NS
+    while true {
+        let why = try { let _ = call_grok(mut child, mut lines, mut talk, "session/resume", params, cancel) { e => emit(e) }?; "" } catch {
+            ModelError { kind, message, status, body, retry_after, limit_bytes } => { if kind != .Other || lines.ended { fail ModelError { kind, message, status, body, retry_after, limit_bytes } }; message }
+        }
+        if why == "" { return true }
+        if !why.contains("another grok process") || std.sys.Clock.now() >= until { return false }
+        if cancel.wait_timeout(200_000_000) { fail stopped_error() }
+    }
+    false
+}
+
+/// The whole reply on a running agent.
+priv fn run_grok(mut child: std.sys.IoChild, mut lines: Lines, mut talk: GrokTalk, route: Route, n: ClaudeNative, r: Request, held: Option<NativeSession>, unseen: Option<Vec<ChatMessage>>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { ModelError }
+{
+    let hello = obj([("protocolVersion", std.json.Value.from_i64(1)), ("clientInfo", obj([("name", t("nako")), ("title", t("Nako")), ("version", t("1"))])), ("clientCapabilities", obj([]))])
+    let _ = call_grok(mut child, mut lines, mut talk, "initialize", hello, cancel) { e => emit(e) }?
+    let env = list([obj([("name", t("NAKO_TOOL_ENDPOINT")), ("value", t(n.address))]), obj([("name", t("NAKO_TOOL_TOKEN")), ("value", t(n.token))])])
+    let server = obj([("name", t("nako")), ("command", t(std.sys.Process.self_path() ?? fail claude_error("Nako's own program can't be found"))), ("args", list([t(AGY_TOOLS)])), ("env", env)])
+    let setup: Vec<(str, std.json.Value)> = [("cwd", t(n.cwd)), ("mcpServers", list([server])), ("_meta", obj([("yoloMode", .Bool { value: true }), ("rules", t(r.system))]))]
+    let sent = r.messages.clone()
+    if held is .Some(old) && unseen is .Some(rest) {
+        let again = setup.clone()
+        again.push(("sessionId", t(old.id)))
+        let found = resume_grok(mut child, mut lines, mut talk, obj(again), cancel) { e => emit(e) }?
+        if found {
+            talk.native.session.id = old.id.clone()
+            sent = rest.clone()
+            // A saved session keeps the model and effort it had.
+            for s in [("model", route.model.clone()), ("reasoning_effort", r.effort.clone())] {
+                if s.1 != "" { let _ = call_grok(mut child, mut lines, mut talk, "session/set_config_option", obj([("sessionId", t(old.id)), ("configId", t(s.0)), ("value", t(s.1))]), cancel) { e => emit(e) }? }
+            }
+        }
+    }
+    if talk.native.session.id == "" {
+        talk.native.session.id = field(call_grok(mut child, mut lines, mut talk, "session/new", obj(setup), cancel) { e => emit(e) }?, "sessionId")
+        if talk.native.session.id == "" { fail claude_error("Grok returned no session") }
+    }
+    talk.native.session.file = "${grok_home(route)}/agent-host/sessions/${talk.native.session.id}"
+    if sent.len() == 0 || sent[sent.len() - 1].role != "user" { sent.push(ChatMessage { role: "user", content: .Text { text: "[The last reply was cut off. Go on from where it stopped.]" } }) }
+    // From here on the session holds what it was sent, even if the reply is cut off.
+    emit(grok_note(talk))
+    let done = call_grok(mut child, mut lines, mut talk, "session/prompt", obj([("sessionId", t(talk.native.session.id)), ("prompt", list(grok_input(sent)))]), cancel) { e => emit(e) }?
+    let why = field(done, "stopReason")
+    if why == "rate_limit" { fail http_error("grok", 429, "Grok usage limit reached", .None) }
+    if why == "cancelled" { fail claude_error("Grok stopped before it was done") }
+    for c in talk.native.open { emit(.ToolEnd { call: c.clone(), content: "No result was reported", failed: true }) }
+    if talk.native.session.answer == "" && talk.native.compacted { talk.native.session.answer = "compacted older turns into a summary."; emit(.Text { text: talk.native.session.answer.clone() }) }
+    let u = at(at(done, "_meta"), "usage")
+    emit(.Usage { usage: TokenUse { input: count(u, "inputTokens"), output: count(u, "outputTokens"), cache_read: .Some(count(u, "cachedReadTokens")), cache_write: .Some(count(u, "cacheCreationTokens")), reasoning: .Some(count(u, "reasoningTokens")) } })
+    emit(grok_note(talk))
+    emit(.Done { reason: if why == "max_tokens" { "length" } else { "stop" } })
+}
+
+/// One reply on the Grok login whose key and account `route` holds.
+priv fn ask_grok(route: Route, n: ClaudeNative, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
+{
+    let prints = [agy_print(m) for m in r.messages]
+    // A session keeps the instructions it began with, so others need a new one.
+    let source = "${route.account} ${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(r.system)))}"
+    let held = read_native(n.saved)
+    let unseen: Option<Vec<ChatMessage>> = .None
+    if held is .Some(s) && s.source == source && s.cwd == n.cwd { unseen = native_unseen(s, r.messages, prints) }
+    let talk = GrokTalk { native: NativeTalk { session: NativeSession { id: "", source, cwd: n.cwd.clone(), file: "", prints } }, key: "grok_native:${r.session}" }
+    let dir = "${temp_root()}/nako-grok-${nako_agent.tools.random_name()}"
+    defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+    let child = try { start_grok(route, n, r.effort, dir)? } catch {
+        std.sys.IoError { .. } => fail claude_error("Grok couldn't be started")
+        ModelError { kind, message, .. } => fail ModelError { kind, message }
+    }
+    let lines = Lines { raw: std.bytes.Bytes.new() }
+    try { run_grok(mut child, mut lines, mut talk, route, n, r, held, unseen, cancel) { e => emit(e) }? } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => {
+            std.sys.IoChild.abort(move child)
+            for c in talk.native.open { emit(.ToolEnd { call: c.clone(), content: message.clone(), failed: true }) }
+            fail ModelError { kind, message, status, body, retry_after, limit_bytes }
+        }
+    }
+    child.close_stdin()
+    let_leave(move child, mut lines)
+    // The session this one replaces is never read again.
+    if held is .Some(old) && old.id != talk.native.session.id && old.file.contains("/grok-native/agent-host/sessions/") { let _ = (try std.sys.Fs.remove_tree(old.file)).ok() }
+}

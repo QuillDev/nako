@@ -1,6 +1,19 @@
 /// A member's own Portal chats. Every read and edit starts from `member_chat`, never from the owner's lookups.
 namespace nako_server
 
+/// Teammates' checked messages with files, whose pictures a worker makes, by request.
+pub shareable service MemberForms {
+    fn keep(request: u64, one: MessageForm);
+    fn take(request: u64) -> Option<MessageForm>;
+}
+
+pub layer MemberForms.Memory: MemberForms {
+    let kept: std.sync.Mutex<Map<u64, MessageForm>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(request: u64, one: MessageForm) { kept.with { mut m => m.insert(request, one.clone()) } }
+    fn take(request: u64) -> Option<MessageForm> { kept.with { mut m => m.shift_remove(request) } }
+}
+
 /// A chat this member has in the Portal. The account and the member marker must both match, so the owner's chats and
 /// other members' chats read as missing.
 pub fn member_chat(id: str, account: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
@@ -99,14 +112,14 @@ pub fn member_form(req: http.Request, account: str, chat: str) -> MessageForm ne
 
 /// Checks a teammate's message on the main thread. True when a worker must see it first, for its files or a Google login that may need renewing.
 /// Then it is kept.
-pub fn keep_member_form(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
-    let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+pub fn keep_member_form(route: Route, req: http.Request, request: u64) -> bool needs { MemberForms, Askers, sql.Db } fails { sql.Error, Refused } {
+    let account = Askers.find(request) ?? fail Refused { status: 401, message: "sign in" }
     if account == "default" { return false }
     let chat = if route is .Send { path_param(req) } else { "" }
     let form = member_form(req, account, chat)?
     let google = chat != "" && (match member_chat(chat, account)? { .Some(row) => nako_gateway.is_google_chat(row.chat_id ?? ""), .None => false })
     if form.files.len() == 0 && !google { return false }
-    realm.with_mutex { mut r => r.forms.insert(request, form.clone()) }
+    MemberForms.keep(request, form)
     true
 }
 

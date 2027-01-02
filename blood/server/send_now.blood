@@ -10,40 +10,37 @@ priv const SEND_WAIT_NS: u64 = 180_000_000_000
 
 pub fn cannot_send() -> Refused { Refused { status: 409, message: "Can't send now. Check the queue and any pending approvals." } }
 
-pub fn park_send(realm: std.sync.Shared<std.sync.Mutex<Realm>>, conn: Option<http.ConnId>, request: u64, ticket: u64) needs { std.sys.Clock } {
+pub fn park_send(conn: Option<http.ConnId>, request: u64, ticket: u64) needs { MainLane, std.sys.Clock } {
     let until = std.sys.Clock.now() + SEND_WAIT_NS
-    realm.with_mutex { mut r => r.sends.push(ParkedSend { conn, request, ticket, until }) }
+    MainLane.park(ParkedSend { conn, request, ticket, until })
 }
 
-pub fn forget_send(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) { realm.with_mutex { mut r => r.sends.retain { s => s.request != request } } }
-
 /// Starts a page's send, on the database thread. The request was already checked.
-pub fn start_send(req: http.Request, conn: http.ConnId, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Gateway, std.sys.Clock } fails { Refused } {
+pub fn start_send(req: http.Request, conn: http.ConnId, request: u64) needs { MainLane, Gateway, std.sys.Clock } fails { Refused } {
     let session = session_param(req)?
     let body = read_body<SendNow>(req, "Invalid queued message")?
-    park_send(realm, .Some(conn), request, Gateway.send_now(session, body.id, body.timestamp) ?? fail cannot_send())
+    park_send(.Some(conn), request, Gateway.send_now(session, body.id, body.timestamp) ?? fail cannot_send())
 }
 
 /// The answers pages are owed now.
-pub fn settled_sends(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<http.OffloadResult<http.Outcome>> needs { Gateway, std.sys.Clock } {
+pub fn settled_sends() -> Vec<http.OffloadResult<http.Outcome>> needs { MainLane, Gateway, std.sys.Clock } {
     let out: Vec<http.OffloadResult<http.Outcome>> = []
-    let waiting: Vec<ParkedSend> = realm.with_mutex { mut r => r.sends.clone() }
-    for s in waiting {
+    for s in MainLane.parked() {
         let conn = s.conn ?? continue
         let result = Gateway.send_result(s.ticket)
         let answer = match result { .Some(true) => ok_reply(), .Some(false) => refusal(cannot_send()), .None => if std.sys.Clock.now() < s.until { continue } else { refusal(offline()) } }
-        forget_send(realm, s.request)
+        MainLane.unpark(s.request)
         out.push(http.OffloadResult { conn, value: http.Outcome.Reply(answer) })
     }
     out
 }
 
 /// The body of another server's `sendNow` call: true or false, once it is known.
-pub fn pull_send(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { Gateway, std.sys.Clock } {
-    let s = realm.with_mutex({ mut r => match r.sends.find({ s => s.request == request }) { .Some(s) => Option<ParkedSend>.Some(s.clone()), .None => Option<ParkedSend>.None } }) ?? return .None
+pub fn pull_send(request: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { MainLane, Gateway, std.sys.Clock } {
+    let s = MainLane.parked_by(request) ?? return .None
     let result = Gateway.send_result(s.ticket)
     if result.is_none() && std.sys.Clock.now() < s.until { return .Some(.Wait) }
-    forget_send(realm, request)
+    MainLane.unpark(request)
     out.push_bytes(std.bytes.of_str(if result == .Some(true) { "true" } else { "false" }))
     .Some(.Done)
 }

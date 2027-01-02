@@ -8,10 +8,10 @@ priv const MAX_SCREEN: u64 = 67_108_864
 priv const SHARING_PAUSED: str = "Sharing paused. Wait for sign-in to finish. Never use a direct browser connection."
 priv const CAPTURE_FAILED: str = "Desktop capture unavailable"
 
-pub fn use_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub fn use_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { OldDesks, Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
-    try { run_desktop(site, args, ctx, realm)? } catch {
+    try { run_desktop(site, args, ctx)? } catch {
         Refused { message, .. } => nako_agent.tools.error(message),
         std.sys.IoError { kind, .. } => nako_agent.tools.error("The desktop's files can't be changed: ${kind.message()}"),
         std.os.Errno { .. } => nako_agent.tools.error("The desktop's files can't be changed"),
@@ -19,8 +19,8 @@ pub fn use_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolC
     }
 }
 
-priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { OldDesks, Screens, Chromes, Closing, tls.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
     fails { sql.Error, Refused, std.sys.IoError, std.os.Errno }
 {
     let action = nako_agent.tools.arg_text(args, "action")
@@ -30,7 +30,7 @@ priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.Tool
     if action != "open" && (task != "" || stack != "") { fail refuse("task and stack are only for open") }
     // Read back as a label, so only what can be saved is taken.
     if args.get_view("task").is_some() && (task == "" || task_label(std.enc.base64_str(std.bytes.of_str(task), .UrlNoPad)) != task) { fail refuse("task must be a single line of 1 to 120 characters") }
-    if action == "list" { return list_for(site, ctx, realm)? }
+    if action == "list" { return list_for(site, ctx)? }
     if name == "" { fail refuse("$action needs a desktop name") }
     if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
     let found = provide { nako_sqlite.OpenAs(site.db, true) } { may_drive(site, name, ctx, action != "info")? }
@@ -41,13 +41,13 @@ priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.Tool
         use_seat(r, d, ctx)?
         // Only one the owner opened may get their Nakopass.
         if !ctx.coworker { write_private("${r.root}/$name/$OWNER_MARK", "")? }
-        load_on_open(r, name, site, realm)
-        let row = status_rows(r, [d.clone()], realm)?[0].clone()
+        load_on_open(r, name, site)
+        let row = status_rows(r, [d.clone()])?[0].clone()
         return shown_desktop(r, d, row, if row.state == "running" { "" } else { "Chrome hasn't opened its CDP port yet; retry info in a few seconds" })
     }
     let (r, d) = found ?? fail refuse("no desktop $name")
     match action {
-        "info" => shown_desktop(r, d, status_rows(r, [d.clone()], realm)?[0], ""),
+        "info" => shown_desktop(r, d, status_rows(r, [d.clone()])?[0], ""),
         "stop" => { stop_desktop(r, name)?; nako_gateway.json_object(["stopped"], [nako_gateway.json_str(name)]) }
         "release" => {
             if d.owner == "" { fail refuse("$name isn't owned by a chat; delete it from Desktops or the CLI") }
@@ -59,12 +59,12 @@ priv fn run_desktop(site: Site, args: std.json.Value, ctx: nako_agent.tools.Tool
 }
 
 /// Teammates don't see the desktops that hold the owner's Nakopass.
-priv fn list_for(site: Site, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
-    needs { Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+priv fn list_for(site: Site, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { OldDesks, Closing, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let r = provide { nako_sqlite.OpenAs(site.db, true) } { desktops_on(site)? }
     let all = visible_desktops(r, ctx.coworker)
-    let rows = status_rows(r, all, realm)?
+    let rows = status_rows(r, all)?
     let out: Vec<std.json.Value> = []
     for i in 0..all.len() { out.push(shown_desktop(r, all[i], rows[i], "")) }
     nako_gateway.json_object(["desktops"], [nako_gateway.json_list(out)])
@@ -76,12 +76,12 @@ pub fn visible_desktops(r: DesktopRoot, coworker: bool) -> Vec<HostedDesktop> ne
     all
 }
 
-priv fn status_rows(r: DesktopRoot, all: Vec<HostedDesktop>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<DesktopInfo>
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+priv fn status_rows(r: DesktopRoot, all: Vec<HostedDesktop>) -> Vec<DesktopInfo>
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     if all.len() == 0 { return [] }
     // A scope leaves out the previews.
-    desktop_rows(DesktopTicket { root: r.clone(), rows: all.clone(), live: Map.new(), scope: .Some(DesktopScope { session: "", marker: "", preview: false }), refusal: "", dive: false }, realm)?
+    desktop_rows(DesktopTicket { root: r.clone(), rows: all.clone(), live: Map.new(), scope: .Some(DesktopScope { session: "", marker: "", preview: false }), refusal: "", dive: false })?
 }
 
 /// Its addresses are left out while someone signs in there.

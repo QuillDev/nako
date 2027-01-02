@@ -85,7 +85,7 @@ pub fn call_peer(p: Peer, method: str, args: Vec<std.json.Value>, within_ms: u64
 }
 
 /// Answers another server's call about a turn this one runs. Null means no such turn runs here, so the caller may wait and take the chat.
-pub fn answer_peer(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, token: str) -> http.Outcome needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
+pub fn answer_peer(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, token: str) -> http.Outcome needs { MainLane, sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
     if !has_token(req, token) { fail Refused { status: 403, message: "" } }
     let call = std.json.decode_bytes<PeerCall>(req.body_bytes()) ?? fail refuse("Invalid call")
     let first = (call.args.at(0) ?? std.json.Value.Null).as_str() ?? ""
@@ -94,7 +94,7 @@ pub fn answer_peer(req: http.Request, request: u64, realm: std.sync.Shared<std.s
         "sendNow" => {
             let sent = Gateway.send_now(first, (call.args.at(1) ?? std.json.Value.Null).as_str() ?? "", (call.args.at(2) ?? std.json.Value.Null).as_f64() ?? 0.0)
             if sent is .Some(ticket) {
-                park_send(realm, .None, request, ticket)
+                park_send(.None, request, ticket)
                 let head = http.ResponseHead.new(200)
                 head.headers.set("Content-Type", "application/json; charset=utf-8") ?? ()
                 return .Pull { head }
@@ -201,7 +201,7 @@ priv fn ask_desk(line: std.sync.Channel<PeerWork>, from: PeerFrom, ask: PeerAsk)
 }
 
 /// Answers the workers, on the database thread. Never blocks.
-pub fn tick_peers(line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { Screens, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+pub fn tick_peers(line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { Scans, Screens, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
     while line.try_recv() is .Ok(w) {
         let PeerWork { from, ask, back } = move w
         let step = try { step_for(from, ask, realm, site, token)? } catch {
@@ -220,7 +220,7 @@ pub fn held_by(session: str, site: Site) -> Option<str> needs { sql.Db, Gateway,
     nako_agent.db.claim_holder(row, site.server)?
 }
 
-priv fn step_for(from: PeerFrom, ask: PeerAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> PeerStep needs { Screens, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+priv fn step_for(from: PeerFrom, ask: PeerAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> PeerStep needs { Scans, Screens, sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
     let by = caller_by(from.proof, token)? ?? fail Refused { status: 401, message: "sign in" }
     check_member(from.route, by)?
     if by.account.role == "owner" && ask is .Start { form } {
@@ -283,7 +283,7 @@ priv fn delete_step(live: nako_agent.db.Session, realm: std.sync.Shared<std.sync
 }
 
 /// The owner's ask.
-priv fn peer_step(ask: PeerAsk, direct: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { Screens, sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused } {
+priv fn peer_step(ask: PeerAsk, direct: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> PeerStep needs { Scans, Screens, sql.Db, Gateway, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused } {
     match ask {
         .Answer { id, result } => {
             let held = realm.with_mutex({ mut r => r.hub.requests.lookup(id) }) ?? fail refuse("That request is no longer open")
@@ -393,7 +393,7 @@ priv fn settle_ask(line: std.sync.Channel<PeerWork>, from: PeerFrom, ask: PeerAs
 
 pub fn is_shared_route(route: Route) -> bool { route is .Send | .Stop | .SendNow | .Command | .Answer | .Delete | .Broadcast | .LocalSay }
 
-pub fn answer_shared(route: Route, req: http.Request, request: u64, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
+pub fn answer_shared(route: Route, req: http.Request, request: u64, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { Askers, MemberForms, http.Tls, nako_sqlite.C, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Refused } {
     let from = PeerFrom { route, proof: Proof.of(req, site) }
     if route is .Answer {
         let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
@@ -418,10 +418,10 @@ pub fn answer_shared(route: Route, req: http.Request, request: u64, line: std.sy
         let _ = settle_ask(line, from, .Now { session, id: body.id, timestamp: body.timestamp })?
         return ok_reply()
     }
-    let kept = realm.with_mutex({ mut r => r.forms.remove(request) })
+    let kept = MemberForms.take(request)
     // Only teammates' messages are kept, and `askers` says whose.
     if route is .Send && kept is .Some(_) {
-        let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+        let account = Askers.find(request) ?? fail Refused { status: 401, message: "sign in" }
         check_google_chat(site, account, session)?
     }
     if route is .Create {

@@ -2,6 +2,19 @@
 /// It checks its own token and passes each request on to the main port as the owner, so the work happens in one place.
 namespace nako_server
 
+/// Whether the private API couldn't start, so the server stops.
+pub shareable service PrivateApi {
+    fn note_failed();
+    fn has_failed() -> bool;
+}
+
+pub layer PrivateApi.Memory: PrivateApi {
+    let failed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn note_failed() { failed.with { mut b => b = true } }
+    fn has_failed() -> bool { failed.with { mut b => b } }
+}
+
 /// `folder` holds `local-token` and `local-url`. `takes_url` lets this server put its own address over another one.
 pub struct LocalPort { port: u16, token: str, folder: str, takes_url: bool = false,
     /// The port it opens, when the proxy has the one everyone uses.
@@ -158,7 +171,7 @@ priv layer LocalTick(realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Ticker
 }
 
 /// Serves the private API until the server stops. When its port can't be had, the whole server stops, since a caller can't tell a missing one from another program's.
-pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<LocalPort>, held: u64, main_port: u16, main_token: str, reserved: Option<i32>) needs { Closing, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
+pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<LocalPort>, held: u64, main_port: u16, main_token: str, reserved: Option<i32>) needs { PrivateApi, Closing, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
     let local = set.clone() ?? return
     let config = http.PipeConfig { client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 } }
     try {
@@ -172,6 +185,6 @@ pub fn keep_local(realm: std.sync.Shared<std.sync.Mutex<Realm>>, set: Option<Loc
     }
     if !Closing.has_begun() {
         std.sys.Stdio.eprintln("nako stopped: the private API can't use port ${local.listens}")
-        realm.with_mutex { mut r => r.local_failed = true }
+        PrivateApi.note_failed()
     }
 }

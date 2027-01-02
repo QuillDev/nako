@@ -128,15 +128,15 @@ priv fn finish_live(command: Option<HexCommand>, l: LiveSpeech) -> str
 }
 
 /// Takes the next sound of a recording and answers the words so far. `at` is where it starts, so a repeated request adds nothing.
-pub fn answer_live(req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, command: Option<HexCommand>) -> http.Response
-    needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+pub fn answer_live(req: http.Request, request: u64, command: Option<HexCommand>) -> http.Response
+    needs { Askers, Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     let id = path_param(req)
     if id.len() < 16 || id.len() > 64 { fail refuse("Invalid recording") }
     let at = std.num.parse_u64(query_value(req, "at") ?? "") ?? fail refuse("Invalid recording")
     let sound = req.body_bytes()
     if at + sound.len() > MAX_AUDIO { fail Refused { status: 413, message: "Recording is too large" } }
-    let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+    let account = Askers.find(request) ?? fail Refused { status: 401, message: "sign in" }
     let now = std.sys.Clock.now()
     let room = with_voice { mut r =>
         r.dictation.live.retain { l => l.busy || now < l.touched + LIVE_IDLE_NS }
@@ -176,8 +176,8 @@ pub fn answer_live(req: http.Request, request: u64, realm: std.sync.Shared<std.s
 }
 
 /// Takes a recording out to be sent as a message.
-pub fn claim_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, request: u64) -> LiveSpeech needs { Speech, Closing, std.sys.Clock } fails { Refused } {
-    let account = realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" }
+pub fn claim_live(id: str, request: u64) -> LiveSpeech needs { Askers, Speech, Closing, std.sys.Clock } fails { Refused } {
+    let account = Askers.find(request) ?? fail Refused { status: 401, message: "sign in" }
     let l = take_live(id, account)?
     drop_live_speech(id)
     l

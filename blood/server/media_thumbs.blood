@@ -13,6 +13,41 @@ priv const KEPT_PICTURES: u64 = 128
 /// A request answered on the main thread, once its body is here.
 pub struct FileWait { conn: http.ConnId, id: u64, route: Route, req: http.Request }
 
+priv struct PictureShelf { all: Vec<(str, Vec<u8>)> = [] }
+
+/// Picture previews made lately, oldest first, by the file they came from.
+pub shareable service Pictures {
+    fn find(key: str) -> Option<Vec<u8>>;
+    fn keep(key: str, made: Vec<u8>);
+}
+
+pub layer Pictures.Memory: Pictures {
+    let desk: std.sync.Mutex<PictureShelf> = std.sync.Mutex.new(PictureShelf {})
+
+    fn find(key: str) -> Option<Vec<u8>> { desk.with { mut d => match d.all.find({ p => p.0 == key }) { .Some(p) => .Some(p.1.clone()), .None => .None } } }
+    fn keep(key: str, made: Vec<u8>) {
+        desk.with { mut d =>
+            if d.all.len() >= KEPT_PICTURES { let _ = (try d.all.remove(0)).ok() }
+            d.all.push((key.clone(), made.clone()))
+        }
+    }
+}
+
+/// Checked files whose previews are being made, by request.
+pub shareable service PreviewJobs {
+    fn keep(request: u64, path: str);
+    fn has(request: u64) -> bool;
+    fn take(request: u64) -> Option<str>;
+}
+
+pub layer PreviewJobs.Memory: PreviewJobs {
+    let kept: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(request: u64, path: str) { kept.with { mut m => m.insert(request, path.clone()) } }
+    fn has(request: u64) -> bool { kept.with { mut m => m.contains(request) } }
+    fn take(request: u64) -> Option<str> { kept.with { mut m => m.shift_remove(request) } }
+}
+
 priv fn is_film(kind: str) -> bool { kind == "video/mp4" || kind == "video/quicktime" || kind == "image/gif" }
 
 priv fn is_picture(kind: str) -> bool { kind == "image/png" || kind == "image/jpeg" || kind == "image/webp" || kind == "image/bmp" }
@@ -40,15 +75,12 @@ priv fn scaled_picture(path: str, kind: str, large: bool) -> Option<Vec<u8>> nee
 }
 
 /// At most 512 pixels a side. The file itself never reaches ImageMagick, only the picture read from it here.
-priv fn picture_preview(path: str, st: std.sys.Stat, home: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+priv fn picture_preview(path: str, st: std.sys.Stat, home: str) -> Option<Vec<u8>> needs { Pictures, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
     let key = "${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
-    if realm.with_mutex({ mut r => r.previews.find({ p => p.0 == key }) }) is .Some(hit) { return .Some(hit.1.clone()) }
+    if Pictures.find(key) is .Some(hit) { return .Some(hit) }
     let made = if st.len > MAX_PREVIEW { scaled_picture(path, guess_type(path) ?? "", false) } else { small_picture(path, home) } ?? return .None
     if made.len() == 0 || made.len() > MAX_PREVIEW_IMAGE { return .None }
-    realm.with_mutex { mut r =>
-        if r.previews.len() >= KEPT_PICTURES { let _ = (try r.previews.remove(0)).ok() }
-        r.previews.push((key.clone(), made.clone()))
-    }
+    Pictures.keep(key, made)
     .Some(made)
 }
 
@@ -64,11 +96,11 @@ priv fn small_picture(path: str, home: str) -> Option<Vec<u8>> needs { std.sys.F
 }
 
 /// The checked file a preview request is about, or "" when the request isn't for a preview made here.
-pub fn thumb_path(req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+pub fn thumb_path(req: http.Request, account: str, site: Site) -> str needs { ShownFiles, sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
     if query_value(req, "thumbnail") != .Some("1") || query_value(req, "download") == .Some("1") { return "" }
     let kind = guess_type(shown_name(query_value(req, "path") ?? "")) ?? ""
     if !is_film(kind) && !kind.starts_with("audio/") && !is_picture(kind) { return "" }
-    asked_path(req, account, realm, site)?
+    asked_path(req, account, site)?
 }
 
 /// Runs ffmpeg with the file as its open input, so nothing the file names can make it read another file or address. None on any trouble.
@@ -121,15 +153,15 @@ priv fn wave_bars(sound: Vec<u8>) -> Vec<u8> {
 }
 
 /// Answers a preview on a worker. The main thread has checked that the chat shows this file.
-pub fn answer_thumb(request: u64, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused } {
-    let path = realm.with_mutex({ mut r => r.thumbs.remove(request) }) ?? fail no_file()
+pub fn answer_thumb(request: u64, req: http.Request, home: str) -> http.Response needs { Pictures, PreviewJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused } {
+    let path = PreviewJobs.take(request) ?? fail no_file()
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail no_file()
     let kind = guess_type(path) ?? ""
     let film = is_film(kind)
     if !(st.kind is .File) { fail no_file() }
     let large = query_value(req, "viewer") == .Some("1")
     if is_picture(kind) || (large && kind == "image/gif") {
-        let made = if large { scaled_picture(path, kind, true) } else { picture_preview(path, st, home, realm) }
+        let made = if large { scaled_picture(path, kind, true) } else { picture_preview(path, st, home) }
         return http.Response.bytes(200, made ?? fail no_file()).with_content_type("image/webp")
             .with_header("Cache-Control", "private, no-store").with_header("X-Content-Type-Options", "nosniff")
     }

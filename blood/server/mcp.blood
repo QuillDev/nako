@@ -46,7 +46,7 @@ pub fn mcp_account(req: http.Request, by: Account) -> str needs { sql.Db } fails
     by.person.clone()
 }
 
-pub fn mcp_asker(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) -> str fails { Refused } { realm.with_mutex({ mut r => r.askers.lookup(request) }) ?? fail Refused { status: 401, message: "sign in" } }
+pub fn mcp_asker(request: u64) -> str needs { Askers } fails { Refused } { Askers.find(request) ?? fail Refused { status: 401, message: "sign in" } }
 
 priv fn is_owners_person(account: str) -> bool needs { sql.Db } fails { sql.Error } { nako_agent.db.get_kv(nako_gateway.OWNER_ACCOUNT)? == .Some(account.clone()) }
 

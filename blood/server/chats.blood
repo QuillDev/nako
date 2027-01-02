@@ -7,45 +7,10 @@ pub const INBOX: str = "inbox"
 pub struct Realm {
     pub hub: Hub,
     pub sockets: Vec<Socket>,
-    pub wake_at_ms: u64,
-    /// When to look for idle temporary chats again.
-    pub tidy_at_ms: u64,
-    /// When to look again whether the owner's older chats can move.
-    pub move_at_ms: u64 = 0,
-    /// SQLite's count of other connections' commits, when it was last read.
-    pub other_writes: Option<i64>,
-    /// A hash of what windows showed then.
-    pub shown: str,
-    pub reloaded_ms: u64,
-    pub scans: Map<str, Scan>,
-    pub signins: SignIns,
-    pub cpu: Vec<CpuSample>,
-    pub sending: Map<u64, Sending>,
-    /// Checked files whose previews are being made, by request.
-    pub thumbs: Map<u64, str>,
-    /// Who asked for a file, by request. Without an entry nothing is sent.
-    pub askers: Map<u64, str>,
-    /// Picture previews made lately, oldest first, by the file they came from.
-    pub previews: Vec<(str, Vec<u8>)>,
-    /// Teammates' checked messages with files, whose pictures a worker makes, by request.
-    pub forms: Map<u64, MessageForm>,
-    /// Requests for files and chat messages to answer on the main thread.
-    pub files: Vec<FileWait>,
-    /// Files the owner's chats showed lately, oldest first.
-    pub shown_files: Vec<ShownFile>,
-    pub handover: HandoverDesk,
-    /// The private API couldn't start, so the server stops.
-    pub local_failed: bool,
-    pub sends: Vec<ParkedSend>,
-    /// Sends that were refused at once.
-    pub sends_done: Vec<(http.ConnId, Refused)>,
-    /// What a worker needs to answer about desktops, by request.
-    pub desktops: Map<u64, DesktopTicket>,
-    /// Which allocation each desktop without an id of its own was when a worker last looked, by folder.
-    pub old_desks: Map<str, str>,
+    pub openings: Openings,
 }
 
-pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], handover: HandoverDesk {}, sends: [], sends_done: [], local_failed: false, desktops: Map.new(), old_desks: Map.new() } }
+pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], openings: Openings {} } }
 
 pub fn owner_session(id: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
     let .Some(row) = nako_agent.db.get_session(id)? else { return .None }
@@ -226,13 +191,13 @@ priv fn session_links(session: str) -> Vec<PullLink> needs { sql.Db } fails { sq
 }
 
 pub fn open_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, before: Option<i64>, since: Option<i64>, rules: MediaRules) -> OpenSession
-    needs { sql.Db, PortalStore, Gateway, std.sys.Clock } fails { sql.Error, Refused }
+    needs { ShownFiles, sql.Db, PortalStore, Gateway, std.sys.Clock } fails { sql.Error, Refused }
 {
     let .Some(row) = owner_session(id)? else { fail refuse("No such chat") }
     if row.source == "tool" { fail refuse("No such chat") }
     let live = nako_agent.db.live_session(id)? ?? row.clone()
     let page = nako_agent.transcript.read_page(live, before, since)?
-    note_files(realm, rules, live.id, page.messages)
+    note_files(rules, live.id, page.messages)
     let messages: Vec<HistoryMessage> = []
     let titles: Map<str, str> = Map.new()
     let tagged = false
@@ -337,10 +302,9 @@ pub fn delete_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, live: nako_age
 /// Deletes temporary chats that were idle for a day, looking every ten minutes. One that is working is left for later.
 /// `server` is this server's name on a shared home, else "".
 pub fn delete_idle_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, home: str, server: str)
-    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error }
+    needs { Rounds, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error }
 {
-    if realm.with_mutex({ mut r => r.tidy_at_ms > now_ms }) { return }
-    realm.with_mutex { mut r => r.tidy_at_ms = now_ms + 600_000 }
+    if !Rounds.is_due(.IdleChats, now_ms, 600_000) { return }
     for row in nako_agent.db.idle_temporary_chats(idle_since())? { delete_idle(realm, row, home, server)? }
 }
 
@@ -544,16 +508,32 @@ priv const SHOWN: str = "SELECT json_array( (SELECT json_group_array(json_array(
 /// The least time between two reloads for another process's changes. Later ones wait, they are never dropped.
 priv const RELOAD_GAP_MS: u64 = 5000
 
+/// SQLite's count of other connections' commits when it was last read, a hash of what windows showed then, and when they last reloaded.
+pub struct SeenChats { writes: Option<i64> = .None, shown: str = "", reloaded_ms: u64 = 0 }
+
+/// What the chat list showed last, to notice what another process changed.
+pub shareable service ShownChats {
+    fn seen() -> SeenChats;
+    fn note(now: SeenChats);
+}
+
+pub layer ShownChats.Memory: ShownChats {
+    let last: std.sync.Mutex<SeenChats> = std.sync.Mutex.new(SeenChats {})
+
+    fn seen() -> SeenChats { last.with { mut s => s.clone() } }
+    fn note(now: SeenChats) { last.with { mut s => s = now.clone() } }
+}
+
 /// Tells open windows to reload after another process changed what they show. This server's own writes don't count.
-pub fn notice_other_writes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { sql.Db } fails { sql.Error } {
-    let (was, before, last) = realm.with_mutex { mut r => (r.other_writes, r.shown.clone(), r.reloaded_ms) }
-    if last > 0 && now_ms < last + RELOAD_GAP_MS { return }
+pub fn notice_other_writes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { ShownChats, sql.Db } fails { sql.Error } {
+    let seen = ShownChats.seen()
+    if seen.reloaded_ms > 0 && now_ms < seen.reloaded_ms + RELOAD_GAP_MS { return }
     let now = sql"PRAGMA data_version".scalar_opt<i64>()?
-    if was == now { return }
+    if seen.writes == now { return }
     let shown = nako_gateway.sha256_hex(sql"${sql.frag(SHOWN)}".scalar_opt<str>()? ?? "")
-    let reload = was.is_some() && before != shown
+    let reload = seen.writes.is_some() && seen.shown != shown
     // Kept only now, so a failed read is tried again instead of losing the change.
-    realm.with_mutex { mut r => r.other_writes = now; r.shown = shown.clone(); if reload { r.reloaded_ms = now_ms } }
+    ShownChats.note(SeenChats { writes: now, shown, reloaded_ms: if reload { now_ms } else { seen.reloaded_ms } })
     if reload { changed(realm) }
 }
 

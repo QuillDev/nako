@@ -138,8 +138,8 @@ pub fn chat_marker(platform: str, chat: str) -> str {
     "chat-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(pair))))}"
 }
 
-pub fn admit_desktops(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, site: Site)
-    needs { Screens, sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+pub fn admit_desktops(route: Route, req: http.Request, request: u64, site: Site)
+    needs { OldDesks, DesktopTickets, Screens, sql.Db, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
     let scope: Option<DesktopScope> = .None
     if route is .ChatDesktops {
@@ -155,16 +155,42 @@ pub fn admit_desktops(route: Route, req: http.Request, realm: std.sync.Shared<st
         ticket.rows = list_desktops(ticket.root)
         for d in ticket.rows { if d.owner != "" && !ticket.live.contains(d.owner) { ticket.live.insert(d.owner.clone(), desktop_owner(d.owner)?) } }
     }
-    if route is .ViewDesktop && ticket.dive && ticket.refusal == "" { note_dive_chat(mut ticket, path_param(req), realm)? }
+    if route is .ViewDesktop && ticket.dive && ticket.refusal == "" { note_dive_chat(mut ticket, path_param(req))? }
     if ticket.dive { with_screens { mut r => r.dives.reword(nako_agent.prompts.own_prompts(config)) } }
-    realm.with_mutex { mut r => r.desktops.insert(request, ticket.clone()) }
+    DesktopTickets.keep(request, ticket)
+}
+
+/// What a worker needs to answer about desktops, by request.
+pub shareable service DesktopTickets {
+    fn keep(request: u64, one: DesktopTicket);
+    fn take(request: u64) -> Option<DesktopTicket>;
+}
+
+pub layer DesktopTickets.Memory: DesktopTickets {
+    let kept: std.sync.Mutex<Map<u64, DesktopTicket>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(request: u64, one: DesktopTicket) { kept.with { mut m => m.insert(request, one.clone()) } }
+    fn take(request: u64) -> Option<DesktopTicket> { kept.with { mut m => m.shift_remove(request) } }
+}
+
+/// Which allocation each desktop without an id of its own was when a worker last looked, by folder.
+pub shareable service OldDesks {
+    fn keep(folder: str, instance: str);
+    fn find(folder: str) -> Option<str>;
+}
+
+pub layer OldDesks.Memory: OldDesks {
+    let kept: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new())
+
+    fn keep(folder: str, instance: str) { kept.with { mut m => m.insert(folder.clone(), instance.clone()) } }
+    fn find(folder: str) -> Option<str> { kept.with { mut m => m.lookup(folder) } }
 }
 
 /// Looks up the owner's chat with Dive on this desktop. One without an id of its own is known once it was listed or opened here.
-priv fn note_dive_chat(mut t: DesktopTicket, name: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+priv fn note_dive_chat(mut t: DesktopTicket, name: str) needs { OldDesks, sql.Db, std.sys.Fs } fails { sql.Error } {
     if !is_desktop_name(name) { return }
     let d = read_desktop(t.root, name) ?? return
-    let instance = if d.instance != "" { d.instance.clone() } else { realm.with_mutex({ mut r => r.old_desks.lookup("${t.root.root}/$name") }) ?? return }
+    let instance = if d.instance != "" { d.instance.clone() } else { OldDesks.find("${t.root.root}/$name") ?? return }
     t.dive_chat = dive_desk_chat(t.root.root, name, instance)
     t.dive_session = session_of(t.dive_chat)? ?? ""
 }
@@ -210,7 +236,7 @@ priv fn chrome_answers(port: u64) -> bool needs { std.sys.Net, std.sys.Poll, std
 
 /// Which allocation this is, so a viewer never reaches a later desktop of the same name. Older desktops have no id, and
 /// are told apart by their folder's inode and birth time.
-priv fn instance_of(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused } {
+priv fn instance_of(r: DesktopRoot, d: HostedDesktop) -> str needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused } {
     if d.instance != "" { return d.instance.clone() }
     // Not every stat gives the seconds a fraction, but all print it in the readable time.
     let ran = run_host(r, ["stat", "-L", "-c", "%i|%W|%w", "--", "${r.root}/${d.name}"], 5)?
@@ -222,12 +248,12 @@ priv fn instance_of(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<std
         born = "${said[1]}${rest[..std.text.skip_bytes(rest, 0, { c => std.text.is_ascii_digit(c) })]}"
     }
     let instance = "${said[0]}:$born"
-    realm.with_mutex { mut all => all.old_desks.insert("${r.root}/${d.name}", instance.clone()) }
+    OldDesks.keep("${r.root}/${d.name}", instance)
     instance
 }
 
-priv fn desktop_status(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> DesktopStatus
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused }
+priv fn desktop_status(r: DesktopRoot, d: HostedDesktop) -> DesktopStatus
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused }
 {
     let ran = run_host(r, ["systemctl", "--user", "show", "-p", "ActiveState", "-p", "ActiveEnterTimestamp", "--timestamp=unix", d.target.clone()], 60)?
     let active = false
@@ -238,7 +264,7 @@ priv fn desktop_status(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<
     }
     DesktopStatus {
         state: if !active { "stopped" } else if chrome_answers(d.cdp_port) { "running" } else { "starting" }, since: if active { since } else { .None },
-        instance: instance_of(r, d, realm)?,
+        instance: instance_of(r, d)?,
     }
 }
 
@@ -376,10 +402,10 @@ priv fn capture_preview(r: DesktopRoot, d: HostedDesktop) -> str needs { Closing
 
 // The list
 
-priv fn desktop_row(t: DesktopTicket, d: HostedDesktop, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> DesktopInfo
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused }
+priv fn desktop_row(t: DesktopTicket, d: HostedDesktop) -> DesktopInfo
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused }
 {
-    let now = desktop_status(t.root, d, realm)?
+    let now = desktop_status(t.root, d)?
     let owner_chat: Option<str> = match t.live.lookup(d.owner) { .Some(o) => some_text(.Some(o.portal.clone())), .None => .None }
     DesktopInfo {
         name: d.name.clone(), state: now.state.clone(), since: now.since, viewer: d.viewer.clone(), cdp: "http://127.0.0.1:${d.cdp_port}", owner: some_text(.Some(d.owner.clone())),
@@ -391,37 +417,37 @@ priv fn desktop_row(t: DesktopTicket, d: HostedDesktop, realm: std.sync.Shared<s
 priv enum DesktopRow { Ready { row: DesktopInfo }, Failed { status: u16, message: str } }
 
 /// Reads every `step`th desktop from `from` on.
-priv fn read_rows(t: DesktopTicket, from: u64, step: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<(u64, DesktopRow)>
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState }
+priv fn read_rows(t: DesktopTicket, from: u64, step: u64) -> Vec<(u64, DesktopRow)>
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState }
 {
     let out: Vec<(u64, DesktopRow)> = []
     let at = from
     while at < t.rows.len() {
-        out.push((at, try { DesktopRow.Ready { row: desktop_row(t, t.rows[at], realm)? } } catch { Refused { status, message } => DesktopRow.Failed { status, message } }))
+        out.push((at, try { DesktopRow.Ready { row: desktop_row(t, t.rows[at])? } } catch { Refused { status, message } => DesktopRow.Failed { status, message } }))
         at += step
     }
     out
 }
 
-priv fn read_rows_aside(t: DesktopTicket, from: u64, step: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<(u64, DesktopRow)>
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState }
+priv fn read_rows_aside(t: DesktopTicket, from: u64, step: u64) -> Vec<(u64, DesktopRow)>
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState }
 {
-    let out = read_rows(t, from, step, realm)
+    let out = read_rows(t, from, step)
     nako_agent.tools.ToolState.give_thread()
     out
 }
 
 /// Four at a time while threads are free, so few screens are captured at once.
-priv fn desktop_rows(t: DesktopTicket, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<DesktopInfo>
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+priv fn desktop_rows(t: DesktopTicket) -> Vec<DesktopInfo>
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let aside: u64 = 0
     while aside < 3 && aside + 1 < t.rows.len() && nako_agent.tools.ToolState.take_thread() { aside += 1 }
     let found: Vec<(u64, DesktopRow)> = []
     scope {
         let crew: Vec<std.tasks.Task<Vec<(u64, DesktopRow)>, std.tasks.NoError>> = Vec.new_linear()
-        for i in 0..aside { crew.push_linear(fork { read_rows_aside(t, i + 1, aside + 1, realm) }) }
-        let mine = read_rows(t, 0, aside + 1, realm)
+        for i in 0..aside { crew.push_linear(fork { read_rows_aside(t, i + 1, aside + 1) }) }
+        let mine = read_rows(t, 0, aside + 1)
         Vec.drain_with(move crew, { move w => found.append_move(w.join_ok()) })
         found.append_move(move mine)
     }
@@ -439,8 +465,8 @@ priv fn used_at(r: DesktopRoot, row: DesktopInfo, marker: str) -> Option<i64> ne
     if st.len == 0 || row.state == "stopped" || st.modified.ns < (row.since ?? 0) * 1_000_000_000 { .None } else { .Some(st.modified.ns) }
 }
 
-priv fn chat_desktops(t: DesktopTicket, scope: DesktopScope, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ChatDesktopList
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+priv fn chat_desktops(t: DesktopTicket, scope: DesktopScope) -> ChatDesktopList
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
     let r = t.root
     let own = t.clone()
@@ -448,7 +474,7 @@ priv fn chat_desktops(t: DesktopTicket, scope: DesktopScope, realm: std.sync.Sha
         let open = match t.live.lookup(d.owner) { .Some(o) => o.open.clone(), .None => "" }
         d.owner == scope.session || (std.sys.Fs.exists("${r.root}/${d.name}/${scope.marker}") ?? false) || open == scope.session
     }
-    let rows = desktop_rows(own, realm)?
+    let rows = desktop_rows(own)?
     let best: Option<u64> = .None
     let last: i64 = 0
     for i in 0..rows.len() { if used_at(r, rows[i], scope.marker) is .Some(at) && (best is .None || at > last) { best = .Some(i); last = at } }
@@ -456,7 +482,7 @@ priv fn chat_desktops(t: DesktopTicket, scope: DesktopScope, realm: std.sync.Sha
     let shot = if scope.preview && rows[i].state == "running" && read_desktop(r, rows[i].name) is .Some(d) { capture_preview(r, d) } else { "" }
     // A desktop deleted or replaced meanwhile isn't this one, and neither is its picture.
     let now = read_desktop(r, rows[i].name) ?? return ChatDesktopList { rows, active: .None }
-    if instance_of(r, now, realm)? != rows[i].instance || used_at(r, rows[i], scope.marker) is .None { return ChatDesktopList { rows, active: .None } }
+    if instance_of(r, now)? != rows[i].instance || used_at(r, rows[i], scope.marker) is .None { return ChatDesktopList { rows, active: .None } }
     rows[i].preview = some_text(.Some(shot))
     ChatDesktopList { active: .Some(rows[i].name.clone()), rows }
 }
@@ -603,11 +629,11 @@ priv fn raise_desktop(r: DesktopRoot, name: str, create: bool, by: DesktopClaims
     read_desktop(r, name) ?? fail refuse(NO_DESKTOP)
 }
 
-priv fn open_desktop(r: DesktopRoot, name: str, create: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> OpenedDesktop
-    needs { Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError, std.os.Errno }
+priv fn open_desktop(r: DesktopRoot, name: str, create: bool) -> OpenedDesktop
+    needs { OldDesks, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError, std.os.Errno }
 {
     let d = raise_desktop(r, name, create, DesktopClaims {})?
-    let now = desktop_status(r, d, realm)?
+    let now = desktop_status(r, d)?
     write_private("${r.root}/$name/$OWNER_MARK", "")?
     OpenedDesktop { name: name.clone(), state: now.state.clone(), since: now.since, viewer: d.viewer.clone(), cdp: "http://127.0.0.1:${d.cdp_port}", owner: some_text(.Some(d.owner.clone())) }
 }
@@ -659,16 +685,16 @@ priv fn remove_desktop(r: DesktopRoot, d: HostedDesktop) needs { Closing, std.sy
 }
 
 /// Runs on a worker, since starting a desktop waits for its browser.
-pub fn answer_desktops(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
-    needs { Screens, Chromes, Closing, tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
+pub fn answer_desktops(route: Route, req: http.Request, request: u64, site: Site) -> http.Outcome
+    needs { OldDesks, DesktopTickets, Screens, Chromes, Closing, tls.Tls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
 {
-    let t = realm.with_mutex({ mut r => r.desktops.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let t = DesktopTickets.take(request) ?? fail Refused { status: 500, message: "" }
     if route is .VideoDesktop { return answer_video(t, path_param(req), req, request, site)? }
     if route is .ViewDesktop {
         let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
         let ask = read_view(raw) ?? fail refuse("Invalid desktop request")
         if t.refusal != "" { fail refuse(t.refusal) }
-        return .Reply(json_reply(try { answer_view(t, path_param(req), ask, realm)? } catch { Refused { status, message } => fail Refused { status, message }, std.os.Errno { .. } => fail refuse(NO_CONTROL) }))
+        return .Reply(json_reply(try { answer_view(t, path_param(req), ask)? } catch { Refused { status, message } => fail Refused { status, message }, std.os.Errno { .. } => fail refuse(NO_CONTROL) }))
     }
     let name = ""
     if route is .CreateDesktop { name = nako_agent.text.trim(read_body<NewDesktop>(req, "Invalid desktop name")?.name) } else if !(route is .Desktops | .ChatDesktops) { name = path_param(req) }
@@ -676,11 +702,11 @@ pub fn answer_desktops(route: Route, req: http.Request, request: u64, realm: std
     if t.refusal != "" { fail refuse(t.refusal) }
     let reply = try {
         match route {
-            .ChatDesktops => json_reply(chat_desktops(t, t.scope.clone() ?? fail Refused { status: 500, message: "" }, realm)?),
-            .Desktops => json_reply(desktop_rows(t, realm)?),
+            .ChatDesktops => json_reply(chat_desktops(t, t.scope.clone() ?? fail Refused { status: 500, message: "" })?),
+            .Desktops => json_reply(desktop_rows(t)?),
             .StopDesktop => { stop_desktop(t.root, name)?; json_reply(std.json.Value.Null) }
             .PurgeDesktop => { purge_desktop(t.root, name, "")?; json_reply(std.json.Value.Null) }
-            _ => { let opened = open_desktop(t.root, name, route is .CreateDesktop, realm)?; load_on_open(t.root, name, site, realm); json_reply(opened) }
+            _ => { let opened = open_desktop(t.root, name, route is .CreateDesktop)?; load_on_open(t.root, name, site); json_reply(opened) }
         }
     } catch {
         Refused { status, message } => fail Refused { status, message },

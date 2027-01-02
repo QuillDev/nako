@@ -120,7 +120,7 @@ priv fn groups_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) 
 }
 
 priv fn overview_reply(ref: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
+    needs { Scans, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
 {
     let group = with_live_lead(find_group(ref)?)?
     let threads = group_threads(realm, site, group.id)?
@@ -161,7 +161,7 @@ priv fn targets_of(threads: Vec<GroupThread>) -> Vec<GroupTarget> { [GroupTarget
 /// A broadcast that was checked but not sent. `from` is the thread that asked for it.
 pub struct BroadcastPlan { result: GroupBroadcastResult, from: Option<str> }
 
-pub fn plan_broadcast(ref: str, given: [u8], realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> BroadcastPlan needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused } {
+pub fn plan_broadcast(ref: str, given: [u8], realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> BroadcastPlan needs { Scans, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused } {
     let found = find_group(ref)?
     let raw = std.json.decode_bytes<std.json.Value>(given) ?? fail refuse("Invalid JSON")
     if raw.get_view("sessions") is .Some(list) && !(list is .Null | .List { .. }) { fail refuse("sessions must be a list of session ids") }
@@ -181,7 +181,7 @@ pub fn plan_broadcast(ref: str, given: [u8], realm: std.sync.Shared<std.sync.Mut
 }
 
 priv fn broadcast_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
+    needs { Scans, Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
 {
     let plan = plan_broadcast(ref, req.body_bytes(), realm, site)?
     let out = plan.result.clone()
@@ -197,7 +197,7 @@ priv fn broadcast_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.
 }
 
 priv fn archive_idle_reply(ref: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
+    needs { Scans, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused }
 {
     let group = with_live_lead(find_group(ref)?)?
     let body = GroupArchiveIdle { sessions: .None, dry_run: .None }
@@ -245,7 +245,7 @@ priv fn set_meta_reply(session: str, req: http.Request, realm: std.sync.Shared<s
 
 /// Answers a group route.
 pub fn answer_group(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+    needs { Scans, Screens, sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
 {
     let ref = path_param(req)
     match route {

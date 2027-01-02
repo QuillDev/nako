@@ -438,13 +438,13 @@ priv fn holds_for_call(r: ScreenRoom, root: str, name: str, instance: str, now: 
         && (match r.dives.at(v.dive) { .Some(i) => r.dives.sessions[i].is_live(), .None => false }) })
 }
 
-priv fn open_view(t: DesktopTicket, name: str, instance: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+priv fn open_view(t: DesktopTicket, name: str, instance: str) -> ViewReply
+    needs { OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     if !is_desktop_name(name) { fail refuse("desktop names are lowercase letters, digits and dashes, up to 31 characters") }
     let d = read_desktop(t.root, name) ?? fail refuse(DESK_CHANGED)
-    if instance_of(t.root, d, realm)? != instance { fail refuse(DESK_CHANGED) }
-    if desktop_status(t.root, d, realm)?.state != "running" { fail refuse("Desktop is not running") }
+    if instance_of(t.root, d)? != instance { fail refuse(DESK_CHANGED) }
+    if desktop_status(t.root, d)?.state != "running" { fail refuse("Desktop is not running") }
     let facts = ViewFacts { root: t.root.clone(), desk_id: d.instance.clone(), folder: folder_of(t.root, name), generation: shared_generation(t.root, d)? }
     let fresh = new_uuid()?
     let (again, held) = with_screens { mut r =>
@@ -620,11 +620,11 @@ priv fn hear_viewer(t: DesktopTicket, name: str, ticket: str) -> ViewFacts needs
 }
 
 /// Runs on a worker, since a capture takes a while.
-priv fn answer_view(t: DesktopTicket, name: str, ask: ViewAsk, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> ViewReply
-    needs { Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
+priv fn answer_view(t: DesktopTicket, name: str, ask: ViewAsk) -> ViewReply
+    needs { OldDesks, Screens, Closing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.os.Errno }
 {
     match ask {
-        .Open { instance } => open_view(t, name, instance, realm)?,
+        .Open { instance } => open_view(t, name, instance)?,
         .Close { ticket, stop } => {
             if view_facts(t.root.root, name, ticket) is .None { fail refuse(VIEWER_GONE) }
             if stop { end_view(ticket) } else { leave_view(ticket) }

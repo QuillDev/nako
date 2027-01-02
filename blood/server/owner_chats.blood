@@ -60,9 +60,8 @@ priv fn move_owner_chats() -> Option<u64> needs { sql.Db } fails { sql.Error } {
 }
 
 /// Looks every few seconds until the move is done. A failed one changes nothing and is tried again.
-pub fn settle_owner_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, site: Site) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if site.read_only || realm.with_mutex({ mut r => r.move_at_ms > now_ms }) { return }
-    realm.with_mutex { mut r => r.move_at_ms = now_ms + MOVE_LOOK_MS }
+pub fn settle_owner_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, site: Site) needs { Rounds, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if site.read_only || !Rounds.is_due(.OwnerChats, now_ms, MOVE_LOOK_MS) { return }
     let me = std.sys.Process.pid().to_u64()
     if announced(site.home).any({ p => p.pid != me }) { return }
     try {
@@ -70,6 +69,6 @@ pub fn settle_owner_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms:
             std.sys.Stdio.eprintln("chats: $n of the owner's threads are under their own account now")
             changed(realm)
         }
-        realm.with_mutex { mut r => r.move_at_ms = std.u64.MAX }
+        Rounds.is_done(.OwnerChats)
     } catch { err => std.sys.Stdio.eprintln("chats: the owner's chats couldn't be moved, so nothing changed: ${std.text.show(err)}") }
 }

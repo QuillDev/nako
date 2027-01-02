@@ -630,12 +630,12 @@ pub fn transcribe_queued(command: Option<HexCommand>, audio: [u8]) -> Transcript
     }
 }
 
-pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
+pub fn answer_speech(route: Route, req: http.Request, request: u64, site: Site) -> http.Response
+    needs { Askers, Speech, Closing, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused }
 {
     match route {
         .UpdateDictation => json_reply(update_speech(req, site.hex)?),
-        .LiveSpeech => answer_live(req, request, realm, site.hex)?,
+        .LiveSpeech => answer_live(req, request, site.hex)?,
         .Transcribe => json_reply(transcribe_in_turn(req, site.hex)?),
         _ => {
             let owner = with_voice { mut r => r.dictation.owners.shift_remove(request) }
@@ -646,7 +646,7 @@ pub fn answer_speech(route: Route, req: http.Request, request: u64, realm: std.s
 
 /// Takes a recording to send as a message, and answers before it is transcribed.
 pub fn take_spoken(route: Route, req: http.Request, request: u64, line: std.sync.Channel<PeerWork>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
-    needs { Speech, Closing, std.sys.Clock } fails { Refused }
+    needs { Askers, Speech, Closing, std.sys.Clock } fails { Refused }
 {
     if site.hex.is_none() { fail refuse("Hex is not installed on this server") }
     if !with_voice({ mut r => r.dictation.settings.enabled }) { fail refuse("Dictation is turned off in Settings > Modules") }
@@ -658,7 +658,7 @@ pub fn take_spoken(route: Route, req: http.Request, request: u64, line: std.sync
     let others = with_voice { mut r => let n = r.dictation.admitting.len(); if r.dictation.admitting.insert(id.clone()) { Option<u64>.Some(n) } else { Option<u64>.None } } ?? fail busy
     defer with_voice { mut r => let _ = r.dictation.admitting.remove(id) }
     if realm.with_mutex({ mut r => r.hub.spoken.len() + others >= MAX_CLIPS || r.hub.spoken.any({ s => s.1.id == id }) }) { fail Refused { status: 429, message: "Dictation is busy. Try again in a moment." } }
-    let live: Option<LiveSpeech> = if form.live == "" { .None } else { .Some(claim_live(realm, form.live, request)?) }
+    let live: Option<LiveSpeech> = if form.live == "" { .None } else { .Some(claim_live(form.live, request)?) }
     let proof = Proof.of(req, site)
     let session = if route is .SendSpoken { session_param(req)? } else {
         let new = MessageForm { model: form.model.clone(), temporary: form.temporary, voice: form.voice }

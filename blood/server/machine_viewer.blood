@@ -76,11 +76,7 @@ pub fn publish_machine(req: http.Request, by: Caller, realm: std.sync.Shared<std
     let id = path_param(req)
     if !with_screens({ mut r => r.machines.viewers.any({ v => v.machine == id && v.account == by.account.account_id && v.publisher == by.login }) }) { fail no_machine() }
     let head = try { socket_head(req)? } catch { BadHandshake { why } => return .Reply(http.Response.text(400, why)) }
-    let flight = realm.with_mutex { mut r =>
-        let n = r.signins.next_opening
-        r.signins.next_opening += 1
-        n
-    }
+    let flight = realm.with_mutex { mut r => r.openings.number() }
     with_screens { mut r => r.machines.opening.insert(flight, id.clone()) }
     .Upgrade { head, flight: http.FlightId.new(flight) }
 }

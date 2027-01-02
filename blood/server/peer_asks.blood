@@ -97,7 +97,7 @@ priv fn asks_in(answer: PeerAnswer) -> Option<Vec<PeerAskRow>> {
 
 /// Makes the calls the database thread plans, until the server stops. It also starts web pushes, provider sign-ins, Dive calls, checks of Drive comments and pull requests, document syncs, the owner's own modules and passes over idle desktops, on spare threads
 /// that are taken only while one runs, and writes the logs of Dive calls.
-pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { Speech, Screens, Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
+pub fn keep_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, shared: bool, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>) needs { OldDesks, Speech, Screens, Chromes, ModuleRuns, SpareTasks, DriveAsks, ReviewAsks, PeerLooks, ReviewRuns, PushQueue, DriveChannel, ReviewReach, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } {
     let logs: Vec<(str, DiveLog)> = []
     let reap_at = std.sys.Clock.now() + REAP_NS
     let docs = DocTimer {}
@@ -165,7 +165,7 @@ priv enum Errand { SignIns, Own, Dive, LiveVoice, Pushes, Reviews, Comments, Hea
 priv const ERRANDS: [Errand; 11] = [.SignIns, .Own, .Dive, .LiveVoice, .Pushes, .Reviews, .Comments, .HearComments, .Documents, .ErpDocuments, .Reaper]
 
 priv fn run_errand(errand: Errand, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
-    needs { Speech, Screens, Chromes, SpareTasks, ModuleRuns, DriveAsks, DriveChannel, ReviewAsks, ReviewRuns, ReviewReach, PushQueue, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+    needs { OldDesks, Speech, Screens, Chromes, SpareTasks, ModuleRuns, DriveAsks, DriveChannel, ReviewAsks, ReviewRuns, ReviewReach, PushQueue, SignInTries, Closing, std.os.Libc, nako_sqlite.C, tls.Tls, http.Tls, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
 {
     match errand {
         .SignIns => run_signins(realm),
@@ -178,7 +178,7 @@ priv fn run_errand(errand: Errand, realm: std.sync.Shared<std.sync.Mutex<Realm>>
         .HearComments => hear_comments(site, door),
         .Documents => run_documents(site, calls),
         .ErpDocuments => run_erp_documents(site, calls, hub),
-        .Reaper => run_reaper(realm, site),
+        .Reaper => run_reaper(site),
     }
 }
 
@@ -215,9 +215,10 @@ priv fn peer_ask(row: nako_agent.db.Session, a: PeerAskRow, holders: Map<str, st
 }
 
 /// Shows the turns the other servers have, and ends those they no longer do.
-priv fn show_peer_turns(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PeerLooks, sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn show_peer_turns(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { Handing, PeerLooks, sql.Db, std.sys.Clock } fails { sql.Error } {
     let all = PeerLooks.turns()
-    let (shown, tells) = realm.with_mutex { mut r => (r.hub.mirrored.keys(), r.handover.moved == 0) }
+    let tells = !Handing.has_moved()
+    let shown = realm.with_mutex { mut r => r.hub.mirrored.keys() }
     let known: Map<str, str> = Map.new()
     for server in all.keys() {
         for t in all.lookup(server) ?? [] {
@@ -240,7 +241,7 @@ priv fn show_peer_turns(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { P
 }
 
 /// Plans the next look and shows what the last one found. Never blocks.
-pub fn show_peer_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { PeerLooks, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+pub fn show_peer_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now_ms: u64) needs { Handing, PeerLooks, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
     if site.server == "" || site.read_only { return }
     let (fresh, due) = PeerLooks.due(now_ms)
     if !fresh && !due { return }
@@ -251,7 +252,7 @@ pub fn show_peer_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
     if fresh { show_peer_turns(realm)? }
     let ids: Vec<str> = [h.request.id.clone() for h in open]
     let text = std.json.encode(ids)
-    if PeerLooks.tell(text) { realm.with_mutex { mut r => r.hub.peer_requests(open, r.handover.moved == 0) } }
+    if PeerLooks.tell(text) { let tells = !Handing.has_moved(); realm.with_mutex { mut r => r.hub.peer_requests(open, tells) } }
     if !due { return }
     let peers = other_servers(site.home, site.server)
     if !PeerLooks.plan(peers, now_ms + LOOK_GAP_MS) && realm.with_mutex({ mut r => r.hub.mirrored.len() > 0 }) { PeerLooks.set_fresh() }

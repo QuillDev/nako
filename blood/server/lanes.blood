@@ -34,9 +34,45 @@ pub fn ReaderCrew.release(move c: ReaderCrew) {
     http.WorkerPool.release(move searches)
 }
 
+priv struct LaneDesk { files: Vec<FileWait> = [], refused: Vec<(http.ConnId, Refused)> = [], sends: Vec<ParkedSend> = [] }
+
+/// Requests the main thread answers between its other work.
+pub shareable service MainLane {
+    fn wait(one: FileWait);
+    fn take_waiting() -> Vec<FileWait>;
+    /// Refused at once.
+    fn refuse(conn: http.ConnId, why: Refused);
+    fn take_refused() -> Vec<(http.ConnId, Refused)>;
+    /// Waits for the provider to take the message.
+    fn park(one: ParkedSend);
+    fn parked() -> Vec<ParkedSend>;
+    fn parked_by(request: u64) -> Option<ParkedSend>;
+    fn unpark(request: u64);
+    /// The page is gone.
+    fn forget(request: u64);
+    fn clear();
+    fn count() -> u64;
+}
+
+pub layer MainLane.Memory: MainLane {
+    let desk: std.sync.Mutex<LaneDesk> = std.sync.Mutex.new(LaneDesk {})
+
+    fn wait(one: FileWait) { desk.with { mut d => d.files.push(one.clone()) } }
+    fn take_waiting() -> Vec<FileWait> { desk.with { mut d => std.mem.replace(mut d.files, []) } }
+    fn refuse(conn: http.ConnId, why: Refused) { desk.with { mut d => d.refused.push((conn, why.clone())) } }
+    fn take_refused() -> Vec<(http.ConnId, Refused)> { desk.with { mut d => std.mem.replace(mut d.refused, []) } }
+    fn park(one: ParkedSend) { desk.with { mut d => d.sends.push(one.clone()) } }
+    fn parked() -> Vec<ParkedSend> { desk.with { mut d => d.sends.clone() } }
+    fn parked_by(request: u64) -> Option<ParkedSend> { desk.with { mut d => match d.sends.find({ s => s.request == request }) { .Some(s) => .Some(s.clone()), .None => .None } } }
+    fn unpark(request: u64) { desk.with { mut d => d.sends.retain { s => s.request != request } } }
+    fn forget(request: u64) { desk.with { mut d => d.files.retain { f => f.id != request }; d.sends.retain { s => s.request != request } } }
+    fn clear() { desk.with { mut d => d.files = []; d.refused = []; d.sends = [] } }
+    fn count() -> u64 { desk.with { mut d => d.files.len() + d.refused.len() + d.sends.len() } }
+}
+
 /// Searches and error pages have workers and a queue of their own, so many at once wait for each other and hold up nothing else.
 /// "Send now" for a chat this server holds takes no worker at all, see `start_send`.
-pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str): http.WorkerLane needs { Screens, Vault, nako_rs256.Native, http.SseHub, Gateway, sql.Db, PortalStore, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } {
+pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str): http.WorkerLane needs { Scans, ShownFiles, Downloads, MemberForms, Askers, PreviewJobs, MainLane, Screens, Vault, nako_rs256.Native, http.SseHub, Gateway, sql.Db, PortalStore, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool {
         provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.is_closed() } || provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.is_closed() }
@@ -49,32 +85,32 @@ pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm
         first && second
     }
     fn release_reactor(reactor_id: u64) {
-        realm.with_mutex { mut r => r.sends = []; r.sends_done = []; r.files = [] }
+        MainLane.clear()
         provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.release_reactor(reactor_id) }
         provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.release_reactor(reactor_id) }
     }
     fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
         if route_of(meta) is .SendNow && (site.server == "" || (held_by(path_param(req), site) ?? .None).is_none()) {
-            if (try start_send(req, conn, meta.request_id, realm)) is .Err(why) { realm.with_mutex { mut r => r.sends_done.push((conn, why.clone())) } }
+            if (try start_send(req, conn, meta.request_id)) is .Err(why) { MainLane.refuse(conn, why) }
             return .Ok(())
         }
         // Only a preview needs a worker. Files are opened here, where a closed connection also closes them.
-        if route_of(meta) is .File && !realm.with_mutex({ mut r => r.thumbs.contains(meta.request_id) }) {
-            realm.with_mutex { mut r => r.files.push(FileWait { conn, id: meta.request_id, route: .File, req: req.clone() }) }
+        if route_of(meta) is .File && !PreviewJobs.has(meta.request_id) {
+            MainLane.wait(FileWait { conn, id: meta.request_id, route: .File, req: req.clone() })
             return .Ok(())
         }
         if takes_desk_token(route_of(meta)) && !has_desk_token(req) {
-            realm.with_mutex { mut r => r.files.push(FileWait { conn, id: meta.request_id, route: route_of(meta), req: req.clone() }) }
+            MainLane.wait(FileWait { conn, id: meta.request_id, route: route_of(meta), req: req.clone() })
             return .Ok(())
         }
         if route_of(meta) is .Send | .Create {
             // A teammate's pictures are made on a worker, once the message is known to be allowed. The rest is answered here.
-            let heavy = try { keep_member_form(route_of(meta), req, meta.request_id, realm)? } catch {
-                Refused { status, message } => { realm.with_mutex { mut r => r.sends_done.push((conn, Refused { status, message })) }; return .Ok(()) }
-                _ => { realm.with_mutex { mut r => r.sends_done.push((conn, Refused { status: 500, message: "The database failed" })) }; return .Ok(()) }
+            let heavy = try { keep_member_form(route_of(meta), req, meta.request_id)? } catch {
+                Refused { status, message } => { MainLane.refuse(conn, Refused { status, message }); return .Ok(()) }
+                _ => { MainLane.refuse(conn, Refused { status: 500, message: "The database failed" }); return .Ok(()) }
             }
             if !heavy && (site.server == "" || route_of(meta) is .Create) {
-                realm.with_mutex { mut r => r.files.push(FileWait { conn, id: meta.request_id, route: route_of(meta), req: req.clone() }) }
+                MainLane.wait(FileWait { conn, id: meta.request_id, route: route_of(meta), req: req.clone() })
                 return .Ok(())
             }
         }
@@ -84,9 +120,9 @@ pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm
     fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
         let first = provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.drain_into(reactor_id, mut out) }
         let second = provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.drain_into(reactor_id, mut out) }
-        let sent = settled_sends(realm)
-        for (conn, why) in realm.with_mutex({ mut r => std.mem.replace(mut r.sends_done, []) }) { sent.push(http.OffloadResult { conn, value: http.Outcome.Reply(refusal(why)) }) }
-        for f in realm.with_mutex({ mut r => std.mem.replace(mut r.files, []) }) {
+        let sent = settled_sends()
+        for (conn, why) in MainLane.take_refused() { sent.push(http.OffloadResult { conn, value: http.Outcome.Reply(refusal(why)) }) }
+        for f in MainLane.take_waiting() {
             let value = try { answer_waiting(f, realm, site, token)? } catch {
                 Refused { status, message } => http.Outcome.Reply(refusal(Refused { status, message })),
                 _ => { std.sys.Stdio.eprintln("portal: a file or message request failed"); http.Outcome.Reply(http.Response.text(500, "500 Internal Server Error\n\nServer got itself in trouble")) }
@@ -97,5 +133,5 @@ pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm
         out.append_move(move sent)
         first + second + third
     }
-    fn in_flight() -> u64 { crew.slow.in_flight() + crew.searches.in_flight() + realm.with_mutex({ mut r => r.sends.len() + r.sends_done.len() + r.files.len() }) }
+    fn in_flight() -> u64 { crew.slow.in_flight() + crew.searches.in_flight() + MainLane.count() }
 }

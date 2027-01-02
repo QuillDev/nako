@@ -40,6 +40,7 @@ test "a refused Grok login and a used up plan are told apart" {
     let refused = grok_failed(json(r#"{"code":-32603,"message":"no model at https://x can start: its /models list answered 401 Unauthorized"}"#))
     assert refused.kind == .Http && refused.status == 401
     assert grok_failed(json(r#"{"code":-32003,"message":"limit reached"}"#)).status == 429
+    assert grok_failed(json(r#"{"code":-32602,"message":"Invalid params","data":"Path is not absolute: ."}"#)).message == "Grok: Invalid params: Path is not absolute: ."
 }
 
 test "Grok runs in its own program until that is turned off, and the others only once it is turned on" {

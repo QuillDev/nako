@@ -33,7 +33,7 @@ priv fn grok_result(u: std.json.Value) -> str {
 
 /// Grok's reason for refusing, as the errors the turn already knows.
 priv fn grok_failed(error: std.json.Value) -> ModelError {
-    let why = field(error, "message")
+    let why = std.text.join([w.clone() for w in [field(error, "message"), field(error, "data")] if w != ""], ": ")
     if count(error, "code") == -32003 { return http_error("grok", 429, why, .None) }
     for status in [401i64, 402, 403, 429, 500, 502, 503] { if why.contains(" $status ") { return http_error("grok", status, why, .None) } }
     claude_error(if why == "" { "Grok did not complete the request" } else { "Grok: $why" })
@@ -209,6 +209,8 @@ priv fn run_grok(mut child: std.sys.IoChild, mut lines: Lines, mut talk: GrokTal
 priv fn ask_grok(route: Route, n: ClaudeNative, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError }
 {
+    // Grok only takes a whole path, and the folder in the settings can be "." or start with "~".
+    let n = ClaudeNative { cwd: nako_agent.tools.expand_path(n.cwd, std.sys.Fs.read_link("/proc/self/cwd") ?? "/"), ..n.clone() }
     let prints = [agy_print(m) for m in r.messages]
     // A session keeps the instructions it began with, so others need a new one.
     let source = "${route.account} ${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(r.system)))}"

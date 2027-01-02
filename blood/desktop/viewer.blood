@@ -51,7 +51,7 @@ pub enum ViewAsk {
     Call,
     Mute,
     /// Whether the window went out of sight or came back.
-    Hide(bool),
+    Hide { hidden: bool, mute: bool },
     Close,
     LiveStart,
     LiveStop,
@@ -189,12 +189,12 @@ priv fn take_ask(server: Server, mut w: Watching, ask: ViewAsk, calls: std.sync.
         .LiveMute => if w.live_voice { w.live_muted = !w.live_muted; w.mic = [] },
         .LiveSay(text) => if w.live_voice { w.live_typed = text.clone() },
         .LiveInterrupt => if w.live_voice { w.live_interrupt = true },
-        .Hide(hidden) => {
+        .Hide { hidden, mute } => {
             w.hidden = hidden
             if !hidden || w.name.len() == 0 { return }
             w.events = ["{\"kind\":\"release\"}"]
             w.pointer = ""
-            if !w.calling { return }
+            if !w.calling || !mute { return }
             // A call stays on without the microphone. One still starting ends.
             if w.call.started { w.call.muted = true; w.mic = [] } else { hang_up(mut w, calls) }
             w.last = ""
@@ -361,7 +361,7 @@ priv fn watch_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server
     body.push("}")
     let (reply, said) = view_call(server, w, body)?
     take_status(line, server, mut w, reply, said, calls, news)
-    w.wait_ns = if w.hidden { 2_000_000_000 } else { 60_000_000 }
+    w.wait_ns = if w.hidden && (!w.calling || w.call.muted) { 2_000_000_000 } else { 60_000_000 }
     // The server ends a viewer that asks for a picture while its video is open.
     if w.video { if !w.hidden && !w.calling { w.wait_ns = 250_000_000 }; return }
     let now = std.sys.Clock.now()
@@ -457,10 +457,10 @@ pub fn lost_viewer(mut s: State, name: str) {
     if s.shots.remove(SCREEN) is .Some(p) { s.dropped.push(p.id) }
 }
 
-/// The window went out of sight. The microphone goes quiet and a call still starting ends.
+/// The window went out of sight. The microphone goes quiet and a call still starting ends, but not on a phone.
 pub fn hide_viewer(mut s: State, hidden: bool) {
-    s.view_asks.push(.Hide(hidden))
-    if !hidden { return }
+    s.view_asks.push(.Hide { hidden, mute: !s.on_phone })
+    if !hidden || s.on_phone { return }
     if s.viewer is .Some(had) && had.dive.call is .Some(c) {
         let w = had.clone()
         w.dive.call = if c.started { .Some(CallState { muted: true, ..c }) } else { .None }

@@ -165,7 +165,7 @@ object Phone {
         if (!on) return 1
         val at = activity ?: return 0
         if (!mayRecord(at)) return -1
-        talking = VoiceCall.open(at)
+        talking = VoiceCall.open(at, Alerts(at).talking())
         return if (talking != null) 1 else 0
     }
 

@@ -69,17 +69,19 @@ try:
     before = os.path.getsize(top + "/calls")
     try:
         previous = "2"
-        for version, slot in [("5.0", "1"), ("6.0", "3"), ("7.0", "4"), ("8.0", "5")]:
-            publish(version); start = time.monotonic(); r = install()
+        for version, slot in [("5.0", "1"), ("6.0", "3"), ("7.0", "4")]:
+            publish(version); log = top + "/log-" + slot; was = os.path.getsize(log) if os.path.exists(log) else 0; start = time.monotonic(); r = install()
             print(f"overlapping install: {time.monotonic() - start:.2f}s")
             if r.returncode or not on(slot):
                 check("another update with earlier work still running", False, [r, logs()]); break
-            assert until(lambda: "does the home's work now" in open(top + "/log-" + slot).read())
+            # A slot used before still has its earlier release's lines.
+            assert until(lambda: "does the home's work now" in open(log).read()[was:])
             pid = int(open(f"{top}/run/nako-server@{previous}.service").read())
             os.kill(pid, signal.SIGSTOP); held[previous] = pid
             check(f"{version} serves through the proxy with {len(held)} older servers", current() == version and health() and open(home + "/servers/serving").read() == open(home + "/servers/slot-" + slot).read(), [r, logs()])
             previous = slot
-        check("all older servers keep their releases and receive no stop", len(held) == 4 and all(on(s) and os.path.isfile(f"{root}/slots/{s}/nako") for s in held) and "stop nako-server@" not in open(top + "/calls").read()[before:], logs())
+        publish("8.0"); r = install(); check("a further update waits for one of them", r.returncode == 1 and "3 older servers" in r.stderr and current() == "7.0" and health(), [r, logs()])
+        check("all older servers keep their releases and receive no stop", len(held) == 3 and all(on(s) and os.path.isfile(f"{root}/slots/{s}/nako") for s in held) and "stop nako-server@" not in open(top + "/calls").read()[before:], logs())
     finally:
         for pid in held.values(): os.kill(pid, signal.SIGCONT)
     check("all older servers finish normally", until(lambda: all(not on(s) for s in held)) and health(), logs())

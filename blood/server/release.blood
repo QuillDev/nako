@@ -11,6 +11,8 @@ priv const UPDATE_UNIT: str = "nako-update.service"
 priv const OWN_UPDATE_UNIT: str = "nako-server-update.service"
 priv const FAILED_START: str = "Couldn't start the update"
 priv const HOLDS_HOME: str = "This server does the background work for this home, so the installed Nako can't take over. Turn NAKO_BLOOD_BACKGROUND off first."
+/// How many older servers may still be finishing their work when an update starts. Each keeps its memory until then. install.sh has the same number.
+priv const MAX_OLD_SERVERS: u64 = 3
 priv const NO_RELEASE: str = "this portal doesn't run from an installed release"
 
 /// `notes` are the changes between two versions, by both. `target` is the version an update is on its way to, or "".
@@ -182,6 +184,8 @@ pub fn answer_release(req: http.Request, site: Site) -> http.Response
     json_reply(look_at_release(root, query_value(req, "check") == .Some("1"), site))
 }
 
+priv fn too_many_old(older: u64) -> bool { older >= MAX_OLD_SERVERS }
+
 /// Starts the update of the releases this server runs from, or else of the installed TypeScript Nako. Nothing in the request matters.
 pub fn start_release(site: Site) -> http.Response
     needs { Closing, Releases, http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Refused }
@@ -189,6 +193,8 @@ pub fn start_release(site: Site) -> http.Response
     let root = release_root(site)
     if installed_release(root) == "" { fail Refused { status: 409, message: "This portal doesn't run from an installed release" } }
     if site.background && !is_own_release(root) { fail Refused { status: 409, message: HOLDS_HOME } }
+    let older = if site.server == "" { 0u64 } else { other_servers(site.home, site.server).len() }
+    if too_many_old(older) { fail Refused { status: 409, message: "$older older Nako servers are still finishing their work. Update once one of them is done." } }
     claim_release()?
     defer Releases.free()
     let now = look_at_release(root, true, site)

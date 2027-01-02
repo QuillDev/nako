@@ -82,7 +82,7 @@ update_rolling() {
   local new=1 was= i sick=0 slot link state db
   db=$(sed -n 's/^NAKO_BLOOD_DB=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/nako/server.env" | tail -1 | tr -d "\"'")
   [[ -n $db ]] || die "can't locate the serving server"
-  local servers retired=()
+  local servers older=0 retired=()
   servers="$(dirname "$db")/servers"
   # Never recycle an instance that is running, starting, or still shutting down.
   for link in "$root"/slots/*; do
@@ -92,10 +92,13 @@ update_rolling() {
     state=$(systemctl --user show --property=ActiveState --value "nako-server@$slot.service")
     case $state in
       inactive|failed) retired+=("$link" "$link.env" "$servers/slot-$slot");;
-      active) if serves "$slot"; then was=$slot; fi;;
+      active) if serves "$slot"; then was=$slot; else older=$((older + 1)); fi;;
+      *) older=$((older + 1));;
     esac
   done
   [[ -n $was ]] || die "can't identify the active release; nothing changed"
+  # Each older server keeps its memory until its work is done. release.blood has the same number.
+  (( older < 3 )) || die "$older older servers are still finishing their work; update once one is done"
   if (( ${#retired[@]} )); then rm -f -- "${retired[@]}"; fi
   while [[ -L $root/slots/$new ]]; do ((new+=1)); done
   fill_slot "$new" "$dest"

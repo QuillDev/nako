@@ -134,7 +134,7 @@ priv fn start_job(ctx: ToolContext, command: str, workdir: str, pty: bool, notif
     let ran = std.sys.Process.run_status(cmd)?
     let pid = std.num.parse_u64(nako_agent.text.trim(ran.stdout)) ?? fail NotStarted { why: "The job didn't start: ${nako_agent.text.trim(ran.stderr)}" }
     let job = Job {
-        id: "proc_${ToolState.next_job()}", session: ctx.session.clone(), command: command.clone(), cwd, pty, pid, dir,
+        id: "proc_${random_name()}", session: ctx.session.clone(), command: command.clone(), cwd, pty, pid, dir,
         root_home: ctx.root_home.clone(), started_ns: std.sys.Clock.now(),
         started_at: std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0, notify, platform: ctx.platform.clone(), chat_id: ctx.chat_id.clone(), turn: ctx.turn.clone(),
         scope: work_scope(ctx), secrets: work.secrets.clone(),
@@ -381,6 +381,38 @@ pub fn take_notices() -> Vec<JobNotice> needs { std.sys.Fs, std.sys.Process, std
         })
     }
     out
+}
+
+/// Moves a job's processes out of this server's systemd unit, so they live on when it stops. $1 is the job's process, $2 the new unit's name.
+/// Its first process goes first, so what it starts from then on follows. The others go one by one, since some may have just ended.
+/// Fails when some couldn't be moved. Without a unit there is nothing to leave.
+priv const LEAVE_UNIT: str = r#"here=$(cat /proc/self/cgroup); case $here in *.service) ;; *) exit 0;; esac
+top=$1 unit=$2.scope
+left() { ps -eo pid=,ppid=,sid= | awk -v t="$top" '{p[$1]=$2; s[$1]=$3} END {for (i in p) {j=i; while (j>1 && j!=t && s[j]!=t) j=p[j]; if (j==t || s[j]==t) print i}}' |
+  while read -r p; do [ "$(cat "/proc/$p/cgroup" 2>/dev/null)" != "$here" ] || echo "$p"; done; }
+ask() { busctl --user --quiet call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$@"; }
+if [ "$(cat "/proc/$top/cgroup" 2>/dev/null)" = "$here" ]; then
+  ask StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail 3 PIDs au 1 "$top" Delegate b true CollectMode s inactive-or-failed 0 || [ ! -e "/proc/$top" ] || exit 1
+fi
+for i in 1 2 3 4 5 6 7 8; do
+  found=$(left); [ -n "$found" ] || exit 0
+  for p in $found; do ask AttachProcessesToUnit ssau "$unit" '' 1 "$p" 2>/dev/null; done; sleep 0.05
+done
+exit 1"#
+
+/// Whether a job can outlive this server now.
+pub fn free_job(job: Job) -> bool needs { std.sys.Process, ToolState } {
+    let cmd = std.sys.argv_command(["bash", "-c", LEAVE_UNIT.clone(), "leave", "${job.pid}", "nako-job-${job.id[5..]}"])
+    cmd.env = .Some(ToolState.env())
+    try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch { _ => false }
+}
+
+/// Takes over a job that another server started. After a restart of the machine its number may be another program's, so that one isn't touched.
+pub fn adopt_job(job: Job) needs { std.sys.Fs, ToolState } {
+    let held = job.clone()
+    let runs = (std.sys.Fs.read_text("/proc/${job.pid}/cmdline") ?? "").contains(job.dir)
+    if !runs { held.exit_code = .Some((try std.num.parse_i64(nako_agent.text.trim(std.sys.Fs.read_text("${job.dir}/exit") ?? ""))).ok() ?? 137) }
+    ToolState.put_job(held)
 }
 
 /// Ends every job and removes its files, and ends running code.

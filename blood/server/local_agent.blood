@@ -948,7 +948,7 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
             for n in d.held_notes { out.push(nako_gateway.BusyWork { session: n.session.clone(), status: "Waiting to start" }) }
             for w in d.work { out.push(nako_gateway.BusyWork { session: w.session.clone(), status: "Waiting to start" }) }
         }
-        for j in nako_agent.tools.running_jobs() { out.push(nako_gateway.BusyWork { session: j.session.clone(), status: "Background command" }) }
+        for j in nako_agent.tools.running_jobs() { out.push(nako_gateway.BusyWork { session: j.session.clone(), status: nako_gateway.JOB_RUNS }) }
         out
     }
 

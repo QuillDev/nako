@@ -1,0 +1,36 @@
+/// Background commands outlive the server that started them. The old server moves them out of its unit and leaves each one sealed in the
+/// database, and the server that does the home's work picks it up and tells its chat when it ends.
+namespace nako_server
+
+priv const HANDED_JOBS: str = "blood:job:"
+
+/// The commands the next server may look after: the owner's, in Portal chats where nothing else runs here. Other people's stay, because
+/// only the server that started them checks that they still have access.
+priv fn jobs_to_hand(jobs: Vec<nako_agent.tools.Job>, busy: Vec<nako_gateway.BusyWork>) -> Vec<nako_agent.tools.Job> {
+    [j.clone() for j in jobs if j.exit_code.is_none() && !j.killed && j.platform == "portal" && j.scope == "" && !busy.any({ b => b.session == j.session && b.status != nako_gateway.JOB_RUNS })]
+}
+
+/// Leaves one command to the next server. False when one couldn't be, and it stays here.
+priv fn hand_job(home: str) -> bool needs { sql.Db, Gateway, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    for job in jobs_to_hand(nako_agent.tools.running_jobs(), Gateway.busy()) {
+        if owner_session(job.session)?.is_none() { continue }
+        if !nako_agent.tools.free_job(job) { return false }
+        // Forgotten here first, so only one server ever tells the chat.
+        nako_agent.tools.ToolState.drop_job(job.id)
+        let left = try { nako_agent.db.set_kv("$HANDED_JOBS${job.id}", nako_agent.vault.seal_token(seal_key("$home/agent-secrets")?, std.json.encode(job))?)?; true } catch { _ => false }
+        if !left { nako_agent.tools.ToolState.put_job(job) }
+        return left
+    }
+    true
+}
+
+/// Takes over the commands earlier servers left. False when one couldn't be read.
+priv fn take_jobs(home: str) -> bool needs { sql.Db, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let all = true
+    for row in nako_agent.db.kv_with_prefix(HANDED_JOBS)? {
+        let job: Option<nako_agent.tools.Job> = try { .Some(std.json.decode<nako_agent.tools.Job>(nako_agent.vault.open_token(seal_key("$home/agent-secrets")?, row.value)?)?) } catch { _ => .None }
+        if job is .Some(j) { nako_agent.tools.adopt_job(j) } else { all = false }
+        nako_agent.db.delete_kv(row.key)?
+    }
+    all
+}

@@ -11,6 +11,8 @@ UMask=0077
 EnvironmentFile=%h/.config/nako/server.env
 EnvironmentFile=%h/.local/share/nako/blood/slots/%i.env
 Environment=NAKO_BLOOD_EXTENSION=%h/.local/share/nako/blood/slots/%i/extensions/nako-passkeys
+# glibc keeps freed memory in a pool per thread, and this has hundreds of threads. Two pools stay small and are as fast.
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=%h/.local/share/nako/blood/slots/%i/nako
 Restart=on-failure
 RestartSec=3

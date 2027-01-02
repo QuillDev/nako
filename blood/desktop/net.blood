@@ -14,7 +14,7 @@ priv struct SnoozeBody { until: Option<f64> }
 priv struct TitleBody { title: str }
 
 @derive(std.Json)
-priv struct ClipMade { clip: str }
+priv struct ClipMade { clip: str, words: Vec<(str, f64, f64)> }
 
 @derive(std.Json)
 priv struct SendNowBody { id: str, timestamp: f64 }
@@ -121,7 +121,7 @@ pub enum News {
     Playing { id: u64, now: Heading },
     Film { id: u64, art: Pixels },
     /// The sound of a reply is ready to play.
-    Clip { id: u64, clip: str },
+    Clip { id: u64, clip: str, words: Vec<(str, f64, f64)> },
     NotRead { id: u64, error: str },
     /// A download from a chat: `path` names the file there, and `to` where it was saved.
     Sized { path: str, size: Option<u64> },
@@ -503,7 +503,8 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
             .ReadOut { id, text } => {
                 try {
                     let said = call(server, http.ClientRequest.post("${server.url}/api/voice/speak").with_json_body("{\"text\":${std.json.encode<str>(text)}}").with_timeout(upload_timeout()))?
-                    .Some(News.Clip { id, clip: std.json.decode<ClipMade>(said)?.clip.clone() })
+                    let made = std.json.decode<ClipMade>(said)?
+                    .Some(News.Clip { id, clip: made.clip.clone(), words: made.words.clone() })
                 } catch {
                     Refused { message, .. } => .Some(News.NotRead { id, error: message }),
                     std.json.Bad { .. } => .Some(News.NotRead { id, error: "The server sent a bad reply" }),

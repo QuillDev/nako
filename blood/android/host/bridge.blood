@@ -201,15 +201,34 @@ pub fn event(_env: u64, _class: u64, kind: i32, mods: i32, a: i32, b: i32) {
 @export("nako_phone_save") pub fn save(name: [u8], bytes: [u8]) -> i32 {
     provide { std.Unsafe } { provide { Activity, Jni } { send(c"save", name, bytes, true) } }
 }
+priv fn turn(name: std.ffi.CStr, on: bool) -> i32 needs { std.Unsafe, Activity, Jni } {
+    let .Some(c) = call(name, c"(Z)I") else { return 0 }
+    let r = Jni.call_int(slot(c.env, 131), c.env, c.class, c.method, [flag(on)])
+    if threw(c.env) { 0 } else { r }
+}
 @export("nako_phone_microphone") pub fn microphone(on: i32) -> i32 {
-    provide { std.Unsafe } { provide { Activity, Jni } {
-        let .Some(c) = call(c"microphone", c"(Z)I") else { return 0 }
-        let r = Jni.call_int(slot(c.env, 131), c.env, c.class, c.method, [flag(on != 0)])
-        if threw(c.env) { 0 } else { r }
-    } }
+    provide { std.Unsafe } { provide { Activity, Jni } { turn(c"microphone", on != 0) } }
 }
 @export("nako_phone_hear") pub fn hear(mut out: [u8]) -> i32 {
     provide { std.Unsafe } { provide { Activity, Jni } { receive(c"hear", true, mut out, false) } }
+}
+@export("nako_phone_talk") pub fn talk(on: i32) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { turn(c"talk", on != 0) } }
+}
+@export("nako_phone_talk_hear") pub fn talk_hear(mut out: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } { receive(c"talkHear", true, mut out, false) } }
+}
+@export("nako_phone_talk_say") pub fn talk_say(pcm: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { Activity, Jni } {
+        let .Some(c) = call(c"talkSay", c"([B)I") else { return 0 }
+        let env = c.env
+        if Jni.push(slot(env, 19), env, 8) != 0 { let _ = threw(env); return 0 }
+        defer { let _ = Jni.pop(slot(env, 20), env, 0) }
+        let a = array(env, pcm)
+        if a == 0 { return 0 }
+        let n = Jni.call_int(slot(env, 131), env, c.class, c.method, [a])
+        if threw(env) { 0 } else { n }
+    } }
 }
 @export("nako_phone_install") pub fn install(path: [u8]) -> i32 {
     provide { std.Unsafe } { provide { Activity, Jni } { send(c"install", path, [], false) } }

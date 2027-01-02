@@ -10,6 +10,9 @@ pub shareable extern service Native {
     pub fn save(name: [u8], bytes: [u8]) -> i32 = "nako_phone_save";
     pub fn microphone(on: i32) -> i32 = "nako_phone_microphone";
     pub fn hear(mut out: [u8]) -> i32 = "nako_phone_hear";
+    pub fn talk(on: i32) -> i32 = "nako_phone_talk";
+    pub fn talk_hear(mut out: [u8]) -> i32 = "nako_phone_talk_hear";
+    pub fn talk_say(pcm: [u8]) -> i32 = "nako_phone_talk_say";
     pub fn install(path: [u8]) -> i32 = "nako_phone_install";
     pub fn alert(words: [u8]) -> i32 = "nako_phone_alert";
     pub fn tapped(mut key: [u8]) -> i32 = "nako_phone_tapped";
@@ -30,6 +33,9 @@ pub layer Activity: nako.native.Mobile needs { Native } {
     fn save(name: [u8], bytes: [u8]) -> i32 { Native.save(name, bytes) }
     fn microphone(on: i32) -> i32 { Native.microphone(on) }
     fn hear(mut out: [u8]) -> i32 { Native.hear(mut out) }
+    fn talk(on: i32) -> i32 { Native.talk(on) }
+    fn talk_hear(mut out: [u8]) -> i32 { Native.talk_hear(mut out) }
+    fn talk_say(pcm: [u8]) -> i32 { Native.talk_say(pcm) }
     fn install(path: [u8]) -> i32 { Native.install(path) }
     fn alert(words: [u8]) -> i32 { Native.alert(words) }
     fn tapped(mut key: [u8]) -> i32 { Native.tapped(mut key) }
